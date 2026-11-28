@@ -111,6 +111,26 @@ fn scroller(core: &mut Core) -> (Key, [Key; 3]) {
     (list, rows)
 }
 
+#[test]
+fn an_offscreen_button_performs_the_click_it_advertises() {
+    let mut core = Core::new();
+    let (_, rows) = scroller(&mut core);
+    let key = rows[2];
+    let node = core.access_tree().get(key).unwrap();
+    assert_eq!(node.rect.h, 0.0);
+    assert!(node.supports(AccessAction::Click));
+    let events = core.handle_input(kui_core::InputEvent::Access(kui_core::AccessRequest {
+        key,
+        action: AccessAction::Click,
+        value: None,
+        anchor: None,
+        focus: None,
+    }));
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0].key, key);
+    assert_eq!(events[0].payload.get_str("tag"), Some("row 2"));
+}
+
 /// A row half out of a scroller is cut at its edge, and a row wholly out
 /// is a point on it; scrolled, the same holds at the other edge.
 #[test]

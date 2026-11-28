@@ -1352,7 +1352,7 @@ impl Core {
             return;
         }
         match req.action {
-            AccessAction::Click => self.click_node(key, out),
+            AccessAction::Click => self.activate_node(key, idx, out),
             AccessAction::Focus => {
                 // The reader's cursor lands where Tab would — on a node it
                 // can see (decoration is not in its tree); show it.
@@ -2067,12 +2067,43 @@ impl Core {
     /// Enter, Space and an assistive-technology `click`. Focus follows
     /// into an editor or a sink, as a click's would.
     pub(crate) fn click_node(&mut self, key: Key, out: &mut Vec<UiEvent>) {
-        let Some(h) = self.interaction.hits.iter().rev().find(|h| h.key == key) else {
-            return;
-        };
-        let (origin, payload, window, sound) =
-            (h.origin, h.payload.clone(), h.window, h.click_sound);
-        let takes_focus = h.focusable && (h.edit_origin.is_some() || h.key_sink.is_some());
+        self.activate_node(key, None, out);
+    }
+
+    fn activate_node(&mut self, key: Key, access_target: Option<usize>, out: &mut Vec<UiEvent>) {
+        let (origin, payload, window, sound, takes_focus) =
+            if let Some(h) = self.interaction.hits.iter().rev().find(|h| h.key == key) {
+                (
+                    h.origin,
+                    h.payload.clone(),
+                    h.window,
+                    h.click_sound,
+                    h.focusable && (h.edit_origin.is_some() || h.key_sink.is_some()),
+                )
+            } else if let Some(i) = access_target
+                && self
+                    .access_tree()
+                    .get(key)
+                    .is_some_and(|n| n.supports(crate::AccessAction::Click))
+            {
+                // Clipped controls keep their accessible actions, although painting
+                // omitted their pointer hits. Activate the same declaration by key.
+                let spec = &self.tree.specs[i];
+                let origin = self.tree.origins[i];
+                if matches!(self.tree.content[i], NodeContent::Edit(_)) {
+                    (origin, None, None, None, true)
+                } else {
+                    (
+                        origin,
+                        spec.events().on_click().cloned(),
+                        spec.window,
+                        spec.interact().click_sound,
+                        crate::access::focusable(&self.tree, i) && spec.events().on_key().is_some(),
+                    )
+                }
+            } else {
+                return;
+            };
         // Not a press: the payload gains no `cell` and no `line` /
         // `byte` / `clicks` from wherever the pointer rests — only what
         // `Interaction::handle` made from a press does (`attach_pointer`)
