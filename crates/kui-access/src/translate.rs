@@ -28,9 +28,9 @@ pub struct Feed {
     sent: Option<(u64, u64, u32)>,
     // Run fingerprints and semantic nodes in the last adapter update.
     // Forget removed IDs so reappearing children are sent in full.
-    runs: rustc_hash::FxHashMap<Key, u64>,
+    runs: Vec<(Key, u64)>,
     nodes: rustc_hash::FxHashMap<NodeId, Node>,
-    next_runs: rustc_hash::FxHashMap<Key, u64>,
+    next_runs: Vec<(Key, u64)>,
     /// The nodes standing in for the most recent announcing frame, and
     /// the generation counter that numbers them. AccessKit has no
     /// announcement API — its whole event surface is a tree update —
@@ -169,6 +169,9 @@ impl Feed {
             return;
         }
         self.next_runs.clear();
+        // Stable text runs normally keep their position even when their bounds change.
+        // Index the previous snapshot by key only if the run order actually changes.
+        let mut by_key: Option<rustc_hash::FxHashMap<Key, u64>> = None;
         let mut update = translate_tree(tree, scale, &self.announced, |n, children, nodes| {
             for r in &n.runs {
                 let id = NodeId(r.key.0);
@@ -177,8 +180,17 @@ impl Feed {
                     || r.platform_hash(),
                     |h| *h.next().expect("one fingerprint per run"),
                 );
-                self.next_runs.insert(r.key, hash);
-                if self.runs.get(&r.key) != Some(&hash) {
+                let previous = match self.runs.get(self.next_runs.len()) {
+                    Some(&(key, value)) if key == r.key => Some(value),
+                    // A matching prefix exhausted the old snapshot. The rest is new.
+                    None if by_key.is_none() => None,
+                    _ => by_key
+                        .get_or_insert_with(|| self.runs.iter().copied().collect())
+                        .get(&r.key)
+                        .copied(),
+                };
+                self.next_runs.push((r.key, hash));
+                if previous != Some(hash) {
                     nodes.push((id, text_run(r)));
                 }
             }
@@ -673,9 +685,10 @@ mod tests {
             .map(|i| Arc::from(format!("Строка {i} 🐈")))
             .collect();
         let mut platform: Option<Tree> = None;
+        let expanded = "x".repeat(kui_core::access::RUN_CHARS + 1);
         for (index, (text, include_tail)) in [
             ("a", true),
-            ("abcd", true),
+            (expanded.as_str(), true),
             ("b", false),
             ("c", true),
             ("c", true),
@@ -719,13 +732,15 @@ mod tests {
             feed.publish_snapshot(snapshot, 1.0, &[], |update| {
                 pushed = true;
                 if index == 1 {
+                    let first_line = editor.runs.iter().filter(|run| run.line == 0).count();
+                    assert!(first_line > 1, "the edit shifts the unchanged tail runs");
                     assert_eq!(
                         update
                             .nodes
                             .iter()
                             .filter(|(_, n)| n.role() == AkRole::TextRun)
                             .count(),
-                        1
+                        first_line
                     );
                 }
                 if let Some(platform) = &mut platform {
