@@ -21,7 +21,7 @@ listed under both (backlog F61, from the alpha.12 field reports: the list
 is what the release knows it broke, and a fix it did not think of as one
 was the first bare bump to break an app in five releases).
 
-## 0.1.0-alpha.86 (unreleased)
+## 0.1.0-alpha.86 (2026-11-28)
 
 **What breaks.**
 
@@ -61,6 +61,8 @@ The release base passed the workspace and windowed smoke suites on
 Windows and macOS. iPhone Simulator and Android API 28 and 35 exercised
 native spelling ranges, corrections and dictionary learning. The macOS
 spelling test also reopened the personal dictionary to check persistence.
+The separate 106-check macOS accessibility audit remains unverified for
+this release.
 
 ## 0.1.0-alpha.85 (2026-11-24)
 
