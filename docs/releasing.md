@@ -528,7 +528,7 @@ device and Accessibility permission for the caller. The compiled audit
 checks `AXIsProcessTrusted()` and exits with status 2 when the grant is
 missing. On a workstation, grant it in System Settings → Privacy &
 Security → Accessibility. A hosted `macos-15` runner met these requirements
-in the [alpha.86 release check](https://github.com/qxuken/kui/actions/runs/46141460181).
+in the [alpha.86 release check](https://github.com/qxuken/kui/actions/runs/46142802010).
 Check the permissions and display on the machine used for each release.
 
 Advisories are checked separately, by

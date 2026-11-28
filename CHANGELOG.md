@@ -59,7 +59,7 @@ was the first bare bump to break an app in five releases).
 
 ### Native verification
 
-On Windows, 3,668 release-version workspace and Node tests passed, with
+On Windows, 3,669 release-version workspace and Node tests passed, with
 25 ignored. All 59 Rust and 12 Node windowed examples presented 120
 frames in both themes. The headless examples and all ten native C
 checks passed.
@@ -68,8 +68,9 @@ The release base passed the workspace and windowed smoke suites on
 Windows and macOS. iPhone Simulator and Android API 28 and 35 exercised
 native spelling ranges, corrections and dictionary learning. The macOS
 spelling test also reopened the personal dictionary to check persistence.
-The compiled macOS accessibility audit covers screen bounds after
-revealing a text field and activating a tab outside the visible area.
+The compiled macOS accessibility audit [passed all 106 checks](https://github.com/qxuken/kui/actions/runs/46142802010),
+including screen bounds after revealing a text field and activation of a
+tab outside the visible area.
 
 ## 0.1.0-alpha.85 (2026-11-24)
 
