@@ -16,10 +16,9 @@
 #     where `CExtension::open` refused every path there had ever been until
 #     2026-09-08 (backlog W6).
 #
-# What it does not buy is behavioural coverage of the platform chrome or the
-# AccessKit bridge: neither windows_nc.rs nor access_bridge.rs has a test to
-# run, and scripts/ax-audit.swift needs a TCC grant no ephemeral runner can
-# hold (docs/releasing.md).
+# The release also runs scripts/ax-audit.swift to exercise the AccessKit
+# bridge through macOS. It requires a trusted Accessibility caller and an
+# on-screen fixture. See docs/releasing.md for setup and verification.
 #
 # Its own workflow, not two more jobs in ci.yml: it shares nothing with what
 # makes `check` expensive, and a red one on a push to main should not read

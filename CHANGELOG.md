@@ -46,6 +46,8 @@ was the first bare bump to break an app in five releases).
 
 - Screen reader updates reuse unchanged text runs when custom editors
   scroll, move the caret or edit part of a large document.
+- Assistive technology can activate an exposed control by its accessibility
+  action when it is scrolled outside the pointer's hit area.
 - Rendering the first opacity group reuses the existing GPU pipeline.
   Text in transparent groups retains its grayscale coverage, including
   when groups are nested.
@@ -57,12 +59,17 @@ was the first bare bump to break an app in five releases).
 
 ### Native verification
 
+On Windows, 3,668 release-version workspace and Node tests passed, with
+25 ignored. All 59 Rust and 12 Node windowed examples presented 120
+frames in both themes. The headless examples and all ten native C
+checks passed.
+
 The release base passed the workspace and windowed smoke suites on
 Windows and macOS. iPhone Simulator and Android API 28 and 35 exercised
 native spelling ranges, corrections and dictionary learning. The macOS
 spelling test also reopened the personal dictionary to check persistence.
-The separate 106-check macOS accessibility audit remains unverified for
-this release.
+The compiled macOS accessibility audit covers screen bounds after
+revealing a text field and activating a tab outside the visible area.
 
 ## 0.1.0-alpha.85 (2026-11-24)
 
