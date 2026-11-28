@@ -42,6 +42,15 @@ about 7,300–8,700 runs. [Measurement and regression test](https://github.com/q
 Applications using KUI's accessibility feed receive the faster updates
 without changing their code.
 
+### Native verification
+
+Windows passed 3,669 workspace and Node tests, with 25 ignored. All 59
+Rust and 12 Node windowed examples drew 120 frames in each theme. The
+headless examples and all ten C checks passed.
+
+The compiled accessibility audit passed all 106 VoiceOver API checks on
+macOS with an on-screen window and Metal. [Audit run](https://github.com/qxuken/kui/actions/runs/46173370902)
+
 ## 0.1.0-alpha.86 (2026-11-28)
 
 **What breaks.**
