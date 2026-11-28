@@ -21,7 +21,7 @@ nothing but the dependency:
 
 ```toml
 # Cargo.toml
-kui-native = "0.1.0-alpha.85"  # `use kui_native::…`; `cargo add kui-native` writes it
+kui-native = "0.1.0-alpha.86"  # `use kui_native::…`; `cargo add kui-native` writes it
 ```
 
 crates.io has had them since 0.1.0-alpha.33; every earlier version is on
@@ -523,13 +523,13 @@ rather than running `swift scripts/ax-audit.swift`: interpreted, every
 attribute read waits on the app's run loop and the menu-focus checks fail on
 timing alone (104/106 and 99/106 seen; 106/106 on every compiled run), and
 run it once per launch — the first run leaves the fixture's toggles flipped.
-It stays a manual step rather than a CI job: it needs a logged-in GUI session for the window to exist, a Metal device to
-draw it, and Accessibility permission for the calling terminal (System Settings
-→ Privacy & Security → Accessibility). That last one is a TCC grant — per
-machine, given by hand, and not scriptable without disabling SIP — so an
-ephemeral runner can never hold one. A permanently self-hosted Mac with
-auto-login and the grant already in place could run it in CI; nothing
-else can.
+Run the audit in a logged-in GUI session with an on-screen fixture, a Metal
+device and Accessibility permission for the caller. The compiled audit
+checks `AXIsProcessTrusted()` and exits with status 2 when the grant is
+missing. On a workstation, grant it in System Settings → Privacy &
+Security → Accessibility. A hosted `macos-15` runner met these requirements
+in the [alpha.86 release check](https://github.com/qxuken/kui/actions/runs/46142802010).
+Check the permissions and display on the machine used for each release.
 
 Advisories are checked separately, by
 [audit.yml](../.github/workflows/audit.yml): `cargo audit --deny warnings` over

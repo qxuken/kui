@@ -21,6 +21,57 @@ listed under both (backlog F61, from the alpha.12 field reports: the list
 is what the release knows it broke, and a fix it did not think of as one
 was the first bare bump to break an app in five releases).
 
+## 0.1.0-alpha.86 (2026-11-28)
+
+**What breaks.**
+
+- Linux builds of `kui-native` need the Hunspell development library
+  (`libhunspell-dev` on Debian and Ubuntu). Install a dictionary for each
+  language you want to check.
+- On Windows, wheel notches follow the user's system scroll amount,
+  including the one-screen setting.
+
+### Added
+
+- The stock editor's opt-in `spellcheck` property underlines misspellings
+  and offers corrections and **Add to dictionary** on right-click or
+  long-press. Corrections support undo. Secure fields skip spelling.
+  Custom Rust editors can request ranges and suggestions asynchronously
+  and refresh cached marks when a dictionary changes. Windows, macOS,
+  Linux, iOS and Android use their platform spelling providers.
+- The maximum wheel acceleration is configurable across the native host
+  and bindings. Child windows and menus inherit the setting.
+
+### Fixed
+
+- Screen reader updates reuse unchanged text runs when custom editors
+  scroll, move the caret or edit part of a large document.
+- Assistive technology can activate an exposed control by its accessibility
+  action when it is scrolled outside the pointer's hit area.
+- Rendering the first opacity group reuses the existing GPU pipeline.
+  Text in transparent groups retains its grayscale coverage, including
+  when groups are nested.
+
+### What you can delete
+
+- Per-platform spelling and correction-menu code for stock editors, and
+  application-side Windows wheel scaling that duplicates the user's settings.
+
+### Native verification
+
+On Windows, 3,669 release-version workspace and Node tests passed, with
+25 ignored. All 59 Rust and 12 Node windowed examples presented 120
+frames in both themes. The headless examples and all ten native C
+checks passed.
+
+The release base passed the workspace and windowed smoke suites on
+Windows and macOS. iPhone Simulator and Android API 28 and 35 exercised
+native spelling ranges, corrections and dictionary learning. The macOS
+spelling test also reopened the personal dictionary to check persistence.
+The compiled macOS accessibility audit [passed all 106 checks](https://github.com/qxuken/kui/actions/runs/46142802010),
+including screen bounds after revealing a text field and activation of a
+tab outside the visible area.
+
 ## 0.1.0-alpha.85 (2026-11-24)
 
 **What breaks.** None.

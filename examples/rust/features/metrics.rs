@@ -168,6 +168,10 @@ impl Example for Page {
     /// large grows them, and the corpus's stock set is what "comfortable"
     /// draws.
     fn headless(&mut self, core: &mut Core) -> Result<(), String> {
+        let comfortable = Metrics {
+            titlebar_h: kui_native::metrics::caption_h(core.platform()),
+            ..Metrics::default()
+        };
         let mut d = Drive::new(core, 800.0, 500.0);
         let boxes = |d: &mut Drive<'_>, app: &mut Page| {
             d.frame(app);
@@ -177,7 +181,7 @@ impl Example for Page {
         };
         let (stock, own) = boxes(&mut d, self);
         d.check(
-            d.core.metrics() == &Metrics::default(),
+            d.core.metrics() == &comfortable,
             "comfortable is the stock set",
         )?;
         let compact = d.key_of("compact").unwrap();
@@ -191,11 +195,11 @@ impl Example for Page {
         d.check(stock3.h > stock.h, "large grows the stock button")?;
         d.check(own3.h > own.h, "and the card")?;
         d.check(
-            d.core.metrics().titlebar_h == Metrics::default().titlebar_h,
+            d.core.metrics().titlebar_h == comfortable.titlebar_h,
             "scaled multiplies every density and leaves the platform's titlebar",
         )?;
         d.check(
-            d.core.metrics().control_text == Metrics::default().control_text * 1.4,
+            d.core.metrics().control_text == comfortable.control_text * 1.4,
             "the rest scales",
         )?;
         Ok(())

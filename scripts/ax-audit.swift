@@ -411,7 +411,22 @@ if let doc {
     } else {
         check("range for line 1", false, "no range returned")
     }
-    if let box = asRect(rangeAttr(el, kAXBoundsForRangeParameterizedAttribute as String, 0, 5)) {
+    // The fixture scrolls on shorter displays. Offscreen runs correctly
+    // have clipped bounds. Ask AX to reveal the field and wait for its
+    // updated geometry before measuring the first word.
+    func firstWordBounds() -> CGRect? {
+        asRect(rangeAttr(el, kAXBoundsForRangeParameterizedAttribute as String, 0, 5))
+    }
+    var bounds = firstWordBounds()
+    if bounds?.isEmpty != false,
+       AXUIElementPerformAction(el, "AXScrollToVisible" as CFString) == .success {
+        for _ in 0..<40 {
+            usleep(50_000)
+            bounds = firstWordBounds()
+            if bounds?.isEmpty == false { break }
+        }
+    }
+    if let box = bounds {
         check("bounds for a range have extent", box.width > 0 && box.height > 0, "\(box)")
     } else {
         check("bounds for a range", false, "no rect returned")
