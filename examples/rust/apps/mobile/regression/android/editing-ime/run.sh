@@ -10,6 +10,7 @@ adb="$ANDROID_HOME/platform-tools/adb"
 app=dev.kui.mobile.spike
 fixture=dev.kui.editingime
 method="$fixture/.EditingIme"
+checker="$fixture/.EditingSpellChecker"
 runs=${KUI_EDITING_REPEATS:-1}
 case "$runs" in
     *[!0-9]*) echo "KUI_EDITING_REPEATS must be a positive integer" >&2; exit 1 ;;
@@ -69,23 +70,31 @@ jar cf "$out/ime.jar" -C "$out/classes" .
 "$tools/apksigner" sign --ks "$HOME/.android/debug.keystore" --ks-pass pass:android --out "$out/ime.apk" "$out/aligned.apk"
 "$adb" install --no-incremental -r "$out/ime.apk"
 installed=true
-# Package installation can finish before the input-method service sees it.
-available() { "$adb" shell ime list -a -s | grep -Fxq "$method"; }
+# Android's input and text services process the package broadcast separately.
+# Selecting an unregistered checker lets TextServicesManager restore the default.
+available() {
+    "$adb" shell ime list -a -s | grep -Fxq "$method" &&
+        "$adb" shell dumpsys textservices | grep -Fq "mId=$checker"
+}
 for attempt in $(seq 1 25); do
     if available; then break; fi
     sleep 0.2
 done
 if ! available; then
-    echo "Android did not register the test keyboard" >&2
+    echo "Android did not register the test keyboard and spell checker" >&2
     exit 1
 fi
 "$adb" shell ime enable "$method"
 "$adb" shell ime set "$method"
-"$adb" shell settings put secure selected_spell_checker "$fixture/.EditingSpellChecker"
+"$adb" shell settings put secure selected_spell_checker "$checker"
 "$adb" shell settings put secure selected_spell_checker_subtype 2026
 "$adb" shell settings put secure spell_checker_enabled 1
 if [ "$("$adb" shell settings get secure default_input_method)" != "$method" ]; then
     echo "Android did not select the test keyboard" >&2
+    exit 1
+fi
+if [ "$("$adb" shell settings get secure selected_spell_checker)" != "$checker" ]; then
+    echo "Android did not select the test spell checker" >&2
     exit 1
 fi
 
@@ -96,6 +105,11 @@ while [ "$trial" -le "$runs" ]; do
     "$adb" shell am start -W -n "$app/dev.kui.KuiActivity"
     printf 'Editing trial %s/%s\n' "$trial" "$runs"
     sh ../../wait.sh "$adb" shell run-as "$app" cat files/editing-result
+    fixture_pid=$("$adb" shell pidof -s "$fixture")
+    if ! "$adb" logcat -d --pid="$fixture_pid" -s KuiEditingProbe:I | grep -F 'Opened spelling session for'; then
+        echo "The selected test spell checker never received a session" >&2
+        exit 1
+    fi
     "$adb" shell run-as "$app" cat shared_prefs/kui.spelling.xml | python3 -c \
         'import sys, xml.etree.ElementTree as ET; assert ET.parse(sys.stdin).find("boolean[@name=\"kuizzzword\"]").get("value") == "true"'
     trial=$((trial + 1))

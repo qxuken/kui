@@ -21,6 +21,36 @@ listed under both (backlog F61, from the alpha.12 field reports: the list
 is what the release knows it broke, and a fix it did not think of as one
 was the first bare bump to break an app in five releases).
 
+## 0.1.0-alpha.87 (2026-11-28)
+
+**What breaks.** No public API changes.
+
+### Performance
+
+The AccessKit adapter compares text runs in document order. It indexes
+the previous runs by key only when an edit moves a run to a different
+position. Applications retain the same accessible text, bounds and
+selection.
+
+With a Windows UI Automation reader active, typing in large Carnet tables
+reduced p95 accessibility publication time from 1.86–1.87 to 1.67 ms in
+one note and from 1.72–1.75 to 1.57 ms in the other. Each update covered
+about 7,300–8,700 runs. [Measurement and regression test](https://github.com/qxuken/kui/pull/80)
+
+### What you can delete
+
+Applications using KUI's accessibility feed receive the faster updates
+without changing their code.
+
+### Native verification
+
+Windows passed 3,669 workspace and Node tests, with 25 ignored. All 59
+Rust and 12 Node windowed examples drew 120 frames in each theme. The
+headless examples and all ten C checks passed.
+
+The compiled accessibility audit passed all 106 VoiceOver API checks on
+macOS with an on-screen window and Metal. [Audit run](https://github.com/qxuken/kui/actions/runs/46173370902)
+
 ## 0.1.0-alpha.86 (2026-11-28)
 
 **What breaks.**
