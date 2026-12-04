@@ -5,6 +5,7 @@
 //! binary, a file inside a macOS `.app`, or an npm package of sources.
 
 use std::path::{Path, PathBuf};
+use std::process::Command;
 
 use crate::archive::{ZipWriter, write_tar_gz};
 use crate::project::{self, Project};
@@ -14,6 +15,7 @@ mod web;
 
 /// What `kui pack` was asked.
 pub struct Opts {
+    pub macos_notarize: bool,
     pub path: PathBuf,
     pub targets: Vec<String>,
     pub formats: Vec<String>,
@@ -56,6 +58,22 @@ pub fn run(opts: &Opts) -> Result<i32, String> {
         .pin
         .clone()
         .unwrap_or_else(|| crate::compat::VERSION.to_string());
+    if opts.macos_notarize {
+        let packs_app = opts.formats.is_empty() || opts.formats.iter().any(|f| f == "app");
+        let targets_mac = if opts.targets.is_empty() {
+            release::current_platform() == Some("darwin-arm64")
+        } else {
+            opts.targets
+                .iter()
+                .any(|t| t == "darwin-arm64" || t == "all")
+        };
+        if !packs_app || !targets_mac || opts.formats.iter().any(|f| f == "web") {
+            return Err("--macos-notarize needs a darwin-arm64 app target".into());
+        }
+        if !cfg!(unix) {
+            return Err("--macos-notarize requires a Unix build host".into());
+        }
+    }
     if opts.formats.iter().any(|format| format == "web") {
         return web::pack(&project, opts, &runner_version, &version);
     }
@@ -67,6 +85,11 @@ pub fn run(opts: &Opts) -> Result<i32, String> {
     }
     std::fs::create_dir_all(&opts.out).map_err(|e| format!("{}: {e}", opts.out.display()))?;
     let files = collect(&project, None)?;
+    let notary = if opts.macos_notarize {
+        Some(MacNotary::from_env(&project, &files)?)
+    } else {
+        None
+    };
     let slug = slug(&project.name);
     let mut written: Vec<PathBuf> = Vec::new();
 
@@ -135,6 +158,7 @@ pub fn run(opts: &Opts) -> Result<i32, String> {
                     &runner_version,
                     &version,
                     &icon,
+                    notary.as_ref(),
                 )?,
                 _ => bin(
                     &project,
@@ -460,12 +484,7 @@ fn bin(
     Ok(path)
 }
 
-/// macOS: an `.app` — the runner as its executable, the archive as
-/// `Resources/app.zip` (so the runner's signature still holds), the icon,
-/// an `Info.plist` — shipped zipped. Packed on a Mac, the bundle is signed
-/// ad hoc (`codesign --sign -`), which the runner's own signature does not
-/// cover once it sits in a bundle; packed elsewhere it is not, and
-/// `rcodesign` signs it (docs/releasing.md, ADR 0068 decision 16).
+/// Assemble and sign the finished macOS bundle before archiving it.
 #[allow(clippy::too_many_arguments)]
 fn app(
     project: &Project,
@@ -475,12 +494,13 @@ fn app(
     runner_version: &str,
     version: &str,
     icon: &crate::icons::Rgba,
+    notary: Option<&MacNotary>,
 ) -> Result<PathBuf, String> {
     let name = file_name(&project.name);
     let archive = archive(project, files, opts, runner_version, version, 0)?;
-    let build = opts.out.join(".build");
-    let _ = std::fs::remove_dir_all(&build);
-    let bundle = build.join(format!("{name}.app"));
+    let build = tempfile::tempdir_in(&opts.out)
+        .map_err(|e| format!("staging macOS bundle in {}: {e}", opts.out.display()))?;
+    let bundle = build.path().join(format!("{name}.app"));
     let contents = bundle.join("Contents");
     let put = |rel: &str, data: &[u8], mode: u32| -> Result<(), String> {
         let p = contents.join(rel);
@@ -500,29 +520,89 @@ fn app(
     put(&format!("MacOS/{name}"), &runner, 0o755)?;
     put("Resources/app.zip", &archive, 0o644)?;
     put("Resources/AppIcon.icns", &crate::icons::icns(icon), 0o644)?;
-    if cfg!(target_os = "macos") {
-        let signed = std::process::Command::new("codesign")
-            .args(["--force", "--sign", "-", "--timestamp=none"])
-            .arg(&bundle)
-            .output();
-        match signed {
-            Ok(o) if o.status.success() => {}
-            Ok(o) => eprintln!(
-                "kui: codesign: {}",
-                String::from_utf8_lossy(&o.stderr).trim()
-            ),
-            Err(e) => eprintln!("kui: codesign not run ({e}); the .app is unsigned"),
-        }
-    }
+    sign_macos_app(&bundle, notary)?;
     let mut zip = ZipWriter::new();
-    zip_tree(&mut zip, &build, &bundle)?;
+    zip_tree(&mut zip, build.path(), &bundle)?;
     let bytes = zip.finish(0, b"").map_err(|e| e.to_string())?;
-    let _ = std::fs::remove_dir_all(&build);
     let path = opts
         .out
         .join(format!("{name}-{version}-darwin-arm64.app.zip"));
     std::fs::write(&path, bytes).map_err(|e| format!("{}: {e}", path.display()))?;
     Ok(path)
+}
+
+struct MacNotary {
+    certificate: PathBuf,
+    password: PathBuf,
+    api_key: PathBuf,
+}
+
+impl MacNotary {
+    fn from_env(project: &Project, files: &[File]) -> Result<Self, String> {
+        let credential = |name| {
+            let path = std::env::var_os(name)
+                .filter(|path| !path.is_empty())
+                .ok_or_else(|| {
+                    format!("--macos-notarize needs {name} to name a credential file")
+                })?;
+            let path =
+                crate::paths::canonical(Path::new(&path)).map_err(|e| format!("{name}: {e}"))?;
+            if !path.is_file() {
+                return Err(format!("{name} must name a credential file"));
+            }
+            Ok(path)
+        };
+        let creds = Self {
+            certificate: credential("MACOS_P12_FILE")?,
+            password: credential("MACOS_P12_PASSWORD_FILE")?,
+            api_key: credential("APPLE_NOTARY_API_KEY_FILE")?,
+        };
+        // A CI job may have placed the credentials alongside its sources.
+        for file in files {
+            let path = crate::paths::canonical(&project.dir.join(&file.name))
+                .map_err(|e| format!("{}: {e}", file.name))?;
+            if path == creds.certificate || path == creds.password || path == creds.api_key {
+                return Err(format!(
+                    "{} would include a signing credential in the app; move it outside the project or add it to pack.exclude",
+                    file.name
+                ));
+            }
+        }
+        Ok(creds)
+    }
+}
+
+fn sign_macos_app(bundle: &Path, notary: Option<&MacNotary>) -> Result<(), String> {
+    let run = |cmd: &mut Command| -> Result<(), String> {
+        // Stream the signing diagnostics and Apple's submission ID to the CI log.
+        let program = cmd.get_program().to_string_lossy().into_owned();
+        let status = cmd.arg(bundle).stdout(std::io::stderr()).status().map_err(|e| {
+            format!("could not run {program} for the macOS bundle: {e}; check that {program} is on PATH")
+        })?;
+        if !status.success() {
+            return Err(format!(
+                "{program} failed for {} ({status})",
+                bundle.display()
+            ));
+        }
+        Ok(())
+    };
+    if let Some(creds) = notary {
+        run(Command::new("rcodesign")
+            .args(["sign", "--for-notarization", "--p12-file"])
+            .arg(&creds.certificate)
+            .arg("--p12-password-file")
+            .arg(&creds.password))?;
+        run(Command::new("rcodesign")
+            .args(["notary-submit", "--api-key-file"])
+            .arg(&creds.api_key)
+            .arg("--staple"))?;
+    } else if cfg!(target_os = "linux") {
+        run(Command::new("rcodesign").arg("sign"))?;
+    } else if cfg!(target_os = "macos") {
+        run(Command::new("codesign").args(["--force", "--sign", "-", "--timestamp=none"]))?;
+    }
+    Ok(())
 }
 
 /// Every folder and file under `dir`, named relative to `root`, modes kept.
@@ -533,10 +613,9 @@ fn zip_tree(zip: &mut ZipWriter, root: &Path, dir: &Path) -> Result<(), String> 
             .unwrap_or_default()
     };
     zip.add_dir(&rel(dir)).map_err(|e| e.to_string())?;
-    let mut entries: Vec<_> = std::fs::read_dir(dir)
-        .map_err(|e| format!("{}: {e}", dir.display()))?
-        .flatten()
-        .collect();
+    let mut entries = std::fs::read_dir(dir)
+        .and_then(|entries| entries.collect::<std::io::Result<Vec<_>>>())
+        .map_err(|e| format!("{}: {e}", dir.display()))?;
     entries.sort_by_key(|e| e.file_name());
     for e in entries {
         let p = e.path();

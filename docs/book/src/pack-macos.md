@@ -1,14 +1,16 @@
 # Package a macOS app from Linux
 
 A Linux Docker job can turn a KUI project into a macOS `.app` using a compatible
-macOS runner. After it assembles the bundle, the job can sign and notarize it
-for direct distribution. Recipients open the finished app with Gatekeeper
-enabled. [Apple's Developer ID distribution guide](https://developer.apple.com/developer-id/)
+macOS runner. `kui pack` signs the finished bundle before writing the ZIP.
+Use ad hoc signing for local testing or add `--macos-notarize` for direct
+distribution. [Apple's Developer ID distribution guide](https://developer.apple.com/developer-id/)
 
 ## Assemble the app
 
 Run from the repository checkout in a Linux build container with the Linux KUI
-CLI on `PATH`. To build the CLI in that container, install the
+CLI and `rcodesign` on `PATH`. Install the signer with
+`cargo install --locked apple-codesign` or use its prebuilt Linux binary.
+To build the KUI CLI in that container, install the
 [Linux build prerequisites](setup.md#linux) and run
 `cargo build --locked -p kui-cli`. Mount a macOS ARM64 `kui` executable read-only at
 `/work/kui-darwin-arm64`. Use the runner version pinned in the project's
@@ -23,22 +25,19 @@ kui pack examples/lua/tutorial/tasks \
 
 The output is `/work/dist/Tasks-1.0.0-darwin-arm64.app.zip`. Inside the bundle,
 `Contents/MacOS/Tasks` is the native runner and `Contents/Resources/app.zip`
-holds the Lua project. Sign the final bundle after KUI puts the project and
-icon in it.
+holds the Lua project. The ZIP includes the ad hoc signature and `SHA256SUMS`
+covers the completed ZIP.
 
 ## Verify a local build
 
-With `rcodesign` and `unzip` installed in the container, unpack into a fresh
-directory and run `rcodesign sign Tasks.app` there. It gives the app an ad hoc
-signature, writing it in place and replacing an existing signature. On a
-development Mac, `codesign --verify --strict Tasks.app` checks that signature.
-This is the local launch check. Use the next section for an app downloaded
-by another Mac. [Signing with rcodesign](https://gregoryszorc.com/docs/apple-codesign/stable/apple_codesign_rcodesign_signing.html)
+Extract the ZIP on an Apple Silicon development Mac. Run
+`codesign --verify --strict --verbose=2 Tasks.app` and open the app.
+For a ZIP that users download, use Developer ID signing and notarization.
 
 ## Sign and notarize for distribution
 
-Install `rcodesign`, `unzip` and `zip` in the Linux job. Provide three
-read-only secret files at run time.
+Mount three read-only credential files **outside the Lua project directory**
+and set these environment variables to their paths.
 
 | Variable | File |
 | --- | --- |
@@ -47,29 +46,18 @@ read-only secret files at run time.
 | `APPLE_NOTARY_API_KEY_FILE` | App Store Connect API credentials encoded as JSON by `rcodesign encode-app-store-connect-api-key` |
 
 The job needs network access to Apple's timestamp and notary services.
-`--for-notarization` prepares the signature for notarization, including the
-hardened runtime. `--staple` waits for Apple to accept the submission and
-attaches the resulting ticket to the app. Create the distribution ZIP from
-that bundle. [Apple's notarization requirements](https://developer.apple.com/documentation/security/notarizing-macos-software-before-distribution) · [rcodesign notarization commands](https://gregoryszorc.com/docs/apple-codesign/stable/apple_codesign_rcodesign_notarizing.html)
 
 ```sh
-set -eu
-dist=/work/dist
-stage=$(mktemp -d)
-trap 'rm -rf "$stage"' EXIT
-unzip -q "$dist/Tasks-1.0.0-darwin-arm64.app.zip" -d "$stage"
-
-rcodesign sign --for-notarization \
-  --p12-file "$MACOS_P12_FILE" \
-  --p12-password-file "$MACOS_P12_PASSWORD_FILE" \
-  "$stage/Tasks.app"
-rcodesign notary-submit --api-key-file "$APPLE_NOTARY_API_KEY_FILE" \
-  --staple "$stage/Tasks.app"
-
-(cd "$stage" && zip -qry Tasks-macos-arm64.zip Tasks.app)
-mv "$stage/Tasks-macos-arm64.zip" "$dist/"
-(cd "$dist" && sha256sum Tasks-macos-arm64.zip > Tasks-macos-arm64.zip.sha256)
+kui pack examples/lua/tutorial/tasks \
+  --format app --target darwin-arm64 --macos-notarize \
+  --runner /work/kui-darwin-arm64 --out /work/dist
 ```
+
+Kui runs `rcodesign sign --for-notarization` and `rcodesign notary-submit --staple`
+on the staged app. Once both succeed, publish
+`Tasks-1.0.0-darwin-arm64.app.zip` and `SHA256SUMS` from `/work/dist`.
+Configure CI to publish only after a successful pack.
+[Apple's notarization requirements](https://developer.apple.com/documentation/security/notarizing-macos-software-before-distribution) · [rcodesign notarization commands](https://gregoryszorc.com/docs/apple-codesign/stable/apple_codesign_rcodesign_notarizing.html)
 
 Keep the submission ID in the build log. If notarization fails, obtain Apple's
 diagnostics with `rcodesign notary-log --api-key-file "$APPLE_NOTARY_API_KEY_FILE" SUBMISSION_ID`.
@@ -77,7 +65,7 @@ Repeat the signing and notarization steps after changing the app bundle.
 
 ## Check the distribution ZIP on macOS
 
-Download `Tasks-macos-arm64.zip` through the channel your users will use on a
+Download `Tasks-1.0.0-darwin-arm64.app.zip` through the channel your users will use on a
 separate Apple Silicon Mac. Unzip it and run the checks from the directory
 containing `Tasks.app`.
 

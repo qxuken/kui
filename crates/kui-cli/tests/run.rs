@@ -3009,6 +3009,107 @@ fn packer(name: &str) -> PathBuf {
     )
 }
 
+// Exercise the real CLI and ZIP writer, with a stand-in for Apple's network service.
+#[cfg(target_os = "linux")]
+#[test]
+fn pack_macos_signs_before_archiving_and_stops_on_notary_failure() {
+    use kui_runner::archive::ZipReader;
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = packer("pack-macos-signing");
+    let tools = tempfile::tempdir().unwrap();
+    let certificate = tools.path().join("certificate with spaces");
+    let password = tools.path().join("password file");
+    let api_key = tools.path().join("api key");
+    for path in [&certificate, &password, &api_key] {
+        std::fs::write(path, "fixture").unwrap();
+    }
+    let signer = tools.path().join("rcodesign");
+    std::fs::write(
+        &signer,
+        r#"#!/bin/sh
+set -eu
+for bundle do :; done
+test -s "$bundle/Contents/MacOS/Packer"
+test -s "$bundle/Contents/Info.plist"
+test -s "$bundle/Contents/Resources/app.zip"
+seal="$bundle/Contents/seal"
+case "$1" in
+  sign)
+    if [ "$#" = 2 ]; then echo adhoc > "$seal"; exit; fi
+    test "$#" = 7 && test "$2" = --for-notarization && test "$3" = --p12-file &&
+      test "$4" = "$MACOS_P12_FILE" && test "$5" = --p12-password-file &&
+      test "$6" = "$MACOS_P12_PASSWORD_FILE" || exit 1
+    echo developer-id > "$seal" ;;
+  notary-submit)
+    test "$#" = 5 && test "$2" = --api-key-file && test "$3" = "$APPLE_NOTARY_API_KEY_FILE" &&
+      test "$4" = --staple && test -s "$seal" || exit 1
+    test "$FAIL_NOTARY" = no
+    echo ticket >> "$seal" ;;
+  *) exit 1 ;;
+esac
+"#,
+    )
+    .unwrap();
+    std::fs::set_permissions(&signer, std::fs::Permissions::from_mode(0o755)).unwrap();
+    for (folder, notarize, fail) in [
+        ("local", false, false),
+        ("release", true, false),
+        ("failed", true, true),
+        ("credential-in-app", true, true),
+    ] {
+        let output = tools.path().join(folder);
+        let mut cmd = Command::new(KUI);
+        cmd.current_dir(&dir)
+            .args([
+                "pack",
+                "--target",
+                "darwin-arm64",
+                "--runner",
+                "data.txt",
+                "--out",
+            ])
+            .arg(&output)
+            .env("PATH", tools.path())
+            .env(
+                "MACOS_P12_FILE",
+                if folder == "credential-in-app" {
+                    dir.join("data.txt")
+                } else {
+                    certificate.clone()
+                },
+            )
+            .env("MACOS_P12_PASSWORD_FILE", &password)
+            .env("APPLE_NOTARY_API_KEY_FILE", &api_key)
+            .env("FAIL_NOTARY", if fail { "yes" } else { "no" });
+        if notarize {
+            cmd.arg("--macos-notarize");
+        }
+        let result = cmd.output().unwrap();
+        let path = output.join("Packer-2.0.0-darwin-arm64.app.zip");
+        assert_eq!(result.status.success(), !fail, "{}", out(&result));
+        if fail {
+            if folder == "credential-in-app" {
+                assert!(out(&result).contains("signing credential"));
+            }
+            assert!(!path.exists());
+            assert!(!output.join("SHA256SUMS").exists());
+        } else {
+            let zip = ZipReader::open_file(&path).unwrap();
+            let seal = zip.get("Packer.app/Contents/seal").unwrap().read().unwrap();
+            assert_eq!(
+                seal,
+                if notarize {
+                    "developer-id\nticket\n"
+                } else {
+                    "adhoc\n"
+                }
+                .as_bytes()
+            );
+        }
+    }
+}
+
 #[test]
 fn a_packed_archive_runs_from_itself_read_only_with_its_arguments() {
     let dir = packer("pack-kui");

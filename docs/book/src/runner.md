@@ -254,7 +254,8 @@ The `id` is what names the app's own folder, `kui.data_dir` — which is
 why the task list keeps its file there: a packed app's own files are
 read-only.
 
-For direct macOS distribution, sign and notarize the assembled bundle.
+Install `rcodesign` when packing macOS apps on Linux. For direct macOS
+distribution, add `--macos-notarize` to the pack command.
 The [Linux packaging guide](pack-macos.md) shows the Docker workflow and
 the checks to run on the receiving Mac.
 

@@ -438,6 +438,7 @@ mod tests {
         let runner = root.join("web.zip");
         fs::write(&runner, runner_zip(b"<title>runner</title>", &[])).unwrap();
         let opts = Opts {
+            macos_notarize: false,
             path: source.clone(),
             targets: vec![],
             formats: vec!["web".into()],
