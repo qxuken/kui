@@ -576,33 +576,6 @@ impl CellStore {
             return;
         }
         let stroke = (scale).round().max(1.0);
-        // The selection, under everything the rows draw: one quad per
-        // run of selected columns on each visible row, so a linewise
-        // selection is one quad a line and a block selection is a
-        // rectangle of them.
-        if let Some((sel, tint)) = sel {
-            for r in r0..r1 {
-                let line = entry.origin_line + r as u64;
-                let Some((from, to)) = sel.cols_on(line, entry.cols) else {
-                    continue;
-                };
-                let (from, to) = (from.max(c0), to.min(c1));
-                if from >= to {
-                    continue;
-                }
-                out.push(quad(
-                    Rect::new(
-                        ox + from as f32 * cw,
-                        oy + r as f32 * ch,
-                        (to - from) as f32 * cw,
-                        ch,
-                    ),
-                    tint,
-                    QuadKind::Solid,
-                    [0; 4],
-                ));
-            }
-        }
         for r in r0..r1 {
             let row = &entry.cells[r * entry.cols..(r + 1) * entry.cols];
             let cy = oy + r as f32 * ch;
@@ -627,6 +600,20 @@ impl CellStore {
                     }
                     run_start = c;
                     run_bg = bg;
+                }
+            }
+            // Tint the selected columns over their backgrounds and under the ink.
+            if let Some((sel, tint)) = sel
+                && let Some((from, to)) = sel.cols_on(entry.origin_line + r as u64, entry.cols)
+            {
+                let (from, to) = (from.max(c0), to.min(c1));
+                if from < to {
+                    out.push(quad(
+                        Rect::new(ox + from as f32 * cw, cy, (to - from) as f32 * cw, ch),
+                        tint,
+                        QuadKind::Solid,
+                        [0; 4],
+                    ));
                 }
             }
             // The cursor, under the glyph it sits on.

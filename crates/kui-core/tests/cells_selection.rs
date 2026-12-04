@@ -9,6 +9,7 @@ use kui_core::{
 
 const COLS: usize = 10;
 const ROWS: usize = 3;
+const DIFF_BG: u32 = 0xdcffdcff;
 
 /// Three rows of text, padded with blanks the way a terminal pads a
 /// screen: "hello", "brave world" (clipped), "bye".
@@ -20,6 +21,7 @@ fn screen() -> Vec<Cell> {
             cells[r * COLS + c] = Cell::new(ch, 0xffffffff, 0);
         }
     }
+    cells[2].bg = DIFF_BG;
     cells
 }
 
@@ -121,6 +123,22 @@ fn a_selection_paints_over_the_cells_it_covers() {
         .filter(|q| q.color == tint)
         .count();
     assert_eq!(tints, 1, "one run of selected columns on one row");
+    let selected = cell_at(&mut core, key, 0, 2);
+    let layers: Vec<_> = core
+        .output()
+        .0
+        .quads
+        .iter()
+        .filter(|q| {
+            q.rect.contains(selected) && (q.color == Color::hex(DIFF_BG) || q.color == tint)
+        })
+        .map(|q| q.color)
+        .collect();
+    assert_eq!(
+        layers,
+        [Color::hex(DIFF_BG), tint],
+        "selection over the diff background"
+    );
 }
 
 #[test]
