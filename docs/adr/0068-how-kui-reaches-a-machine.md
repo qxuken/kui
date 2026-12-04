@@ -120,8 +120,11 @@ date: 2026-10-25
     — `~/Applications/<Name>.app`; `%LOCALAPPDATA%\Programs\<Name>\` with
     a Start-menu shortcut; `~/.local/bin` with a `.desktop` file and icon
     — so nothing needs admin rights.
-16. **No signing in v1.** The docs say how: `rcodesign` signs and
-    notarizes a `.app` from Linux, `osslsigncode` an `.exe`.
+16. **Sign the assembled macOS bundle before archiving it.** Linux uses
+    `rcodesign` and macOS uses `codesign` for an ad hoc signature.
+    `--macos-notarize` uses `rcodesign` to sign with Developer ID and staple
+    the notary ticket before computing the distribution ZIP's checksum.
+    Windows executable signing remains an external step.
 17. **No self-update in v1.** A packed app updates the way it was
     shipped — npm, its installer again, a download. `kui upgrade` is the
     runner's own.
@@ -168,10 +171,9 @@ date: 2026-10-25
 - **A bytecode archive's entry is a source stub** (`__kui_entry.lua`,
   named in `kui.pack.lua`) that requires the compiled entry, so the
   host's own load of the entry stays source.
-- **A `.app` packed on a Mac is signed ad hoc** after it is assembled:
+- **A `.app` needs its own signature** after it is assembled:
   the runner's own signature holds as a binary and fails strict
-  validation once it is a bundle's executable. Packed elsewhere it is
-  not signed; decision 16 stands for everything past ad hoc.
+  validation once it is a bundle's executable.
 - **The Windows `exe`'s icon is not written yet**: writing a PE resource
   section is its own piece of work. The subsystem is set.
 - **The devtools are on, hidden, in every runner app** (docked nowhere),

@@ -995,10 +995,13 @@ usage: kui pack [path] [options]
   --out DIR            where the builds go (default: dist)
   --bytecode           compile the app's Lua to bytecode (sources by default)
   --strip              with --bytecode, drop the debug information
+  --macos-notarize     Developer ID sign, notarize and staple the .app before zipping (rcodesign)
+                       requires MACOS_P12_FILE, MACOS_P12_PASSWORD_FILE and APPLE_NOTARY_API_KEY_FILE
   --installer URL      also write install.sh and install.ps1 fetching the builds from URL
   --runner FILE        use a local runner binary or web runner zip
   --runner-mirror URL  fetch runners from a mirror with the release's layout (also KUI_RUNNER_MIRROR)
 
+Linux .app builds require rcodesign on PATH and default to ad hoc signing for local testing.
 The app needs an id in kui.config.lua. It packs the runner it pins (kui = \"<version>\"),
 else this one; runners for other versions or platforms come from the release.
 ";
@@ -1012,6 +1015,7 @@ fn split_list(v: &str) -> Vec<String> {
 
 fn pack_cmd(argv: &[String]) -> Result<i32, String> {
     let mut o = pack::Opts {
+        macos_notarize: false,
         path: PathBuf::from("."),
         targets: Vec::new(),
         formats: Vec::new(),
@@ -1040,6 +1044,7 @@ fn pack_cmd(argv: &[String]) -> Result<i32, String> {
             "--out" => o.out = PathBuf::from(val("--out")?),
             "--bytecode" => o.bytecode = true,
             "--strip" => o.strip = true,
+            "--macos-notarize" => o.macos_notarize = true,
             "--installer" => o.installer = Some(val("--installer")?),
             "--runner" => o.runner = Some(PathBuf::from(val("--runner")?)),
             "--runner-mirror" => o.mirror = Some(val("--runner-mirror")?),
