@@ -16,7 +16,7 @@ const SPELLING_SAMPLE: &str = "🙂 Please check the speling in this sentance. I
 struct SpellingFixture {
     word: String,
     guess: String,
-    learn: String,
+    flagged: usize,
     revision: u64,
     initial_pending: bool,
 }
@@ -44,7 +44,7 @@ impl Regression {
     #[cfg(target_os = "ios")]
     pub fn teardown(&mut self) {
         if self.awaiting_teardown {
-            self.finish("PASS emoji replacement, caret and field switch; IME-off canceled composition and the editor reopened; native spelling ranges, suggestions and learning; UIKit termination called App::teardown".into());
+            self.finish(format!("PASS editing, IME-off and reopen, UIKit termination and native spelling ({} flagged ranges, first UIKit suggestion {:?}, learned and restored {:?})", self.spelling.flagged, self.spelling.guess, self.spelling.word));
         }
     }
 
@@ -90,8 +90,21 @@ impl Regression {
             if (24..=27).contains(&self.step) {
                 let ranges = core.edit.spelling.check(SPELLING_SAMPLE).map(<[_]>::to_vec);
                 let choices = core.edit.spelling.choices(&self.spelling.word);
-                self.finish(format!("FAIL spelling step {} for {SPELLING_SAMPLE:?}: worker ranges {ranges:?}, direct UIKit {:?}, choices for {:?} {choices:?}, learned {:?}, generation {}, initial pending {}, result revision {}, {}", self.step, native_spelling_ranges(SPELLING_SAMPLE),
-                    self.spelling.word, self.spelling.learn, core.edit.spelling.dictionary_revision(), self.spelling.initial_pending, core.edit.spelling.revision(), spelling_diagnostics(SPELLING_SAMPLE)));
+                let failure = format!(
+                    "FAIL spelling step {} for {SPELLING_SAMPLE:?}: worker ranges {ranges:?}, direct UIKit {:?}, choices for {:?} {choices:?}, expected first guess {:?}, generation {}, initial pending {}, result revision {}, {}",
+                    self.step,
+                    native_spelling_ranges(SPELLING_SAMPLE),
+                    self.spelling.word,
+                    self.spelling.guess,
+                    core.edit.spelling.dictionary_revision(),
+                    self.spelling.initial_pending,
+                    core.edit.spelling.revision(),
+                    spelling_diagnostics(SPELLING_SAMPLE)
+                );
+                if self.step == 27 {
+                    self.spelling.restore_word();
+                }
+                self.finish(failure);
                 return;
             }
             self.finish(format!("FAIL step {} model {first:?}, {second:?}, caret {caret:?}, marked {marked:?}, focus {:?}, changes {:?}", self.step, core.focus(), self.changes));
@@ -176,11 +189,8 @@ impl Regression {
                         );
                         return;
                     }
-                    self.spelling.initial_pending = core
-                        .edit
-                        .spelling
-                        .check("🙂 This has a speling mistake.")
-                        .is_none();
+                    self.spelling.initial_pending =
+                        core.edit.spelling.check(SPELLING_SAMPLE).is_none();
                     true
                 }
                 #[cfg(target_os = "android")]
@@ -190,25 +200,38 @@ impl Regression {
             }
             #[cfg(target_os = "ios")]
             24 => {
+                let Some(ranges) = core.edit.spelling.check(SPELLING_SAMPLE) else {
+                    return;
+                };
                 let native = native_spelling_ranges(SPELLING_SAMPLE);
-                !native.is_empty()
-                    && core
-                        .edit
-                        .spelling
-                        .check(SPELLING_SAMPLE)
-                        .is_some_and(|ranges| *ranges == native)
-                    && self.spelling.select(&native)
+                if ranges != native {
+                    return;
+                }
+                self.spelling.flagged = native.len();
+                self.spelling.word = spelling_word(&native);
+                true
             }
             #[cfg(target_os = "ios")]
-            25 => core
-                .edit
-                .spelling
-                .choices(&self.spelling.word)
-                .is_some_and(|c| c.can_learn && c.suggestions.contains(&self.spelling.guess)),
+            25 => {
+                let word = &self.spelling.word;
+                let Some(choices) = core.edit.spelling.choices(word) else {
+                    return;
+                };
+                let Some(guess) = native_guess(word) else {
+                    return;
+                };
+                let matches = if guess.is_empty() {
+                    choices.suggestions.is_empty()
+                } else {
+                    choices.suggestions.contains(&guess)
+                };
+                self.spelling.guess = guess;
+                choices.can_learn && matches
+            }
             #[cfg(target_os = "ios")]
             26 => {
                 self.spelling.revision = core.edit.spelling.dictionary_revision();
-                core.edit.spelling.learn(&self.spelling.learn);
+                core.edit.spelling.learn(&self.spelling.word);
                 true
             }
             #[cfg(target_os = "ios")]
@@ -216,26 +239,25 @@ impl Regression {
                 && core
                     .edit
                     .spelling
+                    .choices(&self.spelling.word)
+                    .is_some_and(|choices| {
+                        !choices.can_learn && choices.suggestions.is_empty()
+                    })
+                && core
+                    .edit
+                    .spelling
                     .check(SPELLING_SAMPLE)
                     .is_some_and(|ranges| {
                         *ranges == native_spelling_ranges(SPELLING_SAMPLE)
                             && ranges.iter().all(|r| {
-                                SPELLING_SAMPLE.get(r.clone()) != Some(self.spelling.learn.as_str())
-                            })
-                            && ranges.iter().any(|r| {
-                                SPELLING_SAMPLE.get(r.clone()) == Some(self.spelling.word.as_str())
+                                SPELLING_SAMPLE.get(r.clone()) != Some(self.spelling.word.as_str())
                             })
                     }) =>
             {
-                unsafe extern "C" {
-                    fn kui_probe_unlearn(bytes: *const u8, len: usize) -> bool;
-                }
-                // Restore only the word confirmed unlearned during fixture selection.
-                if !unsafe {
-                    kui_probe_unlearn(self.spelling.learn.as_ptr(), self.spelling.learn.len())
-                } {
+                if !self.spelling.restore_word() {
                     self.finish(
-                        "FAIL UIKit personal dictionary did not learn the selected word".into(),
+                        "FAIL could not restore the learned word in the UIKit personal dictionary"
+                            .into(),
                     );
                     return;
                 }
@@ -373,42 +395,55 @@ fn native_spelling_ranges(text: &str) -> Vec<std::ops::Range<usize>> {
 
 #[cfg(target_os = "ios")]
 impl SpellingFixture {
-    fn select(&mut self, ranges: &[std::ops::Range<usize>]) -> bool {
-        use std::ffi::{CStr, c_char, c_void};
+    fn restore_word(&self) -> bool {
         unsafe extern "C" {
-            fn kui_probe_guess(
-                bytes: *const u8,
-                len: usize,
-                ctx: *mut c_void,
-                emit: extern "C" fn(*mut c_void, *const c_char),
-            ) -> bool;
+            fn kui_probe_unlearn(bytes: *const u8, len: usize) -> bool;
         }
-        extern "C" fn emit(ctx: *mut c_void, text: *const c_char) {
-            let value = unsafe { CStr::from_ptr(text) }.to_string_lossy();
-            unsafe { &mut *ctx.cast::<String>() }.push_str(&value);
-        }
-        for range in ranges {
-            let Some(word) = SPELLING_SAMPLE.get(range.clone()) else {
-                continue;
-            };
-            if !word.chars().all(char::is_alphabetic) || word == self.word {
-                continue;
-            }
-            let mut guess = String::new();
-            let can_learn = unsafe {
-                kui_probe_guess(word.as_ptr(), word.len(), (&raw mut guess).cast(), emit)
-            };
-            if !can_learn {
-                continue;
-            }
-            if self.word.is_empty() && !guess.is_empty() {
-                self.word = word.to_owned();
-                self.guess = guess;
-            } else if !self.word.is_empty() {
-                self.learn = word.to_owned();
-                return true;
-            }
-        }
-        false
+        // Selection only admits words that were initially unlearned.
+        unsafe { kui_probe_unlearn(self.word.as_ptr(), self.word.len()) }
     }
+}
+
+#[cfg(target_os = "ios")]
+fn spelling_word(ranges: &[std::ops::Range<usize>]) -> String {
+    let mut flagged = None;
+    for range in ranges {
+        let word = &SPELLING_SAMPLE[range.clone()];
+        if word.chars().all(char::is_alphabetic)
+            && let Some(guess) = native_guess(word)
+        {
+            if !guess.is_empty() {
+                return word.to_owned();
+            }
+            flagged = Some(word);
+        }
+    }
+    // A cold lexicon can accept the whole sentence. Still exercise the real
+    // learning API and only restore a word we confirmed was unlearned.
+    let mut word = flagged.unwrap_or("speling").to_owned();
+    while native_guess(&word).is_none() {
+        word.push('z');
+    }
+    word
+}
+
+#[cfg(target_os = "ios")]
+fn native_guess(word: &str) -> Option<String> {
+    use std::ffi::{CStr, c_char, c_void};
+    unsafe extern "C" {
+        fn kui_probe_guess(
+            bytes: *const u8,
+            len: usize,
+            ctx: *mut c_void,
+            emit: extern "C" fn(*mut c_void, *const c_char),
+        ) -> bool;
+    }
+    extern "C" fn emit(ctx: *mut c_void, text: *const c_char) {
+        let value = unsafe { CStr::from_ptr(text) }.to_string_lossy();
+        unsafe { &mut *ctx.cast::<String>() }.push_str(&value);
+    }
+    let mut guess = String::new();
+    let can_learn =
+        unsafe { kui_probe_guess(word.as_ptr(), word.len(), (&raw mut guess).cast(), emit) };
+    can_learn.then_some(guess)
 }
