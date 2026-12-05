@@ -21,6 +21,39 @@ listed under both (backlog F61, from the alpha.12 field reports: the list
 is what the release knows it broke, and a fix it did not think of as one
 was the first bare bump to break an app in five releases).
 
+## 0.1.0-alpha.88 (2026-12-05)
+
+**What breaks.**
+
+- Cell grid selection overlays now paint above cell backgrounds. This
+  changes the appearance of selections over colored cells.
+- Packaging a macOS app on Linux with `kui pack --format app` now requires
+  `rcodesign` on `PATH`.
+
+### Fixed
+
+- Selection stays visible on colored cells, including terminal diff lines.
+  [#82](https://github.com/qxuken/kui/pull/82)
+- On Linux, `kui pack` signs the macOS app after adding its resources and
+  before creating the ZIP. Use `--macos-notarize` with Apple credentials to
+  sign with Developer ID, notarize, and staple the app before archiving.
+  [#83](https://github.com/qxuken/kui/pull/83)
+
+### What you can delete
+
+- Linux packaging scripts can drop their separate unpack, sign, notarize,
+  re-zip, and checksum steps when they use `kui pack --macos-notarize`.
+
+### Native verification
+
+The release base passed the macOS and Windows workspace, windowed example,
+and C smoke tests, along with the Android and iPhone simulator checks.
+[Desktop smoke](https://github.com/qxuken/kui/actions/runs/47413546885) ·
+[Mobile checks](https://github.com/qxuken/kui/actions/runs/47413546807)
+
+The compiled macOS accessibility audit passed all 106 checks with an
+on-screen fixture and Metal.
+
 ## 0.1.0-alpha.87 (2026-11-28)
 
 **What breaks.** No public API changes.
