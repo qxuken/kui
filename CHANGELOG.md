@@ -21,18 +21,18 @@ listed under both (backlog F61, from the alpha.12 field reports: the list
 is what the release knows it broke, and a fix it did not think of as one
 was the first bare bump to break an app in five releases).
 
-## 0.1.0-alpha.88 (unreleased)
+## 0.1.0-alpha.88 (2026-12-05)
 
 **What breaks.**
 
-- Cell selection overlays now paint over fills and stripes. Previously,
-  those backgrounds could hide part of the selection.
+- Cell grid selection overlays now paint above cell backgrounds. This
+  changes the appearance of selections over colored cells.
 - Packaging a macOS app on Linux with `kui pack --format app` now requires
   `rcodesign` on `PATH`.
 
 ### Fixed
 
-- Selection stays visible across colored cells in tables and sheets.
+- Selection stays visible on colored cells, including terminal diff lines.
   [#82](https://github.com/qxuken/kui/pull/82)
 - On Linux, `kui pack` signs the macOS app after adding its resources and
   before creating the ZIP. Use `--macos-notarize` with Apple credentials to
