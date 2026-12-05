@@ -44,6 +44,16 @@ was the first bare bump to break an app in five releases).
 - Linux packaging scripts can drop their separate unpack, sign, notarize,
   re-zip, and checksum steps when they use `kui pack --macos-notarize`.
 
+### Native verification
+
+The release base passed the macOS and Windows workspace, windowed example,
+and C smoke tests, along with the Android and iPhone simulator checks.
+[Desktop smoke](https://github.com/qxuken/kui/actions/runs/47413546885) ·
+[Mobile checks](https://github.com/qxuken/kui/actions/runs/47413546807)
+
+The compiled macOS accessibility audit passed all 106 checks with an
+on-screen fixture and Metal.
+
 ## 0.1.0-alpha.87 (2026-11-28)
 
 **What breaks.** No public API changes.
