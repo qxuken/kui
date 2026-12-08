@@ -4773,17 +4773,17 @@ Samsung-to-MacBook conversion maps Kawoosh's `#0A0D12` to the recorded
 `#080A11`. Kawoosh also flickered when disconnecting the Samsung moved
 its window to the MacBook. Resizing cleared an earlier occurrence.
 
-**Blocked on a wgpu release with the Metal sRGB fix.** wgpu 30.0.1 leaves
+**Awaiting the two-display check.** wgpu 30.0.1 left
 the `CAMetalLayer` colour space unset for an ordinary 8-bit surface with
 `SurfaceColorSpace::Auto`. A standalone Metal probe reproduced the stale
 profile colours on the untagged layer in both directions. The layer tagged
-sRGB matched the expected colour on each display. The fix is merged on
-trunk and expected in v31. The v30 backport was open when this was filed.
+sRGB matched the expected colour on each display. Kui, Carnet and Kawoosh
+now lock wgpu 30.0.2, which includes the Metal sRGB fix.
 [wgpu #10286](https://github.com/gfx-rs/wgpu/pull/10286) ·
 [wgpu #10780](https://github.com/gfx-rs/wgpu/pull/10780)
 
-**Verify after upgrading.** Rebuild Carnet and Kawoosh with the patched
-dependency. Drag between the two displays without resizing and trigger
+**Verify on hardware.** Both apps build with the patched dependency.
+Drag each app between the two displays without resizing and trigger
 several redraws on each. Repeat by disconnecting the external display.
 Sample a fixed background patch and check that it holds one colour per
 display across redraws.
