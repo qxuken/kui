@@ -21,6 +21,29 @@ listed under both (backlog F61, from the alpha.12 field reports: the list
 is what the release knows it broke, and a fix it did not think of as one
 was the first bare bump to break an app in five releases).
 
+## 0.1.0-alpha.89 (unreleased)
+
+**What breaks.** The public API is unchanged. On wide-gamut macOS displays,
+8-bit Metal surfaces now have an explicit sRGB colour space, so colours
+that previously appeared oversaturated may look different.
+
+### Fixed
+
+- The release builds use wgpu and Naga 30.0.2. The Metal backend now tags
+  the surface with sRGB, the upstream fix for the display-profile issue
+  tracked in F287. Verification across two physical displays is pending.
+  [wgpu release notes](https://github.com/gfx-rs/wgpu/releases/tag/v30.0.2)
+- The release lockfile uses serde_json 1.0.157, which fixes a stack
+  overflow when reading untrusted JSON and a validation bypass when
+  reading a raw JSON value from a map.
+  [RUSTSEC-2026-0650](https://rustsec.org/advisories/RUSTSEC-2026-0650.html) ·
+  [RUSTSEC-2026-0649](https://rustsec.org/advisories/RUSTSEC-2026-0649.html)
+
+### What you can delete
+
+No application changes are required. Rust applications with an existing
+lockfile can update their wgpu stack and serde_json to pick up these fixes.
+
 ## 0.1.0-alpha.88 (2026-12-05)
 
 **What breaks.**
