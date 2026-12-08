@@ -21,7 +21,7 @@ listed under both (backlog F61, from the alpha.12 field reports: the list
 is what the release knows it broke, and a fix it did not think of as one
 was the first bare bump to break an app in five releases).
 
-## 0.1.0-alpha.89 (unreleased)
+## 0.1.0-alpha.89 (2026-12-08)
 
 **What breaks.** The public API is unchanged. On wide-gamut macOS displays,
 8-bit Metal surfaces now have an explicit sRGB colour space, so colours
@@ -43,6 +43,13 @@ that previously appeared oversaturated may look different.
 
 No application changes are required. Rust applications with an existing
 lockfile can update their wgpu stack and serde_json to pick up these fixes.
+
+### Native verification
+
+The compiled macOS accessibility audit passed all 106 checks on the release
+candidate. The dependency update passed all 78 renderer tests with Metal
+required, along with the iPhone and Android simulator checks.
+[Mobile checks](https://github.com/qxuken/kui/actions/runs/48018015441)
 
 ## 0.1.0-alpha.88 (2026-12-05)
 
