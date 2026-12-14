@@ -84,7 +84,7 @@ impl Renderer {
         };
         self.sync_atlas(atlas, true);
         atlas.mark_uploaded();
-        let prep = self.prepare(dl, true);
+        let prep = self.prepare(dl);
         let view = texture.create_view(&Default::default());
         let label = self.frame_label();
         let mut encoder =

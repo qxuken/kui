@@ -2034,22 +2034,22 @@ impl Renderer {
     /// Plans the frame's backdrop blurs (backlog F129), and makes or drops
     /// what drawing them takes: the pipelines once, the offscreen frame at
     /// the surface's size, the scratch at what the largest blur needs, a
-    /// parameter slot per blur. `any` is whether the list has a backdrop
-    /// quad at all, noticed while the instances were written, so a frame
-    /// without one scans nothing.
+    /// parameter slot per blur. An absent extent skips the scan when
+    /// there are no backdrop quads or the host cannot supply pixels.
     ///
     /// A frame without a blur drops the frame and the scratch there and
     /// then (backlog RG150; [`backdrop::Targets::fit`] says why).
-    fn plan_backdrops(&mut self, dl: &DisplayList, any: bool) {
+    fn plan_backdrops(&mut self, dl: &DisplayList, extent: Option<(u32, u32)>) {
         self.blurs.clear();
-        let (w, h) = (self.config.width, self.config.height);
-        if any {
-            for (i, q) in dl.quads.iter().enumerate() {
-                if q.kind == QuadKind::Backdrop
-                    && let Some(b) = backdrop::plan(i as u32, q, dl.clip_of(q), w, h)
-                {
-                    self.blurs.push(b);
-                }
+        let Some((w, h)) = extent else {
+            self.backdrop = backdrop::Targets::default();
+            return;
+        };
+        for (i, q) in dl.quads.iter().enumerate() {
+            if q.kind == QuadKind::Backdrop
+                && let Some(b) = backdrop::plan(i as u32, q, dl.clip_of(q), w, h)
+            {
+                self.blurs.push(b);
             }
         }
         if self.blurs.is_empty() {
@@ -2454,7 +2454,7 @@ impl Renderer {
     }
 
     fn present_display_list(&mut self, dl: &DisplayList) -> Result<RenderReport, RenderError> {
-        let prep = self.prepare(dl, true);
+        let prep = self.prepare(dl);
 
         // Acquiring the swapchain image is where vsync backpressure blocks;
         // report it separately so latency graphs show pacing vs work.
@@ -2553,7 +2553,11 @@ impl Renderer {
     /// `target` must be a view of a [`Renderer::format`] texture with
     /// `RENDER_ATTACHMENT` usage. `load` applies to kui's first pass;
     /// `wgpu::LoadOp::Load` preserves what the host already drew. Later passes
-    /// needed by blurs and opacity groups always load. The atlas is uploaded
+    /// needed by blurs and opacity groups always load. To blur existing
+    /// host pixels, supply a single-mip, single-layer texture in the
+    /// renderer's format with COPY_SRC. Otherwise a loaded host pass
+    /// draws the UI without backdrop blur. Views with ambiguous subresource
+    /// extents also skip blur on clear. The atlas is uploaded
     /// when changed and its `dirty` flag cleared, as [`Renderer::render`] does,
     /// so this is the renderer for that core.
     ///
@@ -2577,7 +2581,24 @@ impl Renderer {
         }
         self.sync_atlas(atlas, true);
         atlas.mark_uploaded();
-        let prep = self.prepare(dl, false);
+        // A view does not expose the selected mip or layer. Never read
+        // another subresource or load stale pixels from our scratch target.
+        let src = target.texture();
+        let load_host = matches!(load, wgpu::LoadOp::Load);
+        let extent = (src.mip_level_count() == 1
+            && src.depth_or_array_layers() == 1
+            && (!load_host
+                || (src.usage().contains(wgpu::TextureUsages::COPY_SRC)
+                    && src.format() == self.config.format)))
+            .then(|| (src.width(), src.height()));
+        let prep = self.prepare_for(dl, false, extent);
+        if load_host && let Some((frame, _)) = self.backdrop.get() {
+            encoder.copy_texture_to_texture(
+                src.as_image_copy(),
+                frame.texture.as_image_copy(),
+                src.size(),
+            );
+        }
         self.draw_with_load(encoder, dl, &prep, target, load);
         Ok(())
     }
@@ -2673,7 +2694,7 @@ impl Renderer {
         self.config.width = w;
         self.config.height = h;
         self.sync_atlas(atlas, false);
-        let prep = self.prepare(dl, true);
+        let prep = self.prepare(dl);
         let view = target.create_view(&wgpu::TextureViewDescriptor::default());
         let mut encoder =
             device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("kui") });
@@ -2723,7 +2744,16 @@ impl Renderer {
     /// fragment parameters written where the draw reads them, the
     /// texture-backed images' bind groups and the fragments' pipelines.
     /// The atlas is the caller's to sync first.
-    fn prepare(&mut self, dl: &DisplayList, owned_target: bool) -> Prepared {
+    fn prepare(&mut self, dl: &DisplayList) -> Prepared {
+        self.prepare_for(dl, true, Some((self.config.width, self.config.height)))
+    }
+
+    fn prepare_for(
+        &mut self,
+        dl: &DisplayList,
+        owned_target: bool,
+        backdrop_extent: Option<(u32, u32)>,
+    ) -> Prepared {
         self.instances.clear();
         let mut any_backdrop = false;
         let mut any_group = false;
@@ -2744,7 +2774,7 @@ impl Renderer {
                 any_group |= q.kind == QuadKind::GroupBegin;
                 instance_of(q, &dl.clips, &dl.textures)
             }));
-        self.plan_backdrops(dl, any_backdrop);
+        self.plan_backdrops(dl, if any_backdrop { backdrop_extent } else { None });
         self.plan_groups(dl, any_group);
         let globals = Globals {
             viewport: [dl.viewport.w.max(1.0), dl.viewport.h.max(1.0)],
@@ -3601,6 +3631,58 @@ impl std::fmt::Write for FaultLine {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn test_gpu() -> Option<Gpu> {
+        match pollster::block_on(Gpu::windowless()) {
+            Ok(gpu) => Some(gpu),
+            Err(e) if std::env::var_os("KUI_REQUIRE_GPU").is_some() => panic!("required GPU: {e}"),
+            Err(_) => None,
+        }
+    }
+
+    #[test]
+    fn loaded_attachment_without_copy_source_skips_only_the_blur() {
+        let Some(gpu) = test_gpu() else { return };
+        let format = wgpu::TextureFormat::Rgba8Unorm;
+        let mut renderer = Renderer::windowless(&gpu, format).unwrap();
+        let target = gpu.device().create_texture(&wgpu::TextureDescriptor {
+            label: None,
+            format,
+            dimension: wgpu::TextureDimension::D2,
+            size: wgpu::Extent3d {
+                width: 32,
+                height: 32,
+                depth_or_array_layers: 1,
+            },
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+            mip_level_count: 1,
+            sample_count: 1,
+            view_formats: &[],
+        });
+        let view = target.create_view(&Default::default());
+        let mut core = kui_core::Core::new();
+        let mut ui = core.frame(kui_core::Size::new(32., 32.), 1.);
+        ui.leaf(
+            kui_core::NodeSpec::column()
+                .size(16., 16.)
+                .backdrop_blur(4.)
+                .bg(kui_core::Color::hex(0xff0000ff)),
+        );
+        ui.finish();
+        let (dl, atlas) = core.output();
+        for load in [wgpu::LoadOp::Clear(wgpu::Color::BLUE), wgpu::LoadOp::Load] {
+            let mut encoder = gpu.device().create_command_encoder(&Default::default());
+            renderer
+                .render_into(dl, atlas, &mut encoder, &view, load)
+                .unwrap();
+            renderer.submit(encoder.finish());
+            assert_eq!(
+                renderer.blurs.is_empty(),
+                matches!(load, wgpu::LoadOp::Load)
+            );
+            assert!(!renderer.instances.is_empty());
+        }
+    }
 
     /// The block-at-a-time straightening (backlog C57) is the pixel-at-a-
     /// time one it replaced, exactly: every alpha against every colour,

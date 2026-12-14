@@ -210,85 +210,102 @@ fn render_to_draws_into_the_host_s_texture() {
 #[test]
 fn render_into_loads_the_host_s_existing_pass() {
     let Some(gpu) = gpu() else { return };
-    let mut core = Core::new();
-    let mut ui = core.frame(Size::new(40.0, 30.0), 2.0);
-    ui.leaf_keyed(
-        "red",
-        NodeSpec::column()
-            .size(10.0, 10.0)
-            .bg(Color::hex(0xff0000ff)),
-    );
-    ui.text("Hi", TextStyle::new(8.0));
-    ui.finish();
     let format = wgpu::TextureFormat::Rgba8Unorm;
     let mut r = Renderer::windowless(&gpu, format).expect("a renderer");
-    let device = gpu.device();
-    let target = device.create_texture(&wgpu::TextureDescriptor {
-        label: Some("host pass"),
-        size: wgpu::Extent3d {
-            width: 80,
-            height: 60,
-            depth_or_array_layers: 1,
-        },
-        mip_level_count: 1,
-        sample_count: 1,
-        dimension: wgpu::TextureDimension::D2,
-        format,
-        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
-        view_formats: &[],
-    });
-    let view = target.create_view(&wgpu::TextureViewDescriptor::default());
-    let mut enc = device.create_command_encoder(&Default::default());
-    let green = wgpu::RenderPassColorAttachment {
-        view: &view,
-        depth_slice: None,
-        resolve_target: None,
-        ops: wgpu::Operations {
-            load: wgpu::LoadOp::Clear(wgpu::Color::GREEN),
-            store: wgpu::StoreOp::Store,
-        },
+    use wgpu::{
+        Color as C,
+        LoadOp::{Clear, Load},
     };
-    drop(enc.begin_render_pass(&wgpu::RenderPassDescriptor {
-        label: Some("host world"),
-        color_attachments: &[Some(green)],
-        ..Default::default()
-    }));
-    let (dl, atlas) = core.output();
-    r.render_into(dl, atlas, &mut enc, &view, wgpu::LoadOp::Load)
-        .expect("drawn into the host pass");
-    r.submit(enc.finish());
-    assert!(!atlas.dirty, "uploaded and cleared, as render_to does");
-
-    let buf = device.create_buffer(&wgpu::BufferDescriptor {
-        label: None,
-        size: 512 * 60,
-        usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
-        mapped_at_creation: false,
-    });
-    let mut enc = device.create_command_encoder(&Default::default());
-    enc.copy_texture_to_buffer(
-        target.as_image_copy(),
-        wgpu::TexelCopyBufferInfo {
-            buffer: &buf,
-            layout: wgpu::TexelCopyBufferLayout {
-                offset: 0,
-                bytes_per_row: Some(512),
-                rows_per_image: Some(60),
+    for (blur, width, host, load, expected) in [
+        (0., 80, C::GREEN, Load, [0, 255, 0, 255]),
+        (4., 80, C::GREEN, Load, [0, 255, 0, 255]),
+        (4., 80, C::BLUE, Load, [0, 0, 255, 255]),
+        (4., 96, C::GREEN, Load, [0, 255, 0, 255]),
+        (4., 96, C::GREEN, Clear(C::BLUE), [0, 0, 255, 255]),
+    ] {
+        let mut core = Core::new();
+        let mut ui = core.frame(Size::new(width as f32 / 2., 30.0), 2.0);
+        ui.leaf_keyed(
+            "red",
+            NodeSpec::column()
+                .size(10.0, 10.0)
+                .backdrop_blur(blur)
+                .bg(Color::hex(0xff0000ff)),
+        );
+        ui.text("Hi", TextStyle::new(8.0));
+        ui.finish();
+        let device = gpu.device();
+        let target = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("host pass"),
+            size: wgpu::Extent3d {
+                width,
+                height: 60,
+                depth_or_array_layers: 1,
             },
-        },
-        target.size(),
-    );
-    gpu.queue().submit([enc.finish()]);
-    buf.slice(..).map_async(wgpu::MapMode::Read, |_| {});
-    let _ = device.poll(wgpu::PollType::Wait {
-        submission_index: None,
-        timeout: None,
-    });
-    let data = buf.slice(..).get_mapped_range().expect("mapped");
-    let px = |x: usize, y: usize| &data[y * 512 + x * 4..y * 512 + x * 4 + 4];
-    assert_eq!(px(79, 59), [0, 255, 0, 255], "the host's clear survives");
-    assert_eq!(px(10, 10), [255, 0, 0, 255]);
-    assert_eq!(px(70, 55), [0, 255, 0, 255], "and outside kui's box");
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        });
+        let view = target.create_view(&wgpu::TextureViewDescriptor::default());
+        let mut enc = device.create_command_encoder(&Default::default());
+        let host_pass = wgpu::RenderPassColorAttachment {
+            view: &view,
+            depth_slice: None,
+            resolve_target: None,
+            ops: wgpu::Operations {
+                load: Clear(host),
+                store: wgpu::StoreOp::Store,
+            },
+        };
+        drop(enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("host world"),
+            color_attachments: &[Some(host_pass)],
+            ..Default::default()
+        }));
+        let (dl, atlas) = core.output();
+        r.render_into(dl, atlas, &mut enc, &view, load)
+            .expect("drawn into the host pass");
+        r.submit(enc.finish());
+        assert!(!atlas.dirty, "uploaded and cleared, as render_to does");
+
+        let buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: None,
+            size: 512 * 60,
+            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let mut enc = device.create_command_encoder(&Default::default());
+        enc.copy_texture_to_buffer(
+            target.as_image_copy(),
+            wgpu::TexelCopyBufferInfo {
+                buffer: &buf,
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(512),
+                    rows_per_image: Some(60),
+                },
+            },
+            target.size(),
+        );
+        gpu.queue().submit([enc.finish()]);
+        buf.slice(..).map_async(wgpu::MapMode::Read, |_| {});
+        let _ = device.poll(wgpu::PollType::Wait {
+            submission_index: None,
+            timeout: None,
+        });
+        let data = buf.slice(..).get_mapped_range().expect("mapped");
+        let px = |x: usize, y: usize| &data[y * 512 + x * 4..y * 512 + x * 4 + 4];
+        assert_eq!(
+            px(width as usize - 1, 59),
+            expected,
+            "the load operation applies to the host pass"
+        );
+        assert_eq!(px(10, 10), [255, 0, 0, 255]);
+        assert_eq!(px(70, 55), expected, "and outside kui's box");
+    }
 }
 
 #[test]

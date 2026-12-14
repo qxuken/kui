@@ -380,8 +380,7 @@ impl Frame {
         size: (u32, u32),
     ) -> Self {
         use wgpu::TextureUsages as U;
-        // COPY_DST for nothing the renderer does: a test writes a picture
-        // into it to blur.
+        // A loaded host pass seeds this texture with the host's pixels.
         let texture = texture(
             device,
             "kui.backdrop.frame",
