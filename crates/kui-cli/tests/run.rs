@@ -5211,3 +5211,42 @@ kui.worker("jobs/download.lua")
     );
     server.join().unwrap();
 }
+
+#[test]
+fn runner_transactions_isolate_other_tasks_and_recover_after_failed_commit() {
+    let dir = app(
+        "transaction-owner",
+        &[(
+            "main.lua",
+            r#"
+local db=kui.sqlite.open()
+db:exec("PRAGMA foreign_keys=ON; CREATE TABLE parent(id PRIMARY KEY); CREATE TABLE child(pid REFERENCES parent(id) DEFERRABLE INITIALLY DEFERRED)")
+local ok,_,code=db:try_transaction(function(tx) tx:exec("INSERT INTO child VALUES(42)") end)
+assert(not ok and code=="constraint")
+assert(db:first("SELECT COUNT(*) AS n FROM child").n==0)
+kui.spawn(function()
+  local blocked
+  local done=db:try_transaction(function(tx)
+    kui.spawn(function()
+      local wrote,_,reason=db:try_exec("INSERT INTO parent VALUES(7)")
+      blocked=not wrote and reason=="busy"
+    end)
+    tx:exec("INSERT INTO parent VALUES(8)")
+    error("cancel")
+  end)
+  assert(not done and blocked)
+  db:transaction(function(tx) tx:exec("INSERT INTO parent VALUES(9)") end)
+  assert(db:first("SELECT SUM(id) AS n FROM parent").n==9)
+  print("isolated")
+  kui.exit()
+end)
+"#,
+        )],
+    );
+    let result = kui(&dir, &["run", "--headless"], 10);
+    assert!(
+        result.status.success() && out(&result).contains("isolated"),
+        "{}",
+        out(&result)
+    );
+}

@@ -544,24 +544,48 @@ function kui.sqlite.try_open(path)
   local ok, ud, code = open_db(path)
   if not ok then return false, ud, code end
   local db = {}
-  function db:try_query(sql, params) return waits(ud.__try_query, ud, sql, params) end
+  -- Reserve the connection before BEGIN yields. Waiting on another
+  -- coroutine here could deadlock a task that the owner is waiting for.
+  local owner, retired
+  local function statement(method, sql, params)
+    if retired then return false, "transaction cleanup failed", "closed" end
+    if owner and owner ~= coroutine.running() then
+      return false, "another task owns this transaction", "busy"
+    end
+    return waits(method, ud, sql, params)
+  end
+  function db:try_query(sql, params) return statement(ud.__try_query, sql, params) end
   function db:try_first(sql, params)
     local found, rows, code = self:try_query(sql, params)
     if not found then return false, rows, code end
     return true, rows[1]
   end
-  function db:try_exec(sql, params) return waits(ud.__try_exec, ud, sql, params) end
-  local function run(self, fn)
+  function db:try_exec(sql, params) return statement(ud.__try_exec, sql, params) end
+  local function transaction(self, fn)
     local began, err, code = self:try_exec("BEGIN")
     if not began then return false, err, code end
     local ran, failure = pcall(fn, self)
-    if not ran then
-      self:try_exec("ROLLBACK")
-      return false, failure, kui.__code_of(failure), true
+    if ran then
+      local done
+      done, failure, code = self:try_exec("COMMIT")
+      if done then return true end
+    else
+      code = kui.__code_of(failure)
     end
-    local done, cerr, ccode = self:try_exec("COMMIT")
-    if not done then return false, cerr, ccode end
-    return true
+    local rolled, why = self:try_exec("ROLLBACK")
+    if not rolled then
+      retired = true
+      return false, kui.__message(failure) .. "; rollback failed: " .. why, "closed"
+    end
+    return false, failure, code, not ran
+  end
+  local function run(self, fn)
+    if owner then return false, "transaction in progress", "busy" end
+    owner = coroutine.running()
+    local ok, done, err, code, raised = pcall(transaction, self, fn)
+    owner = nil
+    if not ok then error(done, 0) end
+    return done, err, code, raised
   end
   function db:try_transaction(fn)
     local done, err, code = run(self, fn)
