@@ -254,3 +254,20 @@ fn a_door_that_asks_for_a_frame_names_the_line_that_called_it() {
     // same frame again, as the scroll store's own reason.
     assert_eq!(asked, ["list first frame", "resliced"]);
 }
+
+#[test]
+fn drawing_digest_tracks_transform_changes() {
+    let mut c = Core::new();
+    c.set_frame_trace(true);
+    for (angle, expected) in [(0.1, None), (0.2, Some(false)), (0.2, Some(true))] {
+        let mut ui = c.frame(Size::new(640., 480.), 1.);
+        ui.leaf(
+            NodeSpec::column()
+                .size(120., 20.)
+                .bg(Color::hex(0x990000ff))
+                .rotate(angle),
+        );
+        ui.finish();
+        assert_eq!(c.frame_unchanged(), expected);
+    }
+}
