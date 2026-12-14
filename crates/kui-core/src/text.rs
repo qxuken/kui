@@ -2159,8 +2159,7 @@ impl TextSystem {
         &self,
         id: TextId,
         src: crate::access::RunSource,
-        run_no: &mut usize,
-        out: &mut Vec<crate::access::AccessRun>,
+        writer: &mut crate::access::RunWriter<'_>,
     ) {
         use crate::access::{RowGlyphs, push_row_runs};
         let Some(ft) = self.frame.get(id.0 as usize) else {
@@ -2168,7 +2167,7 @@ impl TextSystem {
         };
         let line = match self.entries.get(&ft.cache_key) {
             Some(Entry::Run(e)) => {
-                crate::access::runs_of_buffer(&e.buffer, src, run_no, out, |i| e.shift(i));
+                crate::access::runs_of_buffer(&e.buffer, src, writer, |i| e.shift(i));
                 return;
             }
             Some(Entry::Long(line)) => line,
@@ -2213,8 +2212,7 @@ impl TextSystem {
                         newline: last && src.newline_after_last,
                     },
                     &src,
-                    run_no,
-                    out,
+                    writer,
                 );
             }
         }

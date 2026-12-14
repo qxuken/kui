@@ -659,3 +659,42 @@ fn materializing_a_virtual_line_preserves_selection_offsets_after_hard_breaks() 
         );
     }
 }
+
+#[test]
+fn a_bidi_run_encloses_its_characters_after_an_edit() {
+    let mut core = Core::new();
+    let key = editor_frame(&mut core, "abc\nsecond");
+    assert_eq!(core.access_tree().get(key).unwrap().runs[0].text, "abc\n");
+    core.edit.set_selection(key, (0, 0), (0, 3));
+    core.handle_input(InputEvent::Commit("אבגדה".into()));
+    editor_frame(&mut core, "");
+    let node = core.access_tree().get(key).unwrap();
+    let run = &node.runs[0];
+    assert_eq!(run.text, "אבגדה\n");
+    assert!(run.rtl);
+    assert!(run.rect.w > 0., "{run:?}");
+    for (&x, &w) in run.char_positions.iter().zip(&run.char_widths) {
+        assert!(x >= -0.001 && x + w <= run.rect.w + 0.001, "{run:?}");
+    }
+    assert_eq!(node.runs[1].text, "second");
+}
+
+#[test]
+fn refilled_runs_match_a_fresh_editor_after_splitting_and_merging_lines() {
+    let mut core = Core::new();
+    let key = editor_frame(&mut core, "old words here");
+    let mut last = (0, 14);
+    for replacement in ["אבג\n\nxyz 🙂", "one", "a\nא b\nend"] {
+        core.access_tree();
+        core.edit.set_selection(key, (0, 0), last);
+        core.handle_input(InputEvent::Commit(replacement.into()));
+        editor_frame(&mut core, "");
+        let mut fresh = Core::new();
+        editor_frame(&mut fresh, replacement);
+        let node = core.access_tree().get(key).unwrap();
+        assert_eq!(node.runs, fresh.access_tree().get(key).unwrap().runs);
+        let (line, text) = replacement.split('\n').enumerate().last().unwrap();
+        last = (line, text.len());
+        assert_eq!(node.line_offset(node.focus.unwrap()), Some(last));
+    }
+}

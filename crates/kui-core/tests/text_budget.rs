@@ -16,10 +16,12 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use kui_core::{Color, Core, DEFAULT_TEXT_CACHE_BYTES, NodeSpec, QuadKind, Size, TextStyle};
 
 struct Counting;
+static REQUESTS: AtomicUsize = AtomicUsize::new(0);
 static LIVE: AtomicUsize = AtomicUsize::new(0);
 
 unsafe impl GlobalAlloc for Counting {
     unsafe fn alloc(&self, l: Layout) -> *mut u8 {
+        REQUESTS.fetch_add(1, Ordering::Relaxed);
         LIVE.fetch_add(l.size(), Ordering::Relaxed);
         unsafe { System.alloc(l) }
     }
@@ -241,4 +243,40 @@ fn a_host_that_misses_deferred_cleanup_is_bounded_by_the_next_frame() {
     }
     assert_eq!(core.text_cache_len(), 0);
     assert_eq!(core.text_cache_bytes(), 0);
+}
+
+#[test]
+fn editing_one_line_reuses_the_other_access_runs() {
+    use kui_core::{EditOptions, InputEvent};
+    let _guard = serial();
+    let text = "one two three four\n".repeat(500);
+    let mut core = Core::new();
+    let frame = |core: &mut Core| {
+        let mut ui = core.frame(Size::new(800., 600.), 1.);
+        ui.configure_root(NodeSpec::column().fill().scroll_y());
+        let key = ui.text_edit(
+            "doc",
+            &text,
+            &EditOptions {
+                multiline: true,
+                autofocus: true,
+                ..Default::default()
+            },
+            NodeSpec::column().grow_width(),
+        );
+        ui.finish();
+        key
+    };
+    let key = frame(&mut core);
+    assert!(core.access_tree().get(key).unwrap().runs.len() >= 500);
+    core.handle_input(InputEvent::Commit("a".into()));
+    frame(&mut core);
+    let before = REQUESTS.load(Ordering::Relaxed);
+    let runs = &core.access_tree().get(key).unwrap().runs;
+    let requests = REQUESTS.load(Ordering::Relaxed) - before;
+    assert!(
+        requests < runs.len(),
+        "{requests} allocations for {} runs",
+        runs.len()
+    );
 }

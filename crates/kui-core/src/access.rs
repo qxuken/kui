@@ -1497,7 +1497,15 @@ pub(crate) fn build(
             if node.description.is_none() {
                 node.description = src.edit.placeholder(edit_key).map(str::to_string);
             }
-            node.runs = src.edit.runs(edit_key, key, origin, src.scale);
+            // Refill a built-in editor's run buffers. Recompute geometry and
+            // text even when the same run number now names a different line.
+            let old = previous
+                .nodes
+                .get_mut(out.nodes.len())
+                .filter(|n| n.key == key)
+                .map(|n| std::mem::take(&mut n.runs))
+                .unwrap_or_default();
+            node.runs = src.edit.runs(edit_key, key, origin, src.scale, old);
             clip_runs(&mut node.runs, edit_run_clip(tree, src, i, edit_key));
             if let Some((caret, selection)) = src.edit.caret_and_selection(edit_key) {
                 node.caret = Some(caret);
@@ -1946,7 +1954,7 @@ fn custom_editor(
         }
         next_line += 1;
         let line_key = editor_lines.index(ln as u64);
-        let mut run_no = 0;
+        let line_first = node.runs.len();
         if ln > 0 {
             value.push('\n');
         }
@@ -1983,11 +1991,10 @@ fn custom_editor(
                     scale: src.scale,
                     newline,
                     byte_base: base,
-                    first_run: run_no,
+                    first_run: first - line_first,
                     origin,
                 });
             if reuse.take((ln, k), inputs.as_ref(), &mut node.runs) {
-                run_no += node.runs.len() - first;
                 continue;
             }
             src.text.access_runs(
@@ -2000,8 +2007,11 @@ fn custom_editor(
                     scale: src.scale,
                     newline_after_last: newline,
                 },
-                &mut run_no,
-                &mut node.runs,
+                &mut RunWriter {
+                    runs: &mut node.runs,
+                    next: first,
+                    line_first,
+                },
             );
             let runs = &mut node.runs[first..];
             if runs.last().is_some_and(|r| r.line > ln) {
@@ -2044,7 +2054,7 @@ fn custom_editor(
             // An empty line still has a place for the caret.
             node.runs.push(empty_run(
                 line_key,
-                run_no,
+                0,
                 ln,
                 Rect::from_pos_size(tree.pos[l], tree.size[l]),
                 !last,
@@ -2174,30 +2184,29 @@ fn empty_run(key: Key, n: usize, line: usize, rect: Rect, newline: bool) -> Acce
 pub(crate) fn runs_of_buffer(
     buffer: &Buffer,
     src: RunSource,
-    run_no: &mut usize,
-    out: &mut Vec<AccessRun>,
+    out: &mut RunWriter<'_>,
     shift: impl Fn(usize) -> (f32, f32),
 ) {
     let line_count = buffer.lines.len();
-    // Each buffer line's source line and where in it the line starts.
-    let mut at = Vec::with_capacity(line_count);
-    let (mut line, mut base) = (0usize, 0usize);
-    for (i, l) in buffer.lines.iter().enumerate() {
-        at.push((line, base));
-        if crate::initial::joined(buffer, i) {
-            base += l.text().len();
-        } else {
-            (line, base) = (line + 1, 0);
+    // Layout rows arrive in source-line order, even when the glyphs
+    // within a row do not. Advance through joined lines once.
+    let (mut index, mut line, mut base) = (0, 0, 0);
+    let mut rows = buffer.layout_runs().peekable();
+    while let Some(run) = rows.next() {
+        while index < run.line_i {
+            if crate::initial::joined(buffer, index) {
+                base += buffer.lines[index].text().len();
+            } else {
+                line += 1;
+                base = 0;
+            }
+            index += 1;
         }
-    }
-    let runs: Vec<_> = buffer.layout_runs().collect();
-    for (r, run) in runs.iter().enumerate() {
-        let last_of_line = runs.get(r + 1).is_none_or(|next| next.line_i != run.line_i);
+        let last_of_line = rows.peek().is_none_or(|next| next.line_i != run.line_i);
         let newline = last_of_line
             && !crate::initial::joined(buffer, run.line_i)
             && (run.line_i + 1 < line_count || src.newline_after_last);
         let (dx, dy) = shift(run.line_i);
-        let (line, base) = at[run.line_i];
         push_row_runs(
             &RowGlyphs {
                 glyphs: run.glyphs,
@@ -2211,7 +2220,6 @@ pub(crate) fn runs_of_buffer(
                 newline,
             },
             &src,
-            run_no,
             out,
         );
     }
@@ -2236,111 +2244,136 @@ pub(crate) struct RowGlyphs<'a> {
     pub newline: bool,
 }
 
-/// The runs of one visual row (split past [`RUN_CHARS`] characters),
-/// appended to `out`.
-pub(crate) fn push_row_runs(
-    row: &RowGlyphs<'_>,
-    src: &RunSource,
-    run_no: &mut usize,
-    out: &mut Vec<AccessRun>,
-) {
+/// Built-in editors overwrite their old storage. Custom editors append
+/// runs to the groups already kept for other lines, numbering per line.
+pub(crate) struct RunWriter<'a> {
+    runs: &'a mut Vec<AccessRun>,
+    next: usize,
+    line_first: usize,
+}
+
+impl<'a> RunWriter<'a> {
+    pub(crate) fn refill(runs: &'a mut Vec<AccessRun>) -> Self {
+        Self {
+            runs,
+            next: 0,
+            line_first: 0,
+        }
+    }
+
+    pub(crate) fn finish(self) {
+        self.runs.truncate(self.next);
+    }
+
+    fn next_run(&mut self, key: Key, line: usize) -> &mut AccessRun {
+        let i = self.next;
+        self.next += 1;
+        let number = i - self.line_first;
+        if i == self.runs.len() {
+            self.runs
+                .push(empty_run(key, number, line, Rect::default(), false));
+            return &mut self.runs[i];
+        }
+        let run = &mut self.runs[i];
+        run.key = run_key(key, number);
+        run.line = line;
+        run.text.clear();
+        run.char_lengths.clear();
+        run.char_positions.clear();
+        run.char_widths.clear();
+        run.word_starts.clear();
+        run
+    }
+}
+
+/// Split a visual row into byte-indexable access runs in logical order.
+/// The rectangle encloses the visual extents, including reordered glyphs.
+pub(crate) fn push_row_runs(row: &RowGlyphs<'_>, src: &RunSource, out: &mut RunWriter<'_>) {
     let scale = src.scale.max(f32::EPSILON);
-    let newline = row.newline;
-    {
-        // The slice of the line this row lays out.
-        let (start, end) = row.glyphs.iter().fold((usize::MAX, 0usize), |(s, e), g| {
-            (s.min(g.start), e.max(g.end))
-        });
-        let (start, end) = if row.glyphs.is_empty() {
-            (0, 0)
-        } else {
-            (start, end)
-        };
-        let slice = &row.text[start..end];
-        // Where the run starts: its leftmost glyph (0 for an empty line).
-        let x0 = row
-            .glyphs
-            .iter()
-            .map(|g| g.x + row.dx)
-            .fold(f32::INFINITY, f32::min);
-        let x0 = if x0.is_finite() { x0 } else { 0.0 };
-        // Every character: position and width from the glyph cluster
-        // covering it (split evenly by bytes inside a cluster).
-        let mut chars: Vec<(usize, u8, f32, f32)> = Vec::new(); // (byte, len, x, w) physical
-        for (rel, c) in slice.char_indices() {
-            let idx = start + rel;
+    let (start, end) = row
+        .glyphs
+        .iter()
+        .fold((usize::MAX, 0), |(s, e), g| (s.min(g.start), e.max(g.end)));
+    let start = start.min(end);
+    let slice = &row.text[start..end];
+    let mut words = slice
+        .split_word_bound_indices()
+        .filter(|(_, w)| !w.chars().all(char::is_whitespace))
+        .map(|(b, _)| b + start)
+        .peekable();
+    let mut chars = slice.chars().chain(row.newline.then_some('\n'));
+    let mut remaining = slice.chars().count() + usize::from(row.newline);
+    let mut byte = start;
+    let mut cursor = 0;
+    let mut trailing = 0.0;
+    loop {
+        let run = out.next_run(src.key, src.line + row.line);
+        run.rtl = row.rtl;
+        run.start = src.byte_base + row.base + byte;
+        let (mut left, mut right) = (f32::INFINITY, f32::NEG_INFINITY);
+        let count = remaining.min(RUN_CHARS);
+        remaining -= count;
+        run.text.reserve(count);
+        run.char_lengths.reserve(count);
+        run.char_positions.reserve(count);
+        run.char_widths.reserve(count);
+        for c in chars.by_ref().take(count) {
+            if words.next_if_eq(&byte).is_some() {
+                run.word_starts.push(run.char_lengths.len() as u8);
+            }
             let len = c.len_utf8();
-            let (x, w) = match row.glyphs.iter().find(|g| g.start <= idx && idx < g.end) {
+            // Skip only a prefix of clusters that cannot cover any later
+            // byte. Preserve the first covering glyph for mixed-direction
+            // text, ligatures and overlapping clusters.
+            while cursor < row.glyphs.len() && row.glyphs[cursor].end <= byte {
+                cursor += 1;
+            }
+            let (x, width, rtl) = match row.glyphs[cursor..]
+                .iter()
+                .find(|g| g.start <= byte && byte < g.end)
+            {
                 Some(g) => {
-                    let span = (g.end - g.start).max(1) as f32;
+                    let span = (g.end - g.start) as f32;
+                    let rtl = g.level.is_rtl();
+                    let offset = if rtl {
+                        g.end - (byte + len)
+                    } else {
+                        byte - g.start
+                    };
                     (
-                        g.x + row.dx + g.w * (idx - g.start) as f32 / span,
+                        g.x + row.dx + g.w * offset as f32 / span,
                         g.w * len as f32 / span,
+                        rtl,
                     )
                 }
-                None => chars.last().map_or((x0, 0.0), |&(_, _, x, w)| (x + w, 0.0)),
+                None => (trailing, 0., row.rtl),
             };
-            chars.push((idx, len as u8, x, w));
+            // A hard break follows the logical end of the last cluster.
+            trailing = if rtl { x } else { x + width };
+            left = left.min(x);
+            right = right.max(x + width);
+            run.char_lengths.push(len as u8);
+            run.char_positions.push(x);
+            run.char_widths.push(width / scale);
+            run.text.push(c);
+            byte += len;
         }
-        let line_end_x = chars.last().map_or(x0, |&(_, _, x, w)| x + w);
-        if newline {
-            chars.push((end, 1, line_end_x, 0.0));
+        if run.text.is_empty() {
+            left = 0.;
+            right = 0.;
         }
-        // Word starts over the run's text (the newline is never one).
-        let starts: Vec<usize> = slice
-            .split_word_bound_indices()
-            .filter(|(_, w)| !w.chars().all(char::is_whitespace))
-            .map(|(b, _)| slice[..b].chars().count())
-            .collect();
-        // Chunk so character indices fit a byte.
-        let mut at = 0usize;
-        loop {
-            let chunk_end = (at + RUN_CHARS).min(chars.len());
-            let chunk = &chars[at..chunk_end];
-            let chunk_x = chunk.first().map_or(x0, |c| c.2);
-            let chunk_end_x = chunk.last().map_or(chunk_x, |c| c.2 + c.3);
-            let byte_start = chunk.first().map_or(end, |c| c.0);
-            let byte_end = chunk
-                .last()
-                .map_or(end, |c| {
-                    if newline && c.0 == end {
-                        end
-                    } else {
-                        c.0 + c.1 as usize
-                    }
-                })
-                .min(end);
-            let mut text = row.text[byte_start.min(end)..byte_end].to_string();
-            if newline && chunk_end == chars.len() {
-                text.push('\n');
-            }
-            out.push(AccessRun {
-                key: run_key(src.key, *run_no),
-                line: src.line + row.line,
-                start: src.byte_base + row.base + byte_start.min(end),
-                end: src.byte_base + row.base + byte_end,
-                text,
-                rect: Rect::new(
-                    src.origin.x + chunk_x / scale,
-                    src.origin.y + row.top / scale,
-                    (chunk_end_x - chunk_x) / scale,
-                    row.height / scale,
-                ),
-                char_lengths: chunk.iter().map(|c| c.1).collect(),
-                char_positions: chunk.iter().map(|c| (c.2 - chunk_x) / scale).collect(),
-                char_widths: chunk.iter().map(|c| c.3 / scale).collect(),
-                word_starts: starts
-                    .iter()
-                    .filter(|&&s| s >= at && s < chunk_end)
-                    .map(|&s| (s - at) as u8)
-                    .collect(),
-                rtl: row.rtl,
-            });
-            *run_no += 1;
-            at = chunk_end;
-            if at >= chars.len() {
-                break;
-            }
+        for x in &mut run.char_positions {
+            *x = (*x - left) / scale;
+        }
+        run.end = src.byte_base + row.base + byte.min(end);
+        run.rect = Rect::new(
+            src.origin.x + left / scale,
+            src.origin.y + row.top / scale,
+            (right - left) / scale,
+            row.height / scale,
+        );
+        if remaining == 0 {
+            break;
         }
     }
 }
