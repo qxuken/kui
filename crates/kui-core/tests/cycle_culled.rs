@@ -83,3 +83,32 @@ fn a_cycle_of_a_size_always_counts() {
     );
     assert!(core.owed().cycle);
 }
+
+#[test]
+fn a_late_layout_cycle_is_found_after_many_clipped_colors() {
+    for layout in [false, true] {
+        let mut core = Core::new();
+        core.set_time(0.0);
+        let mut ui = core.frame(Size::new(100., 100.), 1.);
+        ui.configure_root(NodeSpec::column().fill().clip());
+        ui.leaf_keyed("spacer", NodeSpec::column().size(10., 200.));
+        for i in 0..512 {
+            let frames = if layout && i == 511 {
+                vec![Keyframe::default().at(0.5).width(2.)]
+            } else {
+                pulse()
+            };
+            ui.leaf_indexed(
+                i,
+                NodeSpec::column()
+                    .size(1., 1.)
+                    .bg(Color::WHITE)
+                    .transition_with(Transition::ms(800.))
+                    .keyframes(frames),
+            );
+        }
+        ui.finish();
+        assert!(core.drawn().0.quads.is_empty());
+        assert_eq!(core.owed().cycle, layout);
+    }
+}

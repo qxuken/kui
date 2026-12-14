@@ -792,15 +792,28 @@ impl Core {
         }
         let window = Rect::new(0.0, 0.0, self.viewport.w, self.viewport.h);
         let mut anim = std::mem::take(&mut self.anim);
-        anim.settle_cycles(|key| self.cycle_drawn(key, window));
+        // Normally the first visible cycle ends the search. After a few
+        // misses, index the final tree once (including replayed nodes).
+        // Keep the first occurrence, just like Tree::index_of.
+        let mut lookups = 0;
+        let mut index = None;
+        anim.settle_cycles(|key| {
+            lookups += 1;
+            let pos = if lookups <= 8 {
+                self.tree.index_of(key)
+            } else {
+                index
+                    .get_or_insert_with(|| self.tree.key_index())
+                    .get(&key)
+                    .copied()
+            };
+            pos.is_some_and(|i| self.cycle_drawn(i, window))
+        });
         self.anim = anim;
     }
 
-    /// Whether the cycling node `key` is drawn, for [`Self::settle_cycles`].
-    fn cycle_drawn(&self, key: Key, window: Rect) -> bool {
-        let Some(i) = self.tree.index_of(key) else {
-            return false;
-        };
+    /// Whether the cycling node at `i` is drawn, for [`Self::settle_cycles`].
+    fn cycle_drawn(&self, i: usize, window: Rect) -> bool {
         let frames = &self.tree.specs[i].anim().keyframes;
         if frames
             .iter()
