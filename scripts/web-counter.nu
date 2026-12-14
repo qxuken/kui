@@ -31,7 +31,7 @@ def main [--port: int = 8080, --build-only, --out-dir: path, --book, --svg, --de
     cp crates/kui-web/editor.js $out
     cp crates/kui-web/canvas.js $out
     cp crates/kui-cli/assets/fonts/LICENSE ($out | path join "OFL-NotoSans.txt")
-    cp examples/web/fonts/OFL-NotoSansSymbols2.txt $out
+    cp crates/kui-web/fonts/OFL-NotoSansSymbols2.txt $out
     let profile_dir = (web-build directory wasm32-unknown-unknown)
     let artifact_dir = if $book { $profile_dir } else { $profile_dir | path join "examples" }
     web-build build $package wasm32-unknown-unknown [$selection --features ($extras | str join ",")]

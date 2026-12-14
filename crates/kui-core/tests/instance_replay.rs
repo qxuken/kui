@@ -19,6 +19,7 @@ use kui_core::{
 /// component, asks for a frame, or draws a `cells` grid.
 #[derive(Default)]
 struct Ext {
+    unmounts: Rc<Cell<usize>>,
     views: Rc<Cell<usize>>,
     events: Rc<RefCell<Vec<Value>>>,
     rows: usize,
@@ -56,6 +57,11 @@ fn row(i: usize) -> NodeSpec {
 }
 
 impl Extension for Ext {
+    fn unmount(&mut self, _: kui_core::WindowId, key: Option<Key>) {
+        if key.is_some() {
+            self.unmounts.set(self.unmounts.get() + 1);
+        }
+    }
     fn name(&self) -> &str {
         "outer"
     }
@@ -789,4 +795,25 @@ fn an_index_key_and_a_name_key_are_different_instances() {
     // Two instances, each filled once and replayed once: had the keys met,
     // the second placement would have collided with the first.
     assert_eq!(r.views.get(), 2);
+}
+
+#[test]
+fn changing_component_at_the_same_key_retires_the_previous_instance() {
+    let ext = Ext::default();
+    let unmounts = ext.unmounts.clone();
+    let mut r = rig(ext);
+    let props = params("title", false);
+    for (name, expected) in [
+        ("outer/pane", 0),
+        ("inner/panel", 1),
+        ("inner/other", 2),
+        ("inner/other", 2),
+    ] {
+        let mut ui = r.core.frame_with(Size::new(400., 300.), 1., &mut r.exts);
+        ui.component(name, &props).unwrap();
+        ui.finish();
+        assert_eq!(r.inner_views.get(), expected, "{name}");
+    }
+    r.exts.forget_window(r.core.env.window.id);
+    assert_eq!(unmounts.get(), 1);
 }

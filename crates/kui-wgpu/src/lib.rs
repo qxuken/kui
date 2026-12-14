@@ -146,7 +146,16 @@ struct FragmentParams {
 #[derive(Clone)]
 pub struct Gpu(std::sync::Arc<GpuInner>);
 
+type ImageCache = std::collections::HashMap<u64, std::sync::Arc<ImageTexture>>;
+type TextureBinds = std::collections::HashMap<u64, TextureBind>;
+
 struct GpuInner {
+    /// Changes when another renderer can hold a stale texture binding.
+    texture_epoch: std::sync::atomic::AtomicU64,
+    #[cfg(test)]
+    image_uploads: std::sync::atomic::AtomicUsize,
+    #[cfg(test)]
+    texture_map_locks: std::sync::atomic::AtomicUsize,
     instance: wgpu::Instance,
     adapter: wgpu::Adapter,
     device: wgpu::Device,
@@ -174,7 +183,7 @@ struct GpuInner {
     /// frame on this device draws it and again when its revision moves,
     /// shared by every window like the pipelines above, dropped when the
     /// core says the handle is gone.
-    textures: std::sync::Mutex<std::collections::HashMap<u64, std::sync::Arc<ImageTexture>>>,
+    textures: std::sync::Mutex<ImageCache>,
     /// Set by the device's lost callback: a driver update, a GPU reset, a
     /// hang the OS answered by removing the device. Nothing on it works
     /// again; a shell opens a new one ([`Gpu::lost`]).
@@ -192,6 +201,19 @@ struct ImageTexture {
     /// The revision the pixels in the texture came from, behind a lock
     /// because the texture is shared and the upload is per device.
     rev: std::sync::Mutex<u32>,
+}
+
+impl ImageTexture {
+    fn matches(&self, px: &kui_core::display::TexturePixels) -> bool {
+        self.width == px.width && self.height == px.height
+    }
+    fn sync(&self, gpu: &Gpu, px: &kui_core::display::TexturePixels) {
+        let mut rev = self.rev.lock().unwrap_or_else(|e| e.into_inner());
+        if *rev != px.rev {
+            upload_image(gpu, &self.texture, px);
+            *rev = px.rev;
+        }
+    }
 }
 
 /// How a [`Gpu`] is opened: what its surfaces must be able to do, decided
@@ -406,6 +428,11 @@ impl Gpu {
             mapped_frames,
             fragment_pipelines: Default::default(),
             textures: Default::default(),
+            texture_epoch: Default::default(),
+            #[cfg(test)]
+            image_uploads: Default::default(),
+            #[cfg(test)]
+            texture_map_locks: Default::default(),
             lost: Default::default(),
         }))
     }
@@ -536,6 +563,11 @@ impl Gpu {
             mapped_frames,
             fragment_pipelines: Default::default(),
             textures: Default::default(),
+            texture_epoch: Default::default(),
+            #[cfg(test)]
+            image_uploads: Default::default(),
+            #[cfg(test)]
+            texture_map_locks: Default::default(),
             lost,
         })))
     }
@@ -621,6 +653,55 @@ impl Gpu {
         self.0.dual_source
     }
 
+    fn image_cache(&self) -> std::sync::MutexGuard<'_, ImageCache> {
+        #[cfg(test)]
+        self.0
+            .texture_map_locks
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.0.textures.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn invalidate_texture_binds(&self) {
+        self.0
+            .texture_epoch
+            .fetch_add(1, std::sync::atomic::Ordering::Release);
+    }
+
+    fn refresh_texture_binds(&self, seen: &mut u64, binds: &mut TextureBinds) {
+        let epoch = self
+            .0
+            .texture_epoch
+            .load(std::sync::atomic::Ordering::Acquire);
+        if *seen != epoch {
+            *seen = epoch;
+            let cache = self.image_cache();
+            binds.retain(|id, b| {
+                cache
+                    .get(id)
+                    .is_some_and(|t| std::sync::Arc::ptr_eq(&b.texture, t))
+            });
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn retain_drawing(&self, images: &std::collections::HashSet<u64>, dl: &DisplayList) {
+        {
+            let mut cache = self.image_cache();
+            let before = cache.len();
+            cache.retain(|id, _| images.contains(id));
+            if cache.len() != before {
+                self.invalidate_texture_binds();
+            }
+        }
+        let fragments: std::collections::HashSet<_> =
+            dl.fragments.iter().map(|f| f.id.to_ffi()).collect();
+        self.0
+            .fragment_pipelines
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|(id, _), _| fragments.contains(id));
+    }
+
     /// The texture for one texture-backed image, uploaded on first sight
     /// and whenever `rev` has moved past what the texture holds; a size
     /// change makes a new texture. `None` for a degenerate size, which
@@ -639,43 +720,49 @@ impl Gpu {
         if px.width == 0 || px.height == 0 || px.width > max || px.height > max {
             return None;
         }
-        let mut cache = self.0.textures.lock().unwrap_or_else(|e| e.into_inner());
-        let fresh = match cache.get(&id) {
-            Some(t) if t.width == px.width && t.height == px.height => {
-                let mut rev = t.rev.lock().unwrap_or_else(|e| e.into_inner());
-                if *rev != px.rev {
-                    upload_image(&self.0.queue, &t.texture, px);
-                    *rev = px.rev;
-                }
-                return Some(t.clone());
-            }
-            _ => {
-                let texture = self.0.device.create_texture(&wgpu::TextureDescriptor {
-                    label: Some("kui.image"),
-                    size: wgpu::Extent3d {
-                        width: px.width,
-                        height: px.height,
-                        depth_or_array_layers: 1,
-                    },
-                    mip_level_count: 1,
-                    sample_count: 1,
-                    dimension: wgpu::TextureDimension::D2,
-                    format: wgpu::TextureFormat::Rgba8Unorm,
-                    usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
-                    view_formats: &[],
-                });
-                upload_image(&self.0.queue, &texture, px);
-                let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
-                std::sync::Arc::new(ImageTexture {
-                    texture,
-                    view,
-                    width: px.width,
-                    height: px.height,
-                    rev: std::sync::Mutex::new(px.rev),
-                })
-            }
-        };
-        cache.insert(id, fresh.clone());
+        let existing = self
+            .image_cache()
+            .get(&id)
+            .filter(|t| t.matches(px))
+            .cloned();
+        if let Some(t) = existing {
+            t.sync(self, px);
+            return Some(t);
+        }
+        // No device calls under the shared cache lock. Another window
+        // may have installed an equivalent texture while we were creating it.
+        let texture = self.0.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("kui.image"),
+            size: wgpu::Extent3d {
+                width: px.width,
+                height: px.height,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        });
+        upload_image(self, &texture, px);
+        let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+        let fresh = std::sync::Arc::new(ImageTexture {
+            texture,
+            view,
+            width: px.width,
+            height: px.height,
+            rev: std::sync::Mutex::new(px.rev),
+        });
+        let mut cache = self.image_cache();
+        if let Some(t) = cache.get(&id).filter(|t| t.matches(px)).cloned() {
+            drop(cache);
+            t.sync(self, px);
+            return Some(t);
+        }
+        if cache.insert(id, fresh.clone()).is_some() {
+            self.invalidate_texture_binds();
+        }
         Some(fresh)
     }
 
@@ -693,25 +780,9 @@ impl Gpu {
     /// Forgets a removed image's texture; the GPU frees it once no bind
     /// group holds it.
     fn drop_image_texture(&self, id: u64) {
-        self.0
-            .textures
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(&id);
-    }
-
-    /// Whether the cache still holds exactly this texture for `id` — what
-    /// a renderer asks before keeping a bind group over it, since a
-    /// removal reaches the cache through whichever window's frame carried
-    /// it and the other windows' bind groups would otherwise hold the
-    /// texture for as long as they live.
-    fn holds_image_texture(&self, id: u64, texture: &std::sync::Arc<ImageTexture>) -> bool {
-        self.0
-            .textures
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .get(&id)
-            .is_some_and(|t| std::sync::Arc::ptr_eq(t, texture))
+        if self.image_cache().remove(&id).is_some() {
+            self.invalidate_texture_binds();
+        }
     }
 
     /// The pipeline for one registered fragment, built on first sight and
@@ -896,7 +967,11 @@ pub struct Renderer {
     /// texture, and a bind group of this window's own — group 0 with that
     /// texture in the atlas's place and a globals copy whose `atlas_size`
     /// is the texture's, rewritten each frame the image is drawn.
-    texture_binds: std::collections::HashMap<u64, TextureBind>,
+    texture_binds: TextureBinds,
+    texture_epoch: u64,
+    image_frame: u64,
+    #[cfg(test)]
+    image_work: ImageWork,
     atlas_tex: wgpu::Texture,
     atlas_size: u32,
     atlas_epoch: u64,
@@ -1088,18 +1163,28 @@ struct Samplers {
     nearest: wgpu::Sampler,
 }
 
+#[cfg(test)]
+#[derive(Default, Debug)]
+struct ImageWork {
+    map_locks: usize,
+    writes: usize,
+    uploads: usize,
+    prepare: std::time::Duration,
+}
+
 struct TextureBind {
+    prepared: (u64, u32),
     texture: std::sync::Arc<ImageTexture>,
     globals: wgpu::Buffer,
     bind: wgpu::BindGroup,
 }
 
-fn upload_image(
-    queue: &wgpu::Queue,
-    texture: &wgpu::Texture,
-    px: &kui_core::display::TexturePixels,
-) {
-    queue.write_texture(
+fn upload_image(gpu: &Gpu, texture: &wgpu::Texture, px: &kui_core::display::TexturePixels) {
+    #[cfg(test)]
+    gpu.0
+        .image_uploads
+        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    gpu.queue().write_texture(
         wgpu::TexelCopyTextureInfo {
             texture,
             mip_level: 0,
@@ -1587,6 +1672,10 @@ impl Renderer {
             bind_layout,
             samplers,
             texture_binds: Default::default(),
+            texture_epoch: 0,
+            image_frame: 0,
+            #[cfg(test)]
+            image_work: ImageWork::default(),
             atlas_tex,
             atlas_size,
             atlas_epoch: u64::MAX,
@@ -2034,22 +2123,22 @@ impl Renderer {
     /// Plans the frame's backdrop blurs (backlog F129), and makes or drops
     /// what drawing them takes: the pipelines once, the offscreen frame at
     /// the surface's size, the scratch at what the largest blur needs, a
-    /// parameter slot per blur. `any` is whether the list has a backdrop
-    /// quad at all, noticed while the instances were written, so a frame
-    /// without one scans nothing.
+    /// parameter slot per blur. An absent extent skips the scan when
+    /// there are no backdrop quads or the host cannot supply pixels.
     ///
     /// A frame without a blur drops the frame and the scratch there and
     /// then (backlog RG150; [`backdrop::Targets::fit`] says why).
-    fn plan_backdrops(&mut self, dl: &DisplayList, any: bool) {
+    fn plan_backdrops(&mut self, dl: &DisplayList, extent: Option<(u32, u32)>) {
         self.blurs.clear();
-        let (w, h) = (self.config.width, self.config.height);
-        if any {
-            for (i, q) in dl.quads.iter().enumerate() {
-                if q.kind == QuadKind::Backdrop
-                    && let Some(b) = backdrop::plan(i as u32, q, dl.clip_of(q), w, h)
-                {
-                    self.blurs.push(b);
-                }
+        let Some((w, h)) = extent else {
+            self.backdrop = backdrop::Targets::default();
+            return;
+        };
+        for (i, q) in dl.quads.iter().enumerate() {
+            if q.kind == QuadKind::Backdrop
+                && let Some(b) = backdrop::plan(i as u32, q, dl.clip_of(q), w, h)
+            {
+                self.blurs.push(b);
             }
         }
         if self.blurs.is_empty() {
@@ -2454,7 +2543,7 @@ impl Renderer {
     }
 
     fn present_display_list(&mut self, dl: &DisplayList) -> Result<RenderReport, RenderError> {
-        let prep = self.prepare(dl, true);
+        let prep = self.prepare(dl);
 
         // Acquiring the swapchain image is where vsync backpressure blocks;
         // report it separately so latency graphs show pacing vs work.
@@ -2553,7 +2642,11 @@ impl Renderer {
     /// `target` must be a view of a [`Renderer::format`] texture with
     /// `RENDER_ATTACHMENT` usage. `load` applies to kui's first pass;
     /// `wgpu::LoadOp::Load` preserves what the host already drew. Later passes
-    /// needed by blurs and opacity groups always load. The atlas is uploaded
+    /// needed by blurs and opacity groups always load. To blur existing
+    /// host pixels, supply a single-mip, single-layer texture in the
+    /// renderer's format with COPY_SRC. Otherwise a loaded host pass
+    /// draws the UI without backdrop blur. Views with ambiguous subresource
+    /// extents also skip blur on clear. The atlas is uploaded
     /// when changed and its `dirty` flag cleared, as [`Renderer::render`] does,
     /// so this is the renderer for that core.
     ///
@@ -2577,7 +2670,24 @@ impl Renderer {
         }
         self.sync_atlas(atlas, true);
         atlas.mark_uploaded();
-        let prep = self.prepare(dl, false);
+        // A view does not expose the selected mip or layer. Never read
+        // another subresource or load stale pixels from our scratch target.
+        let src = target.texture();
+        let load_host = matches!(load, wgpu::LoadOp::Load);
+        let extent = (src.mip_level_count() == 1
+            && src.depth_or_array_layers() == 1
+            && (!load_host
+                || (src.usage().contains(wgpu::TextureUsages::COPY_SRC)
+                    && src.format() == self.config.format)))
+            .then(|| (src.width(), src.height()));
+        let prep = self.prepare_for(dl, false, extent);
+        if load_host && let Some((frame, _)) = self.backdrop.get() {
+            encoder.copy_texture_to_texture(
+                src.as_image_copy(),
+                frame.texture.as_image_copy(),
+                src.size(),
+            );
+        }
         self.draw_with_load(encoder, dl, &prep, target, load);
         Ok(())
     }
@@ -2610,6 +2720,18 @@ impl Renderer {
         atlas: &GlyphAtlas,
     ) -> Result<Capture, RenderError> {
         self.capture_begin(dl, atlas)?.wait()
+    }
+
+    /// Keep only this drawing's resources on a dedicated capture device.
+    /// Recorded packets mint fresh IDs and intermittent captures can miss
+    /// a live renderer's drop notifications. In-flight commands retain
+    /// their own references. Do not trim a shared presentation device.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn trim_capture_cache(&mut self, dl: &DisplayList) {
+        let images: std::collections::HashSet<_> =
+            dl.textures.iter().map(|t| t.id.to_ffi()).collect();
+        self.texture_binds.retain(|id, _| images.contains(id));
+        self.gpu.retain_drawing(&images, dl);
     }
 
     /// [`Renderer::capture`]'s first half: the frame drawn and its
@@ -2673,7 +2795,7 @@ impl Renderer {
         self.config.width = w;
         self.config.height = h;
         self.sync_atlas(atlas, false);
-        let prep = self.prepare(dl, true);
+        let prep = self.prepare(dl);
         let view = target.create_view(&wgpu::TextureViewDescriptor::default());
         let mut encoder =
             device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("kui") });
@@ -2723,7 +2845,34 @@ impl Renderer {
     /// fragment parameters written where the draw reads them, the
     /// texture-backed images' bind groups and the fragments' pipelines.
     /// The atlas is the caller's to sync first.
-    fn prepare(&mut self, dl: &DisplayList, owned_target: bool) -> Prepared {
+    fn prepare(&mut self, dl: &DisplayList) -> Prepared {
+        self.prepare_for(dl, true, Some((self.config.width, self.config.height)))
+    }
+
+    fn prepare_for(
+        &mut self,
+        dl: &DisplayList,
+        owned_target: bool,
+        backdrop_extent: Option<(u32, u32)>,
+    ) -> Prepared {
+        #[cfg(test)]
+        let started = std::time::Instant::now();
+        #[cfg(test)]
+        let locks = self
+            .gpu
+            .0
+            .texture_map_locks
+            .load(std::sync::atomic::Ordering::Relaxed);
+        #[cfg(test)]
+        let uploads = self
+            .gpu
+            .0
+            .image_uploads
+            .load(std::sync::atomic::Ordering::Relaxed);
+        #[cfg(test)]
+        {
+            self.image_work = ImageWork::default();
+        }
         self.instances.clear();
         let mut any_backdrop = false;
         let mut any_group = false;
@@ -2744,7 +2893,7 @@ impl Renderer {
                 any_group |= q.kind == QuadKind::GroupBegin;
                 instance_of(q, &dl.clips, &dl.textures)
             }));
-        self.plan_backdrops(dl, any_backdrop);
+        self.plan_backdrops(dl, if any_backdrop { backdrop_extent } else { None });
         self.plan_groups(dl, any_group);
         let globals = Globals {
             viewport: [dl.viewport.w.max(1.0), dl.viewport.h.max(1.0)],
@@ -2785,28 +2934,31 @@ impl Renderer {
         for id in &dl.dropped_fragments {
             self.gpu.drop_fragment_pipelines(id.to_ffi());
         }
-        // A drop another window's frame carried: the cache no longer
-        // holds the texture this bind group does. One lock per frame,
-        // and only for a window that has ever drawn a texture.
-        if !self.texture_binds.is_empty() {
-            let gpu = &self.gpu;
-            self.texture_binds
-                .retain(|id, b| gpu.holds_image_texture(*id, &b.texture));
-        }
+        // A drop or replacement carried by another window can stale
+        // local binds. Steady frames need no shared map lock.
+        self.image_frame = self.image_frame.wrapping_add(1);
+        self.gpu
+            .refresh_texture_binds(&mut self.texture_epoch, &mut self.texture_binds);
         let mut texture_binds: Vec<Option<u64>> = Vec::new();
         if !dl.textures.is_empty() {
             texture_binds.reserve(dl.textures.len());
             for (draw, px) in dl.textures.iter().zip(&dl.texture_pixels) {
                 let id = draw.id.to_ffi();
-                let Some(texture) = self.gpu.image_texture(id, px) else {
-                    texture_binds.push(None);
-                    continue;
-                };
-                let stale = self
+                if let Some(b) = self
                     .texture_binds
                     .get(&id)
-                    .is_none_or(|b| !std::sync::Arc::ptr_eq(&b.texture, &texture));
-                if stale {
+                    .filter(|b| b.texture.matches(px))
+                {
+                    if b.prepared == (self.image_frame, px.rev) {
+                        texture_binds.push(Some(id));
+                        continue;
+                    }
+                    b.texture.sync(&self.gpu, px);
+                } else {
+                    let Some(texture) = self.gpu.image_texture(id, px) else {
+                        texture_binds.push(None);
+                        continue;
+                    };
                     let device = self.gpu.device();
                     let globals_buf = device.create_buffer(&wgpu::BufferDescriptor {
                         label: Some("kui.image.globals"),
@@ -2824,13 +2976,20 @@ impl Renderer {
                     self.texture_binds.insert(
                         id,
                         TextureBind {
-                            texture: texture.clone(),
+                            texture,
+                            prepared: (0, 0),
                             globals: globals_buf,
                             bind,
                         },
                     );
                 }
-                let b = &self.texture_binds[&id];
+                #[cfg(test)]
+                {
+                    self.image_work.writes += 1;
+                }
+                let b = self.texture_binds.get_mut(&id).expect("resolved texture");
+                b.prepared = (self.image_frame, px.rev);
+                let texture = &b.texture;
                 let mine = Globals {
                     atlas_size: [texture.width as f32, texture.height as f32],
                     ..globals
@@ -2856,6 +3015,22 @@ impl Renderer {
                     &self.fragment_layouts,
                 ));
             }
+        }
+        #[cfg(test)]
+        {
+            self.image_work.prepare = started.elapsed();
+            self.image_work.map_locks = self
+                .gpu
+                .0
+                .texture_map_locks
+                .load(std::sync::atomic::Ordering::Relaxed)
+                - locks;
+            self.image_work.uploads = self
+                .gpu
+                .0
+                .image_uploads
+                .load(std::sync::atomic::Ordering::Relaxed)
+                - uploads;
         }
         Prepared {
             outlines,
@@ -3601,6 +3776,192 @@ impl std::fmt::Write for FaultLine {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn test_gpu() -> Option<Gpu> {
+        match pollster::block_on(Gpu::windowless()) {
+            Ok(gpu) => Some(gpu),
+            Err(e) if std::env::var_os("KUI_REQUIRE_GPU").is_some() => panic!("required GPU: {e}"),
+            Err(_) => None,
+        }
+    }
+
+    #[test]
+    fn loaded_attachment_without_copy_source_skips_only_the_blur() {
+        let Some(gpu) = test_gpu() else { return };
+        let format = wgpu::TextureFormat::Rgba8Unorm;
+        let mut renderer = Renderer::windowless(&gpu, format).unwrap();
+        let target = gpu.device().create_texture(&wgpu::TextureDescriptor {
+            label: None,
+            format,
+            dimension: wgpu::TextureDimension::D2,
+            size: wgpu::Extent3d {
+                width: 32,
+                height: 32,
+                depth_or_array_layers: 1,
+            },
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+            mip_level_count: 1,
+            sample_count: 1,
+            view_formats: &[],
+        });
+        let view = target.create_view(&Default::default());
+        let mut core = kui_core::Core::new();
+        let mut ui = core.frame(kui_core::Size::new(32., 32.), 1.);
+        ui.leaf(
+            kui_core::NodeSpec::column()
+                .size(16., 16.)
+                .backdrop_blur(4.)
+                .bg(kui_core::Color::hex(0xff0000ff)),
+        );
+        ui.finish();
+        let (dl, atlas) = core.output();
+        for load in [wgpu::LoadOp::Clear(wgpu::Color::BLUE), wgpu::LoadOp::Load] {
+            let mut encoder = gpu.device().create_command_encoder(&Default::default());
+            renderer
+                .render_into(dl, atlas, &mut encoder, &view, load)
+                .unwrap();
+            renderer.submit(encoder.finish());
+            assert_eq!(
+                renderer.blurs.is_empty(),
+                matches!(load, wgpu::LoadOp::Load)
+            );
+            assert!(!renderer.instances.is_empty());
+        }
+    }
+
+    #[test]
+    fn standalone_drawings_bound_capture_resources() {
+        let Some(gpu) = test_gpu() else { return };
+        let mut renderer = Renderer::windowless(&gpu, wgpu::TextureFormat::Rgba8Unorm).unwrap();
+        let mut core = kui_core::Core::new();
+        let n = if std::env::var_os("KUI_CAPTURE_STRESS").is_some() {
+            1000
+        } else {
+            4
+        };
+        for i in 0..n {
+            let id = core.resources.add_image(1, 1, vec![255; 4]);
+            let width = 1 + i % 2;
+            let rgba = if i % 2 == 0 {
+                [255, 0, 0, 255]
+            } else {
+                [0, 255, 0, 255]
+            };
+            assert!(core.update_image(id, width, 1, rgba.repeat(width as usize)));
+            let f = core
+                .add_fragment(
+                    "fn fragment(in: FragmentIn, params: array<vec4<f32>, 4>) -> vec4<f32> {
+                    return vec4<f32>(1.0);
+                }",
+                )
+                .unwrap();
+            let mut ui = core.frame(kui_core::Size::new(8., 16.), 1.);
+            ui.image(id, kui_core::NodeSpec::column().size(8., 8.));
+            ui.fragment(f, &[], kui_core::NodeSpec::column().size(8., 8.));
+            ui.finish();
+            let (dl, atlas) = core.drawn();
+            renderer.trim_capture_cache(dl);
+            let pixels = renderer.capture(dl, atlas).unwrap();
+            assert_eq!(pixels.rgba[..4], rgba);
+            assert_eq!(renderer.texture_binds.len(), 1);
+            assert_eq!(gpu.0.textures.lock().unwrap().len(), 1);
+            assert_eq!(gpu.0.fragment_pipelines.lock().unwrap().len(), 1);
+        }
+    }
+
+    #[test]
+    fn shared_renderers_follow_replaced_images_and_drops() {
+        let Some(gpu) = test_gpu() else { return };
+        let renderer = || Renderer::windowless(&gpu, wgpu::TextureFormat::Rgba8Unorm).unwrap();
+        let (mut a, mut b) = (renderer(), renderer());
+        let mut core = kui_core::Core::new();
+        let id = core.resources.add_image(1, 1, vec![255; 4]);
+        let size = kui_core::Size::new(8., 8.);
+        for (width, color) in [
+            (1, [255, 0, 0, 255]),
+            (2, [0, 255, 0, 255]),
+            (2, [0, 0, 255, 255]),
+        ] {
+            assert!(core.update_image(id, width, 1, color.repeat(width as usize)));
+            let mut ui = core.frame(size, 1.);
+            ui.image(id, kui_core::NodeSpec::column().size(8., 8.));
+            ui.finish();
+            let (dl, atlas) = core.output();
+            for r in [&mut a, &mut b] {
+                let pixels = r.capture(dl, atlas).unwrap();
+                assert_eq!(pixels.rgba[..4], color);
+            }
+        }
+        core.remove_image(id);
+        core.frame(size, 1.).finish();
+        let (dl, atlas) = core.output();
+        a.capture(dl, atlas).unwrap();
+        core.frame(size, 1.).finish();
+        let (dl, atlas) = core.output();
+        assert!(dl.dropped_textures.is_empty());
+        b.capture(dl, atlas).unwrap();
+        assert!(b.texture_binds.is_empty());
+    }
+
+    #[test]
+    fn texture_preparation_scales_with_distinct_images() {
+        let Some(gpu) = test_gpu() else { return };
+        for unique in [1000, 1] {
+            let mut core = kui_core::Core::new();
+            let images: Vec<_> = (0..unique)
+                .map(|_| {
+                    let id = core.resources.add_image(1, 1, vec![255; 4]);
+                    assert!(core.update_image(id, 1, 1, vec![255; 4]));
+                    id
+                })
+                .collect();
+            let mut ui = core.frame(kui_core::Size::new(8., 1000.), 1.);
+            for i in 0..1000 {
+                ui.image(
+                    images[i % unique],
+                    kui_core::NodeSpec::column().size(1., 1.),
+                );
+            }
+            ui.finish();
+            let (dl, atlas) = core.output();
+            assert_eq!(dl.textures.len(), 1000);
+            let format = wgpu::TextureFormat::Rgba8Unorm;
+            let mut renderer = Renderer::windowless(&gpu, format).unwrap();
+            let target = gpu.device().create_texture(&wgpu::TextureDescriptor {
+                label: None,
+                format,
+                dimension: wgpu::TextureDimension::D2,
+                size: wgpu::Extent3d {
+                    width: 8,
+                    height: 1000,
+                    depth_or_array_layers: 1,
+                },
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+                mip_level_count: 1,
+                sample_count: 1,
+                view_formats: &[],
+            });
+            let mut samples = Vec::new();
+            for i in 0..18 {
+                renderer.render_to(dl, atlas, &target).unwrap();
+                if i == 0 {
+                    assert_eq!(renderer.image_work.uploads, unique);
+                    assert_eq!(renderer.image_work.map_locks, 2 * unique);
+                }
+                if i >= 3 {
+                    samples.push(renderer.image_work.prepare.as_micros());
+                }
+            }
+            samples.sort_unstable();
+            eprintln!(
+                "{unique} images, 1000 draws, median prepare {} us, {:?}",
+                samples[7], renderer.image_work
+            );
+            assert_eq!(renderer.image_work.map_locks, 0);
+            assert_eq!(renderer.image_work.writes, unique);
+            assert_eq!(renderer.image_work.uploads, 0);
+        }
+    }
 
     /// The block-at-a-time straightening (backlog C57) is the pixel-at-a-
     /// time one it replaced, exactly: every alpha against every colour,

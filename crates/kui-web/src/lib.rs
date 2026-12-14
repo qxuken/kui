@@ -306,13 +306,12 @@ impl<A: App> Runner<A> {
     ) -> bool {
         core.set_time(time);
         app.before_frame(core);
-        let mut ui = if let Some(extensions) = extensions {
-            core.frame_with(viewport, scale, extensions)
-        } else {
-            core.frame(viewport, scale)
-        };
-        app.view(&mut ui);
-        ui.finish();
+        core.build_settled(
+            viewport,
+            scale,
+            extensions.as_mut().map(|e| e as &mut dyn kui_core::Fill),
+            |ui| app.view(ui),
+        );
         let events = core.take_pending_events();
         let app_received_events = !events.is_empty();
         Self::route_to(app, extensions, core, events);

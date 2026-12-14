@@ -1542,7 +1542,7 @@ impl Core {
     /// the last tree derived, unchanged: the frame in progress is half a
     /// tree, and caching it would serve that half for the whole frame.
     pub fn access_tree(&mut self) -> &crate::access::AccessTree {
-        if self.access_built != self.frame_no && !self.building {
+        if self.access_built != self.output_no && !self.building {
             let src = crate::access::Sources {
                 text: &self.text,
                 cells: &self.cells,
@@ -1576,7 +1576,7 @@ impl Core {
                 self.access_rebuilds += 1;
             }
             self.access_inputs = hash;
-            self.access_built = self.frame_no;
+            self.access_built = self.output_no;
         }
         &self.access
     }

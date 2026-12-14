@@ -5570,3 +5570,26 @@ mod contribution_slots {
         kui_ctx_free(ctx);
     }
 }
+
+#[test]
+fn channel_append_branches_keep_their_own_rows_and_distinct_revisions() {
+    let rows = |n: f64| {
+        let b = kui_channel_new();
+        assert!(kui_channel_add_f64(b, ks("n"), &n, 1));
+        b
+    };
+    let base = kui_channel_finish(rows(0.));
+    let h = kui_channel_handle(base);
+    let a = kui_channel_append(base, rows(1.), 0);
+    let b = kui_channel_append(base, rows(2.), 0);
+    assert_eq!((kui_channel_rev(a), kui_channel_rev(b)), (2, 3));
+    assert_eq!(kui_channel_len(b), 2);
+    kui_channel_free(b);
+    let live = kui_channel_resolve(h);
+    assert_eq!(kui_channel_rev(live), 2);
+    kui_channel_free(live);
+    kui_channel_free(a);
+    kui_channel_free(base);
+    assert!(kui_channel_resolve(h).is_null());
+    kui_value_free(h);
+}

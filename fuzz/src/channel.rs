@@ -78,24 +78,30 @@ pub fn run(data: &[u8]) {
     }
     let handle = ch.handle();
     assert_eq!(Channel::resolve(&handle).map(|c| c.len()), Some(len));
-    reads(&ch, &cols, data);
+    let last = reads(&ch, &cols, data);
+    // A dropped append leaves the base live and its revision consumed.
+    assert_eq!(Channel::resolve(&handle).as_ref(), Some(&ch));
     if let Ok(next) = ch.publish(cols) {
-        assert_eq!(next.rev(), ch.rev() + 1);
+        assert_eq!(next.rev(), last + 1);
+        assert_eq!(Channel::resolve(&handle).as_ref(), Some(&next));
     }
     drop(ch);
     assert!(Channel::resolve(&handle).is_none());
 }
 
-fn reads(ch: &Channel, cols: &[(String, Column)], data: &[u8]) {
+fn reads(ch: &Channel, cols: &[(String, Column)], data: &[u8]) -> u64 {
+    let mut last = ch.rev();
     let n = cols.len();
     if n == 0 {
-        return;
+        return last;
     }
     let len = ch.len();
     let mut ops = data.iter().rev().copied();
     let mut next = move || ops.next().unwrap_or(0);
     let cap = usize::from(next() % 40);
     if let Ok(a) = ch.append(cols.to_vec(), (cap > 0).then_some(cap)) {
+        assert_eq!(a.rev(), last + 1);
+        last = a.rev();
         let want = if cap > 0 { (2 * len).min(cap) } else { 2 * len };
         assert_eq!(a.len(), want, "appended {len} rows under a cap of {cap}");
         for c in 0..n {
@@ -152,4 +158,5 @@ fn reads(ch: &Channel, cols: &[(String, Column)], data: &[u8]) {
             assert!(out.iter().all(|r| r.row.is_none_or(|row| row < len)));
         }
     }
+    last
 }

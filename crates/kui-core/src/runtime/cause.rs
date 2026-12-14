@@ -748,6 +748,16 @@ fn digest(dl: &crate::display::DisplayList) -> u64 {
         for v in c.radius {
             f(&mut h, v);
         }
+        let t = c.transform;
+        for v in [
+            t.angle, t.scale, t.tx, t.ty, t.sx, t.sy, t.shear, c.inner.x, c.inner.y, c.inner.w,
+            c.inner.h,
+        ] {
+            f(&mut h, v);
+        }
+        for v in c.inner_radius {
+            f(&mut h, v);
+        }
     }
     h.write_usize(dl.fragments.len());
     if !dl.fragments.is_empty() {
@@ -770,4 +780,33 @@ fn digest(dl: &crate::display::DisplayList) -> u64 {
         h.write_u32(px.rev);
     }
     h.finish()
+}
+
+#[cfg(test)]
+#[test]
+fn digest_includes_each_transform_and_inner_clip_field() {
+    use crate::display::{Clip, DisplayList};
+    let mut dl = DisplayList::default();
+    dl.clips.push(Clip::NONE);
+    let original = digest(&dl);
+    let changes: [fn(&mut Clip); 12] = [
+        |c| c.transform.angle = 0.1,
+        |c| c.transform.scale = 2.,
+        |c| c.transform.tx = 1.,
+        |c| c.transform.ty = 1.,
+        |c| c.transform.sx = 2.,
+        |c| c.transform.sy = 2.,
+        |c| c.transform.shear = 1.,
+        |c| c.inner.x = 5.,
+        |c| c.inner.y = 5.,
+        |c| c.inner.w = 5.,
+        |c| c.inner.h = 5.,
+        |c| c.inner_radius[3] = 5.,
+    ];
+    for change in changes {
+        change(&mut dl.clips[0]);
+        assert_ne!(digest(&dl), original, "{:?}", dl.clips[0]);
+        dl.clips[0] = Clip::NONE;
+        assert_eq!(digest(&dl), original);
+    }
 }

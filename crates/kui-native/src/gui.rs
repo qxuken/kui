@@ -2713,36 +2713,22 @@ impl DynShell<'_> {
         // A frame only an animation of the core's asks for, while the app
         // and its extensions say nothing they read has moved, is built from
         // the last frame's tree, with no view (backlog C138).
-        let state = app.view_state();
         let (view_ms, layout_ms) = if pane.menu_pane.is_some() {
             // A menu's popup: its frame is the menu its core holds, drawn
             // by `Ui::finish`, and nothing of the app's (`mod menu_popup`).
             let ui = pane.core.frame(viewport, scale);
             ui.finish();
             (0.0, t_view.elapsed().as_secs_f32() * 1e3)
-        } else if state.is_some()
-            && state == pane.view_state
-            && extensions.roots_unchanged()
-            && pane.core.reframe(viewport, scale)
-        {
-            (0.0, t_view.elapsed().as_secs_f32() * 1e3)
         } else {
-            let mut ui = pane.core.frame_with(viewport, scale, extensions);
-            app.view(&mut ui);
-            let view_ms = t_view.elapsed().as_secs_f32() * 1e3;
-
-            let t_layout = std::time::Instant::now();
-            ui.finish();
-            // A lazy branch whose decision this layout overturned: the
-            // frame is built once more before it is drawn (ADR 0069,
-            // decision 15).
-            if pane.core.rerun_owed() {
-                let mut ui = pane.core.frame_with(viewport, scale, extensions);
-                app.view(&mut ui);
-                ui.finish();
-            }
-            pane.view_state = app.view_state();
-            (view_ms, t_layout.elapsed().as_secs_f32() * 1e3)
+            build_app_frame(
+                app,
+                &mut pane.core,
+                extensions,
+                &mut pane.view_state,
+                viewport,
+                scale,
+                t_view,
+            )
         };
 
         // Silent misconfigurations the core noticed (a grow weight with
@@ -4158,9 +4144,104 @@ fn lose_device_at() -> Option<f64> {
     *AT.get_or_init(|| std::env::var("KUI_LOSE_DEVICE").ok()?.parse().ok())
 }
 
+/// Desktop and headless share replay eligibility, settlement and timing.
+/// A replay can itself cross a lazy breakpoint. Finish that retry before
+/// either driver presents the resulting display list.
+fn build_app_frame(
+    app: &mut dyn App,
+    core: &mut Core,
+    extensions: &mut Extensions,
+    previous: &mut Option<u64>,
+    viewport: Size,
+    scale: f32,
+    started: std::time::Instant,
+) -> (f32, f32) {
+    let elapsed_ms = || started.elapsed().as_secs_f32() * 1e3;
+    let state = app.view_state();
+    if state.is_some()
+        && state == *previous
+        && extensions.roots_unchanged_for(core.env.window.id)
+        && core.reframe(viewport, scale)
+        && !core.rerun_owed()
+    {
+        return (0., elapsed_ms());
+    }
+    let mut view_ms = None;
+    core.build_settled(viewport, scale, Some(extensions), |ui| {
+        app.view(ui);
+        view_ms.get_or_insert_with(elapsed_ms);
+    });
+    *previous = app.view_state();
+    let view_ms = view_ms.unwrap_or_default();
+    (view_ms, elapsed_ms() - view_ms)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn replay_settles_a_lazy_crossing_before_presentation() {
+        #[derive(Default)]
+        struct Branch(usize);
+        impl App for Branch {
+            fn view_state(&self) -> Option<u64> {
+                Some(1)
+            }
+            fn view(&mut self, ui: &mut Ui<'_>) {
+                self.0 += 1;
+                ui.configure_root(NodeSpec::row().fill());
+                ui.leaf_keyed(
+                    "pulse",
+                    NodeSpec::row()
+                        .size(20., 20.)
+                        .transition_with(Transition::ms(1000.))
+                        .keyframes(vec![Keyframe::default().at(0.5).width(100.)]),
+                );
+                ui.lazy_with(
+                    LazySpec::needs(Needs::w(120.)).on_query(Value::str("lazy")),
+                    |ui| {
+                        ui.leaf_keyed("wide", NodeSpec::row().size(80., 20.));
+                    },
+                )
+                .fallback(|ui| {
+                    ui.leaf_keyed("small", NodeSpec::row().size(30., 20.));
+                });
+            }
+        }
+        let mut core = Core::new();
+        let mut app = Branch::default();
+        let mut extensions = Extensions::new();
+        let mut state = None;
+        let mut draw = |core: &mut Core, now| {
+            core.set_time(now);
+            build_app_frame(
+                &mut app,
+                core,
+                &mut extensions,
+                &mut state,
+                Size::new(200., 100.),
+                1.,
+                std::time::Instant::now(),
+            );
+            app.0
+        };
+        draw(&mut core, 0.);
+        let calls = draw(&mut core, 0.05);
+        assert_eq!(draw(&mut core, 0.1), calls, "a replay skipped the view");
+        assert!(core.key_of("wide").is_some());
+        core.take_pending_events();
+        assert_eq!(draw(&mut core, 0.5), calls + 1, "one settling build");
+        assert!(core.key_of("small").is_some());
+        assert!(!core.rerun_owed());
+        assert_eq!(
+            core.take_pending_events()
+                .iter()
+                .filter(|e| e.event == EventKind::Query)
+                .count(),
+            1
+        );
+    }
 
     #[test]
     fn extension_updates_in_either_window_invalidate_the_shared_view_without_a_timer() {

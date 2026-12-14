@@ -12,7 +12,8 @@ pub trait App {
         false
     }
 
-    /// Builds one window's frame. Called once per open window per frame;
+    /// Builds one window's frame. A lazy breakpoint crossing may require
+    /// a second build. An eligible animation can skip the view altogether.
     /// `ui.window_name()` says which (`"main"` for the launcher's).
     fn view(&mut self, ui: &mut Ui<'_>);
     /// Receives one event the frame produced: a click's message, a key

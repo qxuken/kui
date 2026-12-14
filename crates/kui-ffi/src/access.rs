@@ -13,11 +13,11 @@ pub extern "C" fn kui_access_tree(ptr: *mut KuiCtx, out: *mut KuiAccessNode, cap
         let Some(c) = (unsafe { ctx(ptr) }) else {
             return 0;
         };
+        if out.is_null() || cap == 0 {
+            return c.core().access_tree().nodes.len();
+        }
         c.last_access = c.core().access_tree().clone();
         let total = c.last_access.nodes.len();
-        if out.is_null() || cap == 0 {
-            return total;
-        }
         let s = |s: &Option<String>| match s {
             Some(s) => KuiStr {
                 ptr: s.as_ptr(),

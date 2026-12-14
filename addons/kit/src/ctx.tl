@@ -160,6 +160,10 @@ function M.state<T>(c: Ctx | integer, init: function(): T): T
   return st as T
 end
 
+function M.forget(inst: integer)
+  states[inst] = nil
+end
+
 -- A state if the instance has one, without making it.
 function M.peek<T>(inst: integer): T
   return states[inst] as T

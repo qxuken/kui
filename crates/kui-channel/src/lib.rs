@@ -256,6 +256,7 @@ enum Body {
 }
 
 struct Inner {
+    history: Arc<Mutex<History>>,
     id: u64,
     rev: u64,
     body: Body,
@@ -349,13 +350,19 @@ impl PartialEq for Channel {
     }
 }
 
-/// Every identity's latest revision, weakly: a channel nobody holds is
-/// gone, and its handle resolves to nothing.
-static REGISTRY: LazyLock<Mutex<FxHashMap<u64, Weak<Inner>>>> =
-    LazyLock::new(|| Mutex::new(FxHashMap::default()));
+/// Only live snapshots own their history. Dropping the newest snapshot
+/// leaves earlier revisions reachable without reusing its revision number.
+#[derive(Default)]
+struct History {
+    last: u64,
+    snapshots: Vec<Weak<Inner>>,
+}
+
+type Registry = FxHashMap<u64, Weak<Mutex<History>>>;
+static REGISTRY: LazyLock<Mutex<Registry>> = LazyLock::new(|| Mutex::new(Registry::default()));
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 
-fn registry() -> std::sync::MutexGuard<'static, FxHashMap<u64, Weak<Inner>>> {
+fn registry() -> std::sync::MutexGuard<'static, Registry> {
     REGISTRY.lock().unwrap_or_else(|e| e.into_inner())
 }
 
@@ -419,14 +426,38 @@ fn settle(chunks: &mut Vec<Chunk>) {
 
 impl Channel {
     fn register(id: u64, rev: u64, body: Body, len: usize) -> Channel {
-        let inner = Arc::new(Inner { id, rev, body, len });
+        let history = Arc::new(Mutex::new(History {
+            last: rev - 1,
+            snapshots: Vec::new(),
+        }));
+        let first = Self::commit(id, &history, body, len);
         let mut reg = registry();
-        // A sweep of the gone, now and then: the map holds weak entries,
-        // and one per identity ever made would grow with a busy writer.
         if reg.len() > 256 && reg.len().is_power_of_two() {
             reg.retain(|_, w| w.strong_count() > 0);
         }
-        reg.insert(id, Arc::downgrade(&inner));
+        reg.insert(id, Arc::downgrade(&history));
+        first
+    }
+
+    fn commit(id: u64, history: &Arc<Mutex<History>>, body: Body, len: usize) -> Channel {
+        let mut h = history.lock().unwrap_or_else(|e| e.into_inner());
+        h.last = h.last.checked_add(1).expect("channel revision exhausted");
+        let inner = Arc::new(Inner {
+            id,
+            rev: h.last,
+            history: history.clone(),
+            body,
+            len,
+        });
+        let snapshots = &mut h.snapshots;
+        // Amortize pruning across appends, including a long-lived reader.
+        if snapshots.len() == snapshots.capacity() {
+            snapshots.retain(|w| w.strong_count() != 0);
+            if snapshots.len() > snapshots.capacity() / 2 {
+                snapshots.reserve(snapshots.capacity());
+            }
+        }
+        snapshots.push(Arc::downgrade(&inner));
         Channel(inner)
     }
 
@@ -454,6 +485,13 @@ impl Channel {
     /// Restores detached contents at a saved revision under a fresh identity.
     /// Live channels and their readers cannot alias the restored history.
     pub fn from_snapshot(data: Data, revision: u64) -> Result<Channel, ChannelError> {
+        // Saved handles use signed Value integers. Reject out-of-range
+        // counters before a restored writer can overflow on publication.
+        if revision > i64::MAX as u64 {
+            return Err(ChannelError(
+                "saved channel revision is out of range".into(),
+            ));
+        }
         let (body, len) = match data {
             Data::Table { names, cols } => {
                 let len = table_len(&names, &cols)?;
@@ -485,9 +523,9 @@ impl Channel {
     pub fn publish(&self, cols: Vec<(String, Column)>) -> Result<Channel, ChannelError> {
         let (names, cols): (Vec<String>, Vec<Column>) = cols.into_iter().unzip();
         let len = table_len(&names, &cols)?;
-        Ok(Self::register(
+        Ok(Self::commit(
             self.0.id,
-            self.0.rev + 1,
+            &self.0.history,
             Self::table_body(names, cols),
             len,
         ))
@@ -496,9 +534,9 @@ impl Channel {
     /// [`Self::publish`] for bytes.
     pub fn publish_bytes(&self, bytes: Vec<u8>) -> Channel {
         let len = bytes.len();
-        Self::register(
+        Self::commit(
             self.0.id,
-            self.0.rev + 1,
+            &self.0.history,
             Body::Bytes(Data::Bytes(bytes)),
             len,
         )
@@ -513,6 +551,8 @@ impl Channel {
     /// fraction — all of one length. With `cap`, the oldest rows go past it, so a log
     /// keeps its last `cap` lines. The rows this revision holds are shared
     /// with the next, not copied: an append costs its own rows.
+    /// Appending to an old snapshot branches from its contents. Other
+    /// publications do not contribute rows, but each gets its own revision.
     pub fn append(
         &self,
         rows: Vec<(String, Column)>,
@@ -621,9 +661,9 @@ impl Channel {
                 start += c.rows();
             }
         }
-        Ok(Self::register(
+        Ok(Self::commit(
             self.0.id,
-            self.0.rev + 1,
+            &self.0.history,
             Body::Table {
                 names: names.clone(),
                 chunks,
@@ -647,7 +687,7 @@ impl Channel {
             },
             Body::Bytes(d) => Body::Bytes(d.clone()),
         };
-        Self::register(self.0.id, self.0.rev + 1, body, source.0.len)
+        Self::commit(self.0.id, &self.0.history, body, source.0.len)
     }
 
     pub fn id(&self) -> u64 {
@@ -742,7 +782,15 @@ impl Channel {
     /// handle and some side still holds one.
     pub fn resolve(v: &Value) -> Option<Channel> {
         let (id, _) = handle_of(v)?;
-        registry().get(&id)?.upgrade().map(Channel)
+        let history = registry().get(&id)?.upgrade()?;
+        let mut h = history.lock().unwrap_or_else(|e| e.into_inner());
+        while let Some(w) = h.snapshots.last() {
+            if let Some(inner) = w.upgrade() {
+                return Some(Channel(inner));
+            }
+            h.snapshots.pop();
+        }
+        None
     }
 }
 

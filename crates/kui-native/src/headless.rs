@@ -678,34 +678,15 @@ impl DynHeadless<'_> {
         self.app.before_frame(core);
         core.stats.pending_input_ms += t_input.elapsed().as_secs_f32() * 1e3;
         let t_view = Instant::now();
-        // Built from the last tree when only an animation asks and nothing
-        // the build read moved (backlog C138).
-        let state = self.app.view_state();
-        let (view_ms, layout_ms) = if state.is_some()
-            && state == self.view_state
-            && self.extensions.roots_unchanged()
-            && self.core.reframe(self.viewport, self.scale)
-        {
-            (0.0, t_view.elapsed().as_secs_f32() * 1e3)
-        } else {
-            let core = &mut self.core;
-            let mut ui = core.frame_with(self.viewport, self.scale, &mut self.extensions);
-            self.app.view(&mut ui);
-            let view_ms = t_view.elapsed().as_secs_f32() * 1e3;
-            let t_layout = Instant::now();
-            ui.finish();
-            // Built once more when a lazy branch's decision crossed (ADR
-            // 0069).
-            if self.core.rerun_owed() {
-                let mut ui = self
-                    .core
-                    .frame_with(self.viewport, self.scale, &mut self.extensions);
-                self.app.view(&mut ui);
-                ui.finish();
-            }
-            self.view_state = self.app.view_state();
-            (view_ms, t_layout.elapsed().as_secs_f32() * 1e3)
-        };
+        let (view_ms, layout_ms) = super::build_app_frame(
+            &mut self.app,
+            core,
+            &mut self.extensions,
+            &mut self.view_state,
+            self.viewport,
+            self.scale,
+            t_view,
+        );
         for w in self.core.take_warnings() {
             eprintln!(
                 "kui: warning [{}] node {:016x}: {}",

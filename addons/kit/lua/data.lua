@@ -80,11 +80,7 @@ end
 
 
 
-
-
-
 local function typeahead(c, seen, ch, field)
-   seen.ch, seen.field = ch, field
    local text = seen.ask
    if not text then return end
    seen.ask = nil

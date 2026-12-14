@@ -154,16 +154,8 @@ impl<C: BorrowMut<Core>> Drive<C> {
         let now = self.now;
         let core = self.core.borrow_mut();
         core.set_time(now);
-        let mut ui = core.frame_with(viewport, scale, &mut self.exts);
-        app.view(&mut ui);
-        ui.finish();
-        // Built once more when a lazy branch's decision crossed (ADR 0069).
-        if self.core().rerun_owed() {
-            let core = self.core.borrow_mut();
-            let mut ui = core.frame_with(viewport, scale, &mut self.exts);
-            app.view(&mut ui);
-            ui.finish();
-        }
+        app.before_frame(core);
+        core.build_settled(viewport, scale, Some(&mut self.exts), |ui| app.view(ui));
         if !self.hidden {
             let _ = self.core().output();
             self.drawn += 1;

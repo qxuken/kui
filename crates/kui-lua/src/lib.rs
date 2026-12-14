@@ -10,6 +10,11 @@
 //! [kui-node] (the Node.js package) as one of the bindings over
 //! [`kui_core`]; most hosts run it inside [kui-native], the windowed runner.
 //!
+//! A script can define `on_unmount(window, key)` to release per-instance
+//! state. A removed or replaced component gets its final call before the
+//! replacement draws. Closing a window retires its instances and then calls
+//! `on_unmount(window, nil)` for any remaining window state.
+//!
 //! Two readers meet here. A Rust application wants scriptable panels or
 //! plugins: it places the script's component in its own view, loads the
 //! script under a namespace, and counts the messages that come back, without ever looking at
@@ -457,7 +462,9 @@ pub struct LuaExtension {
     /// — what `on_event` reads `ev.component` off, since an event carries the
     /// key and a script drawing one instance per pane routes by the name
     /// it was handed.
-    instance_names: std::cell::RefCell<std::collections::HashMap<kui_core::Key, String>>,
+    instance_names: std::rc::Rc<
+        std::cell::RefCell<std::collections::HashMap<(kui_core::WindowId, kui_core::Key), String>>,
+    >,
     /// The script's `components` table's names, read once at load: what
     /// it provides as components (ADR 0060), each a function `(env,
     /// props, inst)` returning the instance's tree.
@@ -715,6 +722,17 @@ pub fn root_moved(lua: &Lua) {
 }
 
 impl Extension for LuaExtension {
+    fn unmount(&mut self, window: kui_core::WindowId, key: Option<kui_core::Key>) {
+        if let Some(k) = key {
+            self.instance_names.borrow_mut().remove(&(window, k));
+        }
+        if let Ok(f) = self.lua.globals().get::<mlua::Function>("on_unmount")
+            && let Err(e) = f.call::<()>((window.0, key.map(|k| k.0 as i64)))
+        {
+            eprintln!("kui-lua: '{}' on_unmount: {e}", self.name);
+        }
+    }
+
     fn name(&self) -> &str {
         &self.name
     }
@@ -759,7 +777,7 @@ impl Extension for LuaExtension {
             name: self.name.clone(),
             loaded: self.loaded.clone(),
             env: std::cell::RefCell::new(None),
-            instance_names: Default::default(),
+            instance_names: self.instance_names.clone(),
             components: self.components.clone(),
             contributions: Vec::new(),
             dir: self.dir.clone(),
@@ -802,7 +820,7 @@ impl Extension for LuaExtension {
                 // K2). Absent for a node outside any fill.
                 if let Some(k) = ev.instance {
                     t.set("instance", k.0 as i64)?;
-                    if let Some(name) = self.instance_names.borrow().get(&k) {
+                    if let Some(name) = self.instance_names.borrow().get(&(ev.window, k)) {
                         t.set("component", name.as_str())?;
                     }
                 }
@@ -921,7 +939,7 @@ impl LuaExtension {
     ) -> Result<(), String> {
         self.instance_names
             .borrow_mut()
-            .entry(slot.key)
+            .entry((ui.core().env.window.id, slot.key))
             .or_insert_with(|| slot.full_name());
         // Which instance this is, as an argument rather than a field of
         // `env`: `env`'s value keys are pinned to `schema::ENV_FIELDS`
@@ -1051,7 +1069,7 @@ impl LuaExtension {
         t.set("window", ev.window.0)?;
         if let Some(k) = ev.instance {
             t.set("instance", k.0 as i64)?;
-            if let Some(name) = self.instance_names.borrow().get(&k) {
+            if let Some(name) = self.instance_names.borrow().get(&(ev.window, k)) {
                 t.set("component", name.as_str())?;
             }
         }

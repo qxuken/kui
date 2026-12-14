@@ -10501,6 +10501,10 @@ test('a Channel hands rows to a Lua component by handle, and onRange reports the
     const next = ch.publish({ name: ['only'] });
     assert.equal(next.rev, 2);
     assert.equal(Channel.resolve(ch.handle()).length, 1, 'a handle names the latest revision');
+    const branch = ch.publish({ name: ['branch'] });
+    assert.equal(branch.rev, 3);
+    assert.equal(Channel.resolve(next.handle()).get(0, 'name'), 'branch');
+    assert.equal(next.get(0, 'name'), 'only');
 
     const ctx = new Ctx();
     ctx.setInspect(true);

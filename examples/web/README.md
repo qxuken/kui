@@ -83,7 +83,7 @@ To regenerate it with FontTools 4.68.0, run:
 
 ```sh
 pyftsubset NotoSansSymbols2-Regular.ttf --unicodes=U+21E7,U+2318,U+2325,U+2326,U+232B,U+2423,U+2605,U+2713,U+2726 \
-  --output-file=examples/web/fonts/NotoSansSymbols2-Web.ttf
+  --output-file=crates/kui-web/fonts/NotoSansSymbols2-Web.ttf
 ```
 
 ### Browser smoke test

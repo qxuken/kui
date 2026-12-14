@@ -1269,6 +1269,8 @@ pub(crate) fn inputs_hash(tree: &Tree, src: &Sources<'_>) -> Option<u64> {
     let f = |h: &mut rustc_hash::FxHasher, v: f32| v.to_bits().hash(h);
 
     tree.len().hash(&mut h);
+    tree.indexed.hash(&mut h);
+    tree.row_counts.hash(&mut h);
     src.focus.map(|k| k.0).hash(&mut h);
     src.modal.map(|k| k.0).hash(&mut h);
     src.title.hash(&mut h);
@@ -1343,16 +1345,9 @@ pub(crate) fn inputs_hash(tree: &Tree, src: &Sources<'_>) -> Option<u64> {
                 let pad = spec.layout.padding;
                 f(&mut h, tree.pos[i].x + pad.l);
                 f(&mut h, tree.pos[i].y + pad.t);
-                src.edit.shown_text(edit_key).hash(&mut h);
+                src.edit.access_stamp(edit_key).hash(&mut h);
                 src.edit.placeholder(edit_key).hash(&mut h);
-                src.edit.caret_and_selection(edit_key).hash(&mut h);
                 src.edit.selection_cursors(edit_key).hash(&mut h);
-                // `runs` is the editor's shaped layout, which the text and
-                // the box above do not fully determine — a font arriving
-                // between frames reshapes it. The store's own version bumps
-                // on every mutation that could, so it stands in for reading
-                // the runs, which would cost what building them costs.
-                src.edit.version(edit_key).hash(&mut h);
                 let clip = edit_run_clip(tree, src, i, edit_key);
                 for v in [clip.x, clip.y, clip.w, clip.h] {
                     f(&mut h, v);

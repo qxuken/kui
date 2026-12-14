@@ -1,5 +1,7 @@
 # Performance
 
+See the [December 2026 frame measurements](frame-performance.md) for replay density, unchanged editor accessibility reads and texture preparation.
+
 `cargo bench -p kui-core`, measured 2026-09-28 on an Apple M3 Pro MacBook Pro
 (macOS 27.0, rustc 1.98.0, release, steady-state warm caches — full frame:
 build + layout + emit) for the `frame` rows, by the alpha.22 pre-tag

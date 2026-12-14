@@ -33,6 +33,13 @@ use super::*;
 use crate::FrameCause;
 use crate::runtime::replay::Read;
 
+struct Declaration {
+    index: u32,
+    key: Key,
+    spec: NodeSpec,
+    placement: Option<Rect>,
+}
+
 /// What a build kept to be built again from its tree.
 #[derive(Default)]
 pub(crate) struct Reframe {
@@ -50,7 +57,7 @@ pub(crate) struct Reframe {
     /// The `ONCE_*` reads noted.
     pub(crate) once: Cell<u8>,
     /// The spec each node the frame's pipeline changes declared, by key.
-    specs: Vec<(Key, NodeSpec)>,
+    specs: Vec<Declaration>,
     /// The root's, as `configure_root` was handed it.
     root: Option<NodeSpec>,
     /// The viewport and scale the tree was laid out for.
@@ -76,8 +83,25 @@ impl Core {
     /// look the frame decides keeps the spec it was declared with.
     #[cold]
     #[inline(never)]
-    pub(super) fn reframe_note(&mut self, key: Key, spec: &NodeSpec) {
-        self.reframe.specs.push((key, spec.clone()));
+    pub(super) fn reframe_note(&mut self, key: Key, spec: &NodeSpec, placement: Option<Rect>) {
+        self.reframe.specs.push(Declaration {
+            index: u32::MAX,
+            key,
+            spec: spec.clone(),
+            placement,
+        });
+    }
+
+    // A departing sibling may insert a room between preparation and push.
+    #[inline]
+    pub(super) fn reframe_placed(&mut self, key: Key, index: u32) {
+        if self.reframe.logging
+            && let Some(last) = self.reframe.specs.last_mut()
+            && last.index == u32::MAX
+        {
+            debug_assert_eq!(last.key, key);
+            last.index = index;
+        }
     }
 
     /// `configure_root`'s, for the root.
@@ -126,6 +150,9 @@ impl Core {
         {
             self.frame_due = None;
         }
+        // A settled build may have ended on a retry. This output has its
+        // own chance to settle a lazy branch if animation moves its room.
+        self.in_rerun = false;
         self.trace_begin_frame();
         self.perf_frame_start();
         self.age_type_ahead();
@@ -156,7 +183,7 @@ impl Core {
         self.frame_requested = false;
         self.trace_forget_requests();
         self.building = true;
-        self.perf_frame_begun();
+        self.begin_output();
         // The nodes whose look the frame decides, through its pipeline
         // again: their hover, rules and easing for this frame's clock.
         if let Some(root) = self.reframe.root.clone() {
@@ -167,19 +194,17 @@ impl Core {
             self.tree.specs[0] = spec;
         }
         let specs = std::mem::take(&mut self.reframe.specs);
-        for (key, declared) in &specs {
-            let Some(i) = self.tree.index_of(*key) else {
-                continue;
-            };
-            let mut spec = declared.clone();
-            self.prepare_spec_again(*key, &mut spec);
+        for declaration in &specs {
+            let i = declaration.index as usize;
+            let mut spec = declaration.spec.clone();
+            self.prepare_spec_again(declaration.key, &mut spec, declaration.placement);
             let content = self.tree.content[i];
             self.tree.note(&spec, &content);
             self.tree.specs[i] = spec;
         }
         self.reframe.specs = specs;
         self.perf_build_done();
-        self.finish_frame();
+        self.finish_output(emit::FrameSource::Replay);
         true
     }
 
@@ -212,6 +237,12 @@ impl Core {
         {
             return false;
         }
-        self.reads_hold(&self.reframe.reads.borrow()) && self.kept_reads_hold()
+        self.reads_hold(&self.reframe.reads.borrow())
+            && self.kept_reads_hold()
+            && self
+                .reframe
+                .specs
+                .iter()
+                .all(|d| self.tree.keys.get(d.index as usize) == Some(&d.key))
     }
 }
