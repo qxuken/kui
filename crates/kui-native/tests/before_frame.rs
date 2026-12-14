@@ -69,3 +69,67 @@ fn queued_input_uses_last_tree_and_updates_the_frame_about_to_draw() {
     runner.turn();
     assert_eq!(runner.app_mut().count, 1, "queued input is drained once");
 }
+
+#[test]
+fn drive_drains_queued_input_before_rebuilding() {
+    let mut app = Queued::default();
+    let mut d = kui_native::testing::Drive::new(Core::new(), 200., 100.);
+    d.frame(&mut app);
+    app.send = true;
+    d.frame(&mut app);
+    assert_eq!((app.count, app.built), (1, 1));
+}
+
+#[test]
+fn lazy_crossing_prepares_once_and_delivers_one_decision() {
+    #[derive(Default)]
+    struct Branch {
+        queued: Queued,
+        prepares: u32,
+        views: u32,
+        queries: u32,
+    }
+    impl App for Branch {
+        fn before_frame(&mut self, core: &mut Core) {
+            self.prepares += 1;
+            self.queued.before_frame(core);
+        }
+        fn view(&mut self, ui: &mut Ui<'_>) {
+            self.views += 1;
+            self.queued.view(ui);
+            ui.with_keyed("row", NodeSpec::row().grow_width().gap(10.), |ui| {
+                ui.leaf_keyed("label", NodeSpec::row().size(100., 20.));
+                ui.lazy_with(
+                    kui_core::LazySpec::needs(kui_core::Needs::w(200.))
+                        .on_query(kui_core::Value::str("lazy")),
+                    |ui| {
+                        ui.leaf_keyed("wide", NodeSpec::column().grow_width().height(50.));
+                    },
+                )
+                .fallback(|ui| {
+                    ui.leaf_keyed("small", NodeSpec::row().size(30., 20.));
+                });
+            });
+        }
+        fn on_event(&mut self, ev: UiEvent) {
+            if ev.event == kui_core::EventKind::Query {
+                self.queries += 1;
+            }
+        }
+    }
+    let mut app = Branch::default();
+    let mut drive = kui_native::testing::Drive::new(Core::new(), 600., 400.);
+    drive.frame(&mut app);
+    assert_eq!((app.prepares, app.views, app.queries), (1, 2, 1));
+    assert!(drive.key_of("wide").is_some());
+    assert!(drive.key_of("small").is_none());
+    drive.frame(&mut app);
+    assert_eq!((app.prepares, app.views, app.queries), (2, 3, 1));
+    app.queued.send = true;
+    drive.viewport.w = 240.;
+    drive.frame(&mut app);
+    assert_eq!((app.prepares, app.views, app.queries), (3, 5, 2));
+    assert_eq!((app.queued.count, app.queued.built), (1, 1));
+    assert!(drive.key_of("small").is_some());
+    assert!(drive.key_of("wide").is_none());
+}

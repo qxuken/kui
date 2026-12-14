@@ -2316,6 +2316,29 @@ impl Core {
         Ui::with_filler(self, filler)
     }
 
+    /// Build a view and settle a lazy branch crossing before presenting it
+    /// (ADR 0069). Input preparation and event delivery belong outside this
+    /// bounded retry. The view must tolerate being called twice.
+    pub fn build_settled(
+        &mut self,
+        viewport: Size,
+        scale: f32,
+        mut filler: Option<&mut dyn crate::slot::Fill>,
+        mut view: impl FnMut(&mut Ui<'_>),
+    ) {
+        for _ in 0..2 {
+            let mut ui = match &mut filler {
+                Some(f) => self.frame_with(viewport, scale, *f),
+                None => self.frame(viewport, scale),
+            };
+            view(&mut ui);
+            ui.finish();
+            if !self.rerun_owed() {
+                break;
+            }
+        }
+    }
+
     /// The session this core draws from. Hand it to `Core::new_in` to open
     /// another window sharing its fonts, images, sounds and glyph atlas.
     pub fn session(&self) -> &Session {

@@ -349,17 +349,20 @@ impl<A: App> Host<A> {
                 _ => unreachable!(),
             }
         }
-        let reveal = changed && self.core.ime_rect().is_some();
-        let mut ui = self.core.frame_with(
+        let mut reveal = changed && self.core.ime_rect().is_some();
+        self.core.build_settled(
             Size::new(logical.width, height),
             scale as f32,
-            &mut self.extensions,
+            Some(&mut self.extensions),
+            |ui| {
+                if std::mem::take(&mut reveal)
+                    && let Some(key) = ui.focused()
+                {
+                    ui.reveal(key);
+                }
+                self.app.view(ui);
+            },
         );
-        if reveal && let Some(key) = ui.focused() {
-            ui.reveal(key);
-        }
-        self.app.view(&mut ui);
-        ui.finish();
         let said = self.core.take_announcements();
         if self.access_feed.active()
             && let Some(adapter) = &mut self.access
