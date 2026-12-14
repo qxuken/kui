@@ -53,6 +53,11 @@ impl PaintReuse {
     }
 
     #[cfg(test)]
+    pub(super) fn entry_count(&self) -> usize {
+        self.entries.len()
+    }
+
+    #[cfg(test)]
     pub(super) fn retained_capacity(&self) -> usize {
         self.capacity
     }

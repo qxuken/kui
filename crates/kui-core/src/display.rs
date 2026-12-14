@@ -187,13 +187,10 @@ pub struct Quad {
     /// outside that rect — and outside its rounded corners, when it has
     /// any — are discarded.
     ///
-    /// An index rather than the clip itself because a clip is thirty-two
-    /// bytes and a frame has a handful of them: every quad under one card
-    /// names the same entry, and a frame that clips nothing names one
-    /// entry from every quad it has. Carrying the rect and its four radii
-    /// on the quad cost 32 of the 124 bytes each, on a struct written once
-    /// per quad and then walked again by the fade pass, the backend's
-    /// upload and the previous frame `depart` keeps. The same reasoning
+    /// A four-byte index shares the 92-byte clip and transform across
+    /// every quad under one card. A frame that clips nothing can share
+    /// one entry across all its quads, keeping the fade pass, upload and
+    /// retained frames small. The same reasoning
     /// put a fragment's parameters in [`DisplayList::fragments`].
     pub clip: ClipId,
     /// Atlas texels: x, y, w, h. For [`QuadKind::Segment`] the two
@@ -672,7 +669,7 @@ impl DisplayList {
 /// paint order, so equal clips arrive in runs, and the alternative — a scan
 /// of the whole table — is quadratic on the one frame shape that makes many
 /// clips (a screen of width-clamped labels, which narrows the clip once per
-/// label). A duplicate costs thirty-two bytes on a list that is orders of
+/// label). A duplicate costs 92 bytes on a list that is orders of
 /// magnitude shorter than the quads; a quadratic scan costs the frame.
 ///
 /// Callers avoid most of the calls entirely: a node whose clip is its
