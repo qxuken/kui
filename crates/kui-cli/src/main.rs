@@ -303,6 +303,29 @@ fn parse(argv: Vec<String>) -> Result<Args, String> {
     {
         return Err("choose one perf focus selector".into());
     }
+    if !a.after.is_finite()
+        || a.after < 0.0
+        || a.record.is_some_and(|ms| !ms.is_finite() || ms <= 0.0)
+    {
+        return Err("--after needs nonnegative finite milliseconds and --record needs positive finite milliseconds".into());
+    }
+    let end_ms = a.after + a.record.unwrap_or_default();
+    if std::time::Duration::try_from_secs_f64(end_ms / 1000.0)
+        .ok()
+        .and_then(|duration| std::time::Instant::now().checked_add(duration))
+        .is_none()
+    {
+        return Err("capture deadline is out of range".into());
+    }
+    if a.export.is_some() && a.shot.is_some() {
+        return Err("choose either --export or --shot".into());
+    }
+    if a.record.is_some() && a.shot.is_none() {
+        return Err("--record needs --shot".into());
+    }
+    if a.capture_time.is_some() && (a.shot.is_none() || a.after != 0.0 || a.record.is_some()) {
+        return Err("--capture-time needs --shot with --after 0 and no recording".into());
+    }
     if !a.export_time.is_finite()
         || a.export_time < 0.0
         || a.capture_time.is_some_and(|t| !t.is_finite() || t < 0.0)
@@ -495,23 +518,44 @@ fn run(args: &Args, packed: Option<&packed::Packed>) -> Result<i32, String> {
     }
     modules::set_task_error_exits(args.headless);
     let shared = modules::Shared::new(project.dir.clone(), None);
+    // Also cover errors during loading, launcher setup and early CLI-only exits.
+    struct RunGuard(std::sync::Arc<modules::Shared>, Option<mlua::Lua>);
+    impl Drop for RunGuard {
+        fn drop(&mut self) {
+            if let Some(lua) = self.1.take() {
+                host::finish(&lua, &self.0);
+            } else {
+                self.0.shutdown();
+            }
+            self.0.run.cleanup();
+        }
+    }
+    let mut guard = RunGuard(shared.clone(), None);
     let loaded = host::load_app(&project, shared.clone(), args.watch);
+    if let Ok((ext, ..)) = &loaded {
+        guard.1 = Some(ext.lua().clone());
+    }
     // The app ended before its window opened — `--help`, a bad flag, a
     // script that was only a script: no window, and no error for it.
-    if let Some(code) = *shared.exit.lock().unwrap() {
+    let early = *shared.exit.lock().unwrap();
+    if let Some(code) = early {
         if let Err(e) = &loaded
             && !e.contains(modules::EXIT_MARK)
         {
-            eprintln!("kui: {e}");
+            return Err(e.clone());
         }
-        shared.children.kill_all();
-        return Ok(code);
+        if code == 0 && args.shot.is_some() {
+            return Err("app exited before capture could start".into());
+        }
+        if let Some(lua) = guard.1.as_ref() {
+            host::finish(lua, &shared);
+        }
+        return Ok(shared.exit.lock().unwrap().unwrap_or(code));
     }
     let (ext, baseline, load_error) = loaded?;
     if let Some(directory) = &args.export {
         return export_presentation(args, &project, ext.lua(), directory);
     }
-    let lua = ext.lua().clone();
     let kit =
         kit::extension().map_err(|e| format!("Kit failed to load (a bug in the runner): {e}"))?;
     // Kit's relative paths (a skin's font file) are the app's folder's too.
@@ -529,20 +573,17 @@ fn run(args: &Args, packed: Option<&packed::Packed>) -> Result<i32, String> {
             .recording(args.record)
             .fixed_time(args.capture_time)
     });
-    let runner = host::Runner::new(
-        lua,
+    let (runner, extensions) = host::Runner::new(
+        (ext, kit),
         shared.clone(),
         &project,
         baseline,
         watch,
         load_error,
         shot,
-    );
+    )?;
     let (w, h) = args.size.unwrap_or(project.size);
-    let mut launcher = project
-        .launcher()
-        .extension_as("app", ext)
-        .extension_as(kit::NAMESPACE, kit);
+    let mut launcher = project.launcher().with_extensions(extensions);
     if let Some(media) = testing::ui::media() {
         launcher = launcher
             .extension_as("testmedia", media)

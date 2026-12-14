@@ -36,7 +36,7 @@ pub struct Shared {
     pub workers: Mutex<HashMap<u64, worker::Handle>>,
     /// Errors raised in tasks, handlers and `update`, newest last, for the
     /// window to show; each was printed as it came.
-    pub errors: Mutex<Vec<String>>,
+    pub errors: Mutex<ErrorHistory>,
     /// `kui.exit(code)` was called.
     pub exit: Mutex<Option<i32>>,
     /// Inside a worker: its id and the app's inbox, where its dispatches go.
@@ -47,6 +47,21 @@ pub struct Shared {
     /// `kui.devtools(on)` asked the panel on (`Some(true)`), off, or
     /// toggled (`None`) — and on a tab, given one — for the next frame.
     pub devtools: Mutex<Option<(Option<bool>, Option<String>)>>,
+}
+
+#[derive(Default)]
+pub struct ErrorHistory {
+    pub entries: Vec<String>,
+    pub total: usize,
+}
+
+impl ErrorHistory {
+    pub fn since(&self, cursor: usize) -> &[String] {
+        &self.entries[self
+            .entries
+            .len()
+            .saturating_sub(self.total.saturating_sub(cursor))..]
+    }
 }
 
 impl Shared {
@@ -120,18 +135,33 @@ impl Shared {
         }
     }
 
+    pub fn task_error(&self, msg: String) {
+        self.error(msg);
+        if self.worker.is_none() && TASK_ERROR_EXITS.load(std::sync::atomic::Ordering::Relaxed) {
+            let mut exit = self.exit.lock().unwrap();
+            if exit.unwrap_or(0) == 0 {
+                *exit = Some(1);
+            }
+            drop(exit);
+            self.ops.poke();
+        }
+    }
+
     pub fn error(&self, msg: String) {
         // `kui.parse_args` stopping the script after `--help`.
-        if msg.contains(EXIT_MARK) {
+        // Stopping a busy worker interrupts Lua through its instruction
+        // hook. The closed worker has no more user callbacks to report.
+        if msg.contains(EXIT_MARK) || (self.worker.is_some() && self.ops.closed()) {
             return;
         }
         eprintln!("kui: {msg}");
         log::push("error", msg.clone());
         let mut errors = self.errors.lock().unwrap();
-        errors.push(msg);
-        let n = errors.len();
+        errors.total += 1;
+        errors.entries.push(msg);
+        let n = errors.entries.len();
         if n > 20 {
-            errors.drain(..n - 20);
+            errors.entries.drain(..n - 20);
         }
     }
 }
@@ -364,11 +394,7 @@ pub fn install(lua: &Lua, shared: Arc<Shared>) -> mlua::Result<()> {
         "__task_error",
         lua.create_function(|lua, msg: String| {
             let s = shared_of(lua);
-            s.error(msg);
-            if s.worker.is_none() && TASK_ERROR_EXITS.load(std::sync::atomic::Ordering::Relaxed) {
-                s.exit.lock().unwrap().get_or_insert(1);
-                s.ops.poke();
-            }
+            s.task_error(msg);
             Ok(())
         })?,
     )?;
@@ -388,7 +414,11 @@ pub fn install(lua: &Lua, shared: Arc<Shared>) -> mlua::Result<()> {
     kui.set(
         "exit",
         lua.create_function(|lua, code: Option<i32>| {
-            *shared_of(lua).exit.lock().unwrap() = Some(code.unwrap_or(0));
+            shared_of(lua)
+                .exit
+                .lock()
+                .unwrap()
+                .get_or_insert(code.unwrap_or(0));
             shared_of(lua).ops.poke();
             Ok(())
         })?,
@@ -591,4 +621,98 @@ pub fn drain(lua: &Lua) -> mlua::Result<bool> {
         }
     }
     Ok(any)
+}
+
+#[cfg(test)]
+#[test]
+fn error_cursor_survives_eviction() {
+    let app = Shared::new(PathBuf::new(), None);
+    for i in 1..=20 {
+        app.error(i.to_string());
+    }
+    let dismissed = app.errors.lock().unwrap().total;
+    app.error("latest".into());
+    let errors = app.errors.lock().unwrap();
+    assert_eq!(errors.since(0).len(), 20);
+    assert_eq!(errors.since(dismissed), ["latest"]);
+}
+
+#[cfg(test)]
+#[test]
+fn empty_turns_skip_lua_but_local_and_inbound_work_still_drain() {
+    let app = Shared::new(PathBuf::new(), None);
+    let lua = Lua::new();
+    install(&lua, app.clone()).unwrap();
+    lua.load(
+        r#"
+        local drain=kui.__drain
+        calls,seen=0,0
+        kui.__drain=function(limit) calls=calls+1 return drain(limit) end
+        function update(n)
+            seen=seen+n
+            if n==1 then kui.dispatch(2) end
+        end
+    "#,
+    )
+    .exec()
+    .unwrap();
+    assert!(!drain(&lua).unwrap());
+    assert_eq!(lua.globals().get::<i32>("calls").unwrap(), 0);
+    lua.load("kui.dispatch(1)").exec().unwrap();
+    app.ops
+        .send(crate::ops::Inbound::Dispatch(kui_core::Value::Int(4)));
+    assert!(drain(&lua).unwrap());
+    assert_eq!(lua.globals().get::<i32>("seen").unwrap(), 7);
+    assert!(!drain(&lua).unwrap());
+    assert_eq!(lua.globals().get::<i32>("calls").unwrap(), 1);
+}
+
+#[cfg(test)]
+#[test]
+fn long_dispatch_chains_yield_and_resume_in_order() {
+    let app = Shared::new(PathBuf::new(), None);
+    let lua = Lua::new();
+    install(&lua, app.clone()).unwrap();
+    lua.load(
+        r#"
+        seen=0
+        function update(n)
+            assert(n==seen+1)
+            seen=n
+            if n<100002 then kui.dispatch(n+1) end
+        end
+        kui.dispatch(1)
+    "#,
+    )
+    .exec()
+    .unwrap();
+    assert!(drain(&lua).unwrap());
+    assert_eq!(lua.globals().get::<usize>("seen").unwrap(), 16_384);
+    for _ in 0..6 {
+        assert!(drain(&lua).unwrap());
+    }
+    assert!(!drain(&lua).unwrap());
+    assert_eq!(lua.globals().get::<usize>("seen").unwrap(), 100_002);
+    assert_eq!(app.errors.lock().unwrap().total, 0);
+}
+
+#[cfg(test)]
+#[test]
+fn shutting_down_a_state_releases_the_listening_port() {
+    let app = Shared::new(PathBuf::new(), None);
+    let lua = Lua::new();
+    install(&lua, app.clone()).unwrap();
+    let port: u16 = lua
+        .load("return kui.http.serve({port=0}).port")
+        .eval()
+        .unwrap();
+    app.shutdown();
+    let start = std::time::Instant::now();
+    while std::net::TcpListener::bind(("127.0.0.1", port)).is_err() {
+        assert!(
+            start.elapsed() < std::time::Duration::from_secs(2),
+            "port {port} still in use"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
 }

@@ -5213,6 +5213,71 @@ kui.worker("jobs/download.lua")
 }
 
 #[test]
+fn runner_reports_errors_in_worker_exit_handlers() {
+    let dir = app(
+        "exit-handler",
+        &[
+            ("job.lua", "return"),
+            (
+                "main.lua",
+                r#"
+kui.worker("job.lua",function() error("bad-worker-handler") end)
+kui.timer.after(1500,function() kui.exit(0) end)
+"#,
+            ),
+        ],
+    );
+    let result = kui(&dir, &["run", "--headless"], 10);
+    assert_eq!(result.status.code(), Some(1), "{}", out(&result));
+    assert!(out(&result).contains("bad-worker-handler"));
+}
+
+#[test]
+fn runner_capture_reports_writer_failures_and_invalid_clocks() {
+    let dir = app(
+        "capture-failure",
+        &[
+            ("main.lua", "function view() return text('shot') end"),
+            ("blocker", "file"),
+        ],
+    );
+    for args in [
+        &["run", "--shot", "blocker/image.png", "--after", "0"][..],
+        &[
+            "run",
+            "--shot",
+            "blocker/clip.gif",
+            "--after",
+            "0",
+            "--record",
+            "50",
+        ],
+        &["run", "--shot", "invalid.abc", "--after", "0"],
+        &["run", "--shot", "invalid.png", "--after", "NaN"],
+        &["run", "--shot", "invalid.png", "--after", "1e300"],
+        &["run", "--export", "slides", "--shot", "invalid.png"],
+        &[
+            "run",
+            "--shot",
+            "invalid.png",
+            "--capture-time",
+            "10",
+            "--after",
+            "1",
+        ],
+        &["run", "--headless", "--record", "100"],
+        &["run", "--shot", "x.gif", "--record", "inf"],
+    ] {
+        let result = kui(&dir, args, 10);
+        assert!(
+            matches!(result.status.code(), Some(1 | 2)) && !out(&result).contains("kui: wrote"),
+            "{args:?} {}",
+            out(&result)
+        );
+    }
+}
+
+#[test]
 fn runner_transactions_isolate_other_tasks_and_recover_after_failed_commit() {
     let dir = app(
         "transaction-owner",
@@ -5354,6 +5419,96 @@ end)
 }
 
 #[test]
+fn runner_early_exit_and_watch_close_the_run_once() {
+    for (name, when, watch) in [
+        ("early", "kui.exit(7)", false),
+        (
+            "watch-clean",
+            "kui.timer.after(250,function() kui.exit(7) end)",
+            true,
+        ),
+    ] {
+        let script = format!(
+            r#"
+local temp=kui.fs.temp_dir()
+kui.fs.write("temp-path",temp)
+function view() return text('run') end
+function on_exit() kui.fs.append('saved','x') end
+{when}"#
+        );
+        let dir = app(name, &[("main.lua", &script)]);
+        let mut args = vec!["run", "--headless"];
+        if watch {
+            args.push("--watch");
+        }
+        let result = kui(&dir, &args, 10);
+        assert_eq!(result.status.code(), Some(7), "{}", out(&result));
+        assert_eq!(std::fs::read_to_string(dir.join("saved")).unwrap(), "x");
+        let temp = std::fs::read_to_string(dir.join("temp-path")).unwrap();
+        assert!(!Path::new(&temp).exists(), "{temp}");
+    }
+}
+
+#[test]
+fn runner_failed_reload_keeps_live_model_modules_and_work() {
+    let dir = app(
+        "rollback-watch",
+        &[
+            ("dep.lua", "return {value=42}"),
+            ("rejected.lua", "kui.fs.write('leaked','started')"),
+            (
+                "listener.lua",
+                "function on_message() kui.fs.write('leaked','message') end",
+            ),
+            (
+                "main.lua",
+                r#"
+local old=require("dep")
+local original={__index={count=42}}
+model=setmetatable({data={n=7}, worker=kui.worker("listener.lua")},original)
+model.self=model
+function view() return text("old") end
+function update(msg)
+  assert(msg=="check" and model.self==model and model.data.n==7 and require("dep")==old)
+  assert(getmetatable(model)==original and model.count==42)
+  print("original")
+  kui.fs.write("main.lua",[[assert(model.data.n==7)
+    kui.timer.after(80,function() print("recovered") kui.exit() end)]])
+end
+kui.timer.after(350,function()
+  kui.fs.write("dep.lua", "error('broken dependency')")
+  kui.fs.write("main.lua",[[model.data.n=99
+    getmetatable(model).__index.count=0
+    setmetatable(model,{__metatable="locked"})
+    model.worker:dispatch("rejected")
+    function update() kui.exit(9) end
+    kui.timer.after(1,function() kui.exit(8) end)
+    kui.dispatch("leaked")
+    kui.worker("rejected.lua")
+    kui.sleep(70)
+    require("dep")]])
+end)
+kui.timer.after(1200,function() kui.dispatch("check") end)
+"#,
+            ),
+        ],
+    );
+    let result = kui(&dir, &["run", "--headless", "--watch"], 12);
+    let s = out(&result);
+    assert!(
+        !dir.join("leaked").exists(),
+        "work ran during a failed reload"
+    );
+    assert!(
+        result.status.success()
+            && s.contains("broken dependency")
+            && s.contains("original")
+            && s.contains("recovered"),
+        "{s}"
+    );
+}
+
+#[test]
 fn runner_custom_packed_entry_and_relative_svg_match_source() {
     let dir = app(
         "packed-custom",
@@ -5436,6 +5591,122 @@ end)
     );
     let result = kui(&dir, &["run", "--headless"], 10);
     assert!(result.status.success(), "{}", out(&result));
+}
+
+#[test]
+fn runner_watch_recovers_from_failed_initialization() {
+    let dir = app(
+        "watch-init",
+        &[(
+            "main.lua",
+            r#"
+        function view() return text("old") end
+        function init()
+            kui.exit(9)
+            error("init failed")
+        end
+    "#,
+        )],
+    );
+    let write = dir.clone();
+    let fix = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(1100));
+        std::fs::write(
+            write.join("main.lua"),
+            r#"
+            local quit=kui.exit
+            function init() return 42 end
+            function view() return text("ready") end
+            kui.timer.after(1,function() assert(model==42); print("fixed init"); quit() end)
+        "#,
+        )
+        .unwrap();
+    });
+    let result = kui(&dir, &["run", "--headless", "--watch"], 12);
+    fix.join().unwrap();
+    assert!(
+        result.status.success() && out(&result).contains("fixed init"),
+        "{}",
+        out(&result)
+    );
+}
+
+#[test]
+fn runner_recording_waits_for_written_frames() {
+    let dir = app(
+        "saved-record",
+        &[("main.lua", r#"function view() return text("record") end"#)],
+    );
+    let result = kui(
+        &dir,
+        &[
+            "run", "--shot", "clip.gif", "--record", "55", "--size", "128x128", "--after", "0",
+        ],
+        15,
+    );
+    assert!(result.status.success(), "{}", out(&result));
+    let data = std::fs::read(dir.join("clip.gif")).unwrap();
+    assert!(data.starts_with(b"GIF") && data.ends_with(b";"));
+}
+
+#[test]
+fn runner_exiting_early_cannot_claim_an_unwritten_capture() {
+    for (name, exit) in [
+        ("before-window", "kui.exit()"),
+        (
+            "before-shot",
+            "kui.timer.after(20,function() kui.exit() end)",
+        ),
+    ] {
+        let script = format!("function view() return text('early') end\n{exit}");
+        let dir = app(name, &[("main.lua", &script)]);
+        let result = kui(
+            &dir,
+            &["run", "--shot", "missing.png", "--after", "3000"],
+            10,
+        );
+        assert!(
+            !result.status.success() && !dir.join("missing.png").exists(),
+            "{}",
+            out(&result)
+        );
+    }
+}
+
+#[test]
+fn runner_reload_preserves_live_workers_and_replaces_timer_subscriptions() {
+    let dir = app(
+        "watch-worker",
+        &[
+            ("job.lua", r#"function on_message(m) kui.dispatch(m) end"#),
+            (
+                "main.lua",
+                r#"
+function view() return text("ready") end
+model=model or {worker=kui.worker("job.lua"),loads=0}
+model.loads=model.loads+1
+if model.loads==1 then
+  model.feeds={tick=kui.timer.every(25,function()
+    if model.loads>1 then model.ticking=true end
+  end)}
+  kui.timer.every(25,function()
+    if model.loads>1 then kui.exit(8) end
+  end)
+  kui.timer.after(400,function() kui.fs.append("main.lua","\n-- reload\n") end)
+else
+  function update(m) if m=="ok" then assert(model.ticking,"retained timer stopped");print("still running"); kui.exit() end end
+  kui.timer.after(200,function() model.worker:dispatch("ok") end)
+end
+"#,
+            ),
+        ],
+    );
+    let result = kui(&dir, &["run", "--headless", "--watch"], 12);
+    assert!(
+        result.status.success() && out(&result).contains("still running"),
+        "{}",
+        out(&result)
+    );
 }
 
 #[test]

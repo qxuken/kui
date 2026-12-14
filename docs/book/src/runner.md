@@ -191,13 +191,13 @@ app dispatches itself — and changes `model`. The next frame draws it:
 An empty task is refused with `error`, which Kit draws under the field
 in the danger colour and reads after its name.
 
-## A task, so the window keeps drawing
+## Saving a task
 
-Saving writes a file. On desktop, a file write in `update` blocks the frame.
-In `kui.spawn`, the task yields while the runner writes the file. The mobile
-and browser hosts run short task callbacks between frames. Keep a portable
-callback small enough to finish in one turn. When the save finishes, it hands
-a message back with `kui.dispatch`.
+File writes are synchronous on all hosts. On desktop, `kui.spawn` starts
+immediately and yields only for operations that support waiting. On mobile
+and in the browser, queued tasks run between frames. Keep writes small so
+the window stays responsive. After saving, the task sends a message back
+with `kui.dispatch`.
 
 ```lua
 {{#include ../../../examples/lua/tutorial/tasks/main.lua:save}}
@@ -233,6 +233,22 @@ window gets from the OS — `kui.input.key("tab")`,
 `kui.input.click(x, y)`, `kui.input.text("hi")` — each handled before
 the next frame, so a timer step that presses Tab and a view that prints
 `env.focus` a step later read the frame after it.
+
+## Open a recording or a shared app
+
+Start Kui Desktop with `kui desktop`. Choose a file with ⌘O on macOS or
+Ctrl+O on Windows and Linux, or drop it on the window. The desktop
+installer also registers both of Kui's file types with the file manager.
+
+- A `.kuitrace` opens in the trace inspector. Select a frame or span to
+  see its details. Use **Filters** on narrow windows or **?** for shortcuts.
+- A `.kui` file is an executable app. Check its path and choose **Run app**
+  only if you trust the source. It opens in a separate process with your
+  permissions. Press Escape to cancel.
+
+To share an app with someone who has Kui Desktop, run
+`kui pack tasks --format kui`. To launch the archive directly from a
+terminal, use `kui run path/to/app.kui`. The CLI runs it immediately.
 
 ## Shipping it
 

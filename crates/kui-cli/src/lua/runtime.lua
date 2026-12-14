@@ -229,7 +229,14 @@ local frame_fns = {}
 --- `env.measure_text` — from `update`, a task or a timer.
 function kui.next_frame(fn)
   frame_fns[#frame_fns + 1] = fn
-  if #frame_fns == 1 then kui.__poke() end
+  if #frame_fns == 1 then kui.__poke(true) end
+end
+
+-- A settled retry can call the view again. Only the next real frame
+-- may consume callbacks queued while declaring this frame.
+local ready
+function kui.__prepare_frame()
+  ready, frame_fns = frame_fns, {}
 end
 
 local wrapped
@@ -237,9 +244,9 @@ function kui.__wrap_view()
   local inner = rawget(_G, "view")
   if type(inner) ~= "function" or inner == wrapped then return end
   wrapped = function(env, ...)
-    if #frame_fns > 0 then
-      local fns = frame_fns
-      frame_fns = {}
+    if ready then
+      local fns = ready
+      ready = nil
       for _, f in ipairs(fns) do
         local ok, err = pcall(f, env)
         if not ok then kui.__task_error("next_frame: " .. tostring(err)) end

@@ -35,7 +35,21 @@ impl AppSession {
         system_fonts: bool,
         size: Option<(f32, f32)>,
     ) -> Result<Self, String> {
+        let (w, h) = size.unwrap_or((project.size.0 as f32, project.size.1 as f32));
+        if !w.is_finite() || !h.is_finite() || w <= 0.0 || h <= 0.0 {
+            return Err("test.start size needs positive finite dimensions".into());
+        }
         let shared = modules::Shared::in_run(project.dir.clone(), None, run);
+        Self::start(project, shared.clone(), system_fonts, w, h).inspect_err(|_| shared.shutdown())
+    }
+
+    fn start(
+        project: &project::Project,
+        shared: Arc<modules::Shared>,
+        system_fonts: bool,
+        w: f32,
+        h: f32,
+    ) -> Result<Self, String> {
         let (ext, baseline, load_error) = host::load_app(project, shared.clone(), false)?;
         let lua = ext.lua().clone();
         let kit = kit::extension().map_err(|e| e.to_string())?;
@@ -50,15 +64,15 @@ impl AppSession {
             .map_err(|e| e.to_string())?;
         kit_lua.load("for _,n in ipairs({'encode','decode'}) do local f=kui.json['try_'..n];kui.json[n]=function(...) local ok,v=f(...);if not ok then error(v,2) end;return v end end").exec().map_err(|e|e.to_string())?;
         kui_lua::set_script_dir(kit.lua(), &project.dir).map_err(|e| e.to_string())?;
-        let host = host::Runner::new(
-            lua.clone(),
+        let (host, extensions) = host::Runner::new(
+            (ext, kit),
             shared.clone(),
             project,
             baseline,
             None,
             load_error,
             None,
-        );
+        )?;
         let core = if system_fonts {
             kui_native::system::new_core()
         } else {
@@ -72,10 +86,6 @@ impl AppSession {
             );
             Core::new_in(&session)
         };
-        let (w, h) = size.unwrap_or((project.size.0 as f32, project.size.1 as f32));
-        if !w.is_finite() || !h.is_finite() || w <= 0.0 || h <= 0.0 {
-            return Err("test.start size needs positive finite dimensions".into());
-        }
         let mut runner = project
             .launcher()
             .core(core)
@@ -85,8 +95,7 @@ impl AppSession {
                 locale: kui_core::Locale::new("en-US"),
                 ..Default::default()
             })
-            .extension_as("app", ext)
-            .extension_as(kit::NAMESPACE, kit)
+            .with_extensions(extensions)
             .setup_core(|core| core.set_inspect(true))
             .open_headless(host, w, h, 1.0);
         modules::input::set(&shared, runner.input());
@@ -167,9 +176,9 @@ impl AppSession {
             }
         }
         let errors = self.shared.errors.lock().unwrap();
-        if errors.len() > self.errors_seen {
-            let message = errors[self.errors_seen..].join("\n");
-            self.errors_seen = errors.len();
+        if errors.total > self.errors_seen {
+            let message = errors.since(self.errors_seen).join("\n");
+            self.errors_seen = errors.total;
             return Err(message);
         }
         if self.runner.ended() {
@@ -185,8 +194,8 @@ impl AppSession {
             return Err("app operations did not stop during teardown".into());
         }
         let errors = self.shared.errors.lock().unwrap();
-        if errors.len() > self.errors_seen {
-            return Err(errors[self.errors_seen..].join("\n"));
+        if errors.total > self.errors_seen {
+            return Err(errors.since(self.errors_seen).join("\n"));
         }
         Ok(())
     }
@@ -1191,7 +1200,6 @@ kui.test_inspector=nil; io=nil; loadfile=nil; dofile=nil
 if os then os.execute=denied;os.remove=denied;os.rename=denied;os.exit=denied;os.tmpname=denied end
 "#).exec()
     }).map_err(|e|e.to_string())?;
-    let lua = ext.lua().clone();
     let kit = kit::extension().map_err(|e| e.to_string())?;
     if let Some(graph) = value.get("kit").filter(|v| !v.is_null()) {
         let utilities = kit.lua().create_table().map_err(|e| e.to_string())?;
@@ -1214,7 +1222,15 @@ if os then os.execute=denied;os.remove=denied;os.rename=denied;os.exit=denied;os
             include_bytes!("../../assets/fonts/NotoSansMono-Regular.ttf").to_vec(),
         ],
     );
-    let host = host::Runner::new(lua, shared, &project, Rc::default(), None, None, None);
+    let (host, extensions) = host::Runner::new(
+        (ext, kit),
+        shared,
+        &project,
+        Rc::default(),
+        None,
+        None,
+        None,
+    )?;
     let mut runner = kui_native::app("State rendering")
         .core(Core::new_in(&core_session))
         .platform(kui_native::Platform::Linux)
@@ -1223,8 +1239,7 @@ if os then os.execute=denied;os.remove=denied;os.rename=denied;os.exit=denied;os
             locale: kui_core::Locale::new("en-US"),
             ..Default::default()
         })
-        .extension_as("app", ext)
-        .extension_as("kit", kit)
+        .with_extensions(extensions)
         .open_headless(
             host,
             value["logical_width"].as_f64().unwrap_or(project.size.0) as f32,

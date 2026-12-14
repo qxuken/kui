@@ -180,7 +180,7 @@ the messages are each OS's own:
 | `tls` | A request's secure connection failed. |
 | `in_use` | `kui.http.serve` on a port that is taken. |
 | `closed` | A process's stdin, a stopped worker, a closed database or HTTP client. |
-| `busy` | The database is locked by another connection. |
+| `busy` | Another connection has locked the database or another task owns the current transaction. |
 | `constraint` | A database constraint: unique, not null, a foreign key, a check. |
 | `sql` | The statement is wrong: its syntax, a table or column that is not there. |
 | `full` | The disk or a quota is full. |
@@ -442,9 +442,17 @@ A packed macOS app reads `PATH` and `SHELL` from the user's Nu, Zsh, Bash,
 or PowerShell login/interactive configuration in the background. Its first
 process waits if that read is still running; an explicit `opts.env` wins.
 
-State a `--watch` reload must keep goes in `model` or a global: the app's
-modules load afresh, so a module's locals start over while the processes,
-servers and workers they held run on.
+Keep state that must survive `--watch` in `model` or a global. A successful
+reload replaces callbacks and timer subscriptions. Timers whose handles
+remain in the model or globals keep running. Modules load afresh.
+Existing processes, servers and workers keep running, so store their handles
+in the model if you plan to reuse them.
+
+If a save fails, the runner restores the previous globals, Lua table contents
+and module cache. It discards queued callbacks from the failed load and stops
+its new workers and servers. File writes, other external effects and changes
+inside native objects cannot be undone. Put work that should begin only after
+a reload succeeds in `kui.spawn`.
 
 ## The manifest
 
