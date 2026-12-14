@@ -1756,6 +1756,7 @@ impl Core {
         // What no region took this frame; the buffer stays.
         self.hit_payloads.clear();
         let shapes = std::mem::take(&mut self.hit_shapes);
+        self.hit_viewport = self.viewport;
         self.interaction.set_hits_shaped(hits, shapes);
         self.interaction
             .set_blockers(std::mem::take(&mut self.blockers));

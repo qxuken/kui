@@ -24,7 +24,14 @@ impl Core {
     /// (`kui_ctx_new`, `kui_ctx_new_in`) are armed from the start.
     pub fn hit(&self, x: f32, y: f32) -> Option<Key> {
         self.arm_host_hit();
-        self.interaction.host_hit_at(Vec2::new(x, y))
+        self.host_hit_in_window(Vec2::new(x, y))
+    }
+
+    fn host_hit_in_window(&self, p: Vec2) -> Option<Key> {
+        if !Rect::new(0., 0., self.hit_viewport.w, self.hit_viewport.h).contains(p) {
+            return None;
+        }
+        self.interaction.host_hit_at(p)
     }
 
     /// Records, from the next frame on, the painted boxes [`Core::hit`]
@@ -60,7 +67,7 @@ impl Core {
             || self
                 .interaction
                 .cursor()
-                .is_some_and(|p| self.interaction.host_hit_at(p).is_some())
+                .is_some_and(|p| self.host_hit_in_window(p).is_some())
     }
 
     /// Whether the keyboard is the UI's now: an editor has focus, the
