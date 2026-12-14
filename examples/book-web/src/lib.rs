@@ -28,7 +28,7 @@ pub mod testing;
 pub type Drive<'a> = testing::Drive<&'a mut Core>;
 pub use kui_core::DevtoolsDock as Dock;
 
-#[path = "../../web/host.rs"]
+#[path = "../../../crates/kui-web/host.rs"]
 mod host;
 
 #[cfg(target_os = "wasi")]

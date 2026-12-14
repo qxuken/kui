@@ -20,6 +20,7 @@ impl App for Counter {
     }
 }
 
+#[path = "../../crates/kui-web/host.rs"]
 mod host;
 
 fn make_runner() -> Runner<Counter> {

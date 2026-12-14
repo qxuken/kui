@@ -1,4 +1,4 @@
-//! The small Wasm ABI shared by the browser examples.
+//! The Wasm ABI shared by the packaged Lua runner and browser examples.
 
 use kui_core::touch::{Glide, PanSamples};
 use std::cell::{Cell, RefCell};
@@ -12,7 +12,7 @@ use kui_core::{
 
 pub(crate) fn bundled_fonts() -> [Vec<u8>; 2] {
     [
-        include_bytes!("../../crates/kui-cli/assets/fonts/NotoSans-Regular.ttf").to_vec(),
+        include_bytes!("../kui-cli/assets/fonts/NotoSans-Regular.ttf").to_vec(),
         include_bytes!("fonts/NotoSansSymbols2-Web.ttf").to_vec(),
     ]
 }

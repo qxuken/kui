@@ -26,7 +26,7 @@ def main [--out: path, --shim: path, --install-tools] {
         cp crates/kui-web/canvas.js crates/kui-web/editor.js examples/web/mount.js $runtime
         cp LICENSE ($runtime | path join "LICENSE-kui.txt")
         cp crates/kui-cli/assets/fonts/LICENSE ($runtime | path join "OFL-NotoSans.txt")
-        cp examples/web/fonts/OFL-NotoSansSymbols2.txt $runtime
+        cp crates/kui-web/fonts/OFL-NotoSansSymbols2.txt $runtime
         if $shim == null {
             wasi-build stage-shim ($runtime | path join "wasi")
         } else {

@@ -12,7 +12,7 @@ use kui_runner::{app, kit};
 use kui_web::{App, Runner};
 use serde_json::Value;
 
-#[path = "../../../examples/web/host.rs"]
+#[path = "../../kui-web/host.rs"]
 mod host;
 mod playground;
 

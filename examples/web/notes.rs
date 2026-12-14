@@ -2,6 +2,7 @@
 
 #![cfg(target_arch = "wasm32")]
 
+#[path = "../../crates/kui-web/host.rs"]
 mod host;
 
 use kui_core::{

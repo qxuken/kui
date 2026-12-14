@@ -121,7 +121,7 @@ Exact full-font byte sequences were found in the baseline modules:
 | KUI Book Emoji subset | 9,712 | | yes | |
 | **Total** | | **575,992** | **1,098,540** | **1,088,828** |
 
-Sources: [shared browser host](../examples/web/host.rs),
+Sources: [shared browser host](../crates/kui-web/host.rs),
 [gallery initialization](../examples/book-web/src/lib.rs), and
 [runner initialization](../crates/kui-web-lua/src/lib.rs).
 The full Bold font in the repository is **not** embedded by these paths.
