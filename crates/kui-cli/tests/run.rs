@@ -1625,11 +1625,13 @@ end
 require("main")
 model = init()
 local inner, asked, chart_asked = view, nil, false
+local viewed = 0
 chart = nil
 function probe(name) asked = name end
 function want_chart() chart_asked = true end
 function view(env)
   local t = inner(env)
+  viewed = viewed + 1
   if chart_asked then
     chart, chart_asked = env.layout_of("probe.chart"), false
   end
@@ -1641,10 +1643,13 @@ function view(env)
   return t
 end
 local function run(steps)
-  local i = 0
+  local i, last = 1, -1
   kui.timer.every(120, function()
-    i = i + 1
-    if steps[i] then steps[i]() else kui.exit(0) end
+    -- Wait for the previous step to reach a view, even under load.
+    if viewed == last then return end
+    last = viewed
+    if not steps[i] then kui.exit(0)
+    elseif steps[i]() ~= false then i = i + 1 end
   end)
 end
 "##;
@@ -1803,10 +1808,11 @@ fn the_kit_app_pages_with_alt_up_and_down_but_not_in_an_editor() {
             r##"
         local function alt(code, shift) kui.input.key(code, { alt = true, shift = shift }) end
         -- The view, asked to move the keyboard on until a text editor has it.
-        local walk, hunting = view, false
+        local walk, hunting, editing = view, false, false
         function view(env)
           local t = walk(env)
-          if hunting and not (env.focus and env.edit_text(env.focus)) then env.focus_next() end
+          editing = env.focus and env.edit_text(env.focus) ~= nil
+          if hunting and not editing then env.focus_next() end
           return t
         end
         run({
@@ -1816,8 +1822,11 @@ fn the_kit_app_pages_with_alt_up_and_down_but_not_in_an_editor() {
           function() alt("down", true) end, function() probe("p4") end,
           function() alt("down") end, function() probe("p5") end,
           function() kui.dispatch({ kind = "page", change = { value = "inputs" } }) hunting = true end,
-          function() end, function() end, function() end, function() end, function() end, function() end,
-          function() hunting = false alt("down") end,
+          function()
+            if not editing then return false end
+            hunting = false
+            alt("down")
+          end,
           function() probe("editing") end,
         })
         "##
