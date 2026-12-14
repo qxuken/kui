@@ -5414,6 +5414,31 @@ fn runner_custom_packed_entry_and_relative_svg_match_source() {
 }
 
 #[test]
+fn runner_disabled_recording_skips_task_payloads() {
+    let dir = app(
+        "record-payload",
+        &[(
+            "main.lua",
+            r#"
+local original=tostring
+local calls=0
+tostring=function(v)
+  if type(v)=="thread" then calls=calls+1 end
+  return original(v)
+end
+kui.spawn(function()
+  kui.sleep(1)
+  assert(calls==0,"formatted task identity while recording disabled")
+  kui.exit()
+end)
+"#,
+        )],
+    );
+    let result = kui(&dir, &["run", "--headless"], 10);
+    assert!(result.status.success(), "{}", out(&result));
+}
+
+#[test]
 fn intentionally_stopping_a_busy_worker_is_quiet() {
     let dir = app(
         "busy-stop",

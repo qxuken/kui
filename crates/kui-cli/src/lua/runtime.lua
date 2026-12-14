@@ -50,7 +50,9 @@ end
 local function step(co, ...)
   local outer = current
   current = co
-  kui.__record('task_resume',{task=tostring(co),args=table.pack(...)})
+  if kui.__record_enabled() then
+    kui.__record_active('task_resume',{task=tostring(co),args=table.pack(...)})
+  end
   local ok, id = coroutine.resume(co, ...)
   current = outer
   if not ok then
@@ -60,7 +62,9 @@ local function step(co, ...)
   if coroutine.status(co) == "dead" then return end
   if math.type(id) == "integer" then
     waiting[id] = co
-    kui.__record('task_wait',{task=tostring(co),operation=id})
+    if kui.__record_enabled() then
+      kui.__record_active('task_wait',{task=tostring(co),operation=id})
+    end
   else
     kui.__task_error("a task yielded something other than a kui call's wait; use coroutines of your own inside it, not around kui calls")
   end
