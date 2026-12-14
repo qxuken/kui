@@ -2403,9 +2403,9 @@ pub struct ScrollbarRegion {
 
 /// What a press at a point lands on, in paint order: the topmost hit
 /// region, unless a scrollbar painted over it is there too.
-pub(crate) enum Target<'a> {
+pub(crate) enum Target {
     Bar(ScrollbarRegion),
-    Hit(&'a HitRegion),
+    Hit(usize),
 }
 
 impl ScrollbarRegion {
@@ -2467,10 +2467,60 @@ struct ButtonCapture {
     last: Vec2,
 }
 
+// A reverse search can reject a whole block of event payloads with four
+// floats. Keep endpoints rather than reconstructing a width (rounding a
+// union inward can reject the last pixel of a distant child).
+const HIT_BLOCK: usize = 16;
+
+// A frame with a stationary pointer may only ask once. Two reverse scans
+// cost about as much as building the bounds for every region. Pay for
+// that pass only when queries continue, retaining storage across frames.
+#[derive(Default)]
+struct HitIndex {
+    queries: u8,
+    bounds: Vec<[f32; 4]>,
+}
+
+impl HitIndex {
+    fn reset(&mut self) {
+        self.bounds.clear();
+        self.queries = 0;
+    }
+
+    fn prepare(&mut self, hits: &[HitRegion]) -> bool {
+        if self.queries < 2 {
+            self.queries += 1;
+            return false;
+        }
+        if self.bounds.is_empty() {
+            self.bounds.extend(hits.chunks(HIT_BLOCK).map(|chunk| {
+                let mut b = [
+                    f32::INFINITY,
+                    f32::INFINITY,
+                    f32::NEG_INFINITY,
+                    f32::NEG_INFINITY,
+                ];
+                for h in chunk {
+                    // A turned rect is local. Only the outer clip is
+                    // guaranteed to bound it in viewport coordinates.
+                    let r = if h.turn.is_some() { h.clip } else { h.rect };
+                    b[0] = b[0].min(r.x);
+                    b[1] = b[1].min(r.y);
+                    b[2] = b[2].max(r.x + r.w);
+                    b[3] = b[3].max(r.y + r.h);
+                }
+                b
+            }));
+        }
+        true
+    }
+}
+
 #[derive(Default)]
 pub struct Interaction {
     /// In paint order: later entries are on top.
     pub(crate) hits: Vec<HitRegion>,
+    hit_index: std::sync::Mutex<HitIndex>,
     /// The frame's painted boxes that are no hit region, in paint order,
     /// for the host's hit query (backlog F233).
     pub(crate) blockers: Vec<Blocker>,
@@ -2550,6 +2600,10 @@ impl Interaction {
 
     /// `set_hits` with the points the regions' shapes index.
     pub fn set_hits_shaped(&mut self, hits: Vec<HitRegion>, shapes: HitShapes) {
+        self.hit_index
+            .get_mut()
+            .unwrap_or_else(|e| e.into_inner())
+            .reset();
         self.hits = hits;
         self.shape_points = shapes.points;
         let mut out = std::mem::take(&mut self.pending);
@@ -2723,14 +2777,39 @@ impl Interaction {
         found
     }
 
+    fn hit_index(&self, p: Vec2) -> Option<usize> {
+        let scan = || self.hits.iter().rposition(|h| self.contains(h, p));
+        if self.hits.len() < HIT_BLOCK * 8 {
+            return scan();
+        }
+        let mut index = self.hit_index.lock().unwrap_or_else(|e| e.into_inner());
+        if !index.prepare(&self.hits) {
+            drop(index);
+            return scan();
+        }
+        for (i, &[x0, y0, x1, y1]) in index.bounds.iter().enumerate().rev() {
+            if p.x >= x0 && p.x < x1 && p.y >= y0 && p.y < y1 {
+                let start = i * HIT_BLOCK;
+                let end = (start + HIT_BLOCK).min(self.hits.len());
+                if let Some(j) = self.hits[start..end]
+                    .iter()
+                    .rposition(|h| self.contains(h, p))
+                {
+                    return Some(start + j);
+                }
+            }
+        }
+        None
+    }
+
     pub(crate) fn hit_at(&self, p: Vec2) -> Option<&HitRegion> {
-        self.hits.iter().rev().find(|h| self.contains(h, p))
+        self.hit_index(p).map(|i| &self.hits[i])
     }
 
     /// The topmost node at `p` that blocks a host's world (backlog F233):
     /// the topmost hit region there, or a blocker painted over it.
     pub(crate) fn host_hit_at(&self, p: Vec2) -> Option<Key> {
-        let hit = self.hits.iter().rposition(|h| self.contains(h, p));
+        let hit = self.hit_index(p);
         let block = self.blockers.iter().rev().find(|b| b.contains(p));
         match (hit, block) {
             (Some(h), Some(b)) if b.above as usize > h => Some(b.key),
@@ -2833,7 +2912,7 @@ impl Interaction {
         // (backlog AR31).
         let idx = self.cursor.and_then(|p| match self.target_at(p)? {
             Target::Bar(_) => None,
-            Target::Hit(h) => self.hits.iter().rposition(|x| std::ptr::eq(x, h)),
+            Target::Hit(i) => Some(i),
         });
         let (hovered, group, press_to) = match idx {
             Some(i) => (
@@ -2903,8 +2982,8 @@ impl Interaction {
     /// loses to a float over it. The press and the
     /// cursor shape both ask this, so they cannot disagree. A bar behind a
     /// modal is drawn and not a target.
-    pub(crate) fn target_at(&self, p: Vec2) -> Option<Target<'_>> {
-        let hit = self.hits.iter().rposition(|h| self.contains(h, p));
+    pub(crate) fn target_at(&self, p: Vec2) -> Option<Target> {
+        let hit = self.hit_index(p);
         let bar = self
             .scrollbars
             .iter()
@@ -2913,7 +2992,7 @@ impl Interaction {
         match (bar, hit) {
             (Some(b), Some(h)) if (h as u32) < b.above => Some(Target::Bar(*b)),
             (Some(b), None) => Some(Target::Bar(*b)),
-            (_, Some(h)) => Some(Target::Hit(&self.hits[h])),
+            (_, Some(h)) => Some(Target::Hit(h)),
             (None, None) => None,
         }
     }
@@ -3461,7 +3540,8 @@ impl Interaction {
             return CursorShape::Default;
         };
         match self.target_at(p) {
-            Some(Target::Hit(region)) => {
+            Some(Target::Hit(i)) => {
+                let region = &self.hits[i];
                 region.cursor.unwrap_or_else(|| Self::implied_shape(region))
             }
             Some(Target::Bar(_)) | None => CursorShape::Default,
@@ -3885,6 +3965,42 @@ mod tests {
         ] {
             assert_eq!(MouseButton::from_code(b.code()), b);
         }
+    }
+
+    #[test]
+    fn block_search_matches_reverse_search_across_turns_clips_and_rebuilds() {
+        let mut it = Interaction::default();
+        let mut hits: Vec<_> = (0..259)
+            .map(|i| region(Key::ROOT, 0, i as f32, 1., 2., 2., "x"))
+            .collect();
+        hits[258].turn = Some(Box::new(HitTurn {
+            transform: crate::Transform {
+                tx: -220.,
+                ..Default::default()
+            },
+            inner: Rect::new(258., 1., 1., 1.),
+        }));
+        hits[129].clip = Rect::new(0., 0., 1., 1.);
+        hits[77].shape = HitShape::Rounded([1.; 4]);
+        it.set_hits(hits);
+        for _ in 0..2 {
+            assert_eq!(it.hit_index(Vec2::new(38.5, 1.5)), Some(258));
+        }
+        assert!(it.hit_index.get_mut().unwrap().bounds.is_empty());
+        for x in 0..270 {
+            for y in [1., 1.5, 2.5, 3.] {
+                let p = Vec2::new(x as f32, y);
+                assert_eq!(
+                    it.hit_index(p),
+                    it.hits.iter().rposition(|h| it.contains(h, p))
+                );
+            }
+        }
+        assert_eq!(it.hit_index.get_mut().unwrap().bounds.len(), 17);
+        let hits = it.take_hit_buffer();
+        assert_eq!(it.hit_index(Vec2::new(38.5, 1.5)), None);
+        it.set_hits(hits);
+        assert!(it.hit_index.get_mut().unwrap().bounds.is_empty());
     }
 
     #[test]

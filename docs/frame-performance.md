@@ -4,6 +4,8 @@
 
 The [architecture review](architecture-review.md) documents the failures before these changes. Reproduce the timings from the checkout root with `sh scripts/frame-cost.sh`. Run on an idle machine, with the same power settings and toolchain on both revisions. Save each run's output alongside the revision and date. The script builds `kui-core` in release mode with one codegen unit and compiles [the workload](../scripts/frame-cost.rs) at optimization level 3. To run against an earlier checkout, copy both script files there.
 
+The [render pipeline follow-up](render-performance.md) measures hit testing, clipped cycles, GPU submission, image batching and instance storage against the merged version of these changes.
+
 ## Animation-only frames
 
 One animated pulse drives a 600 × 400 view of indexed, one-pixel leaves. Stride 0 means no additional transitions, 100 means every hundredth leaf declares one, and 1 means every leaf does. Some leaves are outside the viewport. Both cores are warm and record declarations. Each sample pair uses the same clock. The order alternates over 35 pairs, and the table reports the median of three run medians in microseconds. The CPU work ends before GPU submission.

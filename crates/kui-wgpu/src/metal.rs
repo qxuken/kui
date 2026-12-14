@@ -25,9 +25,7 @@ impl Renderer {
         atlas: &mut GlyphAtlas,
         drawable: &objc2::runtime::ProtocolObject<dyn CAMetalDrawable>,
     ) -> Result<RenderReport, RenderError> {
-        if self.gpu.lost() {
-            return Err(RenderError::DeviceLost);
-        }
+        self.check_frame()?;
         let _ = self.gpu.device().poll(wgpu::PollType::Poll);
         let raw = drawable.texture();
         let device = unsafe { self.gpu.device().as_hal::<wgpu::hal::api::Metal>() }

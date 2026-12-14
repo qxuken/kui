@@ -1,6 +1,9 @@
 # kui-wgpu
 
-wgpu renderer for kui: draws a `kui_core::DisplayList` with one instanced pipeline, a single draw call per frame.
+The wgpu renderer batches a `kui_core::DisplayList` into instanced draws in paint order.
+Consecutive draws of the same texture share a binding and retain their own crops.
+On Metal, long runs of solids or mask glyphs use specialized pipelines.
+Short mixed runs use the general pipeline to limit draw calls.
 
 kui splits a UI into a model that lays out and paints into a display list (`kui-core`), a renderer that puts that list on screen (this crate) and a runner that owns the window and the event loop (`kui-native`, the one most apps use). Reach for `kui-wgpu` directly when you are writing your own runner: you already have a window, or an event loop, that `kui-native` does not fit. A `Renderer` owns one window's swapchain and a GPU copy of the core's glyph atlas; several windows share one device through `Gpu`.
 
@@ -69,7 +72,12 @@ fn shot(core: &mut kui_core::Core) -> Result<kui_wgpu::Capture, Box<dyn std::err
 
 A game that wants its world and Kui on one encoder uses `render_into`, then
 `submit` after every host command has been recorded. `LoadOp::Load` preserves
-the world; no offscreen texture or composite pass is needed.
+the world. Backdrop blur uses an intermediate texture and needs a single-mip,
+single-layer host texture with `COPY_SRC` to include the world in the blur.
+
+Each renderer supports one outstanding recording. Finish it before drawing or
+capturing another frame. If you abandon the frame, drop its encoder or command
+buffer and call `renderer.discard_recording()`.
 
 ```rust,no_run
 let (list, atlas) = core.output();

@@ -45,6 +45,48 @@ fn frame(core: &mut Core, f: impl FnOnce(&mut kui_core::Ui<'_>)) {
 }
 
 #[test]
+fn resize_keeps_the_installed_hits_and_their_viewport_together() {
+    let mut core = host();
+    let small = Size::new(100., 100.);
+    let point = Vec2::new(150., 50.);
+    for (old, next) in [(VIEW, small), (small, VIEW)] {
+        let mut ui = core.frame(old, 1.);
+        let key = ui.leaf_keyed("button", at(0., 0., 400., 300.).on_click("go"));
+        ui.finish();
+        hover(&mut core, point);
+        let mut ui = core.frame(next, 1.);
+        let visible = old.w > point.x;
+        assert_eq!(ui.core().hit(point.x, point.y), visible.then_some(key));
+        assert_eq!(ui.core().pointer_wants(), visible);
+        ui.leaf_keyed("button", at(0., 0., 400., 300.).on_click("go"));
+        ui.finish();
+        assert_eq!(core.hit(point.x, point.y), (!visible).then_some(key));
+        assert_eq!(core.pointer_wants(), !visible);
+    }
+}
+
+#[test]
+fn overflow_does_not_claim_the_world_but_a_held_press_still_does() {
+    let mut core = host();
+    let mut ui = core.frame(VIEW, 2.);
+    let key = ui.leaf_keyed("oversized", at(-20., -20., 460., 360.).on_click("button"));
+    ui.finish();
+    core.output_for_surface(Size::new(900., 700.));
+    assert_eq!(core.hit(0., 0.), Some(key));
+    assert_eq!(core.hit(399.5, 299.5), Some(key));
+    for (x, y) in [(-1., 10.), (10., -1.), (400., 20.), (20., 300.)] {
+        assert_eq!(core.hit(x, y), None);
+        hover(&mut core, Vec2::new(x, y));
+        assert!(!core.pointer_wants());
+    }
+    press(&mut core, Vec2::new(10., 10.));
+    hover(&mut core, Vec2::new(410., 310.));
+    assert!(core.pointer_wants());
+    release(&mut core);
+    assert!(!core.pointer_wants());
+}
+
+#[test]
 fn a_painted_panel_blocks_and_the_world_around_it_does_not() {
     let mut core = host();
     let mut panel = Key::ROOT;

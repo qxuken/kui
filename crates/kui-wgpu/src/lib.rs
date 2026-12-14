@@ -10,9 +10,9 @@
 //! A [`Renderer`] owns the swapchain of one window — or none, drawing
 //! into textures a host hands it — and a GPU copy of the core's glyph
 //! atlas, kept in step with the atlas it is handed each frame. Rounded rectangles, borders, shadows, glyphs and images are all
-//! instances of the same quad. Metal batches contiguous solids and mask glyphs
-//! through specialized pipelines; other backends keep the combined pipeline.
-//! Texture-backed images and custom fragments split runs. Large hollow outlines
+//! instances of the same quad. Metal specializes long solid and mask runs.
+//! Short mixed runs share the general pipeline. Adjacent texture quads
+//! with the same binding share a draw. Large hollow outlines
 //! use disjoint scissors to avoid shading their transparent interiors.
 //! Several windows share one device through [`Gpu`].
 //!
@@ -108,6 +108,7 @@
 pub use wgpu;
 
 mod backdrop;
+mod batches;
 mod groups;
 #[cfg(target_os = "macos")]
 mod metal;
@@ -146,6 +147,14 @@ struct FragmentParams {
 #[derive(Clone)]
 pub struct Gpu(std::sync::Arc<GpuInner>);
 
+type FragmentCache = std::collections::HashMap<
+    (u64, wgpu::TextureFormat),
+    std::sync::Arc<std::sync::OnceLock<wgpu::RenderPipeline>>,
+>;
+type FramePipelines = std::collections::HashMap<u64, wgpu::RenderPipeline>;
+// A recording holds each image revision until submit. A concurrent window
+// can reuse the same pixels, but must allocate to publish different pixels.
+type ImageReads = Vec<std::sync::Arc<u32>>;
 type ImageCache = std::collections::HashMap<u64, std::sync::Arc<ImageTexture>>;
 type TextureBinds = std::collections::HashMap<u64, TextureBind>;
 
@@ -173,12 +182,9 @@ struct GpuInner {
     /// One pipeline per registered fragment per surface format, built the
     /// first time a frame draws it (about 0.2 ms, paid once) and shared by
     /// every window on this device, dropped when a frame's list says the
-    /// handle is gone (`dropped_fragments`). A `Mutex` because `Gpu` is a
-    /// shared handle and building is rare; nothing here is touched on a
-    /// frame that draws no new fragment.
-    fragment_pipelines: std::sync::Mutex<
-        std::collections::HashMap<(u64, wgpu::TextureFormat), wgpu::RenderPipeline>,
-    >,
+    /// handle is gone (`dropped_fragments`). Only the lookup holds the map
+    /// lock. Each distinct handle initializes its pipeline independently.
+    fragment_pipelines: std::sync::Mutex<FragmentCache>,
     /// One texture per texture-backed image, uploaded the first time a
     /// frame on this device draws it and again when its revision moves,
     /// shared by every window like the pipelines above, dropped when the
@@ -191,28 +197,38 @@ struct GpuInner {
 }
 
 /// A texture-backed image on the device: the texture, and what was
-/// uploaded into it. A new `Arc` is made when the size changes, which is
-/// what tells a renderer its bind group is stale.
+/// uploaded into it. A size change or an update while another window
+/// is recording creates a new texture and invalidates stale bindings.
 struct ImageTexture {
     texture: wgpu::Texture,
     view: wgpu::TextureView,
     width: u32,
     height: u32,
-    /// The revision the pixels in the texture came from, behind a lock
-    /// because the texture is shared and the upload is per device.
-    rev: std::sync::Mutex<u32>,
+    /// Shared by prepared frames through submission. The mutex keeps the
+    /// check for active readers and the following upload atomic.
+    rev: std::sync::Mutex<std::sync::Arc<u32>>,
 }
 
 impl ImageTexture {
     fn matches(&self, px: &kui_core::display::TexturePixels) -> bool {
         self.width == px.width && self.height == px.height
     }
-    fn sync(&self, gpu: &Gpu, px: &kui_core::display::TexturePixels) {
+    fn acquire(
+        &self,
+        gpu: &Gpu,
+        px: &kui_core::display::TexturePixels,
+        reads: &mut ImageReads,
+    ) -> bool {
         let mut rev = self.rev.lock().unwrap_or_else(|e| e.into_inner());
-        if *rev != px.rev {
+        if **rev != px.rev {
+            let Some(current) = std::sync::Arc::get_mut(&mut rev) else {
+                return false;
+            };
             upload_image(gpu, &self.texture, px);
-            *rev = px.rev;
+            *current = px.rev;
         }
+        reads.push(rev.clone());
+        true
     }
 }
 
@@ -710,6 +726,7 @@ impl Gpu {
         &self,
         id: u64,
         px: &kui_core::display::TexturePixels,
+        reads: &mut ImageReads,
     ) -> Option<std::sync::Arc<ImageTexture>> {
         // Degenerate, or past what this device can hold in one texture
         // (8192 on many adapters, 16384 on Metal): draws nothing, which is
@@ -725,9 +742,10 @@ impl Gpu {
             .get(&id)
             .filter(|t| t.matches(px))
             .cloned();
-        if let Some(t) = existing {
-            t.sync(self, px);
-            return Some(t);
+        if let Some(t) = &existing
+            && t.acquire(self, px, reads)
+        {
+            return existing;
         }
         // No device calls under the shared cache lock. Another window
         // may have installed an equivalent texture while we were creating it.
@@ -747,19 +765,27 @@ impl Gpu {
         });
         upload_image(self, &texture, px);
         let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+        let revision = std::sync::Arc::new(px.rev);
         let fresh = std::sync::Arc::new(ImageTexture {
             texture,
             view,
             width: px.width,
             height: px.height,
-            rev: std::sync::Mutex::new(px.rev),
+            rev: std::sync::Mutex::new(revision.clone()),
         });
         let mut cache = self.image_cache();
-        if let Some(t) = cache.get(&id).filter(|t| t.matches(px)).cloned() {
+        if let Some(t) = cache.get(&id).filter(|t| t.matches(px)).cloned()
+            && existing
+                .as_ref()
+                .is_none_or(|old| !std::sync::Arc::ptr_eq(old, &t))
+        {
             drop(cache);
-            t.sync(self, px);
-            return Some(t);
+            if t.acquire(self, px, reads) {
+                return Some(t);
+            }
+            cache = self.image_cache();
         }
+        reads.push(revision);
         if cache.insert(id, fresh.clone()).is_some() {
             self.invalidate_texture_binds();
         }
@@ -803,58 +829,59 @@ impl Gpu {
         format: wgpu::TextureFormat,
         layouts: &FragmentLayouts,
     ) -> wgpu::RenderPipeline {
-        let mut cache = self
+        let cell = self
             .0
             .fragment_pipelines
             .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        if let Some(p) = cache.get(&(id, format)) {
-            return p.clone();
-        }
-        let device = &self.0.device;
-        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("kui.fragment"),
-            source: wgpu::ShaderSource::Wgsl(kui_core::fragment::module_source(source).into()),
-        });
-        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("kui.fragment"),
-            layout: Some(&layouts.pipeline),
-            vertex: wgpu::VertexState {
-                module: &layouts.vertex,
-                entry_point: Some("vs_main"),
-                compilation_options: Default::default(),
-                buffers: &[Some(instance_buffer_layout(&INSTANCE_ATTRS))],
-            },
-            fragment: Some(wgpu::FragmentState {
-                module: &module,
-                entry_point: Some(kui_core::fragment::ENTRY_POINT),
-                compilation_options: Default::default(),
-                targets: &[Some(wgpu::ColorTargetState {
-                    format,
-                    // A fragment returns premultiplied colour, always over.
-                    blend: Some(wgpu::BlendState {
-                        color: wgpu::BlendComponent {
-                            src_factor: wgpu::BlendFactor::One,
-                            dst_factor: wgpu::BlendFactor::OneMinusSrcAlpha,
-                            operation: wgpu::BlendOperation::Add,
-                        },
-                        alpha: wgpu::BlendComponent {
-                            src_factor: wgpu::BlendFactor::One,
-                            dst_factor: wgpu::BlendFactor::OneMinusSrcAlpha,
-                            operation: wgpu::BlendOperation::Add,
-                        },
-                    }),
-                    write_mask: wgpu::ColorWrites::ALL,
-                })],
-            }),
-            primitive: wgpu::PrimitiveState::default(),
-            depth_stencil: None,
-            multisample: wgpu::MultisampleState::default(),
-            multiview_mask: None,
-            cache: None,
-        });
-        cache.insert((id, format), pipeline.clone());
-        pipeline
+            .unwrap_or_else(|e| e.into_inner())
+            .entry((id, format))
+            .or_default()
+            .clone();
+        cell.get_or_init(|| {
+            let device = &self.0.device;
+            let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                label: Some("kui.fragment"),
+                source: wgpu::ShaderSource::Wgsl(kui_core::fragment::module_source(source).into()),
+            });
+            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some("kui.fragment"),
+                layout: Some(&layouts.pipeline),
+                vertex: wgpu::VertexState {
+                    module: &layouts.vertex,
+                    entry_point: Some("vs_main"),
+                    compilation_options: Default::default(),
+                    buffers: &[Some(instance_buffer_layout(&INSTANCE_ATTRS))],
+                },
+                fragment: Some(wgpu::FragmentState {
+                    module: &module,
+                    entry_point: Some(kui_core::fragment::ENTRY_POINT),
+                    compilation_options: Default::default(),
+                    targets: &[Some(wgpu::ColorTargetState {
+                        format,
+                        // A fragment returns premultiplied colour, always over.
+                        blend: Some(wgpu::BlendState {
+                            color: wgpu::BlendComponent {
+                                src_factor: wgpu::BlendFactor::One,
+                                dst_factor: wgpu::BlendFactor::OneMinusSrcAlpha,
+                                operation: wgpu::BlendOperation::Add,
+                            },
+                            alpha: wgpu::BlendComponent {
+                                src_factor: wgpu::BlendFactor::One,
+                                dst_factor: wgpu::BlendFactor::OneMinusSrcAlpha,
+                                operation: wgpu::BlendOperation::Add,
+                            },
+                        }),
+                        write_mask: wgpu::ColorWrites::ALL,
+                    })],
+                }),
+                primitive: wgpu::PrimitiveState::default(),
+                depth_stencil: None,
+                multisample: wgpu::MultisampleState::default(),
+                multiview_mask: None,
+                cache: None,
+            })
+        })
+        .clone()
     }
 }
 
@@ -959,6 +986,8 @@ pub struct Renderer {
     slots: Vec<FrameSlot>,
     /// The slot this frame writes and draws.
     slot: usize,
+    /// A host encoder still references this renderer's mutable frame resources.
+    recording: Option<ImageReads>,
     bind_layout: wgpu::BindGroupLayout,
     /// The two samplers every group-0 bind group carries: linear at
     /// binding 2, nearest at 3.
@@ -985,7 +1014,9 @@ pub struct Renderer {
     /// next frame's draw after the last one's copy out of it.
     #[cfg(not(target_arch = "wasm32"))]
     capture_target: Option<wgpu::Texture>,
+    /// Scratch only when opacity groups require patching after packing.
     instances: Vec<Instance>,
+    visibility: batches::Visibility,
     /// What a fragment pipeline is built against: kui's vertex stage and
     /// the two-group layout. Built once per renderer, handed to the
     /// device's shared cache.
@@ -1019,11 +1050,9 @@ pub struct Renderer {
     /// The frame's groups (ADR 0056), inner before outer, each placed in
     /// one of `group_targets`; empty on a frame that draws none.
     groups: Vec<groups::Plan>,
-    /// The groups each group draws, and the frame's, by `groups` index:
-    /// `group_kids[group_kids_at[p]..group_kids_at[p + 1]]` for plan `p`,
-    /// the frame's last.
-    group_kids: Vec<u32>,
-    group_kids_at: Vec<u32>,
+    group_stack: Vec<u32>,
+    group_kids: groups::Order,
+    group_depths: groups::Order,
     group_targets: groups::Targets,
 }
 
@@ -1033,6 +1062,7 @@ struct Ground {
     pipeline: wgpu::RenderPipeline,
     bind: wgpu::BindGroup,
     uv: wgpu::Buffer,
+    pending_uv: Option<[f32; 4]>,
     /// Kept for the bind group, which holds a view of it.
     _texture: wgpu::Texture,
 }
@@ -1174,6 +1204,7 @@ struct ImageWork {
 
 struct TextureBind {
     prepared: (u64, u32),
+    frame_index: usize,
     texture: std::sync::Arc<ImageTexture>,
     globals: wgpu::Buffer,
     bind: wgpu::BindGroup,
@@ -1669,6 +1700,7 @@ impl Renderer {
             specialized,
             slots: vec![slot],
             slot: 0,
+            recording: None,
             bind_layout,
             samplers,
             texture_binds: Default::default(),
@@ -1684,6 +1716,7 @@ impl Renderer {
             #[cfg(not(target_arch = "wasm32"))]
             capture_target: None,
             instances: Vec::new(),
+            visibility: batches::Visibility::default(),
             fragment_layouts,
             fragment_bind_layout,
             uniform_align,
@@ -1698,8 +1731,9 @@ impl Renderer {
             backdrop_pipes: None,
             backdrop: backdrop::Targets::default(),
             groups: Vec::new(),
-            group_kids: Vec::new(),
-            group_kids_at: Vec::new(),
+            group_stack: Vec::new(),
+            group_kids: groups::Order::default(),
+            group_depths: groups::Order::default(),
             group_targets: groups::Targets::default(),
             blurs: Vec::new(),
         }
@@ -1857,6 +1891,7 @@ impl Renderer {
             pipeline,
             bind,
             uv,
+            pending_uv: None,
             _texture: texture,
         });
     }
@@ -1866,10 +1901,8 @@ impl Renderer {
     /// first. Outside 0..1 the picture's edge is stretched. Nothing without
     /// a ground.
     pub fn set_ground_uv(&mut self, uv: [f32; 4]) {
-        if let Some(g) = &self.ground {
-            self.gpu
-                .queue()
-                .write_buffer(&g.uv, 0, bytemuck::cast_slice(&uv));
+        if let Some(g) = &mut self.ground {
+            g.pending_uv = Some(uv);
         }
     }
 
@@ -2000,9 +2033,7 @@ impl Renderer {
         rect @ [x, y, w, h]: [u32; 4],
         rgba: &[u8],
     ) -> Result<(), RenderError> {
-        if self.gpu.lost() {
-            return Err(RenderError::DeviceLost);
-        }
+        self.check_frame()?;
         if w == 0
             || h == 0
             || size > self.gpu.device().limits().max_texture_dimension_2d
@@ -2028,8 +2059,16 @@ impl Renderer {
     /// fit, and writes into its mapping; [`Renderer::render`] unmaps it
     /// just before the submit, so a frame that never submits leaves it
     /// ready. Elsewhere: `write_buffer` into the one slot.
-    fn write_frame(&mut self, globals: &Globals) {
-        let need = self.instances.len();
+    fn write_frame(&mut self, dl: &DisplayList, globals: &Globals) {
+        let need = self.visibility.len(dl);
+        let byte_len = need * std::mem::size_of::<Instance>();
+        let write = |mut dst: wgpu::WriteOnly<'_, [u8]>| {
+            if self.instances.is_empty() {
+                self.visibility.write(dl, dst);
+            } else {
+                dst.copy_from_slice(bytemuck::cast_slice(&self.instances));
+            }
+        };
         let frags = self.fragment_bytes.len() / self.uniform_align as usize;
         let kit = SlotKit {
             device: self.gpu.device(),
@@ -2053,12 +2092,26 @@ impl Renderer {
                 *slot = grown(slot);
             }
             let queue = self.gpu.queue();
-            if need > 0 {
-                queue.write_buffer(
-                    &slot.buf,
-                    slot.instances_at,
-                    bytemuck::cast_slice(&self.instances),
-                );
+            if let Some(size) = wgpu::BufferSize::new(byte_len as u64) {
+                if !self.instances.is_empty() {
+                    queue.write_buffer(
+                        &slot.buf,
+                        slot.instances_at,
+                        bytemuck::cast_slice(&self.instances),
+                    );
+                } else if let Some(mut dst) =
+                    queue.write_buffer_with(&slot.buf, slot.instances_at, size)
+                {
+                    write(dst.slice(..));
+                } else {
+                    // A backend may decline staging. Preserve the ordinary upload.
+                    let packed: Vec<_> = self
+                        .visibility
+                        .quads(dl)
+                        .map(|q| instance_of(q, &dl.clips, &dl.textures))
+                        .collect();
+                    queue.write_buffer(&slot.buf, slot.instances_at, bytemuck::cast_slice(&packed));
+                }
             }
             if frags > 0 {
                 queue.write_buffer(&slot.buf, FRAGMENTS_AT, &self.fragment_bytes);
@@ -2116,8 +2169,7 @@ impl Renderer {
         view.slice(at..at + self.fragment_bytes.len())
             .copy_from_slice(&self.fragment_bytes);
         let at = slot.instances_at as usize;
-        let bytes: &[u8] = bytemuck::cast_slice(&self.instances);
-        view.slice(at..at + bytes.len()).copy_from_slice(bytes);
+        write(view.slice(at..at + byte_len));
     }
 
     /// Plans the frame's backdrop blurs (backlog F129), and makes or drops
@@ -2163,21 +2215,23 @@ impl Renderer {
             return;
         };
         let slot = align as usize;
-        let mut bytes = vec![0u8; self.blurs.len() * slot];
+        // These bytes are uploaded before fragment parameter packing.
+        let bytes = &mut self.fragment_bytes;
+        bytes.clear();
+        bytes.resize(self.blurs.len() * slot, 0);
         for (i, b) in self.blurs.iter().enumerate() {
             bytes[i * slot..i * slot + std::mem::size_of::<backdrop::Params>()]
                 .copy_from_slice(bytemuck::bytes_of(&scratch.params(b)));
         }
-        self.gpu.queue().write_buffer(&pipes.params, 0, &bytes);
+        self.gpu.queue().write_buffer(&pipes.params, 0, bytes);
     }
 
     /// Plans the frame's groups (ADR 0056): each placed in one of the two
     /// textures, its picture's place written into its end marker's
     /// instance, the textures fitted, and LCD coverage marked for drawing
     /// onto a transparent picture. `any` is
-    /// whether the list has a begin marker, noticed while the instances
-    /// were written, so a frame without one scans nothing and drops the
-    /// textures.
+    /// whether the list has a begin marker, noticed during visibility
+    /// planning, so a frame without one drops the textures immediately.
     ///
     /// Groups too many for a texture the device can make are drawn as
     /// they would be with groups off: each one's fade folded into the
@@ -2188,7 +2242,7 @@ impl Renderer {
             self.group_targets.clear();
             return;
         }
-        groups::plan(&dl.quads, &mut self.groups);
+        groups::plan(&dl.quads, &mut self.groups, &mut self.group_stack);
         let device = self.gpu.device();
         let max = device.limits().max_texture_dimension_2d;
         let width = dl.viewport.w.ceil() as u32;
@@ -2211,38 +2265,26 @@ impl Renderer {
                 }
             }
         }
-        // Each group's children, then the frame's, as runs of one list.
         let n = self.groups.len();
-        let mut order: Vec<u32> = (0..n as u32).collect();
-        let parent = |i: u32| match self.groups[i as usize].parent {
-            groups::FRAME => n as u32,
-            p => p,
-        };
-        order.sort_by_key(|&i| (parent(i), self.groups[i as usize].begin));
-        self.group_kids_at.clear();
-        self.group_kids_at.resize(n + 2, 0);
-        for &i in &order {
-            self.group_kids_at[parent(i) as usize + 1] += 1;
-        }
-        for k in 1..self.group_kids_at.len() {
-            self.group_kids_at[k] += self.group_kids_at[k - 1];
-        }
-        self.group_kids = order;
+        self.group_kids
+            .build(&self.groups, n + 1, |p| (p.parent as usize).min(n));
+        let levels = self
+            .groups
+            .iter()
+            .map(|p| p.depth as usize + 1)
+            .max()
+            .unwrap_or(0);
+        self.group_depths
+            .build(&self.groups, levels, |p| p.depth as usize);
     }
 
-    /// The groups drawn into plan `p`'s picture, or the frame's for
-    /// [`groups::FRAME`], in paint order.
-    fn group_kids(&self, p: u32) -> &[u32] {
+    fn group_kids(&self, parent: u32) -> &[u32] {
         if self.groups.is_empty() {
             return &[];
         }
-        let i = if p == groups::FRAME {
-            self.groups.len()
-        } else {
-            p as usize
-        };
-        let (from, to) = (self.group_kids_at[i], self.group_kids_at[i + 1]);
-        &self.group_kids[from as usize..to as usize]
+        // FRAME follows the last group.
+        self.group_kids
+            .get((parent as usize).min(self.groups.len()))
     }
 
     /// Draws `range` into `pass` as [`Self::draw_quads`] does, except that
@@ -2258,22 +2300,26 @@ impl Renderer {
         pictures: &[Option<wgpu::BindGroup>; 2],
     ) {
         let mut at = range.start;
-        for &k in self.group_kids(parent) {
+        let children = self.group_kids(parent);
+        let first = children.partition_point(|&k| self.groups[k as usize].begin < range.start);
+        for &k in &children[first..] {
             let g = &self.groups[k as usize];
-            if g.begin < range.start || g.end >= range.end {
-                continue;
+            if g.end >= range.end {
+                break;
             }
-            self.draw_primitives(pass, dl, at..g.begin, parent, prep);
+            if at < g.begin {
+                self.draw_primitives(pass, dl, at..g.begin, parent, prep);
+            }
             if let Some(bind) = &pictures[g.tex()] {
-                let frame = &self.slots[self.slot];
-                pass.set_vertex_buffer(0, frame.buf.slice(frame.instances_at..));
                 pass.set_pipeline(&self.pipeline);
                 pass.set_bind_group(0, bind, &[]);
                 pass.draw(0..6, g.end..g.end + 1);
             }
             at = g.end + 1;
         }
-        self.draw_primitives(pass, dl, at..range.end, parent, prep);
+        if at < range.end {
+            self.draw_primitives(pass, dl, at..range.end, parent, prep);
+        }
     }
 
     fn draw_primitives(
@@ -2286,26 +2332,18 @@ impl Renderer {
     ) {
         let mut at = range.start;
         if parent == groups::FRAME {
-            for plan in prep.outlines.iter().filter(|p| range.contains(&p.quad)) {
-                self.draw_quads(
-                    pass,
-                    dl,
-                    at..plan.quad,
-                    &prep.fragment_pipelines,
-                    &prep.texture_binds,
-                );
+            let first = prep.outlines.partition_point(|p| p.quad < range.start);
+            for plan in prep.outlines[first..]
+                .iter()
+                .take_while(|p| p.quad < range.end)
+            {
+                self.draw_quads(pass, dl, at..plan.quad, prep);
                 for &[x, y, w, h] in &plan.pieces {
                     if w == 0 || h == 0 {
                         continue;
                     }
                     pass.set_scissor_rect(x, y, w, h);
-                    self.draw_quads(
-                        pass,
-                        dl,
-                        plan.quad..plan.quad + 1,
-                        &prep.fragment_pipelines,
-                        &prep.texture_binds,
-                    );
+                    self.draw_quads(pass, dl, plan.quad..plan.quad + 1, prep);
                 }
                 pass.set_scissor_rect(
                     0,
@@ -2316,13 +2354,7 @@ impl Renderer {
                 at = plan.quad + 1;
             }
         }
-        self.draw_quads(
-            pass,
-            dl,
-            at..range.end,
-            &prep.fragment_pipelines,
-            &prep.texture_binds,
-        );
+        self.draw_quads(pass, dl, at..range.end, prep);
     }
 
     /// Draws every group's picture into its texture, deepest first: one
@@ -2335,13 +2367,13 @@ impl Renderer {
         prep: &Prepared,
         pictures: &[Option<wgpu::BindGroup>; 2],
     ) {
-        let Some(deepest) = self.groups.iter().map(|g| g.depth).max() else {
+        if self.groups.is_empty() {
             return;
-        };
+        }
         let (vw, vh) = (dl.viewport.w.max(1.0), dl.viewport.h.max(1.0));
         let mut cleared = [false; 2];
-        for depth in (0..=deepest).rev() {
-            let t = (depth % 2) as usize;
+        for depth in (0..self.group_depths.len()).rev() {
+            let t = depth % 2;
             let Some(view) = self.group_targets.view(t) else {
                 continue;
             };
@@ -2368,24 +2400,23 @@ impl Renderer {
                 multiview_mask: None,
             });
             cleared[t] = true;
-            for (i, g) in self.groups.iter().enumerate() {
-                if g.depth != depth || g.w == 0 || g.h == 0 {
+            // All pictures in this pass draw from the same frame slot.
+            let frame = &self.slots[self.slot];
+            pass.set_vertex_buffer(0, frame.buf.slice(frame.instances_at..));
+            for &i in self.group_depths.get(depth) {
+                let g = &self.groups[i as usize];
+                if g.w == 0 || g.h == 0 {
                     continue;
                 }
                 let [ox, oy] = g.offset();
                 pass.set_viewport(ox, oy, vw, vh, 0.0, 1.0);
                 pass.set_scissor_rect(g.at.0, g.at.1, g.w, g.h);
-                self.draw_span(&mut pass, dl, g.begin + 1..g.end, i as u32, prep, pictures);
+                self.draw_span(&mut pass, dl, g.begin + 1..g.end, i, prep, pictures);
             }
         }
     }
 
-    /// Draws the instances in `range` into `pass`: in one instanced draw,
-    /// or — where a fragment or a texture-backed image interrupts the run
-    /// — the run before it with the über-pipeline, then that one quad with
-    /// its own pipeline (a fragment) or its own group 0 (a texture), then
-    /// on. Consecutive quads of the same handle still take one set each
-    /// (about 0.6 us); runs of ordinary quads are unbroken.
+    /// Draw one plain span without changing the order of its instances.
     fn draw_plain(
         &self,
         pass: &mut wgpu::RenderPass<'_>,
@@ -2394,29 +2425,24 @@ impl Renderer {
     ) {
         let Some(specialized) = &self.specialized else {
             pass.set_pipeline(&self.pipeline);
-            pass.draw(0..6, range);
+            let packed = self.visibility.range(range);
+            if !packed.is_empty() {
+                pass.draw(0..6, packed);
+            }
             return;
         };
-        let class = |i: u32| match dl.quads[i as usize].kind {
-            QuadKind::Solid => 0,
-            QuadKind::GlyphMask => 1,
-            _ => 2,
-        };
-        let mut at = range.start;
-        while at < range.end {
-            let kind = class(at);
-            let mut end = at + 1;
-            while end < range.end && class(end) == kind {
-                end += 1;
+        batches::plain(&dl.quads, range, |kind, run| {
+            let packed = self.visibility.range(run);
+            if packed.is_empty() {
+                return;
             }
-            pass.set_pipeline(if kind < 2 {
-                &specialized[kind]
-            } else {
-                &self.pipeline
+            pass.set_pipeline(match kind {
+                batches::Pipeline::Solid => &specialized[0],
+                batches::Pipeline::Mask => &specialized[1],
+                batches::Pipeline::General => &self.pipeline,
             });
-            pass.draw(0..6, at..end);
-            at = end;
-        }
+            pass.draw(0..6, packed);
+        });
     }
 
     fn draw_quads(
@@ -2424,15 +2450,13 @@ impl Renderer {
         pass: &mut wgpu::RenderPass<'_>,
         dl: &DisplayList,
         range: std::ops::Range<u32>,
-        fragment_pipelines: &[wgpu::RenderPipeline],
-        texture_binds: &[Option<u64>],
+        prep: &Prepared,
     ) {
         if range.is_empty() {
             return;
         }
         let frame = &self.slots[self.slot];
-        pass.set_vertex_buffer(0, frame.buf.slice(frame.instances_at..));
-        if fragment_pipelines.is_empty() && texture_binds.is_empty() {
+        if prep.fragment_pipelines.is_empty() && prep.texture_binds.is_empty() {
             // Ordinary quads need no texture/fragment binding changes.
             pass.set_bind_group(0, &frame.bind, &[]);
             self.draw_plain(pass, dl, range);
@@ -2440,9 +2464,13 @@ impl Renderer {
         }
         let mut run_start = range.start;
         let mut on_quads = false;
-        for i in range.clone() {
+        let mut last_fragment = None;
+        let mut texture_until = None;
+        let mut i = range.start;
+        while i < range.end {
             let q = &dl.quads[i as usize];
             if q.kind != QuadKind::Fragment && q.kind != QuadKind::Texture {
+                i += 1;
                 continue;
             }
             if i > run_start {
@@ -2456,15 +2484,24 @@ impl Renderer {
             // fragment's parameter slot, or this texture's bind.
             let slot = q.uv[0] as usize;
             if q.kind == QuadKind::Texture {
-                if let Some(Some(id)) = texture_binds.get(slot)
-                    && let Some(b) = self.texture_binds.get(id)
-                {
-                    pass.set_pipeline(&self.pipeline);
-                    pass.set_bind_group(0, &b.bind, &[]);
+                if let Some(&Some(index)) = prep.texture_binds.get(slot) {
+                    // Changing only the image leaves the texture pipeline active.
+                    if texture_until != Some(i) {
+                        pass.set_pipeline(&self.pipeline);
+                    }
+                    pass.set_bind_group(0, &prep.image_groups[index], &[]);
                     on_quads = false;
-                    pass.draw(0..6, i..i + 1);
+                    let end =
+                        batches::texture_end(&dl.quads, i..range.end, &prep.texture_binds, index);
+                    texture_until = Some(end);
+                    pass.draw(0..6, self.visibility.range(i..end));
+                    i = end;
+                    run_start = end;
+                    continue;
                 }
-            } else if let Some(pipeline) = fragment_pipelines.get(slot) {
+            } else if let Some(draw) = dl.fragments.get(slot)
+                && let Some(pipeline) = prep.fragment_pipelines.get(&draw.id.to_ffi())
+            {
                 // A fragment reading a texture-backed image takes that
                 // image's group 0 — the texture in the atlas's place,
                 // `atlas_size` its size — exactly as a texture quad does;
@@ -2472,22 +2509,22 @@ impl Renderer {
                 // texture the device could not make (a degenerate or
                 // oversized image) draws the fragment against the atlas
                 // with a zero rect, which `kui_sample` reads as no image.
-                let group0 = match draw_image_texture(&dl.fragments[slot]) {
-                    Some(index) => texture_binds
-                        .get(index)
-                        .copied()
-                        .flatten()
-                        .and_then(|id| self.texture_binds.get(&id))
-                        .map_or(&frame.bind, |b| &b.bind),
-                    None => &frame.bind,
-                };
-                pass.set_pipeline(pipeline);
-                pass.set_bind_group(0, group0, &[]);
+                let image = draw_image_texture(draw)
+                    .and_then(|index| prep.texture_binds.get(index).copied().flatten());
+                // Adjacent fragments can share the pipeline and image.
+                // Group 1 still selects this draw's parameters.
+                if last_fragment != Some((i, draw.id, image)) {
+                    let group0 = image.map_or(&frame.bind, |index| &prep.image_groups[index]);
+                    pass.set_pipeline(pipeline);
+                    pass.set_bind_group(0, group0, &[]);
+                }
+                last_fragment = Some((i + 1, draw.id, image));
                 pass.set_bind_group(1, &frame.frag_bind, &[slot as u32 * self.uniform_align]);
                 on_quads = false;
-                pass.draw(0..6, i..i + 1);
+                pass.draw(0..6, self.visibility.range(i..i + 1));
             }
-            run_start = i + 1;
+            i += 1;
+            run_start = i;
         }
         if range.end > run_start {
             if !on_quads {
@@ -2532,10 +2569,19 @@ impl Renderer {
         self.present_display_list(dl)
     }
 
-    fn surface_ready(&self) -> Result<(), RenderError> {
+    // Check before atlas synchronization, cache updates, or any queue write.
+    fn check_frame(&self) -> Result<(), RenderError> {
         if self.gpu.lost() {
             return Err(RenderError::DeviceLost);
         }
+        if self.recording.is_some() {
+            return Err(RenderError::Validation);
+        }
+        Ok(())
+    }
+
+    fn surface_ready(&self) -> Result<(), RenderError> {
+        self.check_frame()?;
         if self.surface.is_none() {
             return Err(RenderError::Skip);
         }
@@ -2606,9 +2652,7 @@ impl Renderer {
         atlas: &mut GlyphAtlas,
         target: &wgpu::Texture,
     ) -> Result<(), RenderError> {
-        if self.gpu.lost() {
-            return Err(RenderError::DeviceLost);
-        }
+        self.check_frame()?;
         if target.format() != self.config.format
             || !target
                 .usage()
@@ -2650,6 +2694,9 @@ impl Renderer {
     /// when changed and its `dirty` flag cleared, as [`Renderer::render`] does,
     /// so this is the renderer for that core.
     ///
+    /// One recording may be outstanding per renderer. Another draw or
+    /// capture returns [`RenderError::Validation`] until the host submits
+    /// this encoder or drops it and calls [`Renderer::discard_recording`].
     /// Call [`Renderer::submit`] after every host command has been recorded:
     /// on a device with mapped frame buffers, that is what unmaps the frame's
     /// slot and asks for it back. Calling the queue directly would leave the
@@ -2665,9 +2712,7 @@ impl Renderer {
         target: &wgpu::TextureView,
         load: wgpu::LoadOp<wgpu::Color>,
     ) -> Result<(), RenderError> {
-        if self.gpu.lost() {
-            return Err(RenderError::DeviceLost);
-        }
+        self.check_frame()?;
         self.sync_atlas(atlas, true);
         atlas.mark_uploaded();
         // A view does not expose the selected mip or layer. Never read
@@ -2689,6 +2734,7 @@ impl Renderer {
             );
         }
         self.draw_with_load(encoder, dl, &prep, target, load);
+        self.recording = Some(prep.image_reads);
         Ok(())
     }
 
@@ -2749,9 +2795,7 @@ impl Renderer {
         dl: &DisplayList,
         atlas: &GlyphAtlas,
     ) -> Result<PendingCapture, RenderError> {
-        if self.gpu.lost() {
-            return Err(RenderError::DeviceLost);
-        }
+        self.check_frame()?;
         let format = self.config.format;
         let bgra = match format {
             wgpu::TextureFormat::Rgba8Unorm => false,
@@ -2873,6 +2917,13 @@ impl Renderer {
         {
             self.image_work = ImageWork::default();
         }
+        if let Some(g) = &mut self.ground
+            && let Some(uv) = g.pending_uv.take()
+        {
+            self.gpu
+                .queue()
+                .write_buffer(&g.uv, 0, bytemuck::cast_slice(&uv));
+        }
         self.instances.clear();
         let mut any_backdrop = false;
         let mut any_group = false;
@@ -2882,17 +2933,31 @@ impl Renderer {
         let outline_viewport = owned_target
             && dl.viewport.w == self.config.width as f32
             && dl.viewport.h == self.config.height as f32;
-        self.instances
-            .extend(dl.quads.iter().enumerate().map(|(i, q)| {
-                if outline_viewport
-                    && let Some(plan) = outline::plan(i as u32, q, &dl.clip_of(q), dl.viewport)
-                {
-                    outlines.push(plan);
-                }
-                any_backdrop |= q.kind == QuadKind::Backdrop;
-                any_group |= q.kind == QuadKind::GroupBegin;
-                instance_of(q, &dl.clips, &dl.textures)
-            }));
+        self.visibility.reset();
+        for (i, q) in dl.quads.iter().enumerate() {
+            if outline_viewport
+                && q.kind == QuadKind::Solid
+                && q.border_w > 0.
+                && let Some(plan) = outline::plan(i as u32, q, &dl.clip_of(q), dl.viewport)
+            {
+                outlines.push(plan);
+            }
+            any_backdrop |= q.kind == QuadKind::Backdrop;
+            any_group |= q.kind == QuadKind::GroupBegin;
+            if !any_group {
+                self.visibility.visit(dl, i as u32, q);
+            }
+        }
+        // Group plans patch instances by marker index and render in their
+        // own viewports. Keep the original numbering for the entire frame.
+        if any_group {
+            self.visibility.reset();
+            self.instances.extend(
+                dl.quads
+                    .iter()
+                    .map(|q| instance_of(q, &dl.clips, &dl.textures)),
+            );
+        }
         self.plan_backdrops(dl, if any_backdrop { backdrop_extent } else { None });
         self.plan_groups(dl, any_group);
         let globals = Globals {
@@ -2917,7 +2982,7 @@ impl Renderer {
                     .copy_from_slice(bytemuck::bytes_of(&slot));
             }
         }
-        self.write_frame(&globals);
+        self.write_frame(dl, &globals);
 
         // Texture-backed images: drop what the core
         // removed, upload what moved, and give each one drawn this frame
@@ -2939,23 +3004,23 @@ impl Renderer {
         self.image_frame = self.image_frame.wrapping_add(1);
         self.gpu
             .refresh_texture_binds(&mut self.texture_epoch, &mut self.texture_binds);
-        let mut texture_binds: Vec<Option<u64>> = Vec::new();
+        let mut image_reads = ImageReads::new();
+        let mut texture_binds = Vec::new();
+        let mut image_groups = Vec::new();
         if !dl.textures.is_empty() {
             texture_binds.reserve(dl.textures.len());
             for (draw, px) in dl.textures.iter().zip(&dl.texture_pixels) {
                 let id = draw.id.to_ffi();
-                if let Some(b) = self
+                let cached = self
                     .texture_binds
                     .get(&id)
-                    .filter(|b| b.texture.matches(px))
-                {
-                    if b.prepared == (self.image_frame, px.rev) {
-                        texture_binds.push(Some(id));
-                        continue;
-                    }
-                    b.texture.sync(&self.gpu, px);
-                } else {
-                    let Some(texture) = self.gpu.image_texture(id, px) else {
+                    .filter(|b| b.texture.matches(px));
+                if let Some(b) = cached.filter(|b| b.prepared == (self.image_frame, px.rev)) {
+                    texture_binds.push(Some(b.frame_index));
+                    continue;
+                }
+                if !cached.is_some_and(|b| b.texture.acquire(&self.gpu, px, &mut image_reads)) {
+                    let Some(texture) = self.gpu.image_texture(id, px, &mut image_reads) else {
                         texture_binds.push(None);
                         continue;
                     };
@@ -2978,6 +3043,7 @@ impl Renderer {
                         TextureBind {
                             texture,
                             prepared: (0, 0),
+                            frame_index: 0,
                             globals: globals_buf,
                             bind,
                         },
@@ -2997,24 +3063,22 @@ impl Renderer {
                 self.gpu
                     .queue()
                     .write_buffer(&b.globals, 0, bytemuck::bytes_of(&mine));
-                texture_binds.push(Some(id));
+                b.frame_index = image_groups.len();
+                image_groups.push(b.bind.clone());
+                texture_binds.push(Some(b.frame_index));
             }
         }
 
         // Each fragment's pipeline built if this device has not seen the
         // handle before (its parameters went into the frame slot with the
         // instances). Skipped whole on a frame that draws no fragment.
-        let mut fragment_pipelines: Vec<wgpu::RenderPipeline> = Vec::new();
-        if !dl.fragments.is_empty() {
-            fragment_pipelines.reserve(dl.fragments.len());
-            for (draw, source) in dl.fragments.iter().zip(&dl.fragment_sources) {
-                fragment_pipelines.push(self.gpu.fragment_pipeline(
-                    draw.id.to_ffi(),
-                    source,
-                    self.config.format,
-                    &self.fragment_layouts,
-                ));
-            }
+        let mut fragment_pipelines = FramePipelines::new();
+        for (draw, source) in dl.fragments.iter().zip(&dl.fragment_sources) {
+            let id = draw.id.to_ffi();
+            fragment_pipelines.entry(id).or_insert_with(|| {
+                self.gpu
+                    .fragment_pipeline(id, source, self.config.format, &self.fragment_layouts)
+            });
         }
         #[cfg(test)]
         {
@@ -3033,6 +3097,8 @@ impl Renderer {
                 - uploads;
         }
         Prepared {
+            image_reads,
+            image_groups,
             outlines,
             texture_binds,
             fragment_pipelines,
@@ -3097,7 +3163,7 @@ impl Renderer {
             _ => None,
         };
         let target = offscreen.map_or(surface_view, |(_, f, _)| &f.view);
-        let end = self.instances.len() as u32;
+        let end = dl.quads.len() as u32;
         let mut start = 0u32;
         let mut next = 0usize;
         let frame_label = self.frame_label();
@@ -3142,7 +3208,11 @@ impl Renderer {
                     backdrop::composite(&mut pass, pipes, scratch, b, slot);
                     pass.set_scissor_rect(0, 0, frame.size.0, frame.size.1);
                 }
-                self.draw_span(&mut pass, dl, start..stop, groups::FRAME, prep, &pictures);
+                if start < stop {
+                    let frame = &self.slots[self.slot];
+                    pass.set_vertex_buffer(0, frame.buf.slice(frame.instances_at..));
+                    self.draw_span(&mut pass, dl, start..stop, groups::FRAME, prep, &pictures);
+                }
             }
             let (Some(b), Some((pipes, frame, scratch))) = (self.blurs.get(next), offscreen) else {
                 break;
@@ -3175,6 +3245,13 @@ impl Renderer {
         }
     }
 
+    /// Releases a host recording after the host drops its encoder or
+    /// command buffer. The abandoned commands must never be submitted.
+    /// Queue uploads are still valid and the slot remains ready for reuse.
+    pub fn discard_recording(&mut self) {
+        self.recording = None;
+    }
+
     /// Submits a frame's commands, its frame slot unmapped around them on a
     /// device with mapped frames and asked for again after submission. A host
     /// using [`Renderer::render_into`] calls this after recording its world
@@ -3188,6 +3265,7 @@ impl Renderer {
             slot.buf.unmap();
         }
         self.gpu.queue().submit([commands]);
+        self.recording = None;
         if mapped {
             // Back to the CPU once the GPU is done with it, which the next
             // frame's poll or a later submit notices.
@@ -3298,9 +3376,13 @@ impl PendingCapture {
 /// image whose bind group it uses (`None` draws nothing), and per
 /// fragment draw, its pipeline.
 struct Prepared {
+    image_reads: ImageReads,
     outlines: Vec<outline::Plan>,
-    texture_binds: Vec<Option<u64>>,
-    fragment_pipelines: Vec<wgpu::RenderPipeline>,
+    // Resolve the hash table once during preparation. Encoding indexes
+    // a compact list of distinct bindings even for alternating images.
+    texture_binds: Vec<Option<usize>>,
+    image_groups: Vec<wgpu::BindGroup>,
+    fragment_pipelines: FramePipelines,
 }
 
 /// A frame read back by [`Renderer::capture`]: `width` by `height` pixels
@@ -3465,7 +3547,9 @@ pub enum RenderError {
     /// Nothing can be presented right now (the window is occluded, or the
     /// acquire timed out): try again next frame.
     Skip,
-    /// The surface is configured wrong for the window: call
+    /// A host recording is still pending (submit or discard it), the target
+    /// is invalid, or the surface is configured wrong for the window. For
+    /// the latter, call
     /// [`Renderer::resize`] with the window's size and draw again. A
     /// surface that stays wrong is best given up with its device.
     Validation,
@@ -3825,8 +3909,126 @@ mod tests {
                 renderer.blurs.is_empty(),
                 matches!(load, wgpu::LoadOp::Load)
             );
-            assert!(!renderer.instances.is_empty());
+            assert_eq!(
+                renderer.instances.capacity(),
+                0,
+                "plain frames pack directly"
+            );
         }
+    }
+
+    #[test]
+    fn cropped_translucent_images_batch_in_order_after_culling() {
+        use kui_core::{Color, Core, NodeSpec, Rect, Size};
+        let Some(gpu) = test_gpu() else { return };
+        let mut renderer = Renderer::windowless(&gpu, wgpu::TextureFormat::Rgba8Unorm).unwrap();
+        let mut core = Core::new();
+        let id = core.resources.add_image(2, 1, vec![255; 8]);
+        assert!(core.update_image(id, 2, 1, vec![255, 0, 0, 128, 0, 0, 255, 128]));
+        let mut ui = core.frame(Size::new(12., 16.), 1.);
+        for _ in 0..2 {
+            ui.image(id, NodeSpec::column().size(8., 8.));
+        }
+        ui.finish();
+        let (src, atlas) = core.drawn();
+        let mut dl = DisplayList {
+            viewport: src.viewport,
+            scale: 1.,
+            clips: src.clips.clone(),
+            textures: src.textures.clone(),
+            texture_pixels: src.texture_pixels.clone(),
+            ..Default::default()
+        };
+        dl.textures[0].uv = [0, 0, 1, 1];
+        dl.textures[1].uv = [1, 0, 1, 1];
+        let (mut a, mut b) = (src.quads[0], src.quads[1]);
+        a.border_w = 1.;
+        b.border_w = 1.;
+        b.rect = Rect::new(4., 0., 8., 8.);
+        let hidden = Quad {
+            kind: QuadKind::Solid,
+            rect: Rect::new(-20., 0., 10., 8.),
+            color: Color::WHITE,
+            ..a
+        };
+        let divider = Quad {
+            kind: QuadKind::Solid,
+            color: Color::TRANSPARENT,
+            border_w: 0.,
+            ..a
+        };
+        dl.quads = vec![a, divider, b];
+        let separate = renderer.capture(&dl, atlas).unwrap();
+        dl.quads = vec![hidden, a, b, hidden];
+        let batched = renderer.capture(&dl, atlas).unwrap();
+        assert_eq!(renderer.visibility.len(&dl), 2);
+        assert_eq!(separate, batched);
+        let overlap = &batched.rgba[24..28];
+        assert!(overlap[2] > overlap[0] && overlap[0] > 0, "{overlap:?}");
+        dl.quads = vec![hidden; 10000];
+        renderer.capture(&dl, atlas).unwrap();
+        assert_eq!(renderer.visibility.len(&dl), 0);
+    }
+
+    #[test]
+    fn fragments_share_the_pipeline_and_keep_their_parameters_after_culling() {
+        use kui_core::{Core, NodeSpec, Size};
+        let Some(gpu) = test_gpu() else { return };
+        let mut renderer = Renderer::windowless(&gpu, wgpu::TextureFormat::Rgba8Unorm).unwrap();
+        let mut core = Core::new();
+        let f = core
+            .add_fragment(
+                "fn fragment(in: FragmentIn, params: array<vec4<f32>, 4>) -> vec4<f32> {
+                return params[0];
+            }",
+            )
+            .unwrap();
+        let mut ui = core.frame(Size::new(4., 8.), 1.);
+        for rgba in [[1., 0., 0., 1.], [0., 1., 0., 1.]] {
+            ui.fragment(f, &rgba, NodeSpec::column().size(4., 4.));
+        }
+        ui.finish();
+        let (src, atlas) = core.drawn();
+        let hidden = Quad {
+            kind: QuadKind::Solid,
+            rect: kui_core::Rect::new(0., 8., 10., 8.),
+            ..src.quads[0]
+        };
+        let dl = DisplayList {
+            viewport: src.viewport,
+            scale: 1.,
+            clips: src.clips.clone(),
+            quads: vec![hidden, src.quads[0], hidden, src.quads[1]],
+            fragments: src.fragments.clone(),
+            fragment_sources: src.fragment_sources.clone(),
+            ..Default::default()
+        };
+        let capture = renderer.capture(&dl, atlas).unwrap();
+        assert_eq!(capture.rgba[..4], [255, 0, 0, 255]);
+        assert_eq!(capture.rgba[64..68], [0, 255, 0, 255]);
+        assert_eq!(renderer.prepare(&dl).fragment_pipelines.len(), 1);
+    }
+
+    #[test]
+    fn final_projection_selects_the_visible_rows() {
+        use kui_core::{Color, Core, NodeSpec, Size};
+        let Some(gpu) = test_gpu() else { return };
+        let mut r = Renderer::windowless(&gpu, wgpu::TextureFormat::Rgba8Unorm).unwrap();
+        let mut c = Core::new();
+        let mut ui = c.frame(Size::new(8., 100.), 1.);
+        for _ in 0..10_000 {
+            ui.leaf(NodeSpec::row().size(8., 1.).bg(Color::WHITE));
+        }
+        ui.finish();
+        let (dl, atlas) = c.drawn();
+        assert_eq!(dl.quads.len(), 10000);
+        let small = r.capture(dl, atlas).unwrap();
+        assert_eq!(r.visibility.len(dl), 100);
+        assert_eq!(small.rgba, vec![255; 8 * 100 * 4]);
+        let (dl, atlas) = c.output_for_surface(Size::new(8., 180.));
+        let large = r.capture(dl, atlas).unwrap();
+        assert_eq!(r.visibility.len(dl), 180);
+        assert_eq!(large.rgba, vec![255; 8 * 180 * 4]);
     }
 
     #[test]
@@ -3906,7 +4108,7 @@ mod tests {
     #[test]
     fn texture_preparation_scales_with_distinct_images() {
         let Some(gpu) = test_gpu() else { return };
-        for unique in [1000, 1] {
+        for unique in [1000, 2, 1] {
             let mut core = kui_core::Core::new();
             let images: Vec<_> = (0..unique)
                 .map(|_| {
@@ -3960,6 +4162,13 @@ mod tests {
             assert_eq!(renderer.image_work.map_locks, 0);
             assert_eq!(renderer.image_work.writes, unique);
             assert_eq!(renderer.image_work.uploads, 0);
+            let frame = renderer.prepare(dl);
+            assert_eq!(frame.image_reads.len(), unique);
+            assert_eq!(frame.image_groups.len(), unique);
+            assert_eq!(frame.texture_binds.len(), dl.textures.len());
+            for (i, binding) in frame.texture_binds.iter().enumerate() {
+                assert_eq!(*binding, Some(i % unique));
+            }
         }
     }
 

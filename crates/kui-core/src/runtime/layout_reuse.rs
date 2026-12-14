@@ -9,6 +9,8 @@ use crate::text::LayoutTextCache;
 
 // Bound retained memory independently of an app's largest fresh tree.
 const MAX_NODES: usize = 4096;
+const NO_PAINT: u16 = u16::MAX;
+const _: () = assert!(MAX_NODES < NO_PAINT as usize);
 
 #[derive(Clone, Copy, PartialEq)]
 struct Context {
@@ -34,8 +36,8 @@ pub(super) struct LayoutReuse {
     pub(super) refilled: bool,
     pub(super) used: bool,
     pub(super) paint: super::paint_reuse::PaintReuse,
-    pub(super) paint_candidates: Vec<bool>,
-    has_paint_candidates: bool,
+    paint_slots: Vec<u16>,
+    paint_count: usize,
     context: Option<Context>,
     valid: bool,
     inputs: Vec<Input>,
@@ -49,6 +51,11 @@ pub(super) struct LayoutReuse {
 }
 
 impl LayoutReuse {
+    pub(super) fn paint_slot(&self, i: usize) -> Option<usize> {
+        let slot = self.paint_slots[i];
+        (slot != NO_PAINT).then_some(slot as usize)
+    }
+
     /// Answers whether this frame's nodes go through the retained-paint
     /// cache, and readies the cache for them (F284).
     pub(super) fn begin_paint(&mut self) -> bool {
@@ -56,8 +63,8 @@ impl LayoutReuse {
             && self.context.is_some()
             && self.replayed
             && !self.refilled
-            && self.has_paint_candidates;
-        self.paint.begin(self.inputs.len(), enabled);
+            && self.paint_count > 0;
+        self.paint.begin(self.paint_count, enabled);
         enabled
     }
 
@@ -72,8 +79,8 @@ impl LayoutReuse {
         self.line.clear();
         self.baseline.clear();
         self.text.clear();
-        self.paint_candidates.clear();
-        self.has_paint_candidates = false;
+        self.paint_slots.clear();
+        self.paint_count = 0;
     }
 }
 
@@ -179,14 +186,21 @@ impl Core {
         cache.line.clone_from(&self.tree.line);
         cache.baseline.clone_from(&self.tree.baseline);
         self.text.layout_cache_save(&mut cache.text);
-        cache.paint_candidates.clear();
-        cache
-            .paint_candidates
-            .extend(self.tree.content.iter().map(|c| match c {
-                NodeContent::Text(tid) => self.text.paint_cache_candidate(*tid),
-                _ => false,
-            }));
-        cache.has_paint_candidates = cache.paint_candidates.iter().any(|c| *c);
+        // Paint entries include styles, clips and a retained run. Only
+        // long text needs one. Every lookup still validates key and input.
+        cache.paint_slots.clear();
+        cache.paint_count = 0;
+        for content in &self.tree.content {
+            let slot = if let NodeContent::Text(tid) = content
+                && self.text.paint_cache_candidate(*tid)
+            {
+                cache.paint_count += 1;
+                (cache.paint_count - 1) as u16
+            } else {
+                NO_PAINT
+            };
+            cache.paint_slots.push(slot);
+        }
         cache.valid = true;
     }
 }
@@ -331,6 +345,30 @@ mod tests {
             ui.core().layout_reuse.replayed = false;
         }
         ui.finish();
+    }
+
+    #[test]
+    fn only_candidates_get_paint_storage_even_when_the_candidate_moves() {
+        let mut core = Core::new();
+        for pos in [0, 255, 12] {
+            for _ in 0..5 {
+                let mut ui = core.frame(Size::new(1600., 600.), 1.);
+                ui.memo("mixed", &Value::Int(pos), |ui| {
+                    for i in 0..256 {
+                        if i == pos {
+                            ui.text("A long plain text run that is worth retaining as quads, rather than regenerating each glyph every frame.",TextStyle::new(14.));
+                        } else {
+                            ui.leaf(NodeSpec::column().size(1.,1.));
+                        }
+                    }
+                });
+                ui.finish();
+            }
+            let cache = &core.layout_reuse;
+            assert_eq!(cache.paint_count, 1);
+            assert_eq!(cache.paint.entry_count(), 1);
+            assert_eq!(cache.paint.reused, 1);
+        }
     }
 
     #[test]

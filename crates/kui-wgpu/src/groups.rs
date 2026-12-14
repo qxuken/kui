@@ -59,9 +59,9 @@ impl Plan {
 /// The frame's groups from its markers, inner before outer — the order
 /// they close in — each with the group it is drawn into. A marker with no
 /// partner, which a core never emits, is passed over.
-pub(crate) fn plan(quads: &[Quad], out: &mut Vec<Plan>) {
+pub(crate) fn plan(quads: &[Quad], out: &mut Vec<Plan>, open: &mut Vec<u32>) {
     out.clear();
-    let mut open: Vec<u32> = Vec::new();
+    open.clear();
     for (i, q) in quads.iter().enumerate() {
         match q.kind {
             QuadKind::GroupBegin => open.push(i as u32),
@@ -85,17 +85,51 @@ pub(crate) fn plan(quads: &[Quad], out: &mut Vec<Plan>) {
             _ => {}
         }
     }
-    // The group a group is drawn into closes after it, and is the first
-    // one a depth shallower to: any other that shallow closing between
-    // them would be inside the first, so deeper.
-    for j in 0..out.len() {
-        let d = out[j].depth;
-        if d == 0 {
-            continue;
+    // Closing order reversed visits parents before their children. Reuse
+    // the stack as the most recent enclosing plan at each depth.
+    open.clear();
+    for (i, p) in out.iter_mut().enumerate().rev() {
+        let depth = p.depth as usize;
+        open.resize(depth + 1, FRAME);
+        if depth > 0 {
+            p.parent = open[depth - 1];
         }
-        if let Some(k) = (j + 1..out.len()).find(|&k| out[k].depth == d - 1) {
-            out[j].parent = k as u32;
+        open[depth] = i as u32;
+    }
+}
+
+/// Stable counting sort. Siblings close in paint order, so grouping by
+/// parent or depth takes linear work and no per-frame allocation.
+#[derive(Default)]
+pub(super) struct Order {
+    offsets: Vec<usize>,
+    indices: Vec<u32>,
+}
+
+impl Order {
+    pub fn build(&mut self, plans: &[Plan], count: usize, key: impl Fn(&Plan) -> usize) {
+        self.offsets.clear();
+        self.offsets.resize(count + 1, 0);
+        self.indices.resize(plans.len(), 0);
+        for p in plans {
+            self.offsets[key(p)] += 1;
         }
+        for i in 1..=count {
+            self.offsets[i] += self.offsets[i - 1];
+        }
+        for (i, p) in plans.iter().enumerate().rev() {
+            let at = &mut self.offsets[key(p)];
+            *at -= 1;
+            self.indices[*at] = i as u32;
+        }
+    }
+
+    pub fn get(&self, key: usize) -> &[u32] {
+        &self.indices[self.offsets[key]..self.offsets[key + 1]]
+    }
+
+    pub fn len(&self) -> usize {
+        self.offsets.len().saturating_sub(1)
     }
 }
 
@@ -236,7 +270,7 @@ mod tests {
             q(QuadKind::GroupEnd, a),
         ];
         let mut plans = Vec::new();
-        plan(&quads, &mut plans);
+        plan(&quads, &mut plans, &mut Vec::new());
         let got: Vec<(u32, u32, u32, u32)> = plans
             .iter()
             .map(|p| (p.begin, p.end, p.depth, p.parent))
@@ -250,6 +284,15 @@ mod tests {
                 (9, 10, 0, FRAME)
             ]
         );
+        let mut order = Order::default();
+        order.build(&plans, plans.len() + 1, |p| {
+            (p.parent as usize).min(plans.len())
+        });
+        assert_eq!(order.get(2), &[0, 1]);
+        assert_eq!(order.get(plans.len()), &[2, 3]);
+        order.build(&plans, 2, |p| p.depth as usize);
+        assert_eq!(order.get(0), &[2, 3]);
+        assert_eq!(order.get(1), &[0, 1]);
         let sizes = pack(&mut plans, 64, 8192).expect("fits");
         // Depth 1 in texture 1, side by side; depth 0 in texture 0.
         assert_eq!((plans[0].at, plans[1].at), ((0, 0), (20, 0)));
@@ -267,7 +310,7 @@ mod tests {
             .flat_map(|_| [q(QuadKind::GroupBegin, r), q(QuadKind::GroupEnd, r)])
             .collect();
         let mut plans = Vec::new();
-        plan(&quads, &mut plans);
+        plan(&quads, &mut plans, &mut Vec::new());
         assert!(
             pack(&mut plans, 100, 250).is_none(),
             "three rows of 100 in 250"

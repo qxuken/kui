@@ -7,7 +7,7 @@ repository.workspace = true
 homepage.workspace = true
 keywords.workspace = true
 categories.workspace = true
-description = "wgpu backend for kui: one instanced pipeline, a single draw call per frame"
+description = "wgpu renderer for kui with ordered instanced draws"
 readme = "README.md"
 publish = ["crates-io"]
 

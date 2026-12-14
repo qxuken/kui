@@ -510,6 +510,8 @@ pub struct Core {
     /// A frame has recorded them, so `hit` answers in full; until then an
     /// armed core owes a frame.
     pub(crate) blockers_live: bool,
+    /// Logical viewport of the installed hits, even during a resize.
+    pub(crate) hit_viewport: Size,
     /// The session's scan found no font the shaper can read, so text is
     /// drawn in the last-resort face (`no-system-fonts`): read when the
     /// core joins the session.
@@ -1567,6 +1569,7 @@ impl Core {
             host_asked: Default::default(),
             record_blockers: false,
             blockers_live: false,
+            hit_viewport: Size::new(0., 0.),
             no_system_fonts: session.state().system.last_resort,
             display: DisplayList::default(),
             viewport: Size::ZERO,

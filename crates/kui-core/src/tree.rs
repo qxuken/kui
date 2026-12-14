@@ -351,10 +351,20 @@ impl Tree {
     }
 
     /// The index of the node `key` names in this frame, if it is here. A
-    /// linear scan: the one place to swap it for a map if a profile asks.
+    /// linear scan for isolated queries. For repeated queries see `key_index`.
     #[inline]
     pub fn index_of(&self, key: Key) -> Option<usize> {
         self.keys.iter().position(|k| *k == key)
+    }
+
+    /// Index a finished tree with the same first-match rule as `index_of`.
+    pub(crate) fn key_index(&self) -> rustc_hash::FxHashMap<Key, usize> {
+        let mut index = rustc_hash::FxHashMap::default();
+        index.reserve(self.keys.len());
+        for (i, &key) in self.keys.iter().enumerate() {
+            index.entry(key).or_insert(i);
+        }
+        index
     }
 
     /// The parent an ancestor walk that means "where is this shown"

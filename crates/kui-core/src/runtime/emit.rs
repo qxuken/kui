@@ -557,34 +557,35 @@ impl Core {
         // branch it always took. `paint_reuse` takes the fields it needs
         // the way `painter!` splits them, not `&mut self`, so `leaf`'s
         // borrows of the stroke and path stores can stay live beside it.
-        let tid = if self.paint_cache_on {
-            match &leaf {
-                Leaf::Text { tid, sel: None } => Some(*tid),
-                _ => None,
-            }
+        let slot = if self.paint_cache_on {
+            self.layout_reuse.paint_slot(i)
         } else {
             None
         };
-        let cached = self.paint_cache_on
-            && paint_reuse(
+        let cached = slot.is_some_and(|slot| {
+            let tid = match &leaf {
+                Leaf::Text { tid, sel: None } => Some(*tid),
+                _ => None,
+            };
+            paint_reuse(
                 &mut self.layout_reuse.paint,
-                &self.layout_reuse.paint_candidates,
                 &mut self.text,
                 self.atlas.stamp,
                 &mut self.display,
                 self.tree.keys[i],
-                i,
+                slot,
                 rect,
                 style,
                 paint,
                 tid,
-            );
+            )
+        });
         if !cached {
             painter!(self).paint_box(rect, &style, &paint, leaf);
-            if self.paint_cache_on {
+            if let Some(slot) = slot {
                 self.layout_reuse
                     .paint
-                    .save(i, &self.display.quads[first_quad..]);
+                    .save(slot, &self.display.quads[first_quad..]);
             }
         }
         // A gradient over the background the box just painted. Out of
@@ -792,15 +793,28 @@ impl Core {
         }
         let window = Rect::new(0.0, 0.0, self.viewport.w, self.viewport.h);
         let mut anim = std::mem::take(&mut self.anim);
-        anim.settle_cycles(|key| self.cycle_drawn(key, window));
+        // Normally the first visible cycle ends the search. After a few
+        // misses, index the final tree once (including replayed nodes).
+        // Keep the first occurrence, just like Tree::index_of.
+        let mut lookups = 0;
+        let mut index = None;
+        anim.settle_cycles(|key| {
+            lookups += 1;
+            let pos = if lookups <= 8 {
+                self.tree.index_of(key)
+            } else {
+                index
+                    .get_or_insert_with(|| self.tree.key_index())
+                    .get(&key)
+                    .copied()
+            };
+            pos.is_some_and(|i| self.cycle_drawn(i, window))
+        });
         self.anim = anim;
     }
 
-    /// Whether the cycling node `key` is drawn, for [`Self::settle_cycles`].
-    fn cycle_drawn(&self, key: Key, window: Rect) -> bool {
-        let Some(i) = self.tree.index_of(key) else {
-            return false;
-        };
+    /// Whether the cycling node at `i` is drawn, for [`Self::settle_cycles`].
+    fn cycle_drawn(&self, i: usize, window: Rect) -> bool {
         let frames = &self.tree.specs[i].anim().keyframes;
         if frames
             .iter()
@@ -1223,7 +1237,7 @@ impl Core {
         // Filled in tree order by the walk below, one push per node: every
         // node writes its entry and a parent's is written before its
         // children read it, so a fill of "clips nothing" first would only
-        // be overwritten — eighty bytes a node since ADR 0043, which a
+        // be overwritten — 92 bytes a node, which a
         // scrolling list's short frame measured.
         self.clips.clear();
         self.clip_ids.clear();
@@ -1412,7 +1426,7 @@ impl Core {
             // What the walk carries on: the clip's rect in framebuffer space
             // (what the node's regions are cut by), the rect it is culled
             // against in its own space, and the interned id. The whole clip
-            // — eighty bytes since ADR 0043 — stays in `self.clips`: a value
+            // — 92 bytes — stays in `self.clips`: a value
             // that size built per node cost a frame of 10,000 boxes 2% when
             // this walk carried it, on frames that clip and turn nothing.
             let (clip_rect, cull_rect, clip_id) = if !any_clip {
@@ -1756,6 +1770,7 @@ impl Core {
         // What no region took this frame; the buffer stays.
         self.hit_payloads.clear();
         let shapes = std::mem::take(&mut self.hit_shapes);
+        self.hit_viewport = self.viewport;
         self.interaction.set_hits_shaped(hits, shapes);
         self.interaction
             .set_blockers(std::mem::take(&mut self.blockers));
@@ -4009,7 +4024,7 @@ pub(super) struct Paint {
     /// The rect of the clip the node was emitted under, logical px, in
     /// framebuffer space: what its hit and scroll regions are cut by. The
     /// whole clip — its radii, its turn, its inner clip (ADR 0043) — is
-    /// eighty bytes and almost nothing reads it, so it is not carried:
+    /// 92 bytes and almost nothing reads it, so it is not carried:
     /// the painter reads the scaled entry `clip_id` names out of the
     /// display list, and the rare paths that want the logical clip look
     /// it up by node. Carrying it cost every node of every frame a copy
@@ -4330,7 +4345,6 @@ fn fade(quads: &mut [Quad], opacity: f32) {
 #[inline(never)]
 fn paint_reuse(
     cache: &mut super::paint_reuse::PaintReuse,
-    candidates: &[bool],
     text: &mut crate::text::TextSystem,
     atlas_stamp: u64,
     display: &mut crate::display::DisplayList,
@@ -4341,9 +4355,6 @@ fn paint_reuse(
     paint: Paint,
     tid: Option<crate::tree::TextId>,
 ) -> bool {
-    if !candidates[i] {
-        return false;
-    }
     let content = tid
         .and_then(|t| text.paint_stamp(t, rect.w, atlas_stamp))
         .map(super::paint_reuse::Content::Text);
