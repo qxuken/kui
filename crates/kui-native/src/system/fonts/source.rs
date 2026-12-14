@@ -29,11 +29,18 @@ impl Source {
         }
     }
 
-    pub(super) fn revision(&self) -> Option<&Revision> {
-        self.state.revision.as_ref()
+    pub(super) fn can_reuse(&self, revision: Option<&Revision>, indices: &[u32]) -> bool {
+        revision.is_some()
+            && self.state.revision.as_ref() == revision
+            && self.state.indices == indices
+            && !self.failed()
     }
 
-    pub(super) fn failed(&self) -> bool {
+    pub(super) fn contains_index(&self, index: u32) -> bool {
+        self.state.indices.contains(&index)
+    }
+
+    fn failed(&self) -> bool {
         matches!(self.state.mapping.get(), Some(None))
     }
 
@@ -80,7 +87,7 @@ impl AsRef<[u8]> for Source {
 impl State {
     fn load(&self, snapshots: &mut Snapshots) {
         self.mapping.get_or_init(|| {
-            super::map(&self.path, &self.indices, None, snapshots).filter(|mapping| {
+            super::map(&self.path, &self.indices, snapshots).filter(|mapping| {
                 (self.revision.is_none() || mapping.revision == self.revision)
                     && mapping.measurable == self.indices
             })

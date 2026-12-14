@@ -75,9 +75,8 @@ pub(crate) struct SessionState {
     /// Bumped by every font registration and removal, so a `Core` can tell
     /// whether its name mirror is behind without walking the slotmap.
     pub(crate) fonts_rev: u64,
-    /// Bumped when the weights a registered family is asked at change
-    /// under it — a face of it loaded or removed — so each `Core`
-    /// drops the text it shaped at the old ones.
+    /// Bumped when a weight or fallback face may have changed, so
+    /// every window drops text shaped against the old faces.
     pub(crate) weights_rev: u64,
     pub(crate) platform: crate::rules::Platform,
     pub(crate) perf_host: crate::perf::PerfHost,

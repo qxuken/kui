@@ -731,3 +731,68 @@ fn mono_text_asks_the_apps_fallback_fonts_before_the_other_monospaced_faces() {
     core.set_fallback_fonts(&[]);
     assert_ne!(apart(&mut core), Some(10.0), "not the app's without a list");
 }
+
+#[test]
+fn a_bundled_directory_replaces_the_first_frames_fallback_family() {
+    use kui_core::{FontFamily, Tokens};
+    let mut core = with_path_loader();
+    core.set_tokens(Tokens::new().family("display", ["Kui Liga", "serif"]));
+    let mut ui = core.frame(Size::new(400., 100.), 1.);
+    assert_eq!(ui.token_family("display"), Some(FontFamily::Serif));
+    ui.finish();
+
+    load_bundle(&mut core, "token", kui_core::testing::liga_font());
+    let mut ui = core.frame(Size::new(400., 100.), 1.);
+    let family = ui.token_family("display");
+    ui.finish();
+    let Some(FontFamily::Custom(id)) = family else {
+        panic!("expected the bundled family, got {family:?}");
+    };
+    assert_eq!(core.font_family(id), Some("Kui Liga"));
+}
+
+#[test]
+fn a_bundled_fallback_replaces_a_cached_missing_glyph() {
+    use kui_core::testing::{font_face, mono_han_face};
+    let mut core = with_path_loader();
+    let latin = core
+        .add_font_data(font_face("Kui Latin", 400, false, true))
+        .unwrap();
+    let style = TextStyle::new(20.).font(latin);
+    let measure = |core: &mut Core| {
+        core.frame(Size::new(400., 100.), 1.).finish();
+        core.measure_text("字", &style, None).width
+    };
+    assert_eq!(measure(&mut core), 10.);
+    load_bundle(&mut core, "fallback", mono_han_face("Kui Mono Han"));
+    assert_eq!(measure(&mut core), 14.);
+}
+
+#[test]
+fn adding_and_removing_a_fallback_face_refreshes_other_windows() {
+    use kui_core::testing::{font_face, mono_han_face};
+    let mut owner = Core::new();
+    let latin = owner
+        .add_font_data(font_face("Kui Latin", 400, false, true))
+        .unwrap();
+    let mut other = Core::new_in(owner.session());
+    let style = TextStyle::new(20.).font(latin);
+    let mut measure = || {
+        other.frame(Size::new(400., 100.), 1.).finish();
+        other.measure_text("字", &style, None).width
+    };
+    assert_eq!(measure(), 10.);
+    let fallback = owner.add_font_data(mono_han_face("Kui Mono Han")).unwrap();
+    assert_eq!(measure(), 14.);
+    owner.remove_font(fallback);
+    assert_eq!(measure(), 10.);
+}
+
+fn load_bundle(core: &mut Core, name: &str, bytes: Vec<u8>) {
+    let dir = std::env::temp_dir().join(format!("kui-font-{name}-{}", std::process::id()));
+    std::fs::create_dir(&dir).unwrap();
+    std::fs::write(dir.join("face.ttf"), bytes).unwrap();
+    let loaded = core.load_fonts_dir(&dir);
+    std::fs::remove_dir_all(dir).unwrap();
+    assert_eq!(loaded, 1);
+}

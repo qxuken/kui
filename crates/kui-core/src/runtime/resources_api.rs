@@ -130,13 +130,9 @@ impl Core {
             let added = load(db);
             let ids = crate::text::keep_measurable(db, added);
             let family = db.face(*ids.first()?)?.families.first()?.0.clone();
-            sess.fonts_rev += 1;
             let touched = families_of(db, &ids);
             let id = sess.resources.add_font(family, ids);
-            if sess.resources.reweigh(sess.fonts.db(), &touched, Some(id)) {
-                sess.weights_rev += 1;
-            }
-            sess.repin_mono();
+            sess.faces_changed(&touched);
             id
         };
         self.sync_font_names();
@@ -156,11 +152,11 @@ impl Core {
             .map(|face| db.push_face_info(face))
             .collect();
         let added = crate::text::keep_measurable(db, added);
-        let touched = families_of(db, &added);
-        if sess.resources.reweigh(sess.fonts.db(), &touched, None) {
-            sess.weights_rev += 1;
+        if added.is_empty() {
+            return 0;
         }
-        sess.repin_mono();
+        let touched = families_of(db, &added);
+        sess.faces_changed(&touched);
         added.len()
     }
 
@@ -259,16 +255,17 @@ impl Core {
             let Some(entry) = sess.resources.remove_font(id) else {
                 return;
             };
-            sess.fonts_rev += 1;
-            let db = sess.fonts.db_mut();
-            let touched = families_of(db, &entry.faces);
-            for face in entry.faces {
-                db.remove_face(face);
+            if entry.faces.is_empty() {
+                // Only the handle went away. The installed faces remain.
+                sess.fonts_rev += 1;
+            } else {
+                let db = sess.fonts.db_mut();
+                let touched = families_of(db, &entry.faces);
+                for face in entry.faces {
+                    db.remove_face(face);
+                }
+                sess.faces_changed(&touched);
             }
-            if sess.resources.reweigh(sess.fonts.db(), &touched, None) {
-                sess.weights_rev += 1;
-            }
-            sess.repin_mono();
         }
         self.sync_font_names();
     }
@@ -491,14 +488,8 @@ impl Core {
         self.warn(warning);
     }
 
-    /// Drops what this window shaped when a registered family's weights
-    /// changed since it last looked: text shaped with a bold
-    /// synthesized for a family that has since gained its Bold, or at a
-    /// face since removed, would otherwise stay as it was until evicted.
-    /// Shaped text and cell tables shape again on their next draw; an
-    /// editor keeps its text and takes the new weights. Rare — a face of
-    /// a family already registered coming or going — so dropping every
-    /// family's text is cheaper than knowing which.
+    /// Drop runs shaped with an old weight or fallback face. Editors
+    /// keep their text and shape it again against the current faces.
     pub(crate) fn sync_weights(&mut self) {
         let sess = self.session.state();
         if sess.weights_rev == self.weights_rev {
@@ -702,10 +693,8 @@ impl crate::session::SessionState {
     ///
     /// Asked again wherever the faces can change under it — the list, a
     /// rescan, and a font the app loads or removes, which can be the
-    /// pinned family's only face or a new weight of it (RG123) — and true
-    /// when the answer moved, for the caller to have every window shape
-    /// again.
-    pub(crate) fn name_mono(&mut self) -> bool {
+    /// pinned family's only face or a new weight of it (RG123).
+    fn name_mono(&mut self) {
         let db = self.fonts.db();
         let name = db.family_name(&cosmic_text::Family::Monospace);
         let installed = db
@@ -713,19 +702,18 @@ impl crate::session::SessionState {
             .any(|face| face.families.iter().any(|(f, _)| f == name));
         let mono = (!self.resources.fallback.is_empty() && installed)
             .then(|| (name.to_string(), crate::weights::Weights::of(db, name)));
-        if mono == self.resources.mono {
-            return false;
-        }
         self.resources.mono = mono;
-        true
     }
 
-    /// [`Self::name_mono`] after a font the app loaded or removed, with
-    /// every window shaping again when `Mono` moved.
-    fn repin_mono(&mut self) {
-        if self.name_mono() {
-            self.weights_rev += 1;
-        }
+    fn faces_changed(&mut self, touched: &rustc_hash::FxHashSet<String>) {
+        self.resources.reweigh(self.fonts.db(), touched, None);
+        self.name_mono();
+        // Even an unregistered family can replace a missing glyph. Both
+        // the session's word cache and each window's shaped text depend
+        // on the available faces, as do tokens that picked a fallback.
+        self.fonts.shape_run_cache = Default::default();
+        self.weights_rev += 1;
+        self.fonts_rev += 1;
     }
 
     /// `Core::reload_system_fonts`' half on the session: the faces the
@@ -785,13 +773,7 @@ impl crate::session::SessionState {
             &self.resources.fallback,
             fresh.fallback.clone(),
         );
-        // The scan can pin `Mono` to another face.
-        self.name_mono();
-        self.resources.reweigh(self.fonts.db(), &touched, None);
-        // Every window shapes again, whatever reweigh found: a family no
-        // one registered can still be what fallback picks.
-        self.fonts_rev += 1;
-        self.weights_rev += 1;
+        self.faces_changed(&touched);
         self.system_fonts_rev += 1;
         leaving.len() + arrived.len()
     }

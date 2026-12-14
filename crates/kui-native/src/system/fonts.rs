@@ -7,6 +7,12 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 mod source;
+#[cfg(test)]
+mod startup_tests;
+
+// Budget fewer files per worker when we also have to snapshot the bytes.
+const CATALOG_FILES_PER_WORKER: usize = 64;
+const BUNDLED_FILES_PER_WORKER: usize = 8;
 
 #[cfg(target_os = "macos")]
 const FAMILIES: [&[&str]; 3] = [
@@ -64,39 +70,38 @@ fn prepare_catalog(
 ) -> Scan {
     use fontdb::{Family, Query};
 
-    let faces: Vec<_> = db
-        .faces()
-        .filter(|face| {
-            db.with_face_data(face.id, FontCatalog::can_measure)
-                .unwrap_or(false)
-        })
-        .cloned()
-        .collect();
-    let mut paths = HashMap::<PathBuf, Vec<u32>>::new();
-    for face in &faces {
-        if let Source::File(path) = &face.source {
-            let indices = paths.entry(path.clone()).or_default();
-            if !indices.contains(&face.index) {
-                indices.push(face.index);
-            }
+    // Catalog work only reads the metadata and checks face metrics.
+    let sources = by_file(db, CATALOG_FILES_PER_WORKER, |file, _| {
+        // Font collections have one source for many faces. Read the
+        // collection once, but validate each face's own metrics.
+        let indices = db.with_face_data(file.representative_face, |bytes, _| {
+            measurable_indices(bytes, &file.indices)
+        })??;
+        let revision = std::fs::metadata(file.path)
+            .ok()
+            .and_then(Revision::from_metadata);
+        if let Some(source) = previous.get(file.path)
+            && source.can_reuse(revision.as_ref(), &indices)
+        {
+            return Some(source.clone());
         }
-    }
-    let sources: HashMap<_, _> = paths
-        .into_iter()
-        .map(|(path, indices)| {
-            let revision = File::open(&path)
-                .ok()
-                .and_then(|file| Revision::read(&file));
-            let source = previous
-                .get(&path)
-                .filter(|source| {
-                    revision.is_some() && source.revision() == revision.as_ref() && !source.failed()
-                })
-                .cloned()
-                .unwrap_or_else(|| Arc::new(source::Source::new(path.clone(), indices, revision)));
-            (path, source)
+        Some(Arc::new(source::Source::new(
+            file.path.to_owned(),
+            indices,
+            revision,
+        )))
+    });
+    let faces = db
+        .faces()
+        .filter(|face| match &face.source {
+            Source::File(path) => sources
+                .get(path)
+                .is_some_and(|s| s.contains_index(face.index)),
+            _ => db
+                .with_face_data(face.id, FontCatalog::can_measure)
+                .unwrap_or(false),
         })
-        .collect();
+        .collect::<Vec<_>>();
 
     // Keep a usable default resident even if another font is removed
     // before its first use. Remaining files are prepared on demand.
@@ -128,7 +133,8 @@ fn prepare_catalog(
             _ => prepared.set_monospace_family(name),
         }
     }
-    for mut face in faces {
+    for face in faces {
+        let mut face = face.clone();
         if let Source::File(path) = &face.source {
             if !usable {
                 continue;
@@ -177,7 +183,10 @@ struct Revision {
 
 impl Revision {
     fn read(file: &File) -> Option<Self> {
-        let meta = file.metadata().ok()?;
+        Self::from_metadata(file.metadata().ok()?)
+    }
+
+    fn from_metadata(meta: std::fs::Metadata) -> Option<Self> {
         #[cfg(unix)]
         use std::os::unix::fs::MetadataExt;
         Some(Self {
@@ -191,27 +200,15 @@ impl Revision {
     }
 }
 
-#[derive(Clone)]
 struct Mapping {
     revision: Option<Revision>,
     bytes: FontBytes,
     measurable: Vec<u32>,
 }
 
-fn map(
-    path: &Path,
-    indices: &[u32],
-    previous: Option<&Mapping>,
-    snapshots: &mut Snapshots,
-) -> Option<Mapping> {
+fn map(path: &Path, indices: &[u32], snapshots: &mut Snapshots) -> Option<Mapping> {
     let mut file = File::open(path).ok()?;
     let revision = Revision::read(&file);
-    if let Some(previous) = previous
-        && revision.is_some()
-        && previous.revision == revision
-    {
-        return Some(previous.clone());
-    }
     let immutable = on_readonly_snapshot(&file);
     let snapshot = if !immutable && revision.as_ref().is_some_and(|rev| rev.len <= 512 * 1024) {
         None
@@ -384,65 +381,70 @@ fn map_snapshot(file: &File) -> Option<memmap2::Mmap> {
     Some(bytes)
 }
 
-fn prepare(
+struct FontFile<'a> {
+    path: &'a Path,
+    representative_face: fontdb::ID,
+    indices: Vec<u32>,
+}
+
+// The scan order selects the default faces. Parallelize only the file
+// work, then walk the original database to publish faces in order.
+fn by_file<T: Send>(
     db: &Database,
-    previous: &HashMap<PathBuf, Mapping>,
-) -> (Vec<FaceInfo>, HashMap<PathBuf, Mapping>) {
-    // Assign one mapping per path, then reuse the scan's metadata and face
-    // order. In particular, every face of a collection shares its mapping.
-    let mut indices = HashMap::<&Path, usize>::new();
-    let mut paths = Vec::<(&Path, Vec<u32>)>::new();
+    files_per_worker: usize,
+    visit: impl Fn(&FontFile<'_>, &mut Snapshots) -> Option<T> + Sync,
+) -> HashMap<PathBuf, T> {
+    let mut groups = HashMap::new();
     for face in db.faces() {
         if let Source::File(path) = &face.source {
-            let group = *indices.entry(path).or_insert_with(|| {
-                paths.push((path, Vec::new()));
-                paths.len() - 1
+            let file = groups.entry(path).or_insert_with(|| FontFile {
+                path,
+                representative_face: face.id,
+                indices: Vec::new(),
             });
-            let face_indices = &mut paths[group].1;
-            if !face_indices.contains(&face.index) {
-                face_indices.push(face.index);
+            if !file.indices.contains(&face.index) {
+                file.indices.push(face.index);
             }
         }
     }
+    if groups.len() <= files_per_worker {
+        let mut snapshots = Snapshots::default();
+        return groups
+            .into_values()
+            .filter_map(|file| Some((file.path.to_owned(), visit(&file, &mut snapshots)?)))
+            .collect();
+    }
+    // Bound concurrent opens and snapshot writers, including the caller.
+    let files: Vec<_> = groups.into_values().collect();
     let workers = std::thread::available_parallelism()
         .map_or(1, |n| n.get())
-        .min(paths.len().div_ceil(64));
-    let mut maps = vec![None; paths.len()];
-    let workers = workers.max(1);
-    let mut chunks = (0..workers).map(|_| Vec::new()).collect::<Vec<_>>();
-    for (index, job) in paths.iter().zip(&mut maps).enumerate() {
-        chunks[index % workers].push(job);
-    }
+        .min(files.len().div_ceil(files_per_worker))
+        .clamp(1, 4);
+    let load = |lane| {
+        let mut snapshots = Snapshots::default();
+        files
+            .iter()
+            .skip(lane)
+            .step_by(workers)
+            .filter_map(|file| Some((file.path.to_owned(), visit(file, &mut snapshots)?)))
+            .collect::<Vec<_>>()
+    };
+    let mut results = HashMap::with_capacity(files.len());
     std::thread::scope(|scope| {
-        for chunk in chunks {
-            scope.spawn(move || {
-                let mut snapshots = Snapshots::default();
-                for ((path, indices), entry) in chunk {
-                    *entry = map(path, indices, previous.get(*path), &mut snapshots);
-                }
-            });
+        let load = &load;
+        let mut jobs = Vec::new();
+        for lane in 1..workers {
+            match std::thread::Builder::new().spawn_scoped(scope, move || load(lane)) {
+                Ok(job) => jobs.push(job),
+                Err(_) => results.extend(load(lane)),
+            }
+        }
+        results.extend(load(0));
+        for job in jobs {
+            results.extend(job.join().unwrap());
         }
     });
-    let faces = db
-        .faces()
-        .filter_map(|face| {
-            let mut face = face.clone();
-            if let Source::File(path) = &face.source {
-                let mapping = maps[indices[path.as_path()]].as_ref()?;
-                if !mapping.measurable.contains(&face.index) {
-                    return None;
-                }
-                face.source = Source::SharedFile(path.clone(), mapping.bytes.clone());
-            }
-            Some(face)
-        })
-        .collect();
-    let mappings = paths
-        .into_iter()
-        .zip(maps)
-        .filter_map(|((path, _), map)| Some((path.to_owned(), map?)))
-        .collect();
-    (faces, mappings)
+    results
 }
 
 pub(super) struct Loader;
@@ -460,7 +462,23 @@ impl FontLoader for Loader {
     fn directory(&self, path: &Path) -> Vec<FaceInfo> {
         let mut db = Database::new();
         db.load_fonts_dir(path);
-        prepare(&db, &HashMap::new()).0
+        // Bundled files need private snapshots, much more work per file.
+        let mappings = by_file(&db, BUNDLED_FILES_PER_WORKER, |file, snapshots| {
+            map(file.path, &file.indices, snapshots)
+        });
+        db.faces()
+            .filter_map(|face| {
+                let mut face = face.clone();
+                if let Source::File(path) = &face.source {
+                    let mapping = mappings.get(path)?;
+                    if !mapping.measurable.contains(&face.index) {
+                        return None;
+                    }
+                    face.source = Source::SharedFile(path.clone(), mapping.bytes.clone());
+                }
+                Some(face)
+            })
+            .collect()
     }
 
     fn reload(&self) -> Arc<FontCatalog> {
