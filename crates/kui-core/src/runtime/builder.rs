@@ -914,7 +914,7 @@ impl Core {
         if self.tree.is_empty() {
             return;
         }
-        self.prepare_spec(key, &mut spec);
+        self.prepare_spec(key, &mut spec, None);
         // `NodeSpec::tooltip`: the hint floats on this node's `close`, the
         // way a parsed `tooltip` prop's does. One pointer check for a node
         // that declares no access group.
@@ -925,6 +925,7 @@ impl Core {
         let parent = self.current();
         self.rooms_before_push(parent, key);
         let idx = self.tree.push(parent, key, self.origin, spec, content);
+        self.reframe_placed(key, idx);
         self.stack.push(idx);
         self.counters.push(0);
         if let Some(tip) = tip {
@@ -954,6 +955,7 @@ impl Core {
         let parent = self.current();
         self.rooms_before_push(parent, key);
         let idx = self.tree.push(parent, key, self.origin, spec, content);
+        self.reframe_placed(key, idx);
         // Read off the pushed spec rather than before the push, so nothing
         // is held across `Tree::push` on the path every leaf takes.
         if self.tree.specs[idx as usize]
@@ -1002,19 +1004,24 @@ impl Core {
     /// values a transition, entrance or keyframes put over the declared
     /// ones.
     #[inline]
-    fn prepare_spec(&mut self, key: Key, spec: &mut NodeSpec) {
+    fn prepare_spec(&mut self, key: Key, spec: &mut NodeSpec, placement: Option<Rect>) {
         // A node whose look the frame decides keeps its declared spec
         // while the build may be built again (backlog C138).
         if self.reframe.logging && (spec.transition.is_some() || spec.rules_ref().is_some()) {
-            self.reframe_note(key, spec);
+            self.reframe_note(key, spec, placement);
         }
-        self.prepare_spec_again(key, spec);
+        self.prepare_spec_again(key, spec, placement);
     }
 
     /// [`Self::prepare_spec`]'s pipeline itself, which `Core::reframe`
     /// runs again on the specs it kept.
     #[inline]
-    pub(super) fn prepare_spec_again(&mut self, key: Key, spec: &mut NodeSpec) {
+    pub(super) fn prepare_spec_again(
+        &mut self,
+        key: Key,
+        spec: &mut NodeSpec,
+        placement: Option<Rect>,
+    ) {
         if spec.accent && self.has_accent_raw() {
             spec.style.bg = self.theme.accent;
         }
@@ -1024,6 +1031,9 @@ impl Core {
         // entry sets tweens under the node's transition.
         self.resolve_rules(key, spec);
         self.ease_spec(key, spec);
+        if let Some(rect) = placement {
+            Self::float_box_for(spec, rect);
+        }
     }
 
     /// The layout of a node placed by its own geometry — a stroke, a fill:
@@ -1579,7 +1589,7 @@ impl Core {
         // touches them (AR5).
         // A grid is a picture the app redraws, not a spec to journal.
         self.taint_kept("it drew a cells grid");
-        self.prepare_spec(key, &mut spec);
+        self.prepare_spec(key, &mut spec, None);
         let (rows, cols) = crate::cells::bounded(grid.rows, grid.cols);
         if (rows, cols) != (grid.rows, grid.cols) {
             self.warn(crate::diag::cells_too_large(
@@ -1628,7 +1638,7 @@ impl Core {
         if opts.value && spec.events().on_change().is_none() {
             self.warn(crate::diag::edit_value_without_handler(key, label));
         }
-        self.prepare_spec(key, &mut spec);
+        self.prepare_spec(key, &mut spec, None);
         // The same stamp the two text funnels make: an editor that named
         // no text colour and no selection tint takes the theme's, so a
         // field and a label beside it agree on both (ADR 0019).
@@ -1718,7 +1728,7 @@ impl Core {
         if self.tree.is_empty() {
             return;
         }
-        self.prepare_spec(key, &mut spec);
+        self.prepare_spec(key, &mut spec, None);
         self.push_leaf(key, spec, NodeContent::Image(id, opts));
     }
 
@@ -1939,10 +1949,7 @@ impl Core {
         spec.style.shadow = crate::spec::Shadow::default();
         // The same pipeline as a box's, so a stroke's `hover_bg` is the
         // colour it takes under the pointer and `accent` is honoured.
-        self.prepare_spec(key, &mut spec);
-        // The box is the stroke's own, and the points are stored relative
-        // to it.
-        Self::float_box_for(&mut spec, rect);
+        self.prepare_spec(key, &mut spec, Some(rect));
         self.push_leaf(key, spec, NodeContent::Line(id));
     }
 
@@ -2065,8 +2072,7 @@ impl Core {
         spec.style.border_w = 0.0;
         spec.style.border_color = Color::TRANSPARENT;
         spec.style.shadow = crate::spec::Shadow::default();
-        self.prepare_spec(key, &mut spec);
-        Self::float_box_for(&mut spec, rect);
+        self.prepare_spec(key, &mut spec, Some(rect));
         self.push_leaf(key, spec, NodeContent::Polygon(draw));
     }
 
@@ -2395,8 +2401,7 @@ impl Core {
         spec.style.border_w = stroke_w;
         spec.style.border_color = stroke.map_or(Color::TRANSPARENT, |s| s.color);
         spec.style.shadow = crate::spec::Shadow::default();
-        self.prepare_spec(key, &mut spec);
-        Self::float_box_for(&mut spec, rect);
+        self.prepare_spec(key, &mut spec, Some(rect));
         self.push_leaf(key, spec, NodeContent::Path(id));
     }
 

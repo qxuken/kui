@@ -845,7 +845,7 @@ impl Core {
                 let _ = writer.record(&Record::Session(session.clone()));
             }
         }
-        let frame = self.frame_no;
+        let frame = self.output_no;
         let mut causes: Vec<NameId> = self
             .frame_cause()
             .names()

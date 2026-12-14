@@ -786,7 +786,9 @@ pub struct Core {
     /// (ADR 0049): a font loaded or the system's fonts rescanned since
     /// re-picks them at the next frame's start.
     families_picked_rev: u64,
-    /// Frames begun so far; stamps the per-key stores below.
+    /// Includes animation-only outputs, which leave build generations intact.
+    output_no: u64,
+    /// Builds begun so far, used to age per-key stores.
     frame_no: u64,
     /// The rect last reported for each `on_layout` node and the frame it
     /// was seen: a different rect, or a node not seen last frame, posts a
@@ -1678,6 +1680,7 @@ impl Core {
             system_seen: SystemEnv::default(),
             system_fonts_seen: 0,
             families_picked_rev: 0,
+            output_no: 0,
             frame_no: 0,
             layouts: FxHashMap::default(),
             ranges: FxHashMap::default(),
@@ -2395,6 +2398,11 @@ impl Core {
         (&self.display, &self.atlas)
     }
 
+    fn begin_output(&mut self) {
+        self.output_no += 1;
+        self.perf_frame_begun();
+    }
+
     /// Begins a frame without handing out a [`Ui`]: what [`Core::frame`]
     /// calls first. A binding that drives the builder methods on the core
     /// directly starts here and ends with `Ui::wrap(core).finish()`.
@@ -2652,7 +2660,7 @@ impl Core {
         self.span_end(prepare);
         // The frame begun, in the recording, and its `build` open: from
         // here to `Ui::finish` is the host's view (ADR 0058).
-        self.perf_frame_begun();
+        self.begin_output();
     }
 }
 

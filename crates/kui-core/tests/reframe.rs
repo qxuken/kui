@@ -174,3 +174,212 @@ fn a_frame_built_again_reports_no_layout_or_range_that_did_not_move() {
     build(&mut core, 0.7);
     assert_eq!(heard(&mut core), 0, "nor the build after it");
 }
+
+/// Build the same view twice, then advance one core by replay and one by
+/// full builds. Read both outputs at each clock, including the warm frame.
+fn paired(
+    mut declare: impl FnMut(&mut kui_core::Ui<'_>),
+    mut check: impl FnMut(&mut Core, &mut Core),
+) {
+    let (mut full, mut replay) = (Core::new(), Core::new());
+    let mut draw = |c: &mut Core, t| {
+        c.set_time(t);
+        let mut ui = c.frame(view(), 1.);
+        ui.leaf_keyed(
+            "pulse",
+            NodeSpec::column()
+                .size(20., 20.)
+                .bg(Color::hex(0xff0000ff))
+                .on_click("click")
+                .label("pulse")
+                .transition_with(Transition::ms(1000.))
+                .keyframes(vec![Keyframe::default().at(0.5).width(100.)]),
+        );
+        declare(&mut ui);
+        ui.finish();
+    };
+    for c in [&mut full, &mut replay] {
+        c.arm_host_hit();
+        c.set_perf_recording(true);
+        draw(c, 0.);
+        assert!(!c.reframe(view(), 1.));
+        draw(c, 0.05);
+    }
+    check(&mut full, &mut replay);
+    for t in [0.25, 0.5] {
+        draw(&mut full, t);
+        replay.set_time(t);
+        assert!(replay.reframe(view(), 1.));
+        check(&mut full, &mut replay);
+    }
+    for c in [&mut full, &mut replay] {
+        c.take_pending_events();
+        c.set_focused(!c.env.focused);
+    }
+    assert_eq!(
+        full.take_pending_events().len(),
+        replay.take_pending_events().len()
+    );
+}
+
+#[test]
+fn window_handlers_survive_replay() {
+    paired(
+        |ui| ui.window_events(kui_core::WindowEvents::default().on_focus("focus")),
+        |a, b| {
+            assert!(a.window_events().is_some());
+            assert!(b.window_events().is_some());
+        },
+    );
+}
+
+#[test]
+fn replay_keeps_a_loop_until_a_real_unmount() {
+    use kui_core::{AudioCommand, AudioSpec};
+    let mut c = Core::new();
+    let sound = c.resources.add_sound(vec![0; 4]);
+    for i in 0..4 {
+        c.set_time(i as f64 / 10.);
+        if i < 2 {
+            assert!(!c.reframe(view(), 1.));
+            let mut ui = c.frame(view(), 1.);
+            ui.audio_keyed("music", AudioSpec::new(sound).looped());
+            ui.leaf(
+                NodeSpec::column()
+                    .size(20., 20.)
+                    .bg(Color::hex(0x000000ff))
+                    .transition_with(Transition::ms(1000.))
+                    .keyframes(vec![Keyframe::default().at(0.5).bg(Color::hex(0xffffffff))]),
+            );
+            ui.finish();
+        } else {
+            assert!(c.reframe(view(), 1.));
+        }
+        let commands = c.take_audio_commands();
+        if i == 0 {
+            assert!(matches!(commands.as_slice(), [AudioCommand::Play { .. }]));
+        } else {
+            assert!(commands.is_empty(), "{commands:?}");
+        }
+    }
+    c.frame(view(), 1.).finish();
+    assert!(matches!(
+        c.take_audio_commands().as_slice(),
+        [AudioCommand::Stop { .. }]
+    ));
+    c.frame(view(), 1.).finish();
+    assert!(c.take_audio_commands().is_empty());
+}
+
+#[test]
+fn replay_matches_placed_shapes_and_hits() {
+    use kui_core::{Path, Stroke, Vec2};
+    paired(
+        |ui| {
+            let color = Color::hex(0xff0000ff);
+            let spec = || {
+                NodeSpec::default()
+                    .bg(color)
+                    .on_click("shape")
+                    .transition_with(Transition::ms(1000.))
+            };
+            ui.line_keyed(
+                "line",
+                Vec2::new(120., 10.),
+                Vec2::new(160., 50.),
+                Stroke::new(2., color),
+                spec(),
+            );
+            ui.polygon_keyed(
+                "polygon",
+                &[
+                    Vec2::new(20., 40.),
+                    Vec2::new(50., 40.),
+                    Vec2::new(20., 80.),
+                ],
+                spec(),
+            );
+            ui.path_keyed(
+                "path",
+                &Path::parse("M80 40 H110 V80 H80 Z").unwrap(),
+                spec(),
+            );
+        },
+        |a, b| {
+            let geometry = |c: &Core| {
+                c.drawn()
+                    .0
+                    .quads
+                    .iter()
+                    .map(|q| (q.kind, q.rect, q.color, q.clip))
+                    .collect::<Vec<_>>()
+            };
+            assert_eq!(geometry(a), geometry(b));
+            assert_eq!(a.drawn().0.clips, b.drawn().0.clips);
+            for (x, y) in [(140., 30.), (25., 45.), (90., 60.)] {
+                assert!(a.hit(x, y).is_some());
+                assert_eq!(a.hit(x, y), b.hit(x, y));
+            }
+        },
+    );
+}
+
+#[test]
+fn replay_publishes_fresh_bounds_and_trace_ids() {
+    paired(
+        |_| {},
+        |a, b| {
+            let width = |c: &mut Core| {
+                c.access_tree()
+                    .nodes
+                    .iter()
+                    .find(|n| n.role == kui_core::Role::Button)
+                    .unwrap()
+                    .rect
+                    .w
+            };
+            assert_eq!(width(a), width(b));
+            let frames = |c: &mut Core| {
+                let trace = c.perf_trace_read();
+                let timeline = trace.timeline();
+                let explorer = kui_trace::query::Explorer::new(&trace, &timeline);
+                for (i, f) in timeline.frames.iter().enumerate() {
+                    assert_eq!(explorer.frame_index(f.frame), Some(i));
+                }
+                timeline.frames.iter().map(|f| f.frame).collect::<Vec<_>>()
+            };
+            assert_eq!(frames(a), frames(b));
+        },
+    );
+}
+
+#[test]
+fn rebuilt_tree_rebinds_transition_indices_after_insertion() {
+    let mut c = Core::new();
+    for (i, t) in [0., 0.05, 0.1].into_iter().enumerate() {
+        c.set_time(t);
+        if i == 0 {
+            assert!(!c.reframe(view(), 1.));
+        }
+        let mut ui = c.frame(view(), 1.);
+        if i == 2 {
+            ui.leaf_keyed(
+                "added",
+                NodeSpec::column().size(5., 5.).bg(Color::hex(0x00ff00ff)),
+            );
+        }
+        ui.leaf_keyed(
+            "animated",
+            NodeSpec::column()
+                .size(20., 20.)
+                .bg(Color::hex(0xff0000ff))
+                .transition_with(Transition::ms(1000.))
+                .keyframes(vec![Keyframe::default().at(0.5).width(100.)]),
+        );
+        ui.finish();
+    }
+    c.set_time(0.5);
+    assert!(c.reframe(view(), 1.));
+    let q = &c.drawn().0.quads;
+    assert_eq!((q[0].rect.w, q[1].rect.w), (5., 100.));
+}

@@ -10,6 +10,12 @@ use crate::cosmic_text;
 
 use super::*;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum FrameSource {
+    Build,
+    Replay,
+}
+
 const SCROLLBAR_W: f32 = 4.0;
 /// Thumb width while hovered or dragged.
 const SCROLLBAR_ACTIVE_W: f32 = 6.0;
@@ -720,12 +726,16 @@ impl Core {
     /// warning. A driver with a bare `Core` finishes through
     /// `Ui::wrap(core).finish()`.
     pub(crate) fn finish_frame(&mut self) {
+        self.finish_output(FrameSource::Build);
+    }
+
+    pub(super) fn finish_output(&mut self, source: FrameSource) {
         use kui_trace::{Origin, analysis};
         let span = self.span_begin_as(analysis::LAYOUT, Origin::Kui);
-        self.layout_frame();
+        self.layout_frame(source);
         self.span_end(span);
         let span = self.span_begin_as(analysis::EMIT, Origin::Kui);
-        self.emit_frame();
+        self.emit_frame(source);
         self.span_end(span);
         if self.edit.spelling.pending() {
             self.request_frame_at(self.now() + 0.04);
@@ -839,7 +849,7 @@ impl Core {
     /// against it before a quad is emitted — the caret and reveal nudges,
     /// the `layout` events and the diagnostics, the declared window set,
     /// the modal scope and the Tab step a view asked for.
-    fn layout_frame(&mut self) {
+    fn layout_frame(&mut self, source: FrameSource) {
         // Tolerate unclosed containers (an FFI caller may have bailed early).
         self.stack.truncate(1);
         self.counters.truncate(1);
@@ -942,13 +952,15 @@ impl Core {
         // A password field the frame did not declare is not kept for the
         // budget an ordinary draft is (backlog F177).
         self.edit.forget_undeclared_secrets();
-        // The declared window set, diffed against the session's: a frame
-        // that declared a new name queues its `Open` here.
-        self.sync_windows();
-        // What the window's own events are read against until the next
-        // frame finishes (ADR 0048).
-        self.window_events_seen = self.window_events.take();
-        self.window_events_seen_origin = self.window_events_origin;
+        if source == FrameSource::Build {
+            // The declared window set, diffed against the session's: a frame
+            // that declared a new name queues its `Open` here.
+            self.sync_windows();
+            // What the window's own events are read against until the next
+            // frame finishes (ADR 0048).
+            self.window_events_seen = self.window_events.take();
+            self.window_events_seen_origin = self.window_events_origin;
+        }
         self.finished_any = true;
         // The frame's modal scope, and the focus it moves: emission reads
         // it (everything outside is inert) and so does the Tab ring.
@@ -1167,7 +1179,7 @@ impl Core {
     /// that were painted among it and its own chrome (scrollbars, the
     /// ring) at its end — and the hit and scroll regions the
     /// next input is tested against, in the same order.
-    fn emit_frame(&mut self) {
+    fn emit_frame(&mut self, source: FrameSource) {
         self.paint_cache_on = self.layout_reuse.begin_paint();
         let scale = self.scale;
         let mut hits: Vec<HitRegion> = self
@@ -1755,11 +1767,13 @@ impl Core {
             .drop_gone_buttons(|key| tree.index_of(key).is_some());
         // A new frame can move a hover-sound node under a still cursor.
         self.flush_sound_requests();
-        // Against this window's mounts only (AR7): a popup or a second
-        // window finishing a frame with no `<audio>` in it says nothing
-        // about the main window's loop.
-        let window = self.env.window.id;
-        self.session.state().audio.reconcile(window);
+        if source == FrameSource::Build {
+            // Against this window's mounts only (AR7): a popup or a second
+            // window finishing a frame with no `<audio>` in it says nothing
+            // about the main window's loop.
+            let window = self.env.window.id;
+            self.session.state().audio.reconcile(window);
+        }
         self.interaction.scroll_regions = scroll_regions;
         self.interaction.scrollbars = scrollbars;
         self.ime_rect = self.focused_caret_rect();
