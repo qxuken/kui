@@ -69,21 +69,15 @@ pub fn from_file(path: &Path) -> Result<Packed, String> {
 
 /// Reads `kui.pack.lua`, checks it, and extracts the app once.
 fn open(zip: &ZipReader, pack: &[u8]) -> Result<Packed, String> {
-    let lua = mlua::Lua::new();
-    let t: mlua::Table = lua
-        .load(pack)
-        .set_mode(mlua::chunk::ChunkMode::Text)
-        .set_name("@kui.pack.lua")
-        .eval()
+    let crate::archive::Manifest {
+        runner,
+        bytecode,
+        hash,
+        entry,
+        ..
+    } = crate::archive::Manifest::read(&mlua::Lua::new(), pack)
         .map_err(|e| format!("this app's {PACK_FILE}: {e}"))?;
-    let get = |k: &str| t.get::<Option<String>>(k).ok().flatten();
-    let runner = get("runner").unwrap_or_default();
-    let bytecode = t
-        .get::<Option<bool>>("bytecode")
-        .ok()
-        .flatten()
-        .unwrap_or(false);
-    let hash = get("hash").ok_or_else(|| format!("this app's {PACK_FILE} names no hash"))?;
+    let hash = hash.ok_or_else(|| format!("this app's {PACK_FILE} names no hash"))?;
     if bytecode && runner != crate::compat::VERSION {
         return Err(format!(
             "this app was packed with bytecode for kui {runner}, and this is kui {}: pack it again",
@@ -100,7 +94,7 @@ fn open(zip: &ZipReader, pack: &[u8]) -> Result<Packed, String> {
         runner,
         bytecode,
         hash,
-        entry: get("entry"),
+        entry,
     })
 }
 

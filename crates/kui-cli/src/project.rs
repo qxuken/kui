@@ -133,6 +133,10 @@ pub struct PackConfig {
 const ENTRIES: [&str; 3] = ["main.lua", "main.tl", "app.lua"];
 
 pub fn find(path: &Path) -> Result<Project, String> {
+    find_with_entry(path, None)
+}
+
+pub fn find_with_entry(path: &Path, packed: Option<&str>) -> Result<Project, String> {
     let path = if path.as_os_str().is_empty() {
         Path::new(".")
     } else {
@@ -181,6 +185,9 @@ pub fn find(path: &Path) -> Result<Project, String> {
     };
     if let Some(config) = manifest(&dir) {
         read_config(&config, &mut p, &mut entry)?;
+    }
+    if let Some(name) = packed {
+        entry = Some(dir.join(name));
     }
     p.entry = match entry {
         Some(e) => e,

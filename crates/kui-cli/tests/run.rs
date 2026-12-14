@@ -5250,3 +5250,63 @@ end)
         out(&result)
     );
 }
+
+#[test]
+fn runner_custom_packed_entry_and_relative_svg_match_source() {
+    let dir = app(
+        "packed-custom",
+        &[
+            (
+                "custom.lua",
+                r#"function view() return column{svg{src="logo.svg",width=64,height=64}} end"#,
+            ),
+            (
+                "kui.config.lua",
+                r#"return {name="Probe",id="dev.kui.test.probe", version="1.0.0"}"#,
+            ),
+            (
+                "logo.svg",
+                r##"<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64"><rect width="64" height="64" fill="#ff0000"/></svg>"##,
+            ),
+        ],
+    );
+    let pack = kui(
+        &dir,
+        &["pack", "custom.lua", "--format", "kui", "--out", "dist"],
+        20,
+    );
+    assert!(pack.status.success(), "{}", out(&pack));
+    let packed = std::fs::read_dir(dir.join("dist"))
+        .unwrap()
+        .flatten()
+        .map(|e| e.path())
+        .find(|p| p.extension().is_some_and(|x| x == "kui"))
+        .unwrap();
+    let other = app("svg-parent", &[("placeholder", "")]);
+    for path in [packed, dir.join("custom.lua")] {
+        let result = kui(
+            &other,
+            &[
+                "run",
+                path.to_str().unwrap(),
+                "--shot",
+                "shot.png",
+                "--size",
+                "128x128",
+                "--after",
+                "0",
+            ],
+            15,
+        );
+        assert!(result.status.success(), "{}", out(&result));
+        let bytes = std::fs::read(other.join("shot.png")).unwrap();
+        let mut reader = png::Decoder::new(std::io::Cursor::new(bytes))
+            .read_info()
+            .unwrap();
+        let mut img = vec![0; reader.output_buffer_size().unwrap()];
+        let info = reader.next_frame(&mut img).unwrap();
+        let pixel = 30 * info.line_size + 30 * info.color_type.samples();
+        assert_eq!(img[pixel..pixel + 3], [255, 0, 0], "{}", out(&result));
+        std::fs::remove_file(other.join("shot.png")).unwrap();
+    }
+}

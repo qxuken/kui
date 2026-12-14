@@ -428,16 +428,17 @@ fn run_packed(p: packed::Packed) -> Result<i32, String> {
 }
 
 fn run(args: &Args, packed: Option<&packed::Packed>) -> Result<i32, String> {
-    let mut project = project::find(&args.path)?;
+    let mut project =
+        project::find_with_entry(&args.path, packed.and_then(|p| p.entry.as_deref()))?;
+    if args.cmd == "desktop" {
+        project.name = "Kui".into();
+    }
     // `.kui/` written by another runner is written again (ADR 0071,
     // decision 6); a packed app has none.
     if packed.is_none() {
         tooling::refresh(&project);
     }
-    if let Some(p) = packed {
-        if let Some(entry) = &p.entry {
-            project.entry = project.dir.join(entry);
-        }
+    if packed.is_some() {
         project.devtools_reachable = project.pack.devtools || args.devtools;
     }
     if !args.headless && !args.no_rename && project.rename {
