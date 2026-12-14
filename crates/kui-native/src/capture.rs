@@ -122,6 +122,7 @@ fn drawing_begin(
         b: bg.b as f64,
         a: bg.a as f64,
     };
+    r.trim_capture_cache(dl);
     match r.capture_begin(dl, atlas) {
         Ok(pending) => Ok(PendingFrame {
             pending,
