@@ -3,7 +3,7 @@
 -- still see the original model and modules if either chunk fails.
 -- Private host functions see through protected Lua metatables.
 local getmeta, setmeta = ...
-local globals, default_event = _G, on_event
+local globals, default_event, rawequal = _G, on_event, rawequal
 local next, rawset, type, pcall, error = next, rawset, type, pcall, error
 local function reachable(save)
   local copies, pending, metas = {}, {}, {}
@@ -34,7 +34,7 @@ local function snapshot()
   local copies, metas = reachable(true)
   return function()
     for t,copy in next,copies do
-      if getmeta(t) ~= metas[t] then setmeta(t, metas[t]) end
+      if not rawequal(getmeta(t), metas[t]) then setmeta(t, metas[t]) end
       for k in next,t do if copy[k] == nil then rawset(t,k,nil) end end
       for k,v in next,copy do rawset(t,k,v) end
     end
