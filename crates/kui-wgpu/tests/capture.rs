@@ -461,6 +461,73 @@ fn an_unsubmitted_frame_keeps_its_atlas_texel_and_ground_crop() {
 }
 
 #[test]
+fn offscreen_solids_preserve_scrolled_selection_floats_and_shadows() {
+    use kui_core::{Align, DisplayList, FloatConfig, Quad, QuadKind, Rect, Vec2};
+    let Some(gpu) = gpu() else { return };
+    let mut renderer = Renderer::windowless(&gpu, wgpu::TextureFormat::Rgba8Unorm).unwrap();
+    let mut core = Core::new();
+    let build = |core: &mut Core| {
+        let mut ui = core.frame(Size::new(96., 64.), 1.);
+        let scope = ui.with_keyed(
+            "list",
+            NodeSpec::column().size(60., 40.).scroll_y().selectable(),
+            |ui| {
+                for _ in 0..6 {
+                    ui.text("row", TextStyle::new(14.));
+                }
+                // The float escapes its parent's scroll clip. Its shadow reaches
+                // back into the viewport from beyond the right edge.
+                ui.leaf(
+                    NodeSpec::row()
+                        .size(8., 16.)
+                        .bg(Color::WHITE)
+                        .shadow_color(Color::WHITE)
+                        .shadow_offset(-14., 0.)
+                        .shadow_blur(2.)
+                        .float(
+                            FloatConfig::parent()
+                                .escaping()
+                                .inside(Align::Start, Align::Start)
+                                .offset(98., 25.),
+                        ),
+                );
+            },
+        );
+        ui.finish();
+        scope
+    };
+    let scope = build(&mut core);
+    core.set_scroll(scope, Vec2::new(0., 12.));
+    assert!(core.select_all_in(scope));
+    build(&mut core);
+    assert!(core.scroll_offset(scope).y > 0.);
+    assert!(core.selection_text().is_some());
+    let (src, atlas) = core.drawn();
+    assert!(src.quads.iter().any(|q| q.kind == QuadKind::Shadow));
+    renderer.clear_color = wgpu::Color::TRANSPARENT;
+    let expected = renderer.capture(src, atlas).unwrap();
+    assert!((0..64).any(|y| at(&expected.rgba, 96, 87, y)[3] != 0));
+    let hidden = Quad {
+        kind: QuadKind::Solid,
+        color: Color::WHITE,
+        rect: Rect::new(-20., 0., 10., 10.),
+        clip: 0,
+        ..src.quads[0]
+    };
+    let dl = DisplayList {
+        viewport: src.viewport,
+        scale: src.scale,
+        clips: src.clips.clone(),
+        quads: src.quads.iter().flat_map(|&q| [hidden, q]).collect(),
+        fragments: src.fragments.clone(),
+        fragment_sources: src.fragment_sources.clone(),
+        ..Default::default()
+    };
+    let actual = renderer.capture(&dl, atlas).unwrap();
+    assert!(actual.rgba == expected.rgba);
+}
+
+#[test]
 fn a_list_with_no_viewport_is_refused() {
     let Some(gpu) = gpu() else { return };
     let mut core = Core::new();

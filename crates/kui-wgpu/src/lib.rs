@@ -1014,7 +1014,9 @@ pub struct Renderer {
     /// next frame's draw after the last one's copy out of it.
     #[cfg(not(target_arch = "wasm32"))]
     capture_target: Option<wgpu::Texture>,
+    /// Scratch only when opacity groups require patching after packing.
     instances: Vec<Instance>,
+    visibility: batches::Visibility,
     /// What a fragment pipeline is built against: kui's vertex stage and
     /// the two-group layout. Built once per renderer, handed to the
     /// device's shared cache.
@@ -1714,6 +1716,7 @@ impl Renderer {
             #[cfg(not(target_arch = "wasm32"))]
             capture_target: None,
             instances: Vec::new(),
+            visibility: batches::Visibility::default(),
             fragment_layouts,
             fragment_bind_layout,
             uniform_align,
@@ -2056,8 +2059,16 @@ impl Renderer {
     /// fit, and writes into its mapping; [`Renderer::render`] unmaps it
     /// just before the submit, so a frame that never submits leaves it
     /// ready. Elsewhere: `write_buffer` into the one slot.
-    fn write_frame(&mut self, globals: &Globals) {
-        let need = self.instances.len();
+    fn write_frame(&mut self, dl: &DisplayList, globals: &Globals) {
+        let need = self.visibility.len(dl);
+        let byte_len = need * std::mem::size_of::<Instance>();
+        let write = |mut dst: wgpu::WriteOnly<'_, [u8]>| {
+            if self.instances.is_empty() {
+                self.visibility.write(dl, dst);
+            } else {
+                dst.copy_from_slice(bytemuck::cast_slice(&self.instances));
+            }
+        };
         let frags = self.fragment_bytes.len() / self.uniform_align as usize;
         let kit = SlotKit {
             device: self.gpu.device(),
@@ -2081,12 +2092,26 @@ impl Renderer {
                 *slot = grown(slot);
             }
             let queue = self.gpu.queue();
-            if need > 0 {
-                queue.write_buffer(
-                    &slot.buf,
-                    slot.instances_at,
-                    bytemuck::cast_slice(&self.instances),
-                );
+            if let Some(size) = wgpu::BufferSize::new(byte_len as u64) {
+                if !self.instances.is_empty() {
+                    queue.write_buffer(
+                        &slot.buf,
+                        slot.instances_at,
+                        bytemuck::cast_slice(&self.instances),
+                    );
+                } else if let Some(mut dst) =
+                    queue.write_buffer_with(&slot.buf, slot.instances_at, size)
+                {
+                    write(dst.slice(..));
+                } else {
+                    // A backend may decline staging. Preserve the ordinary upload.
+                    let packed: Vec<_> = self
+                        .visibility
+                        .quads(dl)
+                        .map(|q| instance_of(q, &dl.clips, &dl.textures))
+                        .collect();
+                    queue.write_buffer(&slot.buf, slot.instances_at, bytemuck::cast_slice(&packed));
+                }
             }
             if frags > 0 {
                 queue.write_buffer(&slot.buf, FRAGMENTS_AT, &self.fragment_bytes);
@@ -2144,8 +2169,7 @@ impl Renderer {
         view.slice(at..at + self.fragment_bytes.len())
             .copy_from_slice(&self.fragment_bytes);
         let at = slot.instances_at as usize;
-        let bytes: &[u8] = bytemuck::cast_slice(&self.instances);
-        view.slice(at..at + bytes.len()).copy_from_slice(bytes);
+        write(view.slice(at..at + byte_len));
     }
 
     /// Plans the frame's backdrop blurs (backlog F129), and makes or drops
@@ -2401,7 +2425,10 @@ impl Renderer {
     ) {
         let Some(specialized) = &self.specialized else {
             pass.set_pipeline(&self.pipeline);
-            pass.draw(0..6, range);
+            let packed = self.visibility.range(range);
+            if !packed.is_empty() {
+                pass.draw(0..6, packed);
+            }
             return;
         };
         let class = |i: u32| match dl.quads[i as usize].kind {
@@ -2421,7 +2448,10 @@ impl Renderer {
             } else {
                 &self.pipeline
             });
-            pass.draw(0..6, at..end);
+            let packed = self.visibility.range(at..end);
+            if !packed.is_empty() {
+                pass.draw(0..6, packed);
+            }
             at = end;
         }
     }
@@ -2475,7 +2505,7 @@ impl Renderer {
                     let end =
                         batches::texture_end(&dl.quads, i..range.end, &prep.texture_binds, index);
                     texture_until = Some(end);
-                    pass.draw(0..6, i..end);
+                    pass.draw(0..6, self.visibility.range(i..end));
                     i = end;
                     run_start = end;
                     continue;
@@ -2502,7 +2532,7 @@ impl Renderer {
                 last_fragment = Some((i + 1, draw.id, image));
                 pass.set_bind_group(1, &frame.frag_bind, &[slot as u32 * self.uniform_align]);
                 on_quads = false;
-                pass.draw(0..6, i..i + 1);
+                pass.draw(0..6, self.visibility.range(i..i + 1));
             }
             i += 1;
             run_start = i;
@@ -2914,17 +2944,31 @@ impl Renderer {
         let outline_viewport = owned_target
             && dl.viewport.w == self.config.width as f32
             && dl.viewport.h == self.config.height as f32;
-        self.instances
-            .extend(dl.quads.iter().enumerate().map(|(i, q)| {
-                if outline_viewport
-                    && let Some(plan) = outline::plan(i as u32, q, &dl.clip_of(q), dl.viewport)
-                {
-                    outlines.push(plan);
-                }
-                any_backdrop |= q.kind == QuadKind::Backdrop;
-                any_group |= q.kind == QuadKind::GroupBegin;
-                instance_of(q, &dl.clips, &dl.textures)
-            }));
+        self.visibility.reset();
+        for (i, q) in dl.quads.iter().enumerate() {
+            if outline_viewport
+                && q.kind == QuadKind::Solid
+                && q.border_w > 0.
+                && let Some(plan) = outline::plan(i as u32, q, &dl.clip_of(q), dl.viewport)
+            {
+                outlines.push(plan);
+            }
+            any_backdrop |= q.kind == QuadKind::Backdrop;
+            any_group |= q.kind == QuadKind::GroupBegin;
+            if !any_group {
+                self.visibility.visit(dl, i as u32, q);
+            }
+        }
+        // Group plans patch instances by marker index and render in their
+        // own viewports. Keep the original numbering for the entire frame.
+        if any_group {
+            self.visibility.reset();
+            self.instances.extend(
+                dl.quads
+                    .iter()
+                    .map(|q| instance_of(q, &dl.clips, &dl.textures)),
+            );
+        }
         self.plan_backdrops(dl, if any_backdrop { backdrop_extent } else { None });
         self.plan_groups(dl, any_group);
         let globals = Globals {
@@ -2949,7 +2993,7 @@ impl Renderer {
                     .copy_from_slice(bytemuck::bytes_of(&slot));
             }
         }
-        self.write_frame(&globals);
+        self.write_frame(dl, &globals);
 
         // Texture-backed images: drop what the core
         // removed, upload what moved, and give each one drawn this frame
@@ -3130,7 +3174,7 @@ impl Renderer {
             _ => None,
         };
         let target = offscreen.map_or(surface_view, |(_, f, _)| &f.view);
-        let end = self.instances.len() as u32;
+        let end = dl.quads.len() as u32;
         let mut start = 0u32;
         let mut next = 0usize;
         let frame_label = self.frame_label();
@@ -3876,8 +3920,126 @@ mod tests {
                 renderer.blurs.is_empty(),
                 matches!(load, wgpu::LoadOp::Load)
             );
-            assert!(!renderer.instances.is_empty());
+            assert_eq!(
+                renderer.instances.capacity(),
+                0,
+                "plain frames pack directly"
+            );
         }
+    }
+
+    #[test]
+    fn cropped_translucent_images_batch_in_order_after_culling() {
+        use kui_core::{Color, Core, NodeSpec, Rect, Size};
+        let Some(gpu) = test_gpu() else { return };
+        let mut renderer = Renderer::windowless(&gpu, wgpu::TextureFormat::Rgba8Unorm).unwrap();
+        let mut core = Core::new();
+        let id = core.resources.add_image(2, 1, vec![255; 8]);
+        assert!(core.update_image(id, 2, 1, vec![255, 0, 0, 128, 0, 0, 255, 128]));
+        let mut ui = core.frame(Size::new(12., 16.), 1.);
+        for _ in 0..2 {
+            ui.image(id, NodeSpec::column().size(8., 8.));
+        }
+        ui.finish();
+        let (src, atlas) = core.drawn();
+        let mut dl = DisplayList {
+            viewport: src.viewport,
+            scale: 1.,
+            clips: src.clips.clone(),
+            textures: src.textures.clone(),
+            texture_pixels: src.texture_pixels.clone(),
+            ..Default::default()
+        };
+        dl.textures[0].uv = [0, 0, 1, 1];
+        dl.textures[1].uv = [1, 0, 1, 1];
+        let (mut a, mut b) = (src.quads[0], src.quads[1]);
+        a.border_w = 1.;
+        b.border_w = 1.;
+        b.rect = Rect::new(4., 0., 8., 8.);
+        let hidden = Quad {
+            kind: QuadKind::Solid,
+            rect: Rect::new(-20., 0., 10., 8.),
+            color: Color::WHITE,
+            ..a
+        };
+        let divider = Quad {
+            kind: QuadKind::Solid,
+            color: Color::TRANSPARENT,
+            border_w: 0.,
+            ..a
+        };
+        dl.quads = vec![a, divider, b];
+        let separate = renderer.capture(&dl, atlas).unwrap();
+        dl.quads = vec![hidden, a, b, hidden];
+        let batched = renderer.capture(&dl, atlas).unwrap();
+        assert_eq!(renderer.visibility.len(&dl), 2);
+        assert_eq!(separate, batched);
+        let overlap = &batched.rgba[24..28];
+        assert!(overlap[2] > overlap[0] && overlap[0] > 0, "{overlap:?}");
+        dl.quads = vec![hidden; 10000];
+        renderer.capture(&dl, atlas).unwrap();
+        assert_eq!(renderer.visibility.len(&dl), 0);
+    }
+
+    #[test]
+    fn fragments_share_the_pipeline_and_keep_their_parameters_after_culling() {
+        use kui_core::{Core, NodeSpec, Size};
+        let Some(gpu) = test_gpu() else { return };
+        let mut renderer = Renderer::windowless(&gpu, wgpu::TextureFormat::Rgba8Unorm).unwrap();
+        let mut core = Core::new();
+        let f = core
+            .add_fragment(
+                "fn fragment(in: FragmentIn, params: array<vec4<f32>, 4>) -> vec4<f32> {
+                return params[0];
+            }",
+            )
+            .unwrap();
+        let mut ui = core.frame(Size::new(4., 8.), 1.);
+        for rgba in [[1., 0., 0., 1.], [0., 1., 0., 1.]] {
+            ui.fragment(f, &rgba, NodeSpec::column().size(4., 4.));
+        }
+        ui.finish();
+        let (src, atlas) = core.drawn();
+        let hidden = Quad {
+            kind: QuadKind::Solid,
+            rect: kui_core::Rect::new(0., 8., 10., 8.),
+            ..src.quads[0]
+        };
+        let dl = DisplayList {
+            viewport: src.viewport,
+            scale: 1.,
+            clips: src.clips.clone(),
+            quads: vec![hidden, src.quads[0], hidden, src.quads[1]],
+            fragments: src.fragments.clone(),
+            fragment_sources: src.fragment_sources.clone(),
+            ..Default::default()
+        };
+        let capture = renderer.capture(&dl, atlas).unwrap();
+        assert_eq!(capture.rgba[..4], [255, 0, 0, 255]);
+        assert_eq!(capture.rgba[64..68], [0, 255, 0, 255]);
+        assert_eq!(renderer.prepare(&dl).fragment_pipelines.len(), 1);
+    }
+
+    #[test]
+    fn final_projection_selects_the_visible_rows() {
+        use kui_core::{Color, Core, NodeSpec, Size};
+        let Some(gpu) = test_gpu() else { return };
+        let mut r = Renderer::windowless(&gpu, wgpu::TextureFormat::Rgba8Unorm).unwrap();
+        let mut c = Core::new();
+        let mut ui = c.frame(Size::new(8., 100.), 1.);
+        for _ in 0..10_000 {
+            ui.leaf(NodeSpec::row().size(8., 1.).bg(Color::WHITE));
+        }
+        ui.finish();
+        let (dl, atlas) = c.drawn();
+        assert_eq!(dl.quads.len(), 10000);
+        let small = r.capture(dl, atlas).unwrap();
+        assert_eq!(r.visibility.len(dl), 100);
+        assert_eq!(small.rgba, vec![255; 8 * 100 * 4]);
+        let (dl, atlas) = c.output_for_surface(Size::new(8., 180.));
+        let large = r.capture(dl, atlas).unwrap();
+        assert_eq!(r.visibility.len(dl), 180);
+        assert_eq!(large.rgba, vec![255; 8 * 180 * 4]);
     }
 
     #[test]
