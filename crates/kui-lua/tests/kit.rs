@@ -161,7 +161,13 @@ fn presentation_routes_real_window_contexts_to_audience_and_presenter_views() {
     r.frames(2);
     assert_eq!(r.core.window_title(), Some("A talk — Presenter"));
     let tree = r.core.access_tree();
-    for label in ["Speaker notes", "Next", "Display", "Timer"] {
+    for label in [
+        "Speaker notes",
+        "Next slide",
+        "Display",
+        "Timer",
+        "End of presentation",
+    ] {
         assert!(
             tree.nodes.iter().any(|n| n.name.as_deref() == Some(label)),
             "missing {label}"
@@ -170,8 +176,9 @@ fn presentation_routes_real_window_contexts_to_audience_and_presenter_views() {
     let next = tree
         .nodes
         .iter()
-        .find(|n| n.name.as_deref() == Some("Next"))
+        .find(|n| n.name.as_deref() == Some("Next slide"))
         .unwrap();
+    assert!(next.disabled, "the final slide has no next action");
     assert!(
         next.rect.y >= 34.0 && next.rect.y < 90.0,
         "navigation belongs below the titlebar"
@@ -243,13 +250,20 @@ fn presentation_routes_real_window_contexts_to_audience_and_presenter_views() {
             .access_tree()
             .nodes
             .iter()
-            .any(|n| n.name.as_deref() == Some("Overview"))
+            .any(|n| n.name.as_deref() == Some("Back to notes"))
     );
     std::mem::swap(&mut r.core, &mut other);
     r.frames(2);
     assert!(!r.core.access_tree().nodes.iter().any(|n| matches!(
         n.name.as_deref(),
-        Some("Overview" | "Speaker notes" | "Restart…" | "Presenter" | "Slide 1 of 1")
+        Some(
+            "Overview"
+                | "Back to notes"
+                | "Speaker notes"
+                | "Restart…"
+                | "Presenter"
+                | "Slide 1 of 1"
+        )
     )));
     assert!(r.warnings.is_empty(), "{:?}", r.warnings);
 }

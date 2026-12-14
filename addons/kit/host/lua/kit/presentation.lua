@@ -208,11 +208,22 @@ function Session:navigate(position, source)
   end
 end
 function Session:present_slide() self:navigate(copy(self.model.preview)) end
+-- The presenter preview and Next must always agree, including reveals.
+local function next_position(session, source)
+  local p = session:position(source)
+  if p.step < (session.counts[p.key] or 0) then
+    p.step = p.step + 1
+  elseif p.index < #session.deck.slides then
+    p.index, p.step = p.index + 1, 0
+    p.key = session.deck.slides[p.index].key
+  else
+    return nil
+  end
+  return p
+end
 function Session:next(source)
-  local m = self:position(source)
-  if m.step < (self.counts[m.key] or 0) then m.step = m.step + 1
-  elseif m.index < #self.deck.slides then m.index, m.step = m.index + 1, 0 end
-  m.key = self.deck.slides[m.index].key; self:navigate(m, source)
+  local next = next_position(self, source)
+  if next then self:navigate(next, source) end
 end
 function Session:previous(source)
   local m = self:position(source)
@@ -288,6 +299,9 @@ function Session:update(msg)
     local k, code = msg.key, msg.key.code:lower()
     if k["repeat"] and code ~= "left" and code ~= "right" and code ~= "up" and code ~= "down" and code ~= "pageup" and code ~= "pagedown" then return m end
     if presenter_shortcut(self.deck, k) then self:update(message("presenter"))
+    elseif m.help or m.confirm_restart then
+      -- Shortcuts from a modal must never advance the audience's slide.
+      if code == "escape" then m.help, m.confirm_restart = false, false end
     elseif (k.super or k.ctrl) and code == "enter" and msg.source == "presenter" then self:present_slide()
     elseif not (k.super or k.ctrl or k.alt) then
       if code == "?" or (code == "/" and k.shift) then self:update(message("help"))
@@ -298,8 +312,7 @@ function Session:update(msg)
       elseif code == "o" then self:update(message("overview"))
       elseif code == "f" then self:update(message("fullscreen"))
       elseif code == "escape" then
-        if m.help then m.help = false elseif m.confirm_restart then m.confirm_restart = false
-        elseif m.overview then m.overview = false; self:pace() elseif self.fullscreen then self:update(message("fullscreen")) end
+        if m.overview then m.overview = false; self:pace() elseif self.fullscreen then self:update(message("fullscreen")) end
       elseif code == "tab" then self.tab = { window = msg.window_id or 0, backwards = k.shift } end
     end
   end
@@ -345,15 +358,30 @@ function Session:preview(index, w, h, step, action)
     column { width = w, height = h, float = { anchor = "parent" }, keep_focus = true,
       cursor = action and "pointer" or nil, on_click = action or message("preview"), on_hover = message("preview") } }
 end
-function Session:overview()
-  local items = { width = "grow", gap = 20, cross_gap = 20, min_column = 320 }
+function Session:overview(env)
+  local m, selected = self.model, self:position("presenter")
+  local width = math.max(160, env.viewport_w - 48)
+  local count = math.max(1, math.floor((width + 16) / 308))
+  local card_width = math.floor((width + 16) / count) - 16
+  local preview_width = card_width - 24
+  local items = { width = "grow", gap = 16, cross_gap = 16, wrap_children = true }
   for i, slide in ipairs(self.deck.slides) do
-    items[#items + 1] = column { width = "grow", gap = 10,
-      self:preview(i, 320, 200, nil, message("jump", { slide = slide.key, source = "presenter" })),
-      kit.button({ label = string.format("%02d  %s", i, slide.title or slide.key), on_press = message("jump", { slide = slide.key, source = "presenter" }) }) }
+    local here = i == selected.index
+    local jump = message("jump", { slide = slide.key, source = "presenter" })
+    local name = string.format("%02d  %s", i, slide.title or slide.key)
+    items[#items + 1] = column { key = "overview." .. slide.key, role = "button", label = name,
+      width = card_width, gap = 10, pad = 12, bg = "$kitPanel", hover_bg = "$kitRaised",
+      border = { w = here and 2 or 1, color = here and "$kitAccent" or "$kitRule" },
+      radius = "$kitRadius", cursor = "pointer", focus_ring = "$kitFocus", on_click = jump,
+      self:preview(i, preview_width, preview_width * self.size.height / self.size.width, here and selected.step or 0, jump),
+      row { width = "grow", gap = 6, cross_align = "center",
+        column { width = "grow", text(name, { size = "$kitSize", family = "$kitUi", color = "$kitFg",
+          bold = here, max_lines = 1, ellipsis = true }) },
+        i == m.index and kit.badge({ label = "Audience", tone = "accent" }) or nil } }
   end
-  return column { width = "grow", height = "grow", pad = 32, gap = 24, scroll_y = true,
-    label("Overview", "$kitSizeTitle", "$kitFg", true), row(items) }
+  return column { width = "grow", height = "grow", pad = 20, gap = 16, scroll_y = true,
+    label(m.live_sync and "Choose a slide to show the audience" or "Choose a slide to preview privately",
+      "$kitSizeTitle", "$kitFg", true), row(items) }
 end
 function Session:menu(env)
   if self.options.snapshot or env.platform ~= "macos" then return nil end
@@ -389,32 +417,37 @@ function Session:dialogs(env)
     })
   end
 end
-function Session:presenter(env)
-  local m, selected = self.model, self:position("presenter")
+local function presenter_notes(self, env, selected, upcoming, wide, clock)
+  local m = self.model
+  local step_count = self.counts[selected.key] or 0
   local slide = self.deck.slides[selected.index]
-  self.presenter_id = env.window.id
-  local wide = env.viewport_w >= 900
   local width = math.max(240, math.min(900, env.viewport_w - (wide and 392 or 56)))
-  local next_index = math.min(selected.index + 1, #self.deck.slides)
+  local aspect = self.size.width / self.size.height
+  -- Reserve room for speaker notes on a short or portrait display.
+  width = math.min(width, math.max(150, env.viewport_h - 315) * aspect)
+  local next_slide = upcoming and self.deck.slides[upcoming.index]
   local next_width = wide and 296 or math.min(400, width)
   local display_choices = { { value = "current", label = "Current display" } }
   for i, name in ipairs(env.display_names()) do display_choices[#display_choices + 1] = { value = tostring(i - 1), label = name } end
-  local elapsed = math.floor(self:elapsed() / 1000)
-  local integrated = self.options.toolbar_in_titlebar == true and env.window.custom_chrome
   local current = column { width = "grow", height = wide and "grow" or nil, gap = 16,
     kit.panel({ title = m.live_sync and "Current slide" or "Private preview", subtitle = slide.title or slide.key }, {
-      self:preview(selected.index, width, width * self.size.height / self.size.width, selected.step),
+      row { width = "grow", main_align = "center",
+        self:preview(selected.index, width, width / aspect, selected.step) },
     }),
     kit.panel({ title = "Speaker notes", grow = wide, scroll = wide }, {
       kit.markdown({ text = slide.notes and slide.notes ~= "" and slide.notes or "No notes for this slide." }),
     }),
   }
   local sidebar = column { width = wide and 320 or "grow", height = wide and "grow" or nil, gap = 16, scroll_y = wide,
-    kit.panel({ title = "Up next", subtitle = self.deck.slides[next_index].title or self.deck.slides[next_index].key }, {
-      self:preview(next_index, next_width, next_width * self.size.height / self.size.width, 0),
+    upcoming and kit.panel({ title = "Up next",
+      subtitle = upcoming.index == selected.index and ("Reveal " .. upcoming.step .. " of " .. step_count)
+        or next_slide.title or next_slide.key }, {
+      self:preview(upcoming.index, next_width, next_width / aspect, upcoming.step),
+    }) or kit.panel({ title = "End of presentation" }, {
+      label("This is the final slide.", nil, "$kitMuted"),
     }),
     kit.panel({ title = "Timer" }, {
-      kit.stat({ label = "Elapsed", value = string.format("%02d:%02d", elapsed // 60, elapsed % 60) }),
+      kit.stat({ label = m.running and "Running" or "Elapsed", value = clock }),
       row { gap = 6,
         kit.button({ label = m.running and "Pause timer" or "Start timer", icon = m.running and "pause" or "play", on_press = message("timer") }),
         kit.button({ label = "Reset timer", on_press = message("reset-timer") }) },
@@ -424,28 +457,46 @@ function Session:presenter(env)
       kit.button({ label = "Show audience", icon = "external", on_press = message("audience") }),
     }),
   }
-  local body = m.overview and self:overview() or (wide and row or column) { width = "grow", height = "grow", pad = 16, gap = 16,
+  return (wide and row or column) { width = "grow", height = "grow", pad = 16, gap = 16,
     scroll_y = not wide, current, sidebar }
+end
+
+function Session:presenter(env)
+  local m, selected = self.model, self:position("presenter")
+  self.presenter_id = env.window.id
+  local wide = env.viewport_w >= 900
+  local upcoming = next_position(self, "presenter")
+  local step_count = self.counts[selected.key] or 0
+  local elapsed = math.floor(self:elapsed() / 1000)
+  local clock = string.format("%02d:%02d", elapsed // 60, elapsed % 60)
+  local integrated = self.options.toolbar_in_titlebar == true and env.window.custom_chrome
+  local body = m.overview and self:overview(env) or presenter_notes(self, env, selected, upcoming, wide, clock)
   return column { width = "grow", height = "grow", bg = "$kitBg",
     env.window.custom_chrome and not integrated and titlebar { title = (self.deck.title or "Presentation") .. " — Presenter" } or nil,
     kit.toolbar({ window_chrome = integrated }, {
-      label(self.deck.title or "Presentation", "$kitSizeTitle", "$kitFg", true),
-      kit.button({ label = m.overview and "Back to notes" or "Overview", on_press = message("overview") }),
+      wide and text(self.deck.title or "Presentation", { size = "$kitSizeTitle", family = "$kitUi", color = "$kitFg",
+        bold = true, max_lines = 1, ellipsis = true }) or nil,
+      kit.button({ label = m.overview and "Back to notes" or "Overview", shortcut = "O", pressed = m.overview, on_press = message("overview") }),
       trailing = {
         kit.button({ label = "Restart…", icon = "reset", on_press = message("restart-request") }),
-        kit.button({ label = "Previous", disabled = selected.index == 1 and selected.step == 0,
+        kit.button({ label = "Previous", icon = "chevron_left", tooltip = "Previous reveal or slide (←)", disabled = selected.index == 1 and selected.step == 0,
           on_press = message("previous", { source = "presenter" }) }),
-        kit.button({ label = "Next", variant = m.live_sync and "primary" or "default",
-          disabled = selected.index == #self.deck.slides and selected.step >= (self.counts[selected.key] or 0),
+        kit.button({ label = upcoming and upcoming.index == selected.index and "Reveal next" or "Next slide",
+          icon = "chevron_right", tooltip = "Next reveal or slide (→)", variant = m.live_sync and "primary" or "default",
+          disabled = not upcoming,
           on_press = message("next", { source = "presenter" }) }),
         not m.live_sync and kit.button({ label = "Present slide", variant = "primary", on_press = message("present-slide") }) or nil,
       },
     }), body,
     kit.statusbar({}, {
       label(string.format("Slide %d of %d", selected.index, #self.deck.slides), nil, "$kitMuted"),
-      label(string.format("Step %d of %d", selected.step, self.counts[selected.key] or 0), nil, "$kitMuted"),
+      step_count > 0 and label(string.format("Step %d of %d", selected.step, step_count), nil, "$kitMuted") or nil,
+      kit.button({ label = clock, icon = m.running and "pause" or "play", variant = "ghost",
+        name = m.running and "Pause timer" or "Start timer", tooltip = m.running and "Pause timer" or "Start timer",
+        on_press = message("timer") }),
       trailing = { not m.live_sync and label(string.format("Audience: slide %d · step %d", m.index, m.step), nil, "$kitMuted") or nil,
-        kit.switch({ key = "live-sync", label = "Live sync", on = m.live_sync, on_toggle = message("live-sync") }), label("?  Shortcuts", nil, "$kitMuted") },
+        kit.switch({ key = "live-sync", label = "Live sync", on = m.live_sync, on_toggle = message("live-sync") }),
+        kit.button({ label = "Shortcuts", variant = "ghost", shortcut = "?", on_press = message("help") }) },
     }), self:dialogs(env),
   }
 end
