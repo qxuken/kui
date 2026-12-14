@@ -4753,7 +4753,7 @@ impl mlua::FromLua for NodeKey {
                 ffi::LUA_TSTRING => {
                     let mut len = 0;
                     let ptr = ffi::lua_tolstring(state, idx, &mut len);
-                    NodeKey::of_bytes(std::slice::from_raw_parts(ptr as *const u8, len))
+                    NodeKey::of_bytes(std::slice::from_raw_parts(ptr.cast(), len))
                 }
                 ffi::LUA_TNUMBER if ffi::lua_isinteger(state, idx) != 0 => {
                     NodeKey::Int(ffi::lua_tointeger(state, idx))
