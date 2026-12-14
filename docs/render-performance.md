@@ -2,6 +2,8 @@
 
 14 December 2026 · Apple M3 Pro · Metal · Rust 1.99.1 · baseline [7424cc5b](https://github.com/qxuken/kui/tree/7424cc5b)
 
+The [application audit](app-performance.md) follows these measurements through Carnet, Kawoosh, editor access, C snapshots and image uniforms.
+
 From the checkout root, run the [offscreen workload](../scripts/render-cost.rs) with the pinned Rust toolchain. The optional Git revision builds a second, compatible renderer against the current core and dependencies. Comparison mode needs Python 3 and tar. Without a revision the script measures only the checkout and prints capture hashes.
 
 ```sh
