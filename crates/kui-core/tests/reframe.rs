@@ -354,6 +354,77 @@ fn replay_publishes_fresh_bounds_and_trace_ids() {
 }
 
 #[test]
+fn a_second_window_cannot_validate_a_stale_root() {
+    use kui_core::{
+        Color, Core, Extension, Extensions, Instance, Keyframe, NodeSpec, Size, Transition, Ui,
+        UiEvent, Value, WindowId,
+    };
+    use std::{cell::Cell, rc::Rc};
+    struct Root(Rc<Cell<u64>>);
+    impl Extension for Root {
+        fn name(&self) -> &str {
+            "revision"
+        }
+        fn root_state(&self) -> Option<u64> {
+            Some(self.0.get())
+        }
+        fn view(&mut self, _: &Instance<'_>, ui: &mut Ui<'_>) -> Result<(), String> {
+            ui.leaf(
+                NodeSpec::column()
+                    .size(self.0.get() as f32 * 40., 30.)
+                    .bg(Color::hex(0xdd0000ff)),
+            );
+            Ok(())
+        }
+        fn on_event(&mut self, _: &UiEvent) -> Vec<Value> {
+            vec![]
+        }
+    }
+
+    let mut a = Core::new();
+    let mut b = Core::new_in(a.session());
+    b.env.window.id = WindowId(1);
+    let rev = Rc::new(Cell::new(1));
+    let mut ext = Box::<Extensions>::default();
+    ext.push(Box::new(Root(rev.clone()))).unwrap();
+    let s = Size::new(640., 480.);
+    let build = |c: &mut Core, t: f64, mut ext: &mut Box<Extensions>| {
+        c.set_time(t);
+        let mut ui = c.frame_with(s, 1., &mut ext);
+        ui.leaf(
+            NodeSpec::column()
+                .size(20., 20.)
+                .bg(Color::hex(0x000000ff))
+                .transition_with(Transition::ms(1000.))
+                .keyframes(vec![Keyframe::default().at(0.5).bg(Color::hex(0xffffffff))]),
+        );
+        ui.finish();
+    };
+    let width = |c: &Core| c.drawn().0.quads.last().unwrap().rect.w;
+    build(&mut a, 0., &mut ext);
+    assert!(!a.reframe(s, 1.));
+    build(&mut a, 0.05, &mut ext);
+    rev.set(2);
+    assert!(!ext.roots_unchanged());
+    build(&mut b, 0.1, &mut ext);
+    assert_eq!(width(&b), 80.);
+    assert!(ext.roots_unchanged_for(b.env.window.id));
+    assert!(!ext.roots_unchanged_for(a.env.window.id));
+    assert!(!ext.roots_unchanged());
+    build(&mut a, 0.2, &mut ext);
+    assert!(ext.roots_unchanged());
+    assert_eq!(width(&a), 80.);
+    ext.forget_window(b.env.window.id);
+    assert!(!ext.roots_unchanged_for(b.env.window.id));
+    assert!(ext.roots_unchanged_for(a.env.window.id));
+    rev.set(3);
+    build(&mut a, 0.3, &mut ext);
+    build(&mut b, 0.4, &mut ext);
+    assert!(ext.roots_unchanged());
+    assert_eq!(width(&b), 120.);
+}
+
+#[test]
 fn rebuilt_tree_rebinds_transition_indices_after_insertion() {
     let mut c = Core::new();
     for (i, t) in [0., 0.05, 0.1].into_iter().enumerate() {

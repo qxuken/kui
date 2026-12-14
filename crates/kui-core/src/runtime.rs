@@ -2694,6 +2694,11 @@ pub trait Extension {
     /// placed it passed (ADR 0060); anything else is dropped — there is no
     /// untyped reply (ADR 0067).
     fn on_event(&mut self, ev: &UiEvent) -> Vec<Value>;
+
+    /// An instance disappeared from this window's declarations. Replayed
+    /// instances are still placed. Closing a window retires its instances
+    /// first and then passes None to release window-wide state.
+    fn unmount(&mut self, _window: crate::WindowId, _key: Option<Key>) {}
     /// The components this extension provides (ADR 0060, ADR 0067): names
     /// in its own vocabulary, placed by a host as `namespace/name` any
     /// number of times. [`crate::slot::ANY_COMPONENT`] takes every name.
@@ -2754,6 +2759,9 @@ pub trait Extension {
 /// library for one path (ADR 0059) — goes to `Launcher::extension_as` as
 /// it is.
 impl<E: Extension + ?Sized> Extension for Box<E> {
+    fn unmount(&mut self, window: crate::WindowId, key: Option<Key>) {
+        (**self).unmount(window, key)
+    }
     fn name(&self) -> &str {
         (**self).name()
     }

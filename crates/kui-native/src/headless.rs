@@ -683,7 +683,7 @@ impl DynHeadless<'_> {
         let state = self.app.view_state();
         let (view_ms, layout_ms) = if state.is_some()
             && state == self.view_state
-            && self.extensions.roots_unchanged()
+            && self.extensions.roots_unchanged_for(self.core.env.window.id)
             && self.core.reframe(self.viewport, self.scale)
         {
             (0.0, t_view.elapsed().as_secs_f32() * 1e3)

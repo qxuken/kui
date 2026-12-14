@@ -289,8 +289,8 @@ pub trait Fill {
     /// [`Extensions::route`] find the host's message for an event prop
     /// after the frame. `slot` is the slot the placer's own nodes are in
     /// (`None` for the host's view). Answers whether the instance heard
-    /// one of its own events since it was last filled, which a replay
-    /// cannot know about ([`FillAnswer::Heard`](crate::FillAnswer::Heard)).
+    /// one of its own events since it was last filled or replaced the
+    /// component at this key, both of which invalidate replay ([`FillAnswer::Heard`](crate::FillAnswer::Heard)).
     /// The default keeps nothing and heard nothing.
     fn placed(
         &mut self,
@@ -337,11 +337,12 @@ struct Entry {
     /// The generation its `root` was last placed in by someone: a root
     /// placed this frame is not placed again after the host's view.
     root_placed: u32,
-    /// The extension's [`Extension::root_state`] as its `root` was last
-    /// drawn, and the generation it was drawn in (backlog C138): what
-    /// [`Extensions::roots_unchanged`] compares.
-    root_kept: Option<u64>,
-    root_drawn: u32,
+}
+
+#[derive(Default)]
+struct RootSnapshot {
+    extension_count: usize,
+    revisions: Vec<(usize, Option<u64>)>,
 }
 
 /// The runner's extensions, each under the namespace the host gave it.
@@ -351,6 +352,7 @@ struct Entry {
 #[derive(Default)]
 pub struct Extensions {
     list: Vec<Entry>,
+    roots: rustc_hash::FxHashMap<WindowId, RootSnapshot>,
     /// Each window's component instances from its last frame: where
     /// events go and the messages its host passed for them (ADR 0060).
     instances: rustc_hash::FxHashMap<(WindowId, Key), PlacedInstance>,
@@ -365,6 +367,8 @@ pub struct Extensions {
 
 /// What [`Extensions::route`] needs of a placed instance after the frame.
 struct PlacedInstance {
+    provider: usize,
+    name: Box<str>,
     /// The origin that placed it, and the instance the placer's own nodes
     /// are in (`None` for the host's view).
     placer: OriginId,
@@ -513,8 +517,6 @@ impl Extensions {
             ext: Some(ext),
             spares,
             root_placed: self.generation.wrapping_sub(1),
-            root_kept: None,
-            root_drawn: self.generation.wrapping_sub(2),
         });
         Ok(origin)
     }
@@ -621,31 +623,47 @@ impl Extensions {
         }
     }
 
-    /// Whether every extension whose `root` the last build drew says its
-    /// root's state is what it was then ([`Extension::root_state`]): a
-    /// frame only an animation of the core's asks for may then be built
-    /// from the last tree (`Core::reframe`, backlog C138). An extension
-    /// that does not say is never still.
+    /// Conservative check for callers without a window ID.
     pub fn roots_unchanged(&self) -> bool {
-        // Component handlers can change private state without emitting
-        // to the host or changing an extension root's revision. A kept
-        // whole-window tree must not bypass their next placement.
-        if !self.heard.is_empty() {
+        self.heard.is_empty() && self.roots.keys().all(|&w| self.roots_unchanged_for(w))
+    }
+
+    /// Only the roots drawn into this window's retained tree can validate it.
+    pub fn roots_unchanged_for(&self, window: WindowId) -> bool {
+        if self.heard.iter().any(|(w, _)| *w == window) {
             return false;
         }
-        let last = self.generation.wrapping_sub(1);
-        self.list.iter().all(|e| {
-            e.root_drawn != last
-                || e.root_kept.is_some()
-                    && e.ext.as_ref().and_then(|x| x.root_state()) == e.root_kept
+        self.roots.get(&window).is_some_and(|snapshot| {
+            snapshot.extension_count == self.list.len()
+                && snapshot.revisions.iter().all(|&(i, rev)| {
+                    rev.is_some() && self.list[i].ext.as_ref().and_then(|x| x.root_state()) == rev
+                })
         })
     }
 
     /// Retire the routing records of a window that has closed. Other
     /// windows keep their instances and pending component invalidations.
     pub fn forget_window(&mut self, window: WindowId) {
-        self.instances.retain(|(w, _), _| *w != window);
+        self.roots.remove(&window);
+        self.retire_instances(window, None);
+        for entry in &mut self.list {
+            if let Some(ext) = entry.ext.as_mut() {
+                ext.unmount(window, None);
+            }
+        }
         self.heard.retain(|(w, _)| *w != window);
+    }
+
+    fn retire_instances(&mut self, window: WindowId, keep: Option<u32>) {
+        self.instances.retain(|&(w, key), r| {
+            if w != window || keep == Some(r.generation) {
+                return true;
+            }
+            if let Some(ext) = self.list[r.provider].ext.as_mut() {
+                ext.unmount(w, Some(key));
+            }
+            false
+        });
     }
 
     /// Draws `name` of the extension at `i` as its origin, at the cursor.
@@ -718,8 +736,11 @@ impl Extensions {
         };
         ui.fill_instance(origin, &slot, self, children, body);
         if name == ROOT_COMPONENT {
-            self.list[i].root_kept = ext.root_state();
-            self.list[i].root_drawn = self.generation;
+            self.roots
+                .entry(self.window)
+                .or_default()
+                .revisions
+                .push((i, ext.root_state()));
         }
         if spare {
             self.list[i].spares.push(ext);
@@ -751,6 +772,7 @@ impl TryFrom<Vec<Box<dyn Extension>>> for Extensions {
 impl Fill for Extensions {
     fn begin(&mut self, window: WindowId) {
         self.window = window;
+        self.roots.entry(window).or_default().revisions.clear();
     }
 
     fn finish(&mut self, ui: &mut Ui<'_>) {
@@ -758,8 +780,6 @@ impl Fill for Extensions {
         // still arrive; the rest are gone (ADR 0060).
         let generation = self.generation;
         let window = self.window;
-        self.instances
-            .retain(|(w, _), r| *w != window || r.generation == generation);
         // `heard` is pruned at the end, not here: the roots drawn below
         // place their instances after this point, and an instance a root
         // places (every instance of a runner app, whose view is its
@@ -792,12 +812,12 @@ impl Fill for Extensions {
             i += 1;
         }
         // After the roots, which record their instances under this one.
-        self.instances
-            .retain(|(w, _), r| *w != window || r.generation == generation);
+        self.retire_instances(window, Some(generation));
         if !self.heard.is_empty() {
             let instances = &self.instances;
             self.heard.retain(|k| instances.contains_key(k));
         }
+        self.roots.entry(window).or_default().extension_count = self.list.len();
         self.generation = generation.wrapping_add(1);
     }
 
@@ -840,31 +860,40 @@ impl Fill for Extensions {
         let generation = self.generation;
         let address = (self.window, key);
         let heard = !self.heard.is_empty() && self.heard.remove(&address);
-        match self.instances.get_mut(&address) {
-            Some(rec) => {
+        let mut replaced = false;
+        if let Some(rec) = self.instances.get_mut(&address) {
+            if rec.name.as_ref() == full_name {
                 if !rec.same_events(props) {
                     rec.events = PlacedInstance::events_of(props);
                 }
                 rec.placer = placer;
                 rec.slot = slot;
                 rec.generation = generation;
+                return heard;
             }
-            None => {
-                let (ns, _) = split_name(full_name);
-                if self.list.iter().any(|e| e.namespace == ns) {
-                    self.instances.insert(
-                        address,
-                        PlacedInstance {
-                            placer,
-                            slot,
-                            events: PlacedInstance::events_of(props),
-                            generation,
-                        },
-                    );
-                }
+            // A key identifies a position. A different component at that
+            // position must start fresh, even with exactly the same props.
+            if let Some(ext) = self.list[rec.provider].ext.as_mut() {
+                ext.unmount(self.window, Some(key));
             }
+            self.instances.remove(&address);
+            replaced = true;
         }
-        heard
+        let (ns, _) = split_name(full_name);
+        if let Some(provider) = self.list.iter().position(|e| e.namespace == ns) {
+            self.instances.insert(
+                address,
+                PlacedInstance {
+                    provider,
+                    name: full_name.into(),
+                    placer,
+                    slot,
+                    events: PlacedInstance::events_of(props),
+                    generation,
+                },
+            );
+        }
+        heard || replaced
     }
 
     fn contributions(&self, slot: &str) -> Vec<String> {
@@ -885,6 +914,9 @@ impl Fill for Extensions {
 }
 
 impl<F: Fill + ?Sized> Fill for &mut F {
+    fn begin(&mut self, window: WindowId) {
+        F::begin(&mut **self, window);
+    }
     fn finish(&mut self, ui: &mut Ui<'_>) {
         F::finish(&mut **self, ui);
     }
@@ -917,6 +949,9 @@ impl<F: Fill + ?Sized> Fill for &mut F {
 }
 
 impl<F: Fill + ?Sized> Fill for Box<F> {
+    fn begin(&mut self, window: WindowId) {
+        F::begin(&mut **self, window);
+    }
     fn finish(&mut self, ui: &mut Ui<'_>) {
         F::finish(&mut **self, ui);
     }

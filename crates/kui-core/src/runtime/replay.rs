@@ -79,7 +79,7 @@ pub enum FillAnswer {
     /// frame beyond its nodes, pushed through a door the journal does
     /// not know, or its view failed.
     NotReplayable = 4,
-    /// The component instance heard one of its own events since it was
+    /// The component at this key changed or heard its own event since it was
     /// filled, so its extension's state may have moved with it: a wheel
     /// that zoomed a waterfall, a drag that moved a split. (Code 5 was
     /// the slot's `Moved`, gone with name-keyed slots, ADR 0067.)

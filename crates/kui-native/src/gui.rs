@@ -2722,7 +2722,7 @@ impl DynShell<'_> {
             (0.0, t_view.elapsed().as_secs_f32() * 1e3)
         } else if state.is_some()
             && state == pane.view_state
-            && extensions.roots_unchanged()
+            && extensions.roots_unchanged_for(pane.core.env.window.id)
             && pane.core.reframe(viewport, scale)
         {
             (0.0, t_view.elapsed().as_secs_f32() * 1e3)
