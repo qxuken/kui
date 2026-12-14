@@ -5767,6 +5767,35 @@ w:dispatch("run")
     );
 }
 
+/// File associations must route documents to the inspector. Even a valid
+/// executable archive must stay inert until a separate Run action.
+#[test]
+fn desktop_previews_a_bundle_instead_of_running_it() {
+    let dir = packer("desktop-bundle");
+    std::fs::write(dir.join("main.lua"), "kui.exit(42)").unwrap();
+    let packed = kui(&dir, &["pack", "--format", "kui", "--out", "dist"], 60);
+    assert!(packed.status.success(), "{}", out(&packed));
+    let bundle = dir.join("dist/packer-2.0.0.kui");
+    let file = "Example App.KUI";
+    std::fs::rename(bundle, dir.join(file)).unwrap();
+    let mut cmd = Command::new(KUI);
+    cmd.current_dir(&dir)
+        .env("KUI_CACHE_DIR", dir.join("cache"))
+        .args([
+            "desktop",
+            file,
+            "--shot",
+            "preview.png",
+            "--size",
+            "480x420",
+        ]);
+    let preview = run_kui(cmd, 60);
+    assert!(preview.status.success(), "{}", out(&preview));
+    assert!(dir.join("preview.png").is_file());
+    let run = kui(&dir, &["run", file, "--headless"], 60);
+    assert_eq!(run.status.code(), Some(42), "{}", out(&run));
+}
+
 #[test]
 fn throwing_worker_message_reaches_the_parent_instead_of_parking() {
     let dir = app(

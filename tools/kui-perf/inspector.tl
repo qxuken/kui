@@ -196,7 +196,7 @@ function inspector.new(rec: kui.Recording, prefs: state.Prefs): Inspector
   local st: Inspector = {
     rec = rec, session = s, follow = false, frame = -1, span = -1,
     tab = "frames", pane = "detail", split = prefs.split or 0.42, dock = prefs.dock or 0.58,
-    lanes = {}, series = {}, origins = {}, name = prefs.name or "", min_us = prefs.min_us or 0,
+    lanes = {}, series = {}, origins = prefs.origins or {}, name = prefs.name or "", min_us = prefs.min_us or 0,
     frames = prefs.frames or "all", devtools = prefs.devtools == true, search_focus = 0,
     sorts = {}, shown = {},
   }
@@ -314,6 +314,7 @@ end
 -- Selects span row `row`, the window moved to show it when it is out.
 local function select_span(st: Inspector, row: integer)
   if not row then return end
+  st.pane = "detail"
   st.span = row
   st.span_ref = st.rec.spans:get(row, "id") as integer
   local s = span_at(st, row)
@@ -367,6 +368,12 @@ function inspector.focus(st: Inspector, flag: string, value: string)
   st.follow = false
 end
 
+local function fit_recording(st: Inspector)
+  local lo, hi = extent(st)
+  set_window(st, lo, hi)
+  st.follow = false
+end
+
 local function fit(st: Inspector)
   if st.r0 then
     set_window(st, st.r0, st.r1)
@@ -403,9 +410,9 @@ function inspector.key(st: Inspector, key: {string:any}): boolean
   elseif c == "w" then set_window(st, mid - len / 4, mid + len / 4); st.follow = false
   elseif c == "s" then set_window(st, mid - len, mid + len); st.follow = false
   elseif c == "a" then set_window(st, st.v0 - len / 5, st.v1 - len / 5); st.follow = false
-  elseif c == "d" then set_window(st, st.v0 + len / 5, st.v1 + len / 5)
+  elseif c == "d" then set_window(st, st.v0 + len / 5, st.v1 + len / 5); st.follow = false
   elseif c == "f" or c == "z" then fit(st)
-  elseif c == "0" then local lo, hi = extent(st); set_window(st, lo, hi)
+  elseif c == "0" then fit_recording(st)
   elseif c == "/" then st.search_focus = st.search_focus + 1
   elseif c == "escape" then
     if st.r0 then st.r0, st.r1 = nil, nil else st.frame, st.span, st.frame_ref, st.span_ref = -1, -1, nil, nil end
@@ -419,6 +426,7 @@ end
 -- pans, a pixel the window's width over `w`.
 local function wheel(st: Inspector, s: {string:any}, at: function(number): number, w: number)
   local a, b = st.v0, st.v1
+  if b <= a then return end
   local about = math.max(a, math.min(b, at((s.x or 0) as number)))
   local factor = math.exp(-((s.dy or 0) as number) * 0.005 - ((s.zoom or 0) as number))
   local len = math.max((b - a) * factor, 0.01)
@@ -476,6 +484,7 @@ function inspector.update(st: Inspector, msg: Msg): boolean
     local r = msg.range
     if r.length > 0 then st.r0, st.r1 = r.start, r.start + r.length else st.r0, st.r1 = nil, nil end
   elseif k == "ins_span" then
+    if msg.select.row >= 0 then st.pane = "detail" end
     st.span = msg.select.row
     st.span_ref = st.span >= 0 and st.rec.spans:get(st.span, "id") as integer or nil
   elseif k == "ins_frame" then
@@ -549,10 +558,17 @@ function inspector.update(st: Inspector, msg: Msg): boolean
       wheel(st, msg.scroll, function(x: number): number return lo + (x - r.x) / r.w * (hi - lo) end,
         r.w * (st.v1 - st.v0) / math.max(hi - lo, 1e-9))
     end
-  elseif k == "ins_tab" then st.tab = msg.change.value as string
-  elseif k == "ins_pane" then st.pane = msg.change.value as string
+  elseif k == "ins_tab" or k == "ins_pane" then
+    -- Keep the user's table active across the dock breakpoint. Detail
+    -- occupies its own column when wide, so it never replaces that table.
+    st.pane = msg.change.value as string
+    if st.pane ~= "detail" then st.tab = st.pane end
   elseif k == "ins_split" then st.split = msg.resize.fraction
   elseif k == "ins_dock" then st.dock = msg.resize.fraction
+  elseif k == "ins_toggle_filters" then st.filters_open = not st.filters_open
+  elseif k == "ins_filters_reset" then
+    st.name, st.min_us, st.frames, st.origins, st.devtools = "", 0, "all", {}, false
+    apply_filter(st)
   elseif k == "ins_name" then st.name = msg.change.text as string; apply_filter(st)
   elseif k == "ins_frames" then st.frames = msg.change.value as string; apply_filter(st)
   elseif k == "ins_min" then st.min_us = tonumber(msg.change.value as string) or 0; apply_filter(st)
@@ -566,7 +582,7 @@ function inspector.update(st: Inspector, msg: Msg): boolean
       if n == msg.name then table.remove(st.lanes, i); found = true break end
     end
     if not found then st.lanes[#st.lanes + 1] = msg.name end
-  elseif k == "ins_fit" then local lo, hi = extent(st); set_window(st, lo, hi)
+  elseif k == "ins_fit" then fit_recording(st)
   elseif k == "ins_latest" then
     st.follow = true
     local lo, hi = extent(st)
@@ -693,8 +709,10 @@ local function detail(st: Inspector): kui.Node
     end
   end
   if st.frame < 0 and not st.frame_ref then
-    return kit.empty({ key = "no-frame", title = "Nothing selected",
-      detail = "Pick a frame in the table (← → or h l walk them; [ ] the slow ones, { } the burns), or a span in the timeline." })
+    return column { key = "no-frame", width = "grow", height = "grow",
+      main_align = "center", cross_align = "center", gap = 6,
+      text("Click a span or use ← and → to inspect frames.",
+        { size = "$kitSize", family = "$kitUi", color = "$kitMuted", wrap = "word" } as kui.text) }
   end
   local f = frame_detail(st)
   if not f then return kit.empty({ key = "gone", title = "That frame is filtered out" }) end
@@ -735,8 +753,8 @@ local function detail(st: Inspector): kui.Node
   }
 end
 
-local function col(field: string, title: string, width?: number, mono?: boolean): kit.Column
-  return { field = field, title = title, width = width, mono = mono, align = mono and "end" or nil } as kit.Column
+local function col(field: string, title: string, width?: number, mono?: boolean, priority?: integer): kit.Column
+  return { field = field, title = title, width = width, priority = priority, mono = mono, align = mono and "end" or nil } as kit.Column
 end
 
 local function table_for(st: Inspector, tab: string): kui.Node
@@ -758,9 +776,11 @@ local function table_for(st: Inspector, tab: string): kui.Node
     return kit.table({ key = "t-frames", rows = rows, selected = sel, sort = sort or "frame", descending = desc,
       on_sort = on_sort, on_select = { kind = "ins_frame" }, on_activate = { kind = "ins_activate", name = "frames" },
       grow = true, columns = {
-        col("frame", "frame", 70, true), col("work", "work", 70, true), col("build", "build", 70, true),
-        col("layout", "layout", 70, true), col("render", "render", 70, true), col("verdict", "verdict", 80),
-        col("causes", "why it ran"),
+        -- Phases and causes also appear in Detail. Keep the frame number,
+        -- work and verdict together even in a narrow dock.
+        col("frame", "frame", 60, true), col("work", "work", 66, true), col("build", "build", 60, true, 2),
+        col("layout", "layout", 60, true, 2), col("render", "render", 60, true, 2), col("verdict", "verdict", 74),
+        col("causes", "why it ran", nil, false, 1),
       } })
   end
   local t = st.tables or {}
@@ -800,35 +820,63 @@ local function tables(st: Inspector, with_detail: boolean): kui.Node
   if with_detail then tabs[1] = { value = "detail", label = "Detail" } end
   for _, t in ipairs(TABS) do tabs[#tabs + 1] = t as kit.Tab end
   local value = with_detail and st.pane or st.tab
+  local scroll = value == "detail" or value == "gaps"
   local body = value == "detail" and detail(st) or table_for(st, value)
-  return kit.tabs({ key = with_detail and "pane" or "tables", value = value, tabs = tabs,
-    on_change = { kind = with_detail and "ins_pane" or "ins_tab" } }, {
-    column { key = "tab-body", width = "grow", height = "grow", pad = { t = 8 }, body },
-  })
+  -- The split can make the table pane narrow even on a large display.
+  -- Swap only the control so resizing preserves the same table and selection.
+  local change = { kind = with_detail and "ins_pane" or "ins_tab" }
+  local choices: {kit.Choice} = {}
+  for i, tab in ipairs(tabs) do choices[i] = { value = tab.value, label = tab.label } end
+  return column { width = "grow", height = "grow", gap = 8,
+    when = {
+      { width = { below = 660, band = 16 }, hidden = { "tab-strip" } },
+      { width = { above = 660, band = 16 }, hidden = { "tab-picker" } },
+    },
+    column { key = "tab-strip", width = "grow", height = "$kitCtl",
+      kit.tabs({ key = with_detail and "pane" or "tables", value = value, tabs = tabs, on_change = change }, {}) },
+    row { key = "tab-picker", width = "grow", gap = 8, cross_align = "center", muted("Show"),
+      kit.select({ key = with_detail and "pane-choice" or "table-choice", width = 180, value = value, options = choices, on_change = change }) },
+    column { key = "tab-body", width = "grow", height = "grow", scroll_y = scroll,
+      pad = { r = scroll and 12 or 0 }, body },
+  }
 end
 
-local function filters(st: Inspector): kui.Node
-  local origins: kui.Props = { key = "origins", gap = 2, cross_align = "center", muted("Origins") }
+local function filters(st: Inspector, compact: boolean): kui.Node
+  local origins: kui.Props = { key = "origins", gap = 3, cross_align = "center", muted("Origins") }
   for _, name in ipairs((st.session.origins or {}) as {string}) do
     origins[#origins + 1] = kit.button({ key = "origin-" .. name, label = name, pressed = not st.origins[name],
       variant = "ghost", on_press = { kind = "ins_origin", name = name } })
   end
   origins[#origins + 1] = kit.button({ key = "origin-devtools", label = "devtools", pressed = st.devtools,
     variant = "ghost", on_press = { kind = "ins_devtools" } })
-  return row { key = "filters", width = "grow", gap = 8, cross_align = "center", wrap_children = true,
-    row { key = "name-box", width = 220,
-      kit.search({ key = "name", value = st.name, placeholder = "Span name", label = "Filter spans by name",
-        focus = st.search_focus, on_change = { kind = "ins_name" } }) },
-    kit.segmented({ key = "min", label = "Shortest span shown", value = tostring(math.floor(st.min_us)),
-      on_change = { kind = "ins_min" }, options = {
-        { value = "0", label = "all" }, { value = "50", label = "≥ 50 µs" },
-        { value = "500", label = "≥ 0.5 ms" }, { value = "5000", label = "≥ 5 ms" } } }),
-    kit.segmented({ key = "frames-filter", label = "Frames shown", value = st.frames,
-      on_change = { kind = "ins_frames" }, options = {
-        { value = "all", label = "all frames" }, { value = "slow", label = "only slow" },
-        { value = "changed", label = "hide unchanged" } } }),
-    row(origins),
+  local active = (st.name ~= "" and 1 or 0) + (st.min_us > 0 and 1 or 0) +
+    (st.frames ~= "all" and 1 or 0) + (st.devtools and 1 or 0)
+  for _, hidden in pairs(st.origins) do if hidden then active = active + 1 end end
+  local toggle = active == 0 and "Filters" or ("Filters (%d)"):format(active)
+  -- Keep the search and toggle together. Giving the options their own
+  -- line at compact widths leaves every choice reachable after Reset appears.
+  local root: kui.Props = { key = "filters", width = "grow", gap = compact and 6 or 10,
+    row { key = "controls", gap = 8, cross_align = "center",
+      row { key = "name-box", width = 180,
+        kit.search({ key = "name", value = st.name, placeholder = "Filter spans   /", label = "Filter spans by name",
+          focus = st.search_focus, on_change = { kind = "ins_name" } }) },
+      compact and kit.button({ key = "toggle", label = toggle, icon = "sliders", pressed = st.filters_open,
+        on_press = { kind = "ins_toggle_filters" } }) or nil,
+      active > 0 and kit.button({ label = "Reset filters", icon = "reset",
+        variant = "ghost", on_press = { kind = "ins_filters_reset" } }) or nil },
+    (not compact or st.filters_open) and row { key = "options", width = "grow", gap = 10, cross_gap = 6, cross_align = "center", wrap_children = true,
+      kit.segmented({ key = "min", label = "Shortest span shown", value = tostring(math.floor(st.min_us)),
+        on_change = { kind = "ins_min" }, options = {
+          { value = "0", label = "Any duration" }, { value = "50", label = "≥ 50 µs" },
+          { value = "500", label = "≥ 0.5 ms" }, { value = "5000", label = "≥ 5 ms" } } }),
+      kit.segmented({ key = "frames-filter", label = "Frames shown", value = st.frames,
+        on_change = { kind = "ins_frames" }, options = {
+          { value = "all", label = "All frames" }, { value = "slow", label = "Slow" },
+          { value = "changed", label = "Changed" } } }),
+      row(origins) } or nil,
   }
+  if compact then return column(root) end
+  return row(root)
 end
 
 local function timeline(st: Inspector, env: kui.Env): kui.Node
@@ -852,14 +900,15 @@ local function scope_label(st: Inspector): kui.Node
   local scope = st.stats.scope as {string:any}
   local summary = st.stats.summary as {string:any}
   local range = scope and scope.from and scope.to and (" · %s–%s"):format(ms(scope.from as number), ms(scope.to as number)) or ""
-  local filtered = (inspector.filtering(st) or not st.devtools) and " · filtered" or ""
+  local filtered = inspector.filtering(st) and " · filtered" or ""
   local incomplete = ((summary.frames or 0) as integer) - ((summary.complete_frames or 0) as integer)
   if incomplete > 0 then filtered = filtered .. (" · %d incomplete"):format(incomplete) end
   local work = (summary.work or {}) as {string:number}
   local tails = work.p99 and (" · work p95 %s / p99 %s"):format(ms(work.p95), ms(work.p99)) or ""
   if summary.over_budget_percent then tails = tails .. (" · %.1f%% over budget"):format(summary.over_budget_percent as number) end
   local frames, groups = (summary.frames or 0) as integer, (st.stats.matched or 0) as integer
-  return muted(("%d frame%s measured%s%s · %d span group%s, all shown"):format(frames, frames == 1 and "" or "s", range, filtered, groups, groups == 1 and "" or "s") .. tails)
+  return muted(("%d frame%s%s"):format(frames, frames == 1 and "" or "s", filtered) .. tails ..
+    (" · %d span group%s%s"):format(groups, groups == 1 and "" or "s", range))
 end
 
 function inspector.view(st: Inspector, env: kui.Env): kui.Node
@@ -870,14 +919,18 @@ function inspector.view(st: Inspector, env: kui.Env): kui.Node
     local moves = st.moves
     kui.timer.after(150, function() kui.dispatch({ kind = "ins_restat", value = moves }) end)
   end
+  local bounds = env.layout_of("inspector")
+  local compact = (bounds and bounds.w or env.viewport_w) < 860
   -- The bands (decision 9) by the body's own width, a container query
   -- (ADR 0069): wide, the detail beside the tables in the dock; narrower,
   -- one pane of tabs with the detail first, and under 700 px no lane
-  -- picker. Each band's pane is built and the other hidden, so a resize
-  -- lays out again and runs no view.
-  return column { key = "inspector", width = "grow", height = "grow", gap = 8, pad = { x = 10, t = 8 },
-    when = { { width = { below = 700, band = 24 }, hidden = { "lane-picker" } } },
-    filters(st),
+  -- picker. The filter row switches to a collapsible column at 860 px.
+  return column { key = "inspector", on_layout = { kind = "ins_layout" }, width = "grow", height = "grow", gap = 8, pad = { x = 10, t = 8 },
+    when = {
+      { width = { below = 700, band = 24 }, hidden = { "lane-picker" } },
+      { height = { below = 440, band = 16 }, hidden = compact and st.filters_open and { "overview", "lane-picker" } or { "lane-picker" } },
+    },
+    filters(st, compact),
     scope_label(st),
     overview(st, env),
     lane_picker(st),
@@ -895,7 +948,7 @@ function inspector.view(st: Inspector, env: kui.Env): kui.Node
           },
           column { key = "bottom", width = "grow", height = "grow",
             kit.split({ key = "bottom-split", fraction = st.split, min = 280, on_resize = { kind = "ins_split" } }, {
-              first = { column { key = "detail-pane", width = "grow", height = "grow", scroll_y = true, detail(st) } },
+              first = { column { key = "detail-pane", width = "grow", height = "grow", scroll_y = true, pad = { r = 12 }, detail(st) } },
               second = { column { key = "tables-pane", width = "grow", height = "grow", tables(st, false) } },
             }) },
           column { key = "pane-box", width = "grow", height = "grow", tables(st, true) },

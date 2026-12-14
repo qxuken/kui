@@ -521,6 +521,9 @@ pub fn install(lua: &Lua, kui: &Table) -> mlua::Result<()> {
         )?,
     )?;
     process.set("pid", std::process::id())?;
+    if let Ok(exe) = std::env::current_exe() {
+        process.set("executable", exe.to_string_lossy().as_ref())?;
+    }
     // `kui.process.command_line(pid)` (waits): the command a process was
     // started with, nil when there is none — what tells a stale pid that
     // is still ours from one the OS gave to another program.

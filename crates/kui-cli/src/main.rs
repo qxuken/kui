@@ -17,6 +17,7 @@
 
 mod compat;
 mod context;
+mod desktop;
 mod docs;
 mod effects;
 mod gallery;
@@ -82,6 +83,7 @@ usage:
   kui check [path]           type-check the app's .tl files
   kui new <dir>              start an app in dir
   kui types [path]           write editor declarations (LuaLS, Teal) into path/.kui/types
+  kui desktop [file]         inspect a .kuitrace or review a .kui app before running it
   kui perf [recording]       open a .kuitrace in kui-perf, the trace inspector (run options apply)
   kui perf <query> ...       explore or compare recordings without a window (kui perf --help)
   kui docs [query]           search this kui's docs; alone, open the book (see kui docs --help)
@@ -171,7 +173,9 @@ fn parse(argv: Vec<String>) -> Result<Args, String> {
         tooling: project::Tooling::default(),
     };
     match it.peek().map(String::as_str) {
-        Some("run" | "play" | "check" | "new" | "types" | "perf") => a.cmd = it.next().unwrap(),
+        Some("run" | "play" | "check" | "new" | "types" | "perf" | "desktop") => {
+            a.cmd = it.next().unwrap()
+        }
         Some("-h" | "--help" | "help") => {
             it.next();
             a.cmd = "help".into();
@@ -360,7 +364,23 @@ fn main() -> ExitCode {
     if let Some(packed) = packed::detect() {
         return exit(packed.and_then(run_packed));
     }
-    let argv: Vec<String> = std::env::args().skip(1).collect();
+    let mut argv: Vec<String> = std::env::args().skip(1).collect();
+    if let [cmd, dir] = argv.as_slice()
+        && cmd == "__stage-desktop"
+    {
+        return exit(desktop::stage(std::path::Path::new(dir)));
+    }
+    // File associations pass one path. A bundle confirmed in the viewer
+    // starts a separate "run" and Devtools can still open "perf".
+    if desktop::is_launcher()
+        && !matches!(
+            argv.first().map(String::as_str),
+            Some("run" | "perf" | "-V" | "--version")
+        )
+    {
+        argv.insert(0, "desktop".into());
+    }
+
     match argv.first().map(String::as_str) {
         Some("test") => return exit(testing::command(&argv[1..])),
         Some("__test-file") => return exit(testing::child(&argv[1..])),
@@ -399,8 +419,11 @@ fn main() -> ExitCode {
             run(&a, None)
         }),
         // The inspector the runner carries, the recording its argument.
-        "perf" => perf::folder().and_then(|dir| {
+        "perf" | "desktop" => perf::folder().and_then(|dir| {
             let mut a = args;
+            if a.cmd == "desktop" {
+                a.no_rename = true;
+            }
             if a.path.as_os_str() != "." {
                 let rec = std::path::absolute(&a.path).unwrap_or(a.path.clone());
                 a.rest.insert(0, rec.to_string_lossy().into_owned());
@@ -409,7 +432,12 @@ fn main() -> ExitCode {
             run(&a, None)
         }),
         // `kui run app.kui`: an archive `kui pack` wrote, run as packed.
-        _ if args.path.extension().is_some_and(|e| e == "kui") && args.path.is_file() => {
+        _ if args
+            .path
+            .extension()
+            .is_some_and(|e| e.eq_ignore_ascii_case("kui"))
+            && args.path.is_file() =>
+        {
             packed::from_file(&args.path).and_then(|p| {
                 let mut a = args;
                 a.path = p.dir.clone();

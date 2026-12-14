@@ -61,6 +61,7 @@ local record state
     sorts: {string:Sort}
     shown: {string:Shown}
     search_focus: integer
+    filters_open: boolean
   end
 
   record Prefs
@@ -74,12 +75,14 @@ local record state
     name: string
     min_us: number
     frames: string
+    origins: {string:boolean}
     devtools: boolean
   end
 
   record Model
     path: string
     error: string
+    bundle: string
     ins: Inspector
     live: boolean
     -- Frames that came while Live was off.
@@ -103,6 +106,7 @@ local record state
     key: {string:any}
     menu: {string:any}
     files: {string:any}
+    open: {string:any}
     drop: {string:any}
     drag: {string:number}
     name: string

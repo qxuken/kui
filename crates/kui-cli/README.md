@@ -74,6 +74,7 @@ end
 | `-- args…` | What follows is the app's own, in `kui.args`: `kui run . -- --port 3001`. |
 | `--devtools` | Opens with the devtools panel; its Log tab has what the app printed and logged. |
 | `--no-rename` | Keeps the name "kui" in the Dock and ⌘Tab (macOS names an app by its binary, so a windowed run relaunches as a free clone named after the app). |
+| `kui desktop [file]` | Opens the desktop viewer. Traces open directly. Running an executable `.kui` archive requires confirmation. |
 | `kui perf [recording]` | Opens a `.kuitrace` in kui-perf, the trace inspector (ADR 0075), carried inside the runner; the run options apply. |
 | `kui perf <query> ...` | Windowless `summary`, `frames`/`frame`, `spans`/`span`, `counters`, `marks` and `compare`, with text or `--json`, scopes, filters and explicit result limits. `kui perf --help` lists the options; `kui perf RECORDING --frame ID`, `--span ID`, `--frames FIRST:LAST` or `--time FROM:TO` continues in the viewer (ADR 0078). |
 | `kui test [path]` | Discovers Lua/Teal app tests; `--headed` shows execution, `--debug` pauses with the Kit inspector, `--ui` opens recorded history. See [Testing](../../docs/book/src/testing.md). |
@@ -211,6 +212,7 @@ A `try_transaction` whose function raised a database's error (a plain
 | `kui.json.array(t)` | Marks a list, so that empty it encodes as `[]`; a decoded empty list comes back marked. |
 | `kui.process.run(cmd, args, opts)` *waits* | `{ code, ok, stdout, stderr }`. |
 | `kui.process.spawn(cmd, args, opts)` | `p:read_line(stream)` *waits*, `p:lines(stream)`, `p:write`, `p:wait()` *waits*, `p:kill(sig)`. `group = true` makes it lead a process group, and its `kill` reaches all it started; it ends with the app unless `detach = true`. |
+| `kui.process.executable` | Absolute path of this executable when the OS can provide it. |
 | `kui.process.kill(pid, sig, group)` | A signal to any process (`0` asks whether it is alive); `kui.process.pid` is the app's. |
 | `kui.process.command_line(pid)` *waits* | The command a process was started with, nil when none: what tells a stale pid that is still yours from a reused one, on Windows too. |
 | `kui.http.client(opts)` | An independent pooled client with colon request methods and composed middleware. |
