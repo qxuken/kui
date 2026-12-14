@@ -72,6 +72,8 @@ In matched blocks the original patch added a median 0.9 / 2.9 / 1.1 µs for scro
 
 The initial steady p99 rose from 0.460 to 0.642 ms. Twelve additional pairs in alternating order reversed that result to 0.536 → 0.402 ms, with steady p50 of 0.293 → 0.265 ms. First frame including startup was 90.8 → 98.6 ms in the eight blocks and 87.5 → 90.7 ms in the follow-up. The reviewed process started slower in 13 of 20 pairs, with a median paired increase of 4.2 ms and differences ranging from −28.9 to +28.4 ms. Treat startup as an open measurement. The probe includes font loading and application setup in that interval.
 
+See the [startup follow-up](startup-performance.md) for the separate launch timings and font-loading changes.
+
 #### Syntax outliers
 
 Kawoosh's `keystroke_cost` measures the initial key and then combines waiting for the syntax worker with a second frame. The ten-key mean for single-cursor insertion was 0.32 ms on the pin, 0.31 and 0.36 before, and 0.30 on both patched runs. The syntax tab displayed 140,001 rows. Deleting with five cursors cost 814 and 726 ms in the combined phase before and 1,085 and 689 ms after. The high variance warranted splitting that phase in the disposable driver.
