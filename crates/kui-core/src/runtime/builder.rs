@@ -849,7 +849,7 @@ impl Core {
         // inside a virtual row can be ordered by the row's place in the
         // *data* when the row itself is not built (ADR 0017, tier 3).
         if self.tree.len() as u32 > at {
-            self.tree.indexed.push((at, i));
+            self.tree.indexed.push((self.current(), i));
             if self.keeping() {
                 self.keep_op(replay::Op::Indexed(i));
             }
@@ -1425,6 +1425,14 @@ impl Core {
         // `key_of` resolves through, or the data index a selection inside
         // a virtual row is ordered by when the row is not built (ADR 0017).
         if self.tree.len() as u32 > at {
+            // A departing sibling may have inserted a room before this
+            // node. An SVG may also have pushed children after it.
+            let mut at = at;
+            if matches!(identity, Identity::Index(_)) || row_count.is_some() {
+                while self.tree.keys[at as usize] != key && at + 1 < self.tree.len() as u32 {
+                    at += 1;
+                }
+            }
             match identity {
                 Identity::Label(l) => self.note_label(key, l),
                 Identity::Index(i) => {

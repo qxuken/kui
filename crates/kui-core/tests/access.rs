@@ -1270,3 +1270,138 @@ fn a_progress_value_outside_its_range_warns() {
         ws[0].message
     );
 }
+
+#[test]
+fn cached_editor_value_follows_composition_masking_and_key_reuse() {
+    let mut c = Core::new();
+    let frame = |c: &mut Core, text: &str, secure: bool| {
+        let mut ui = c.frame(Size::new(320., 100.), 1.);
+        let key = ui.text_edit(
+            "edit",
+            text,
+            &EditOptions {
+                secure,
+                autofocus: true,
+                ..Default::default()
+            },
+            NodeSpec::column().width(200.),
+        );
+        ui.finish();
+        c.access_tree().get(key).unwrap().value.clone().unwrap()
+    };
+    assert_eq!(frame(&mut c, "abc", false), "abc");
+    c.handle_input(InputEvent::Preedit("字".into(), None));
+    assert_eq!(frame(&mut c, "abc", false), "abc");
+    c.handle_input(InputEvent::Preedit(String::new(), None));
+    assert_eq!(frame(&mut c, "abc", false), "abc");
+    c.handle_input(InputEvent::Text("d".into()));
+    assert_eq!(frame(&mut c, "abc", false), "abcd");
+    assert_eq!(frame(&mut c, "abc", true), "••••");
+    // Skip the access read for the frame retiring the secure editor.
+    c.frame(Size::new(320., 100.), 1.).finish();
+    assert_eq!(frame(&mut c, "xyz", false), "xyz");
+    c.frame(Size::new(320., 100.), 1.).finish();
+}
+
+#[test]
+fn cached_virtual_rows_match_fresh_lists_and_tables() {
+    fn build(c: &mut Core, role: Role, count: u64, index: Option<u64>) -> AccessTree {
+        let mut ui = c.frame(Size::new(200., 100.), 1.);
+        ui.with_keyed(
+            "rows",
+            NodeSpec::column()
+                .size(200., 100.)
+                .scroll_y()
+                .role(role)
+                .label("rows"),
+            |ui| {
+                ui.row_count(count);
+                let row = NodeSpec::row().size(200., 20.).label("one");
+                if role == Role::List {
+                    let item = row.role(Role::ListItem).focusable();
+                    if let Some(index) = index {
+                        ui.leaf_indexed(index, item);
+                    } else {
+                        ui.leaf(item);
+                    }
+                } else {
+                    ui.with_indexed(index.unwrap(), row.role(Role::Row), |ui| {
+                        ui.leaf(
+                            NodeSpec::column()
+                                .size(50., 20.)
+                                .role(Role::Cell)
+                                .label("value"),
+                        );
+                    });
+                }
+            },
+        );
+        ui.finish();
+        c.access_tree().clone()
+    }
+    for role in [Role::List, Role::Table] {
+        let mut c = Core::new();
+        let mut cases = vec![(500, Some(0)), (1000, Some(0)), (1000, Some(98))];
+        if role == Role::List {
+            // The first auto-keyed child and index 0 have the same key.
+            cases.insert(0, (500, None));
+        }
+        for (count, index) in cases {
+            let tree = build(&mut c, role, count, index);
+            assert_eq!(tree, build(&mut Core::new(), role, count, index));
+            let find = |role| tree.nodes.iter().find(|node| node.role == role).unwrap();
+            assert_eq!(find(role).row_count, Some(count as usize));
+            let item = find(if role == Role::List {
+                Role::ListItem
+            } else {
+                Role::Cell
+            });
+            assert_eq!(item.row_index, Some(index.unwrap_or_default() as usize));
+            if role == Role::List && index.is_some() {
+                assert_eq!(item.pos_in_set, item.row_index);
+                assert_eq!(find(role).set_size, Some(count as usize));
+            }
+        }
+    }
+}
+
+#[test]
+fn a_departing_sibling_does_not_take_the_next_rows_index() {
+    let mut core = Core::new();
+    for departing in [true, true, false, false] {
+        core.set_time(1.);
+        let mut ui = core.frame(Size::new(200., 100.), 1.);
+        ui.with_keyed(
+            "list",
+            NodeSpec::column().size(200., 100.).role(Role::List),
+            |ui| {
+                ui.row_count(100);
+                if departing {
+                    ui.leaf_keyed(
+                        "old",
+                        NodeSpec::row()
+                            .size(80., 20.)
+                            .transition(100.)
+                            .exit(kui_core::Enter::from(20., 0.).keep_room()),
+                    );
+                }
+                ui.leaf_indexed(
+                    42,
+                    NodeSpec::row()
+                        .size(80., 20.)
+                        .role(Role::ListItem)
+                        .focusable()
+                        .label("next"),
+                );
+            },
+        );
+        ui.finish();
+        let item = core
+            .access_tree()
+            .nodes
+            .iter()
+            .find(|node| node.role == Role::ListItem)
+            .unwrap();
+        assert_eq!(item.row_index, Some(42));
+    }
+}

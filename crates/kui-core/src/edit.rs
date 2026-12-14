@@ -235,6 +235,8 @@ pub(crate) struct EditState {
     scale: f32,
     /// Wrap width (physical) the buffer is laid out at; None = unwrapped.
     wrap: Option<f32>,
+    /// The build that created this state, distinguishing reused keys.
+    created: u64,
     /// Bumped on every content change.
     pub version: u64,
     /// Bumped whenever the same text is laid out under new metrics (a
@@ -1376,6 +1378,7 @@ impl EditStore {
                 origin,
                 scale,
                 wrap: None,
+                created: frame_no,
                 version: 0,
                 metrics_rev: 0,
                 measured: None,
@@ -1480,6 +1483,27 @@ impl EditStore {
         }
         // `autofocus` is the core's decision (it owns the one focus).
         edge
+    }
+
+    /// The inputs to the accessible value and shaped runs. Both committed
+    /// edits and composition updates bump version. Offset conversion can
+    /// walk every preceding line, so keep cursors in buffer coordinates.
+    pub(crate) fn access_stamp(&self, key: Key) -> Option<impl std::hash::Hash> {
+        let s = self.states.get(&key)?;
+        let bounds = s
+            .editor
+            .selection_bounds()
+            .map(|(a, b)| (a.line, a.index, b.line, b.index));
+        Some((
+            s.created,
+            s.version,
+            s.metrics_rev,
+            s.secret.is_some(),
+            s.folds,
+            s.wrap.map(f32::to_bits),
+            s.offset_x.to_bits(),
+            bounds,
+        ))
     }
 
     /// What the editor shows of its text, which is what the access tree
