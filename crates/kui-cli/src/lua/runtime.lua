@@ -7,6 +7,8 @@ local kui = kui
 
 -- Tasks: coroutines waiting on an operation, by the operation's id.
 local waiting = {}
+local staged
+local timers = setmetatable({}, {__mode="k"})
 -- The task being resumed right now, so a waiting call can tell a task's
 -- yield from a coroutine of the app's own.
 local current = nil
@@ -69,7 +71,12 @@ end
 function kui.spawn(fn, ...)
   assert(type(fn) == "function", "kui.spawn takes a function")
   local co = coroutine.create(fn)
-  step(co, ...)
+  if staged then
+    local args = table.pack(...)
+    staged[#staged+1] = function() step(co,table.unpack(args,1,args.n)) end
+  else
+    step(co, ...)
+  end
   return co
 end
 
@@ -121,32 +128,42 @@ end
 
 kui.timer = {}
 
---- Calls `fn` once after `ms`; `:cancel()` on what it returns stops it.
-function kui.timer.after(ms, fn)
+-- Drop the suspended coroutine immediately. A deadline already in the
+-- inbox then finds no waiter, just as a late answer to a cancelled task.
+local function timer(ms, fn, repeat_timer)
   local t = { live = true }
-  function t:cancel() self.live = false end
+  timers[t] = true
+  function t:cancel()
+    if staged and not timers[self] then
+      staged[#staged+1] = function() self:cancel() end
+      return
+    end
+    timers[self] = nil
+    self.live = false
+    if self.id then
+      waiting[self.id] = nil
+      kui.__cancel_sleep(self.id)
+      self.id = nil
+    end
+  end
   kui.spawn(function()
-    kui.sleep(ms)
-    if t.live then fn() end
+    if not t.live then return end
+    repeat
+      t.id = kui.__sleep(ms)
+      kui.__await(t.id)
+      t.id = nil
+      if t.live then fn() end
+    until not repeat_timer or not t.live
+    timers[t] = nil
   end)
   return t
 end
 
---- Calls `fn` every `ms` until `:cancel()`.
-function kui.timer.every(ms, fn)
-  local t = { live = true }
-  function t:cancel() self.live = false end
-  kui.spawn(function()
-    while t.live do
-      kui.sleep(ms)
-      if t.live then fn() end
-    end
-  end)
-  return t
-end
+function kui.timer.after(ms, fn) return timer(ms, fn, false) end
+function kui.timer.every(ms, fn) return timer(ms, fn, true) end
 
 -- Dispatch: messages for `update`, delivered before the next frame.
-local queue = {}
+local queue, first = {}, 1
 
 --- Sends `msg` to the app's `update` (in a worker: to the app, through the
 --- handler it gave the worker).
@@ -167,19 +184,21 @@ local function deliver(msg)
   end
 end
 
-function kui.__drain()
+function kui.__drain(limit)
   local n = 0
-  while #queue > 0 do
-    local q = queue
-    queue = {}
-    for _, m in ipairs(q) do deliver(m) end
-    n = n + #q
-    if n > 100000 then
-      kui.__task_error("update dispatched messages in a loop for 100,000 rounds; stopped")
-      queue = {}
-    end
+  while first <= #queue and n < limit do
+    local msg = queue[first]
+    queue[first], first = false, first+1
+    n = n+1
+    deliver(msg)
   end
-  return n
+  if first > #queue then
+    if n > 0 then queue, first = {}, 1 end
+    return n, false
+  end
+  -- Compact a long-running queue only after consuming most of it.
+  if first*2 > #queue then queue, first = table.move(queue, first, #queue, 1, {}), 1 end
+  return n, true
 end
 
 -- An event the app's nodes raised: to `update` unless the app defines its
@@ -232,7 +251,8 @@ local workers = {}
 
 function kui.__from_worker(id, msg)
   local w = workers[id]
-  local f = w and w.handler
+  if not w then return end
+  local f = w.handler
   if f then
     local ok, err = pcall(f, msg, w)
     if not ok then kui.__task_error(tostring(err)) end
@@ -244,10 +264,14 @@ end
 function kui.__worker_exit(id, err)
   local w = workers[id]
   if not w then return end
+  workers[id] = nil
   w.running = false
   local msg = { kind = "worker_exit", worker = w.path, error = err }
   if w.handler then
-    pcall(w.handler, msg, w)
+    local ok, failure = pcall(w.handler, msg, w)
+    if not ok then kui.__task_error(tostring(failure)) end
+  elseif err and not rawget(_G,"update") then
+    kui.__task_error(w.path .. ": " .. err)
   else
     deliver(msg)
   end
@@ -257,18 +281,79 @@ end
 --- thread of its own. `w:dispatch(msg)` reaches its `on_message`; what it
 --- dispatches reaches `handler(msg, w)`, or `update` without one.
 function kui.try_worker(path, handler)
-  local ok, id, code = kui.__try_worker_start(path)
+  local ok, id, code = kui.__try_worker_start(path, staged ~= nil)
   if not ok then return false, id, code end
   local w = { id = id, path = path, handler = handler, running = true }
-  function w:try_dispatch(msg) return kui.__try_worker_send(self.id, msg) end
-  function w:stop() kui.__worker_stop(self.id); self.running = false end
+  function w:try_dispatch(msg)
+    if not staged or workers[self.id] then return kui.__try_worker_send(self.id, msg) end
+    -- Snapshot the value now, but publish to an existing worker only on commit.
+    local ok, send, code = kui.__try_worker_send(self.id, msg, true)
+    if not ok then return false, send, code end
+    staged[#staged+1] = send
+    return true
+  end
+  function w:stop()
+    if staged and not workers[self.id] then
+      staged[#staged+1] = function() self:stop() end
+      return
+    end
+    if kui.__worker_stop(self.id) then workers[self.id] = nil end
+    self.running = false
+  end
   plain(w, { "dispatch" })
   workers[id] = w
+  if staged then
+    staged[#staged+1] = function() kui.__worker_activate(id) end
+  end
   return true, w
 end
 
 -- The server's routes: method → list of { pattern, names, handler }.
 local servers = {}
+
+-- A reload owns its own queues. During evaluation only synchronous
+-- work runs. Let the accepted entry start tasks after initialization.
+function kui.__begin_reload()
+  local old_queue, old_first, old_frames, old_ready, old_view = queue, first, frame_fns, ready, wrapped
+  local old_timers, old_workers, old_servers = timers, workers, servers
+  local exit, pending_exit = kui.exit, nil
+  queue, first, frame_fns, ready = {}, 1, {}, nil
+  timers, workers, servers = setmetatable({}, {__mode="k"}), {}, {}
+  staged = {}
+  kui.exit = function(code)
+    if not staged then return exit(code) end
+    pending_exit = code or 0
+  end
+  return function(accepted, reachable)
+    local tasks = staged
+    staged, kui.exit = nil, exit
+    if not accepted then
+      for timer in pairs(timers) do timer:cancel() end
+      for _,worker in pairs(workers) do worker:stop() end
+      for _,server in pairs(servers) do server:stop() end
+      timers, workers, servers = old_timers, old_workers, old_servers
+      queue, first, frame_fns, ready, wrapped = old_queue, old_first, old_frames, old_ready, old_view
+      return
+    end
+
+    -- Long-lived services can be held in model across saves. Keep their
+    -- handlers, but replace the old script's timer subscriptions.
+    for id,worker in pairs(old_workers) do workers[id] = worker end
+    for id,server in pairs(old_servers) do servers[id] = server end
+    if next(old_timers) then
+      local retained = reachable(false)
+      for timer in pairs(old_timers) do
+        if retained[timer] then timers[timer] = true else timer:cancel() end
+      end
+    end
+    if #old_queue > 0 then
+      first = old_first
+      queue = table.move(queue, 1, #queue, #old_queue+1, old_queue)
+    end
+    for _,start in ipairs(tasks) do start() end
+    if pending_exit then exit(pending_exit) end
+  end
+end
 
 local function compile(path)
   local names = {}
@@ -302,7 +387,14 @@ function kui.http.try_serve(opts)
   function s:patch(p, f) return route(self, "PATCH", p, f) end
   function s:delete(p, f) return route(self, "DELETE", p, f) end
   function s:route(m, p, f) return route(self, m:upper(), p, f) end
-  function s:stop() kui.__serve_stop(self.id) end
+  function s:stop()
+    if staged and not servers[self.id] then
+      staged[#staged+1] = function() self:stop() end
+      return
+    end
+    kui.__serve_stop(self.id)
+    servers[self.id] = nil
+  end
   servers[id] = s
   return true, s
 end

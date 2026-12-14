@@ -63,6 +63,18 @@ impl Clock {
             work: Box::new(work),
         });
     }
+    pub fn cancel(&self, ops: &Ops, id: u64) {
+        self.scheduled
+            .lock()
+            .unwrap()
+            .retain(|job| job.id != id || !job.ops.same_state(ops));
+    }
+    pub fn cancel_state(&self, ops: &Ops) {
+        self.scheduled
+            .lock()
+            .unwrap()
+            .retain(|job| !job.ops.same_state(ops));
+    }
     pub fn advance(&self, ms: f64) -> Result<(), String> {
         if !ms.is_finite() || ms < 0.0 {
             return Err("time advancement must be finite and nonnegative".into());
@@ -106,17 +118,20 @@ impl Clock {
 }
 
 pub struct RunContext {
+    // A Lua state may exit while a request is finishing on another thread.
+    finishing: Mutex<Vec<Ops>>,
     pub clock: Clock,
-    pub closed: std::sync::atomic::AtomicBool,
+    pub closed: Arc<std::sync::atomic::AtomicBool>,
     pub args: Mutex<Vec<String>>,
     pub name: Option<String>,
     pub case_name: Mutex<Option<String>>,
     pub app: Option<AppInfo>,
     pub http: Arc<crate::modules::http::Client>,
     pub children: crate::modules::process::Children,
+    pub files: crate::ops::FileJobs,
     pub background: Mutex<Vec<std::thread::JoinHandle<()>>>,
-    pub databases: Mutex<Vec<rusqlite::InterruptHandle>>,
-    pub clients: Mutex<Vec<Arc<crate::modules::http::Client>>>,
+    pub databases: Mutex<Vec<std::sync::Weak<crate::modules::sqlite::Stop>>>,
+    pub clients: Mutex<Vec<std::sync::Weak<crate::modules::http::Pool>>>,
     pub secrets: Arc<Mutex<std::collections::HashMap<(String, String), String>>>,
     pub temporary_root: Option<PathBuf>,
     pub temporary: Mutex<Vec<PathBuf>>,
@@ -149,14 +164,16 @@ impl RunContext {
         root: Option<PathBuf>,
     ) -> Arc<Self> {
         Arc::new(Self {
+            finishing: Mutex::default(),
             clock: Clock::new(time),
-            closed: std::sync::atomic::AtomicBool::new(false),
+            closed: Arc::default(),
             args: Mutex::new(args),
             name,
             app,
             case_name: Mutex::default(),
             http: crate::modules::http::new_default(),
             children: Default::default(),
+            files: Default::default(),
             background: Mutex::default(),
             databases: Mutex::default(),
             clients: Mutex::default(),
@@ -206,12 +223,17 @@ impl RunContext {
         use std::io::Write;
         let journal = self.journal.lock().unwrap();
         if let Some(path) = journal.as_ref() {
-            let event = serde_json::json!({"kind":kind,"case":self.case_name.lock().unwrap().clone(),"actor":actor,"step":step,"time":self.clock.virtual_time(),"data":data});
+            let mut event = serde_json::json!({"kind":kind,"case":self.case_name.lock().unwrap().clone(),"actor":actor,"step":step,"time":self.clock.virtual_time()});
+            event["data"] = data;
+            // Serialize once. Display on a File can split a single event
+            // into many tiny writes. Keep each line visible immediately.
+            let mut line = event.to_string();
+            line.push('\n');
             if let Err(error) = std::fs::OpenOptions::new()
                 .create(true)
                 .append(true)
                 .open(path)
-                .and_then(|mut f| writeln!(f, "{}", event))
+                .and_then(|mut file| file.write_all(line.as_bytes()))
             {
                 self.journal_error
                     .lock()
@@ -233,21 +255,46 @@ impl RunContext {
         }
         Ok(())
     }
+    pub fn retire(&self, ops: &Ops) {
+        self.clock.cancel_state(ops);
+        if !ops.wait_idle(std::time::Duration::ZERO) {
+            let mut pending = self.finishing.lock().unwrap();
+            pending.retain(|p| !p.wait_idle(std::time::Duration::ZERO));
+            pending.push(ops.clone());
+        }
+    }
+
+    pub fn shutdown_http(&self) {
+        crate::modules::http::shutdown(&self.http);
+        for client in self.clients.lock().unwrap().drain(..) {
+            if let Some(pool) = client.upgrade() {
+                pool.destroy();
+            }
+        }
+    }
+
     pub fn cleanup(&self) {
         self.closed
             .store(true, std::sync::atomic::Ordering::Relaxed);
         self.clock.clear();
         self.children.kill_all();
         for db in self.databases.lock().unwrap().drain(..) {
-            db.interrupt();
+            if let Some(db) = db.upgrade() {
+                db.shutdown();
+            }
         }
 
-        crate::modules::http::shutdown(&self.http);
-        for client in self.clients.lock().unwrap().drain(..) {
-            crate::modules::http::shutdown(&client);
-        }
+        self.shutdown_http();
+        self.files.shutdown();
         for thread in self.background.lock().unwrap().drain(..) {
             let _ = thread.join();
+        }
+        let start = std::time::Instant::now();
+        for ops in self.finishing.lock().unwrap().drain(..) {
+            let left = std::time::Duration::from_secs(5).saturating_sub(start.elapsed());
+            if !ops.wait_idle(left) {
+                eprintln!("kui: timed out waiting for background operations during shutdown");
+            }
         }
         for p in self.temporary.lock().unwrap().drain(..).rev() {
             cleanup_except(&p, &self.retained.lock().unwrap());
@@ -275,4 +322,15 @@ pub fn cleanup_except(path: &std::path::Path, retained: &[PathBuf]) {
     } else {
         let _ = std::fs::remove_file(path);
     }
+}
+
+#[test]
+fn retiring_a_state_cancels_only_its_virtual_jobs() {
+    let clock = Clock::new(Some(0.0));
+    let a = Ops::default();
+    let b = Ops::default();
+    clock.schedule(&a, 1, 10.0, Ok(kui_core::Value::Null));
+    clock.schedule(&b, 1, 20.0, Ok(kui_core::Value::Null));
+    clock.cancel_state(&a);
+    assert_eq!(clock.next_due(), Some(20.0));
 }

@@ -496,19 +496,19 @@ pub fn install(lua: &mlua::Lua, kui: &mlua::Table) -> mlua::Result<()> {
             if current != last || current_busy != last_busy {
                 last_busy = current_busy;
                 last = current;
-                ops.send(crate::ops::Inbound::Dispatch {
-                    from: None,
-                    msg: Value::map([("kind", Value::str("refresh"))]),
-                });
+                ops.send(crate::ops::Inbound::Dispatch(Value::map([(
+                    "kind",
+                    Value::str("refresh"),
+                )])));
             }
             if let (Some(old), Some((root, _))) = (&mut sources, &watch) {
                 let current = super::source_stamp(root, &output);
                 if *old != current {
                     *old = current;
-                    ops.send(crate::ops::Inbound::Dispatch {
-                        from: None,
-                        msg: Value::map([("kind", Value::str("source_changed"))]),
-                    });
+                    ops.send(crate::ops::Inbound::Dispatch(Value::map([(
+                        "kind",
+                        Value::str("source_changed"),
+                    )])));
                 }
             }
         }
@@ -525,13 +525,10 @@ pub fn install(lua: &mlua::Lua, kui: &mlua::Table) -> mlua::Result<()> {
                 let ops = ops.clone();
                 super::paths::spawn(command, move |result| {
                     if let Err(error) = result {
-                        ops.send(crate::ops::Inbound::Dispatch {
-                            from: None,
-                            msg: Value::map([
-                                ("kind", Value::str("path_error")),
-                                ("error", Value::str(error)),
-                            ]),
-                        });
+                        ops.send(crate::ops::Inbound::Dispatch(Value::map([
+                            ("kind", Value::str("path_error")),
+                            ("error", Value::str(error)),
+                        ])));
                     }
                 })
                 .map_err(mlua::Error::runtime)

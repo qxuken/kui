@@ -5252,6 +5252,108 @@ end)
 }
 
 #[test]
+fn runner_queued_messages_hold_nested_channels_through_delivery() {
+    let dir = app(
+        "retained-channel",
+        &[
+            (
+                "job.lua",
+                r#"
+kui.sleep(80)
+function on_message(m)
+  assert(m.nested[1].rows:get(0,'x')==7)
+  kui.dispatch({kind="rows",rows=channel{x={42}}})
+  kui.exit()
+end"#,
+            ),
+            (
+                "main.lua",
+                r#"
+function update(m)
+  if m.kind=="rows" then assert(m.rows:get(0,'x')==42);print("rows delivered");kui.exit() end
+end
+local w=kui.worker('job.lua')
+w:dispatch({nested={{rows=channel{x={7}}}}})
+collectgarbage("collect")
+kui.sleep(300)
+kui.timer.after(1500,function() kui.exit(9) end)
+"#,
+            ),
+        ],
+    );
+    let result = kui(&dir, &["run", "--headless"], 10);
+    assert!(
+        result.status.success() && out(&result).contains("rows delivered"),
+        "{}",
+        out(&result)
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn runner_process_drains_output_while_feeding_large_input() {
+    let dir = app(
+        "duplex",
+        &[(
+            "main.lua",
+            r#"
+local data=string.rep("abcdef",200000)
+local result=kui.process.run("/bin/cat",{},{stdin=data})
+assert(result.ok and result.stdout==data)
+print("echoed")
+kui.exit()
+"#,
+        )],
+    );
+    let result = kui(&dir, &["run", "--headless"], 8);
+    assert!(
+        result.status.success() && out(&result).contains("echoed"),
+        "{}",
+        out(&result)
+    );
+}
+
+#[test]
+fn runner_releases_finished_workers_and_cancelled_timer_callbacks() {
+    let dir = app(
+        "runner-lifetimes",
+        &[
+            ("job.lua", "kui.sleep(5)"),
+            (
+                "main.lua",
+                r#"
+local weak=setmetatable({},{__mode="v"})
+local function schedule()
+  local captured={}
+  weak.timer=captured
+  local t=kui.timer.after(60000,function() error(tostring(captured)) end)
+  t:cancel();t:cancel()
+end
+schedule()
+assert(kui.pending()==0)
+weak.worker=kui.worker("job.lua",function(m)
+  if m.kind=="worker_exit" then
+    kui.timer.after(10,function()
+      collectgarbage("collect");collectgarbage("collect")
+      assert(not weak.timer and not weak.worker)
+      print("released")
+      kui.exit()
+    end)
+  end
+end)
+"#,
+            ),
+        ],
+    );
+    let result = kui(&dir, &["run", "--headless"], 10);
+    assert!(
+        result.status.success() && out(&result).contains("released"),
+        "{}",
+        out(&result)
+    );
+}
+
+#[test]
 fn runner_custom_packed_entry_and_relative_svg_match_source() {
     let dir = app(
         "packed-custom",
@@ -5309,4 +5411,65 @@ fn runner_custom_packed_entry_and_relative_svg_match_source() {
         assert_eq!(img[pixel..pixel + 3], [255, 0, 0], "{}", out(&result));
         std::fs::remove_file(other.join("shot.png")).unwrap();
     }
+}
+
+#[test]
+fn intentionally_stopping_a_busy_worker_is_quiet() {
+    let dir = app(
+        "busy-stop",
+        &[
+            (
+                "job.lua",
+                "function on_message() kui.dispatch('running'); while true do end end",
+            ),
+            (
+                "main.lua",
+                r#"
+function view() return text("ready") end
+local w=kui.worker("job.lua",function(m,worker)
+  if m=="running" then worker:stop();print("stopped");kui.exit() end
+end)
+w:dispatch("run")
+"#,
+            ),
+        ],
+    );
+    let result = kui(&dir, &["run", "--headless"], 10);
+    let s = out(&result);
+    assert!(
+        result.status.success() && s.contains("stopped") && !s.contains("worker stopped"),
+        "{s}"
+    );
+}
+
+#[test]
+fn throwing_worker_message_reaches_the_parent_instead_of_parking() {
+    let dir = app(
+        "throwing-worker-message",
+        &[
+            (
+                "job.lua",
+                "function on_message() error('message failed') end",
+            ),
+            (
+                "main.lua",
+                r#"
+          local worker = kui.worker("job.lua", function(event)
+            assert(event.kind=="worker_exit")
+            assert(event.error:find("on_message") and event.error:find("message failed"))
+            print("error delivered")
+            kui.exit(0)
+          end)
+          worker:dispatch("start")
+          kui.timer.after(3000,function() kui.exit(4) end)
+        "#,
+            ),
+        ],
+    );
+    let result = kui(&dir, &["run", "--headless"], 8);
+    assert!(
+        result.status.success() && out(&result).contains("error delivered"),
+        "{}",
+        out(&result)
+    );
 }

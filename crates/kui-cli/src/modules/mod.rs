@@ -57,9 +57,11 @@ impl Shared {
             .closed
             .store(true, std::sync::atomic::Ordering::Relaxed);
         self.ops.close();
+        self.timers.shutdown();
         self.children.kill_all();
         worker::stop_all(self);
         self.servers.lock().unwrap().clear();
+        self.run.retire(&self.ops);
     }
 
     pub fn new(dir: PathBuf, worker: Option<(u64, Ops)>) -> Arc<Self> {
@@ -353,8 +355,8 @@ pub fn install(lua: &Lua, shared: Arc<Shared>) -> mlua::Result<()> {
     )?;
     kui.set(
         "__poke",
-        lua.create_function(|lua, ()| {
-            shared_of(lua).ops.poke();
+        lua.create_function(|lua, frame: Option<bool>| {
+            shared_of(lua).ops.queued(frame.unwrap_or(false));
             Ok(())
         })?,
     )?;
@@ -442,10 +444,7 @@ pub fn install(lua: &Lua, shared: Arc<Shared>) -> mlua::Result<()> {
     // move hands `update` the message `open` was given, or rings the loop.
     let ops = shared.ops.clone();
     let wake: kui_trace::lua::Wake = Arc::new(move |msg| match msg {
-        Some(m) => ops.send(crate::ops::Inbound::Dispatch {
-            from: None,
-            msg: m.clone(),
-        }),
+        Some(m) => ops.send(crate::ops::Inbound::Dispatch(m.clone())),
         None => ops.poke(),
     });
     let trace = kui_trace::lua::register(lua, Some(wake))?;
@@ -532,17 +531,23 @@ fn install_env(lua: &Lua, kui: &Table) -> mlua::Result<()> {
 /// Returns whether anything ran.
 pub fn drain(lua: &Lua) -> mlua::Result<bool> {
     let s = shared(lua);
+    if !s.ops.needs_drain() {
+        return Ok(false);
+    }
     let kui: Table = lua.globals().get("kui")?;
     let resume: mlua::Function = kui.get("__resume")?;
     let request: mlua::Function = kui.get("__request")?;
     let from_worker: mlua::Function = kui.get("__from_worker")?;
     let worker_exit: mlua::Function = kui.get("__worker_exit")?;
     let dispatch_drain: mlua::Function = kui.get("__drain")?;
-    // A dispatch queued while this runs is delivered by it (`Ops::poke`).
-    let _draining = s.ops.draining();
+    // Bound each source by deliveries, including recursive Lua messages.
+    // A hot producer must leave time for input, drawing and other sources.
+    let draining = s.ops.draining();
     let mut any = false;
-    for _ in 0..64 {
-        let (answers, inbound) = s.ops.take();
+    let mut budget = 16_384usize;
+    loop {
+        let (answers, inbound) = s.ops.take_batch(budget / 3);
+        budget -= answers.len() + inbound.len();
         let fresh = !answers.is_empty() || !inbound.is_empty();
         for (id, a) in answers {
             let (ok, v, code) = answer_to_lua(lua, a);
@@ -550,10 +555,10 @@ pub fn drain(lua: &Lua) -> mlua::Result<bool> {
         }
         for msg in inbound {
             match msg {
-                crate::ops::Inbound::Dispatch { from: Some(w), msg } => {
-                    from_worker.call::<()>((w, kui_lua::value_to_lua(lua, &msg)?))?;
+                crate::ops::Inbound::WorkerDispatch { from: w, msg } => {
+                    from_worker.call::<()>((w, msg.into_lua(lua)?))?;
                 }
-                crate::ops::Inbound::Dispatch { from: None, msg } => {
+                crate::ops::Inbound::Dispatch(msg) => {
                     let dispatch: mlua::Function = kui.get("dispatch")?;
                     dispatch.call::<()>(kui_lua::value_to_lua(lua, &msg)?)?;
                 }
@@ -566,17 +571,22 @@ pub fn drain(lua: &Lua) -> mlua::Result<bool> {
                 }
                 crate::ops::Inbound::Message(msg) => {
                     if let Ok(f) = lua.globals().get::<mlua::Function>("on_message") {
-                        let v = kui_lua::value_to_lua(lua, &msg)?;
-                        if let Err(e) = f.call::<()>(v) {
-                            s.error(format!("on_message: {e}"));
-                        }
+                        let v = msg.into_lua(lua)?;
+                        f.call::<()>(v)
+                            .map_err(|e| fail(format!("on_message: {e}")))?;
                     }
                 }
             }
         }
-        let delivered: u64 = dispatch_drain.call(())?;
+        let (delivered, more): (usize, bool) = dispatch_drain.call(budget)?;
         any |= fresh || delivered > 0;
-        if !fresh {
+        budget -= delivered;
+        if !more && !s.ops.needs_drain() {
+            break;
+        }
+        if budget < 3 {
+            drop(draining);
+            s.ops.queued(false);
             break;
         }
     }
