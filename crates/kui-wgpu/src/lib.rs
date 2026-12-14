@@ -10,9 +10,9 @@
 //! A [`Renderer`] owns the swapchain of one window — or none, drawing
 //! into textures a host hands it — and a GPU copy of the core's glyph
 //! atlas, kept in step with the atlas it is handed each frame. Rounded rectangles, borders, shadows, glyphs and images are all
-//! instances of the same quad. Metal batches contiguous solids and mask glyphs
-//! through specialized pipelines; other backends keep the combined pipeline.
-//! Texture-backed images and custom fragments split runs. Large hollow outlines
+//! instances of the same quad. Metal specializes long solid and mask runs.
+//! Short mixed runs share the general pipeline. Adjacent texture quads
+//! with the same binding share a draw. Large hollow outlines
 //! use disjoint scissors to avoid shading their transparent interiors.
 //! Several windows share one device through [`Gpu`].
 //!
@@ -2431,29 +2431,18 @@ impl Renderer {
             }
             return;
         };
-        let class = |i: u32| match dl.quads[i as usize].kind {
-            QuadKind::Solid => 0,
-            QuadKind::GlyphMask => 1,
-            _ => 2,
-        };
-        let mut at = range.start;
-        while at < range.end {
-            let kind = class(at);
-            let mut end = at + 1;
-            while end < range.end && class(end) == kind {
-                end += 1;
+        batches::plain(&dl.quads, range, |kind, run| {
+            let packed = self.visibility.range(run);
+            if packed.is_empty() {
+                return;
             }
-            pass.set_pipeline(if kind < 2 {
-                &specialized[kind]
-            } else {
-                &self.pipeline
+            pass.set_pipeline(match kind {
+                batches::Pipeline::Solid => &specialized[0],
+                batches::Pipeline::Mask => &specialized[1],
+                batches::Pipeline::General => &self.pipeline,
             });
-            let packed = self.visibility.range(at..end);
-            if !packed.is_empty() {
-                pass.draw(0..6, packed);
-            }
-            at = end;
-        }
+            pass.draw(0..6, packed);
+        });
     }
 
     fn draw_quads(

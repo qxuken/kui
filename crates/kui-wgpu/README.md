@@ -1,6 +1,9 @@
 # kui-wgpu
 
-wgpu renderer for kui: draws a `kui_core::DisplayList` with one instanced pipeline, a single draw call per frame.
+The wgpu renderer batches a `kui_core::DisplayList` into instanced draws in paint order.
+Consecutive draws of the same texture share a binding and retain their own crops.
+On Metal, long runs of solids or mask glyphs use specialized pipelines.
+Short mixed runs use the general pipeline to limit draw calls.
 
 kui splits a UI into a model that lays out and paints into a display list (`kui-core`), a renderer that puts that list on screen (this crate) and a runner that owns the window and the event loop (`kui-native`, the one most apps use). Reach for `kui-wgpu` directly when you are writing your own runner: you already have a window, or an event loop, that `kui-native` does not fit. A `Renderer` owns one window's swapchain and a GPU copy of the core's glyph atlas; several windows share one device through `Gpu`.
 

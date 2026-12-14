@@ -79,6 +79,13 @@ impl Visibility {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub(super) enum Pipeline {
+    Solid,
+    Mask,
+    General,
+}
+
 /// Each texture quad indexes its own crop, even when several share a binding.
 pub(super) fn texture_end(
     quads: &[Quad],
@@ -95,6 +102,40 @@ pub(super) fn texture_end(
         end += 1;
     }
     end
+}
+
+/// Metal benefits from specializing long runs. For rows of labels on
+/// backgrounds the cost of changing pipelines twice per row dominates.
+/// Combine adjacent short runs and leave an isolated run specialized.
+pub(super) fn plain(quads: &[Quad], range: Range<u32>, mut draw: impl FnMut(Pipeline, Range<u32>)) {
+    const LONG: u32 = 48;
+    let class = |i: u32| match quads[i as usize].kind {
+        QuadKind::Solid => Pipeline::Solid,
+        QuadKind::GlyphMask => Pipeline::Mask,
+        _ => Pipeline::General,
+    };
+    let mut start = range.start;
+    let mut at = start;
+    while at < range.end {
+        let kind = class(at);
+        let mut end = at + 1;
+        while end < range.end && class(end) == kind {
+            end += 1;
+        }
+        if kind != Pipeline::General && end - at >= LONG {
+            if start < at {
+                draw(Pipeline::General, start..at);
+            }
+            draw(kind, at..end);
+            start = end;
+        } else if end == range.end {
+            draw(
+                if start == at { kind } else { Pipeline::General },
+                start..end,
+            );
+        }
+        at = end;
+    }
 }
 
 #[cfg(test)]
@@ -157,5 +198,35 @@ mod tests {
         assert_eq!(texture_end(&q, 3..5, &binds, 7), 4);
         q[1].kind = QuadKind::Fragment;
         assert_eq!(texture_end(&q, 0..5, &binds, 4), 1);
+    }
+
+    #[test]
+    fn long_general_runs_need_no_extra_pipeline_changes() {
+        let mut q = vec![quad(QuadKind::GlyphSubpixel); 256];
+        q[128].kind = QuadKind::Solid;
+        let mut runs = Vec::new();
+        plain(&q, 0..256, |k, r| runs.push((k, r)));
+        assert_eq!(runs, [(Pipeline::General, 0..256)]);
+    }
+
+    #[test]
+    fn text_rows_combine_between_long_specialized_spans() {
+        use QuadKind::*;
+        let mut q = vec![quad(Solid); 100];
+        for _ in 0..60 {
+            q.extend([quad(GlyphMask); 31]);
+            q.push(quad(Solid));
+        }
+        q.extend([quad(GlyphMask); 100]);
+        let mut runs = Vec::new();
+        plain(&q, 1..2120, |k, r| runs.push((k, r)));
+        assert_eq!(
+            runs,
+            [
+                (Pipeline::Solid, 1..100),
+                (Pipeline::General, 100..2020),
+                (Pipeline::Mask, 2020..2120)
+            ]
+        );
     }
 }
