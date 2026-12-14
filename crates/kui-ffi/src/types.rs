@@ -79,13 +79,13 @@ pub struct KuiCtx {
     /// Warnings drained from the core and not handed out yet: a `cap`
     /// shorter than what was raised leaves the rest here.
     pub(crate) pending_warnings: Vec<kui_core::Warning>,
-    /// Access tree most recently handed out by kui_access_tree; its strings
-    /// stay valid until the next call.
-    pub(crate) last_access: kui_core::AccessTree,
+    /// Name, description and value handed out by kui_access_tree.
+    /// The host owns the scalar fields and asks separately for runs.
+    pub(crate) last_access: Vec<access::NodeStrings>,
     /// The runs most recently handed out by kui_access_runs, held apart
     /// from `last_access` so reading an editor's runs leaves the strings
     /// kui_access_tree handed out alone.
-    pub(crate) last_runs: Vec<kui_core::AccessRun>,
+    pub(crate) last_runs: Vec<access::RunStorage>,
     /// Announcements most recently handed out by kui_take_announcements;
     /// their strings stay valid until the next call.
     pub(crate) last_announcements: Vec<kui_core::Announcement>,

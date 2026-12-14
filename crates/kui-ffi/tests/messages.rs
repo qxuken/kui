@@ -274,3 +274,43 @@ fn replay_reuses_a_boxs_handler_and_message_buffers_without_allocating() {
     );
     assert_eq!(&counts[2..], &[Counts::default(); 3]);
 }
+
+#[test]
+fn access_queries_only_copy_the_requested_data() {
+    let ctx = kui_ctx_new();
+    let mut spec: KuiSpec = unsafe { std::mem::zeroed() };
+    spec.width = KuiSizing {
+        tag: 2,
+        value: 300.,
+    };
+    spec.label = ks("Doc");
+    let text = "hello world\n".repeat(500);
+    kui_frame_begin(ctx, 400., 300., 1.);
+    let key = kui_text_edit(
+        ctx,
+        ks("doc"),
+        ks(&text),
+        std::ptr::null(),
+        KUI_EDIT_MULTILINE,
+        &spec,
+    );
+    kui_frame_finish(ctx);
+    let mut nodes = [unsafe { std::mem::zeroed::<KuiAccessNode>() }; 4];
+    let mut run: KuiAccessRun = unsafe { std::mem::zeroed() };
+    kui_access_tree(ctx, nodes.as_mut_ptr(), nodes.len());
+    let (_, tree) = measure(|| kui_access_tree(ctx, nodes.as_mut_ptr(), nodes.len()));
+    let (n, count) = measure(|| kui_access_runs(ctx, key, std::ptr::null_mut(), 0));
+    let (total, one) = measure(|| kui_access_runs(ctx, key, &mut run, 1));
+    assert_eq!(total, n);
+    assert!(n > 100);
+    assert_eq!(string(run.text), "hello world\n");
+    let mut all = vec![run; n];
+    kui_access_runs(ctx, key, all.as_mut_ptr(), n);
+    let (_, repeat) = measure(|| kui_access_runs(ctx, key, all.as_mut_ptr(), n));
+    kui_ctx_free(ctx);
+    assert_eq!(repeat.alloc + repeat.realloc, 0, "{repeat:?}");
+    eprintln!("{n} runs, tree {tree:?}, count {count:?}, one {one:?}");
+    assert_eq!(count.alloc + count.realloc, 0);
+    assert_eq!(tree.alloc + tree.realloc, 0);
+    assert!(one.alloc + one.realloc < 10);
+}
