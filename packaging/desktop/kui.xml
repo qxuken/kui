@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<mime-info xmlns="http://www.freedesktop.org/standards/shared-mime-info">
+  <mime-type type="application/x-kuitrace">
+    <comment>Kui performance trace</comment>
+    <glob pattern="*.kuitrace"/>
+  </mime-type>
+  <mime-type type="application/x-kui">
+    <comment>Kui application archive</comment>
+    <glob pattern="*.kui"/>
+  </mime-type>
+</mime-info>

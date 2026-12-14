@@ -167,14 +167,20 @@ release pipeline:
   trusted publishing. The runner is not on crates.io: `kui-cli` stays `publish =
   false` (ADR 0068).
 
-## macOS runner signing and notarization
+## macOS signing and notarization
 
-The macOS build signs `kui` with Developer ID, hardened runtime and a
-secure timestamp, then submits a temporary ZIP to Apple's notary service.
-Only an `Accepted` response allows packaging to continue. GitHub's runner
-archive and the npm runner package therefore contain the same signed,
-notarized executable; checksums are calculated after signing. Both tagged
-releases and `workflow_dispatch` runs require signing credentials.
+Tagged releases and full manual runs use the same Developer ID Application
+certificate and temporary keychain. The macOS build makes two submissions.
+
+1. Sign the CLI and Kui.app with a secure timestamp and hardened runtime.
+   Submit both in a temporary ZIP and staple the accepted ticket to the
+   app. GitHub and npm carry the same signed CLI. Gatekeeper retrieves its
+   ticket online.
+2. Build a read-only DMG containing the stapled app. Sign the image,
+   submit it separately and staple its own ticket. Check the signature,
+   image checksum and Gatekeeper assessment before moving the file into
+   the upload directory. The release computes SHA256SUMS over these final
+   bytes.
 
 In GitHub → **Settings → Secrets and variables → Actions → Repository
 secrets**, configure:
@@ -211,25 +217,28 @@ certificate together with its matching private key from Keychain Access.
 No provisioning profile or Developer ID Installer certificate is needed.
 The script creates a random password for a temporary keychain and removes
 the keychain and certificate files on exit. Secrets are supplied only to
-the signing step. Missing credentials, signing errors, rejected submissions
-and a notarization wait exceeding 60 minutes fail the build and block
-publication. Apple may keep processing after that timeout: the submission
-ID is in the `kui-notarization-darwin-arm64` workflow artifact, together
-with Apple's JSON log when available. Re-running the build submits again.
+the signing step. Both submissions must return `Accepted`. Each has a
+60-minute timeout. A failure blocks the release. The
+`kui-notarization-darwin-arm64` workflow artifact keeps the responses in
+`runner-app-submission.json` and `dmg-submission.json`, with separate
+`*-log.json` files when available. Apple may keep processing after a
+timeout. Use the submission ID in the corresponding response to check
+progress. Re-running the build submits again.
 
-After configuring the secrets, run `release.yml` with **Run workflow** to
-exercise the full signing path without publishing. The first real signing
-and notarization check requires these credentials and Apple's service.
-For a quick credential check, enable `signing_check_only` (or run
-`gh workflow run release.yml --ref <branch> -f signing_check_only=true`).
-This signs, notarizes and executes a tiny native probe with the same script,
-skipping the release builds and tests. It verifies the signing setup; use
-the full dry run to verify the actual kui runner and release packaging.
+For a quick check, run the release workflow with `signing_check_only`
+enabled. It builds a small native CLI and app, exercises both submissions,
+then mounts the final DMG and verifies and runs the app inside it. This
+check skips publication and the Rust build.
 
-Standalone executables cannot carry stapled tickets; Gatekeeper retrieves
-the notarization ticket online. `kui pack` applications still need their
-own final bundle signing and notarization. This step covers the CLI runner,
-not the Node addon or FFI libraries. See [Apple's notarization workflow](https://developer.apple.com/documentation/security/customizing-the-notarization-workflow)
+```sh
+gh workflow run release.yml --ref <branch> -f signing_check_only=true
+```
+
+On macOS, `bash scripts/test-macos-signing.sh --ad-hoc` checks local app
+signing, packaging, mounting and execution without Apple credentials.
+Use a full manual run to verify the actual release binaries without
+publishing. Applications made by `kui pack` still need their own final
+signing and notarization. See [Apple's notarization workflow](https://developer.apple.com/documentation/security/customizing-the-notarization-workflow)
 and [GitHub's certificate setup guide](https://docs.github.com/en/actions/how-tos/deploy/deploy-to-third-party-platforms/sign-xcode-applications).
 
 To release an app assembled by `kui pack`, follow the
@@ -556,3 +565,49 @@ That job is deliberately not in release.yml's way. A release is cut from a
 tag, and an advisory landing between the last green `main` and the tag would
 otherwise block a release whose code nobody had touched — so read the audit
 job before tagging rather than having it read for you.
+
+
+## Kui Desktop
+
+`scripts/pack-desktop.py` stages the native CLI binary with the desktop
+entry point and icon. Use Python 3 and build on each target platform.
+Linux packaging checks require `desktop-file-utils`, `shared-mime-info`
+and `gio` (Debian's `libglib2.0-bin`). Windows requires NSIS. For a local Apple silicon
+build, run these commands from the workspace root.
+
+```sh
+cargo build --locked --release -p kui-cli
+python3 scripts/pack-desktop.py darwin-arm64 target/release/kui
+```
+
+To check the Windows installer and notarize a real macOS app and DMG
+without publishing, dispatch the release workflow on the branch under test.
+
+```sh
+gh workflow run release.yml --ref <branch> -f desktop_check_only=true
+```
+
+Local macOS builds use an ad hoc signature. Only the macOS release job
+supplies `--sign`. Each job uploads its installer separately from the CLI
+archives so the npm packages continue to carry only the runner. The
+release checks for all four desktop files before writing `SHA256SUMS`.
+
+| Download | Install | Remove |
+| --- | --- | --- |
+| `kui-desktop-<version>-darwin-arm64.dmg` | Drag Kui.app to Applications | Remove Kui.app |
+| `kui-desktop-<version>-win32-x64.exe` | Run the per-user installer | Use Installed apps |
+| `kui-desktop-<version>-linux-{x64,arm64}.tar.gz` | Extract and run `Kui/install.sh` | Run `Kui/install.sh --uninstall` |
+
+All installers advertise Kui for `.kuitrace` and `.kui`. On macOS, Finder
+reads the exported document types from Kui.app. The Windows installer
+registers Open With and Default Apps entries for the current user. The
+Linux installer registers both MIME types and the desktop entry under
+`XDG_DATA_HOME`. Install `shared-mime-info` and `desktop-file-utils` to
+refresh those associations immediately.
+
+The Linux packaging check queries both handlers before and after uninstall.
+The Windows release job runs the installer silently on a clean runner,
+checks the file commands and registrations, then uninstalls the app.
+Verify a cold start and an already-open window with a `.kuitrace` from
+the file manager. Confirm that a `.kui` archive shows its path and asks
+before running. See [the viewer guide](../tools/kui-perf/README.md).

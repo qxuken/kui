@@ -21,6 +21,8 @@
 #   kui-<version>-<platform>.tar.gz (kui-<version>-win32-x64.zip)
 #       the runner, one file `kui` (`kui.exe`) per platform
 #       (scripts/pack-runner.nu, ADR 0068)
+#   kui-desktop-<version>-<platform>.dmg / .exe / .tar.gz
+#       Kui.app, the Windows setup program or the Linux desktop installer
 #   kui-<version>-web.zip
 #       the prebuilt browser runner for `kui pack --format web`
 #   install.sh, install.ps1
@@ -102,8 +104,12 @@ on:
     tags: ['v*']
   workflow_dispatch:
     inputs:
+      desktop_check_only:
+        description: 'Build and verify the Windows installer and notarized macOS app and DMG only'
+        type: boolean
+        default: false
       signing_check_only:
-        description: 'Check Apple signing and notarization with a tiny executable only'
+        description: 'Check signing and notarization of a small CLI, app and DMG'
         type: boolean
         default: false
 
@@ -121,11 +127,6 @@ jobs:
     runs-on: macos-15
     steps:
       - uses: actions/checkout@v7
-      - name: Build a signing probe
-        shell: bash
-        run: |
-          printf 'int main(void) { return 0; }\n' > "$RUNNER_TEMP/signing-probe.c"
-          clang "$RUNNER_TEMP/signing-probe.c" -o "$RUNNER_TEMP/signing-probe"
       - name: Check signing and notarization
         shell: bash
         env:
@@ -135,9 +136,7 @@ jobs:
           APPLE_ID: ${{ secrets.APPLE_ID }}
           APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
           APPLE_APP_PASSWORD: ${{ secrets.APPLE_APP_PASSWORD }}
-        run: |
-          bash scripts/sign-macos-runner.sh "$RUNNER_TEMP/signing-probe"
-          "$RUNNER_TEMP/signing-probe"
+        run: bash scripts/test-macos-signing.sh
       - name: Upload notarization diagnostics
         if: always()
         uses: actions/upload-artifact@v7
@@ -147,13 +146,13 @@ jobs:
           if-no-files-found: ignore
 
   check:
-    if: ${{ !inputs.signing_check_only }}
+    if: ${{ !inputs.signing_check_only && !inputs.desktop_check_only }}
     uses: ./.github/workflows/ci.yml
     with:
       upload_browser_runner: true
 
   smoke:
-    if: ${{ !inputs.signing_check_only }}
+    if: ${{ !inputs.signing_check_only && !inputs.desktop_check_only }}
     uses: ./.github/workflows/smoke.yml
     with:
       blocking: true
@@ -200,7 +199,8 @@ jobs:
         shell: bash
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends pkg-config libasound2-dev libhunspell-dev
+          sudo apt-get install -y --no-install-recommends pkg-config libasound2-dev libhunspell-dev \
+            desktop-file-utils shared-mime-info libglib2.0-bin
 
       # Not target/pack: its archives are each run's own to make. Cached,
       # alpha.68's and alpha.70's runner archives rode into alpha.71's
@@ -273,14 +273,16 @@ jobs:
           cargo-zigbuild rustc -p kui-cli --bin kui --release --target "${{ matrix.target }}.2.28" \
             -- -C link-arg=-Wl,--allow-shlib-undefined
 
-      - name: Build the runner
+      - &build-runner
+        name: Build the runner
         if: runner.os != 'Linux'
         shell: bash
         run: cargo build -p kui-cli --release --target "${{ matrix.target }}"
 
       # Sign before packaging: GitHub releases and npm use the same bytes.
       # Dispatch runs exercise signing too; missing secrets fail closed.
-      - name: Sign and notarize the macOS runner
+      - &sign-desktop
+        name: Sign and notarize the macOS runner, Kui.app and DMG
         if: runner.os == 'macOS'
         shell: bash
         env:
@@ -290,9 +292,12 @@ jobs:
           APPLE_ID: ${{ secrets.APPLE_ID }}
           APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
           APPLE_APP_PASSWORD: ${{ secrets.APPLE_APP_PASSWORD }}
-        run: bash scripts/sign-macos-runner.sh "target/${{ matrix.target }}/release/kui"
+        run: |
+          python3 scripts/pack-desktop.py darwin-arm64 "target/${{ matrix.target }}/release/kui" \
+            --sign --out "$RUNNER_TEMP/desktop"
 
-      - name: Upload notarization diagnostics
+      - &notary-logs
+        name: Upload notarization diagnostics
         if: always() && runner.os == 'macOS'
         uses: actions/upload-artifact@v7
         with:
@@ -326,6 +331,31 @@ jobs:
         with:
           name: kui-runner-${{ matrix.prebuild }}
           path: target/pack/runner/kui-*-${{ matrix.prebuild }}.*
+          if-no-files-found: error
+          compression-level: 0
+
+      - name: Package the Linux desktop app and smoke-test the installer
+        if: runner.os == 'Linux'
+        run: |
+          python3 scripts/pack-desktop.py "${{ matrix.prebuild }}" "target/${{ matrix.target }}/release/kui" \
+            --out "$RUNNER_TEMP/desktop"
+
+      - &install-windows
+        name: Package the Windows desktop installer
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          if (!(Test-Path "${env:ProgramFiles(x86)}\NSIS\makensis.exe")) { choco install nsis -y --no-progress }
+          python scripts/pack-desktop.py win32-x64 "target/${{ matrix.target }}/release/kui.exe" --out "$env:RUNNER_TEMP/desktop"
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          $installer = Get-Item "$env:RUNNER_TEMP/desktop/kui-desktop-*-win32-x64.exe"
+          ./scripts/test-desktop-windows.ps1 -Installer $installer.FullName
+
+      - &desktop-artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: kui-desktop-${{ matrix.prebuild }}
+          path: ${{ runner.temp }}/desktop/kui-desktop-*-${{ matrix.prebuild }}.*
           if-no-files-found: error
           compression-level: 0
 
@@ -368,6 +398,33 @@ jobs:
           if-no-files-found: error
           # Already a tarball; zipping it again buys nothing.
           compression-level: 0
+
+  # Exercise the actual release steps on demand, without publishing or
+  # waiting for unrelated language bindings and platform builds.
+  desktop-check:
+    if: github.event_name == 'workflow_dispatch' && inputs.desktop_check_only
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-15
+            target: aarch64-apple-darwin
+            prebuild: darwin-arm64
+          - os: windows-2025
+            target: x86_64-pc-windows-msvc
+            prebuild: win32-x64
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: ./.github/actions/setup-tools
+        with:
+          tools: rust
+      - run: rustup target add "${{ matrix.target }}"
+      - *build-runner
+      - *sign-desktop
+      - *notary-logs
+      - *install-windows
+      - *desktop-artifact
 
   # The four platforms' packs into the release's archives, a full and a
   # slim one per platform, checked once more as shipped (linux-x64's two,
@@ -428,6 +485,12 @@ jobs:
           path: target/pack/release
           merge-multiple: true
 
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: kui-desktop-*
+          path: target/pack/release
+          merge-multiple: true
+
       - name: Download the tested browser runner
         uses: actions/download-artifact@v8
         with:
@@ -447,6 +510,9 @@ jobs:
             test -f "target/pack/release/kui-$ver-$p.tar.gz" || { echo "missing runner $p" >&2; exit 1; }
           done
           test -f "target/pack/release/kui-$ver-win32-x64.zip" || { echo "missing runner win32-x64" >&2; exit 1; }
+          for asset in darwin-arm64.dmg win32-x64.exe linux-x64.tar.gz linux-arm64.tar.gz; do
+            test -s "target/pack/release/kui-desktop-$ver-$asset" || { echo "missing desktop $asset" >&2; exit 1; }
+          done
           mv "$RUNNER_TEMP/browser-runner/book-runner.zip" "target/pack/release/kui-$ver-web.zip"
           cp scripts/install/install.sh scripts/install/install.ps1 target/pack/release/
           nu scripts/pack-runner.nu sums target/pack/release
@@ -502,7 +568,7 @@ jobs:
             fi
           else
             gh release create "$tag" "${files[@]}" --verify-tag --prerelease --latest=false --title "$tag" \
-              --notes "What changed is the CHANGELOG's section for ${tag#v}: https://github.com/${GITHUB_REPOSITORY}/blob/${tag}/CHANGELOG.md. The kui runner: \`curl -fsSL https://github.com/${GITHUB_REPOSITORY}/releases/download/${tag}/install.sh | sh\` on macOS and Linux, \`irm https://github.com/${GITHUB_REPOSITORY}/releases/download/${tag}/install.ps1 | iex\` on Windows, or the kui-${tag#v}-<platform> archives by hand (SHA256SUMS covers every asset). libkui_ffi for C and Odin is kui-ffi-${tag#v}-<platform>.tar.gz (with the runner, shared and static) and kui-ffi-core-${tag#v}-<platform>.tar.gz (without it, shared only), .zip for win32-x64, for linux-x64, linux-arm64, darwin-arm64 and win32-x64; each carries the C headers and the Odin package, and its README.md says how to link it. Rust is on crates.io, Node on npmjs (@qxuken/kui, and the runner as @qxuken/kui-cli)."
+              --notes "What changed is the CHANGELOG's section for ${tag#v}: https://github.com/${GITHUB_REPOSITORY}/blob/${tag}/CHANGELOG.md. Kui Desktop for traces and .kui apps: choose the kui-desktop installer for your platform. The kui runner: \`curl -fsSL https://github.com/${GITHUB_REPOSITORY}/releases/download/${tag}/install.sh | sh\` on macOS and Linux, \`irm https://github.com/${GITHUB_REPOSITORY}/releases/download/${tag}/install.ps1 | iex\` on Windows, or the kui-${tag#v}-<platform> archives by hand (SHA256SUMS covers every asset). libkui_ffi for C and Odin is kui-ffi-${tag#v}-<platform>.tar.gz (with the runner, shared and static) and kui-ffi-core-${tag#v}-<platform>.tar.gz (without it, shared only), .zip for win32-x64, for linux-x64, linux-arm64, darwin-arm64 and win32-x64; each carries the C headers and the Odin package, and its README.md says how to link it. Rust is on crates.io, Node on npmjs (@qxuken/kui, and the runner as @qxuken/kui-cli)."
           fi
 
   # The ten npm packages, from the build legs' artifacts: the addon and the
