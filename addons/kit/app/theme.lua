@@ -147,12 +147,13 @@ local function token(role)
   return "kit" .. role:gsub("^%l", string.upper):gsub("_(%l)", string.upper)
 end
 
--- The theme as it starts, and as Reset leaves it: the skin's own all
--- through.
+-- The gallery uses black on light surfaces and white on dark surfaces.
+-- A skin or preset chosen in the panel still exposes its own colours.
+local MONO = { light = 0x000000ff, dark = 0xffffffff }
 function M.defaults()
   return {
-    skin = "ledger", appearance = "system", density = "comfortable", shadows = true,
-    accent = nil, radius = nil, hair = nil, rule = nil, font_ui = "skin", font_data = "skin",
+    skin = "neutral", appearance = "system", density = "comfortable", shadows = true,
+    accent = "mono", radius = nil, hair = nil, rule = nil, font_ui = "skin", font_data = "skin",
     content_theme = "none", font_title = "skin", heading_size = nil, content_size = nil,
     -- The family list: which face a pick sets, the filter, and a font file
     -- loaded from disk (its path as typed or chosen).
@@ -182,7 +183,7 @@ function M.settings(t)
   end
   if t.accent then
     roles = roles or {}
-    roles.accent = t.accent
+    roles.accent = t.accent == "mono" and MONO or t.accent
   end
   return {
     skin = t.skin, appearance = t.appearance, density = t.density, shadows = t.shadows,
@@ -226,7 +227,11 @@ function M.lua(t)
     table.insert(lines, 1, string.format("-- env.load_font_file(%q) first, in the view", t.font_file))
   end
   local roles = {}
-  if t.accent then roles[#roles + 1] = string.format("    accent = 0x%08x,", t.accent) end
+  if t.accent == "mono" then
+    roles[#roles + 1] = string.format("    accent = { light = 0x%08x, dark = 0x%08x },", MONO.light, MONO.dark)
+  elseif t.accent then
+    roles[#roles + 1] = string.format("    accent = 0x%08x,", t.accent)
+  end
   for _, c in ipairs(COLORS) do
     local v = t.colors[c.role]
     if v and (v.light or v.dark) then
@@ -254,6 +259,7 @@ function M.update(m, msg)
     m.theme = M.defaults()
   elseif k == "theme" then
     local f = msg.field
+    if (f == "skin" or f == "content_theme") and t.accent == "mono" then t.accent = nil end
     if msg.toggle then t[f] = msg.toggle.on
     elseif msg.change and msg.change.value ~= nil then t[f] = msg.change.value
     end
@@ -375,7 +381,10 @@ function M.view(m, env)
     if f == target then picked = i - 1 end
   end
   local missing = missing_faces(env, t.skin)
-  local swatches = { swatch(nil, "The skin's accent", t.accent == nil, { kind = "theme_accent" }) }
+  local swatches = {
+    swatch(nil, "The skin's accent", t.accent == nil, { kind = "theme_accent" }),
+    swatch(MONO[half], "Black and white", t.accent == "mono", { kind = "theme_accent", color = "mono" }),
+  }
   for _, a in ipairs(ACCENTS) do
     swatches[#swatches + 1] = swatch(a.color, "Accent: " .. a.label, t.accent == a.color,
       { kind = "theme_accent", color = a.color })
@@ -406,7 +415,7 @@ function M.view(m, env)
       options = { { value = "comfortable", label = "Comfortable" }, { value = "compact", label = "Compact" } } })),
     kit.switch({ label = "Shadows", on = t.shadows, on_toggle = { kind = "theme", field = "shadows" } }),
     setting("Accent", column { width = "grow", gap = 8,
-      row { role = "radioGroup", label = "Accent", gap = 6, cross_gap = 6, wrap_children = true, table.unpack(swatches) },
+      row { role = "radioGroup", label = "Accent", gap = 4, cross_gap = 4, wrap_children = true, table.unpack(swatches) },
       kit.text_field({ label = "Accent colour", hide_label = true, mono = true,
         value = t.typed.accent or (now.kitAccent and hex(now.kitAccent)) or "",
         error = t.typed.accent and not parse(t.typed.accent) and "#rrggbb" or nil,

@@ -1304,6 +1304,35 @@ fn kit_app(name: &str, entry: &str) -> PathBuf {
 }
 
 #[test]
+fn gallery_finds_component_apis_and_exports_the_selected_theme() {
+    let dir = kit_app(
+        "kit-gallery-search",
+        r#"
+        local pages = require("pages")
+        local theme = require("theme")
+        assert(pages.find("LINE_CHART")[1].card == "charts/live_line")
+        assert(pages.find("Charts")[1].page == "charts")
+        assert(#pages.find("unknown_widget_name") == 0)
+        local m = { theme = theme.defaults() }
+        local copied
+        local kit = { settings = function(s) copied = s end }
+        assert(load(theme.lua(m.theme), "copy", "t", { kit = kit }))()
+        assert(copied.skin == "neutral")
+        assert(copied.roles.accent.light == 0x000000ff and copied.roles.accent.dark == 0xffffffff)
+        theme.update(m, {kind="theme", field="skin", change={value="ledger"}})
+        assert(theme.settings(m.theme).roles == nil)
+        theme.update(m, {kind="theme_accent", color=0x16a34aff})
+        assert(theme.settings(m.theme).roles.accent == 0x16a34aff)
+        theme.update(m, {kind="theme_reset"})
+        assert(theme.settings(m.theme).roles.accent.dark == 0xffffffff)
+        kui.exit(0)
+    "#,
+    );
+    let result = kui(&dir, &["run", "--headless", "walk.lua"], 60);
+    assert!(result.status.success(), "{}", out(&result));
+}
+
+#[test]
 fn the_kit_app_highlights_its_code_and_animates_the_content_shader() {
     let dir = kit_app(
         "kit-app-content",
@@ -1952,7 +1981,7 @@ fn the_kit_app_describes_its_design_system() {
           function() kui.input.key("down", { alt = true }) end, function() probe("paged") end,
           function() said = "foundations" end,
           function() kui.dispatch({ kind = "page", change = { value = "colours" } }) end,
-          function() said = "ledger" end,
+          function() said = "neutral" end,
           function() kui.dispatch({ kind = "theme", field = "skin", change = { value = "phosphor" } }) end,
           function() end, function() said = "phosphor" end,
           function() kui.dispatch({ kind = "page", change = { value = "type" } }) end, function() said = "type" end,
@@ -1990,7 +2019,7 @@ fn the_kit_app_describes_its_design_system() {
             .unwrap_or_else(|| panic!("no {name}:\n{s}"))
             .clone()
     };
-    for name in ["foundations", "ledger", "phosphor", "type", "icons"] {
+    for name in ["foundations", "neutral", "phosphor", "type", "icons"] {
         let d = at(name);
         assert!(
             d[2].parse::<usize>().unwrap() >= 60,
@@ -2003,7 +2032,7 @@ fn the_kit_app_describes_its_design_system() {
         );
     }
     assert_ne!(
-        at("ledger")[3],
+        at("neutral")[3],
         at("phosphor")[3],
         "the Colours page follows the skin:\n{s}"
     );
