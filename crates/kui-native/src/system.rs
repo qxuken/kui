@@ -21,6 +21,10 @@ use std::process::{Child, Command, Stdio};
 use std::sync::OnceLock;
 
 mod assets;
+
+pub(crate) fn install_svg_resolver(session: &kui_core::Session) {
+    session.set_svg_file_resolver(assets::svg_file);
+}
 mod fonts;
 mod perf;
 #[cfg(feature = "gui")]
@@ -36,7 +40,7 @@ static RUNNER: OnceLock<PathBuf> = OnceLock::new();
 pub fn new_session() -> kui_core::Session {
     let session = kui_core::Session::with_font_catalog(fonts::catalog());
     session.set_font_loader(std::rc::Rc::new(fonts::Loader));
-    session.set_svg_file_resolver(assets::svg_file);
+    install_svg_resolver(&session);
     session.set_perf_host(perf::host());
     session.set_platform(kui_core::rules::Platform::current());
     session

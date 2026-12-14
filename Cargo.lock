@@ -2351,7 +2351,6 @@ dependencies = [
  "kui-native",
  "mlua",
  "ring",
- "serde_json",
  "tempfile",
 ]
 

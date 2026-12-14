@@ -25,12 +25,14 @@ pub fn session_with_japanese_fallback(latin: &[u8]) -> Session {
         }
     }
     db.load_font_data(latin.to_vec());
-    Session::with_font_catalog(Arc::new(FontCatalog::from_database(
+    let session = Session::with_font_catalog(Arc::new(FontCatalog::from_database(
         "en-US".into(),
         db,
         [&["Noto Sans"], &[], &[]],
         None,
-    )))
+    )));
+    crate::system::install_svg_resolver(&session);
+    session
 }
 
 #[cfg(target_os = "ios")]

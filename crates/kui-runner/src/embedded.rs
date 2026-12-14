@@ -6,7 +6,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use kui_core::{Core, Extensions, Fill, NodeSpec, OriginId, Ui, Value};
+use kui_core::{Core, Extensions, Fill, NodeSpec, OriginId, Ui};
 use kui_lua::LuaExtension;
 
 use crate::{
@@ -16,9 +16,8 @@ use crate::{
 };
 
 pub struct EmbeddedApp {
-    drain: mlua::Function,
+    tasks: app::FrameTasks,
     kit: OriginId,
-    worked: bool,
 }
 
 impl EmbeddedApp {
@@ -35,20 +34,16 @@ impl EmbeddedApp {
             .get("kui.pack.lua")
             .ok_or("missing kui.pack.lua")?
             .read()?;
-        let manifest: mlua::Table = lua
-            .load(&manifest)
-            .set_name("@kui.pack.lua")
-            .set_mode(mlua::chunk::ChunkMode::Text)
-            .eval()?;
-        let runner: String = manifest.get("runner")?;
+        let manifest = crate::archive::Manifest::read(&lua, &manifest)?;
+        let runner = &manifest.runner;
         let current = env!("CARGO_PKG_VERSION");
         if runner != current {
             return Err(format!("pack requires kui {runner}, this runner is {current}").into());
         }
-        if manifest.get::<Option<bool>>("bytecode")?.unwrap_or(false) {
+        if manifest.bytecode {
             return Err("embedded apps require a source .kui pack".into());
         }
-        let id: String = manifest.get("id")?;
+        let id = manifest.id.ok_or("missing packed app id")?;
         if !id.split('.').all(|part| {
             !part.is_empty()
                 && part
@@ -57,12 +52,12 @@ impl EmbeddedApp {
         }) {
             return Err("invalid packed app identifier".into());
         }
-        let name: String = manifest.get("name")?;
-        let version: String = manifest.get("version")?;
-        let hash: Option<String> = manifest.get("hash")?;
+        let name = manifest.name.ok_or("missing packed app name")?;
+        let version = manifest.version.ok_or("missing packed app version")?;
+        let hash = manifest.hash;
 
         let root = unpack(&zip, &cache.join("packs"), &sha256_hex(bytes))?;
-        let entry = entry(&lua, &root, &manifest)?;
+        let entry = entry(&lua, &root, manifest.entry)?;
         let source = fs::read_to_string(&entry)?;
         let paths = Paths::new(&root, data.join(&id), cache.join("data").join(&id));
         let app =
@@ -79,42 +74,36 @@ impl EmbeddedApp {
                     &paths,
                 )
             })?;
-        let drain = app::initialize(&app)?;
+        let tasks = app::FrameTasks::new(&app)?;
         let mut extensions = Extensions::new();
-        let kit = extensions.add(kit::NAMESPACE, Box::new(kit::extension()?))?;
+        let palette = kit::extension()?;
+        kui_lua::set_script_dir(palette.lua(), &root)?;
+        let kit = extensions.add(kit::NAMESPACE, Box::new(palette))?;
         extensions.push_as("app", Box::new(app))?;
-        Ok((
-            Self {
-                drain,
-                kit,
-                worked: false,
-            },
-            extensions,
-        ))
+        Ok((Self { tasks, kit }, extensions))
     }
 }
 
 impl kui_native::App for EmbeddedApp {
     fn before_frame(&mut self, _core: &mut Core) {
-        self.worked = self.drain.call::<bool>(()).unwrap_or_else(|error| {
-            eprintln!("{error}");
-            false
-        });
+        self.tasks.before_frame();
+    }
+
+    fn has_pending_work(&self) -> bool {
+        self.tasks.pending()
     }
 
     fn view(&mut self, ui: &mut Ui<'_>) {
         ui.configure_root(NodeSpec::column().fill().padding(ui.safe_area()));
-        if !ui.core().tokens_declared(self.kit) {
-            ui.component("kit/settings", &Value::Null);
-        }
-        if self.worked {
-            ui.request_frame();
-        }
+        kit::seed(ui, self.kit);
     }
 }
 
-fn entry(lua: &mlua::Lua, root: &Path, manifest: &mlua::Table) -> Result<PathBuf, Box<dyn Error>> {
-    let mut entry: Option<String> = manifest.get("entry")?;
+fn entry(
+    lua: &mlua::Lua,
+    root: &Path,
+    mut entry: Option<String>,
+) -> Result<PathBuf, Box<dyn Error>> {
     if entry.is_none() && root.join("kui.config.lua").is_file() {
         let config: mlua::Table = lua
             .load(fs::read(root.join("kui.config.lua"))?)

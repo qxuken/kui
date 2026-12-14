@@ -31,6 +31,45 @@ use std::sync::{Arc, Mutex};
 
 use flate2::Compression;
 
+/// Metadata common to source and bytecode packs. Older desktop packs
+/// can omit the entry or app metadata. Hosts enforce their own version
+/// and bytecode support before extracting files.
+pub struct Manifest {
+    pub runner: String,
+    pub bytecode: bool,
+    pub hash: Option<String>,
+    pub entry: Option<String>,
+    pub name: Option<String>,
+    pub id: Option<String>,
+    pub version: Option<String>,
+}
+impl Manifest {
+    pub fn read(lua: &mlua::Lua, source: &[u8]) -> mlua::Result<Self> {
+        let table: mlua::Table = lua
+            .load(source)
+            .set_name("@kui.pack.lua")
+            .set_mode(mlua::chunk::ChunkMode::Text)
+            .eval()?;
+        let entry: Option<String> = table.get("entry")?;
+        if let Some(path) = &entry
+            && (!is_safe_name(path) || path.contains('\\'))
+        {
+            return Err(mlua::Error::runtime(format!(
+                "invalid packed app entry {path}"
+            )));
+        }
+        Ok(Self {
+            runner: table.get::<Option<String>>("runner")?.unwrap_or_default(),
+            bytecode: table.get::<Option<bool>>("bytecode")?.unwrap_or(false),
+            hash: table.get("hash")?,
+            entry,
+            name: table.get("name")?,
+            id: table.get("id")?,
+            version: table.get("version")?,
+        })
+    }
+}
+
 /// 1980-01-01 00:00:00 UTC, the earliest moment a zip can name: the
 /// timestamp every entry gets unless the caller passes one, so the same
 /// app packs to the same bytes.

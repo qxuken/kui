@@ -454,7 +454,7 @@ impl<A: App> Host<A> {
         // UIKit can coalesce a redraw requested inside its drawing callback
         // with the frame already being presented. Wake the loop for the next
         // frame and request it from outside that callback.
-        self.next_draw = if again {
+        self.next_draw = if again || self.app.has_pending_work() {
             Some(Instant::now() + Duration::from_secs_f64(1. / 120.))
         } else {
             self.core.next_frame_at().and_then(|at| {

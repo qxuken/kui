@@ -57,6 +57,11 @@ pub trait App {
     /// Called by the native and headless runners, including while replaying a
     /// cached view. Input and other preparation here are timed as input work.
     fn before_frame(&mut self, _core: &mut Core) {}
+
+    /// Mobile checks this after view and event delivery before parking.
+    fn has_pending_work(&self) -> bool {
+        false
+    }
     /// A revision of everything [`Self::view`] reads that the core does
     /// not see — the app's model, what its threads left it — moved
     /// whenever any of it may have (backlog C138). `Some` lets the runner
