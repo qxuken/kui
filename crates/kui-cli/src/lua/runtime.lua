@@ -189,19 +189,26 @@ local function deliver(msg)
 end
 
 function kui.__drain(limit)
-  local n = 0
+  local start, n = first, 0
   while first <= #queue and n < limit do
-    local msg = queue[first]
-    queue[first], first = false, first+1
-    n = n+1
-    deliver(msg)
+    -- Process a whole batch without advancing a shared cursor per item.
+    -- Recursive dispatch appends to the tail for the next iteration.
+    local last = math.min(#queue, first + limit - n - 1)
+    for i = first, last do deliver(queue[i]) end
+    n = n + last - first + 1
+    first = last + 1
   end
   if first > #queue then
     if n > 0 then queue, first = {}, 1 end
     return n, false
   end
-  -- Compact a long-running queue only after consuming most of it.
-  if first*2 > #queue then queue, first = table.move(queue, first, #queue, 1, {}), 1 end
+  -- Pay for compaction only when most of a large queue has drained.
+  if first*2 > #queue then
+    queue, first = table.move(queue, first, #queue, 1, {}), 1
+  else
+    -- Release delivered values while keeping the sequence dense.
+    for i = start, first-1 do queue[i] = false end
+  end
   return n, true
 end
 

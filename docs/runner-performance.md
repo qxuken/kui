@@ -97,7 +97,9 @@ The Windows installer still needs the native release-runner check. Developer ID 
 
 ### Final review and host validation
 
-The focused runner, CLI, Lua and native suites passed 768 tests with 9 ignored. The review added coverage for a 100,002-message dispatch chain, worker message failures, virtual deadlines and port reuse after shutdown. The reload test also checks protected metatable replacement, mutation of the original metatable and a rejected send to an existing worker.
+The focused runner, CLI, Lua and native suites passed 769 tests with 9 ignored. The review added coverage for a 100,002-message dispatch chain, worker message failures, virtual deadlines and port reuse after shutdown. The reload test also checks protected metatable replacement, mutation of the original metatable and a rejected send to an existing worker.
+
+The first bounded desktop drain updated its cursor on each delivery. On 40 alternating pairs that cost 1.273 ms per 10,000 local messages versus 1.174 ms for the previous desktop build (+8.5%). Advancing by batch instead took 1.092 ms versus 1.171 ms in a fresh 40-pair run (−6.8%, faster in 38 pairs). Each observation is the median of 11 warmed batches with the collector enabled. Each turn allows 16,384 deliveries. A 40,000-message test verifies that delivered payloads can be collected before the backlog clears and new messages stay behind the original batch.
 
 The same Lua entry ran through the embedded mobile host and the packed browser runner. Initialization dispatched 1. The first static view spawned a task that dispatched 2 and 1,200 single increments. Handling 2 dispatched 4. The required total of 1,207 crosses multiple 512-message batches without user input. After settling, a tap scheduled another task adding 10,000. Relaunching the app started fresh. The entry also checked JSON null, empty lists, failed cyclic encoding and an epoch timestamp.
 

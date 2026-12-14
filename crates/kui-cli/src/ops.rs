@@ -231,7 +231,11 @@ impl Ops {
         let answers = inbox.answers.len().min(limit);
         let inbound = inbox.inbound.len().min(limit);
         (
-            inbox.answers.drain(..answers).collect(),
+            if answers == inbox.answers.len() {
+                std::mem::take(&mut inbox.answers).into()
+            } else {
+                inbox.answers.drain(..answers).collect()
+            },
             if inbound == inbox.inbound.len() {
                 std::mem::take(&mut inbox.inbound)
             } else {

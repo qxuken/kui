@@ -716,3 +716,38 @@ fn shutting_down_a_state_releases_the_listening_port() {
         std::thread::sleep(std::time::Duration::from_millis(10));
     }
 }
+
+#[cfg(test)]
+#[test]
+fn partially_drained_batches_release_payloads_and_keep_new_work_last() {
+    let app = Shared::new(PathBuf::new(), None);
+    let lua = Lua::new();
+    install(&lua, app.clone()).unwrap();
+    lua.load(
+        r#"
+        seen=0
+        weak=setmetatable({}, {__mode="v"})
+        function update(msg)
+            seen=seen+1
+            assert(msg.n==seen)
+            if seen==1 then kui.dispatch({n=40001}) end
+        end
+        for i=1,40000 do
+            local msg={n=i}
+            weak[i]=msg
+            kui.dispatch(msg)
+        end
+    "#,
+    )
+    .exec()
+    .unwrap();
+    assert!(drain(&lua).unwrap());
+    lua.load("collectgarbage(); assert(weak[1]==nil and weak[seen+1])")
+        .exec()
+        .unwrap();
+    assert!(drain(&lua).unwrap());
+    assert!(drain(&lua).unwrap());
+    assert!(!drain(&lua).unwrap());
+    assert_eq!(lua.globals().get::<usize>("seen").unwrap(), 40_001);
+    assert_eq!(app.errors.lock().unwrap().total, 0);
+}
