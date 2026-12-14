@@ -112,3 +112,149 @@ fn a_late_layout_cycle_is_found_after_many_clipped_colors() {
         assert_eq!(core.owed().cycle, layout);
     }
 }
+
+#[test]
+fn a_rotated_pulse_outside_the_window_can_sleep() {
+    let mut core = Core::new();
+    for (i, above) in [300., 5.].into_iter().enumerate() {
+        core.set_time(i as f64);
+        let mut ui = core.frame(Size::new(100., 100.), 1.);
+        ui.configure_root(NodeSpec::column().fill());
+        ui.leaf(NodeSpec::column().size(5., above));
+        ui.leaf_keyed(
+            "pulse",
+            NodeSpec::column()
+                .size(20., 20.)
+                .rotate(0.125)
+                .bg(Color::WHITE)
+                .transition_with(Transition::ms(800.))
+                .keyframes(pulse()),
+        );
+        ui.finish();
+        assert_eq!(core.owed().cycle, i == 1);
+    }
+}
+
+#[test]
+fn a_hidden_parent_does_not_suppress_a_child_that_can_move_into_view() {
+    let mut core = Core::new();
+    core.set_time(0.);
+    let mut ui = core.frame(Size::new(100., 100.), 1.);
+    ui.configure_root(NodeSpec::column().fill().clip());
+    ui.leaf(NodeSpec::column().size(5., 110.));
+    let animated = || {
+        NodeSpec::column()
+            .size(20., 20.)
+            .bg(Color::WHITE)
+            .transition_with(Transition::ms(800.))
+    };
+    ui.with_keyed("parent", animated().keyframes(pulse()), |ui| {
+        ui.leaf_keyed(
+            "child",
+            animated().keyframes(vec![Keyframe::default().at(0.5).dy(-40.)]),
+        );
+    });
+    ui.finish();
+    assert!(core.owed().cycle);
+}
+
+#[test]
+fn a_pulse_clipped_inside_a_rotated_parent_stays_hidden() {
+    let mut core = Core::new();
+    core.set_time(0.);
+    let mut ui = core.frame(Size::new(200., 200.), 1.);
+    ui.configure_root(NodeSpec::column().fill().pad(40.));
+    ui.with_keyed(
+        "card",
+        NodeSpec::column().size(50., 50.).rotate(0.125).clip(),
+        |ui| {
+            ui.leaf(NodeSpec::column().size(10., 60.));
+            ui.leaf_keyed(
+                "pulse",
+                NodeSpec::column()
+                    .size(20., 20.)
+                    .bg(Color::WHITE)
+                    .transition_with(Transition::ms(800.))
+                    .keyframes(pulse()),
+            );
+        },
+    );
+    ui.finish();
+    assert!(!core.owed().cycle);
+}
+
+#[test]
+fn an_offscreen_box_keeps_cycling_while_its_rotated_shadow_is_visible() {
+    let mut core = Core::new();
+    core.set_time(0.);
+    let mut ui = core.frame(Size::new(100., 100.), 1.);
+    ui.configure_root(NodeSpec::column().fill());
+    ui.leaf(NodeSpec::column().size(5., 110.));
+    ui.leaf_keyed(
+        "pulse",
+        NodeSpec::column()
+            .size(20., 20.)
+            .rotate(0.5)
+            .shadow_y(40.)
+            .shadow_color(Color::WHITE)
+            .transition_with(Transition::ms(800.))
+            .keyframes(vec![Keyframe::default().at(0.5).opacity(0.)]),
+    );
+    ui.finish();
+    let dl = core.drawn().0;
+    let shadow = dl
+        .quads
+        .iter()
+        .find(|q| q.kind == kui_core::QuadKind::Shadow)
+        .unwrap();
+    let shown = dl.clip_of(shadow).shown(shadow.rect);
+    assert!(shown.y > 0. && shown.y + shown.h < 100., "{shown:?}");
+    assert!(core.owed().cycle);
+}
+
+#[test]
+fn a_zero_size_parent_can_scale_an_overflowing_child_into_view() {
+    let mut core = Core::new();
+    core.set_time(0.);
+    let mut ui = core.frame(Size::new(100., 100.), 1.);
+    ui.configure_root(NodeSpec::column().fill());
+    ui.with_keyed(
+        "parent",
+        NodeSpec::column()
+            .size(0., 0.)
+            .scale(0.)
+            .transition_with(Transition::ms(800.))
+            .keyframes(vec![Keyframe::default().at(0.5).scale(1.)]),
+        |ui| {
+            ui.leaf(NodeSpec::column().size(20., 20.).bg(Color::WHITE));
+        },
+    );
+    ui.finish();
+    assert!(core.owed().cycle);
+}
+
+#[test]
+fn a_shadow_clipped_to_a_line_before_rotation_can_sleep() {
+    let mut core = Core::new();
+    core.set_time(0.);
+    let mut ui = core.frame(Size::new(300., 300.), 1.);
+    ui.with_keyed(
+        "card",
+        NodeSpec::column().size(200., 200.).rotate(0.125).clip(),
+        |ui| {
+            // The top left corner rotates above the window. The shadow
+            // would land inside, but lies entirely beyond the card's right edge.
+            ui.leaf_keyed(
+                "pulse",
+                NodeSpec::column()
+                    .size(20., 20.)
+                    .shadow_x(210.)
+                    .shadow_color(Color::WHITE)
+                    .transition_with(Transition::ms(800.))
+                    .keyframes(vec![Keyframe::default().at(0.5).opacity(0.)]),
+            );
+        },
+    );
+    ui.finish();
+    assert!(!core.owed().cycle);
+}
