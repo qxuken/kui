@@ -111,12 +111,21 @@ global components: {string:Component} = {
   end,
 }
 
+local function instance_key(window: integer, key: integer): integer
+  return key ~ (window * -7046029254386353131)
+end
+
+global function on_unmount(window: integer, key?: integer)
+  if key then ctx.forget(instance_key(window, key))
+  else declared[window] = nil end
+end
+
 for name, view in pairs(VIEWS) do
   components[name] = function(env: kui.Env, props: P, inst: kui.Instance): kui.Node
     ensure_tokens(env)
     -- Node keys belong to one window's tree. Kit's private state lives
     -- in the shared interpreter, so include the window in its identity.
-    local state_key = inst.key ~ (env.window.id * -7046029254386353131)
+    local state_key = instance_key(env.window.id, inst.key)
     local c: ctx.Ctx = { env = env, s = settings, inst = state_key }
     local node = view(c, props or {}) as kui.Props
     -- The core's focus ring in the skin's focus colour, for everything

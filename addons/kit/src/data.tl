@@ -65,12 +65,9 @@ local function body(c: Ctx, key: string, n: integer, row_h: number, t: kui.Props
 end
 
 -- What a list or a table keeps between fills: a type-ahead the core
--- passed on, answered by the next fill (an event handler holds no env),
--- and what the search reads.
+-- passed on, answered by the next fill (an event handler holds no env).
 local record Seen
   ask: string
-  ch: kui.Channel
-  field: string
 end
 
 -- A list's or a table's keyboard is the core's (ADR 0070): a `list` of
@@ -83,7 +80,6 @@ end
 -- proposes it. A type-ahead the built rows cannot answer comes here and
 -- is answered from the channel.
 local function typeahead(c: Ctx, seen: Seen, ch: kui.Channel, field: string)
-  seen.ch, seen.field = ch, field
   local text = seen.ask
   if not text then return end
   seen.ask = nil

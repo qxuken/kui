@@ -112,12 +112,21 @@ components = {
    end,
 }
 
+local function instance_key(window, key)
+   return key ~ (window * -7046029254386353131)
+end
+
+function on_unmount(window, key)
+   if key then ctx.forget(instance_key(window, key))
+   else declared[window] = nil end
+end
+
 for name, view in pairs(VIEWS) do
    components[name] = function(env, props, inst)
       ensure_tokens(env)
 
 
-      local state_key = inst.key ~ (env.window.id * -7046029254386353131)
+      local state_key = instance_key(env.window.id, inst.key)
       local c = { env = env, s = settings, inst = state_key }
       local node = view(c, props or {})
 

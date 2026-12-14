@@ -7493,3 +7493,37 @@ fn a_line_charts_range_change_glides_on_the_cores_clock_with_no_view_run_between
     assert!((stretch(&mut r) - 1.0).abs() < 1e-4);
     assert!(!r.core.animating(), "and owes nothing once there");
 }
+
+#[test]
+fn kit_retires_only_unmounted_instances_and_closed_windows() {
+    let kit = kit::extension().unwrap();
+    let lua = kit.lua().clone();
+    let count = || {
+        lua.load("local n=0 for _ in pairs(require('ctx').capture_state()) do n=n+1 end return n")
+            .eval::<usize>()
+            .unwrap()
+    };
+    let mut exts = Extensions::new();
+    exts.push_as("kit", Box::new(kit)).unwrap();
+    let mut a = Core::new();
+    let mut b = Core::new_in(a.session());
+    b.env.window.id = kui_core::WindowId(1);
+    let frame = |c: &mut Core, exts: &mut Extensions, present: bool| {
+        let mut ui = c.frame_with(VIEW, 1., exts);
+        if present {
+            kit::Select::new(vec![kit::Choice::new("a", "Alpha")])
+                .value("a")
+                .label("Mode")
+                .place(&mut ui);
+        }
+        ui.finish();
+    };
+    frame(&mut a, &mut exts, true);
+    frame(&mut b, &mut exts, true);
+    frame(&mut a, &mut exts, true);
+    assert_eq!(count(), 2);
+    frame(&mut a, &mut exts, false);
+    assert_eq!(count(), 1);
+    exts.forget_window(b.env.window.id);
+    assert_eq!(count(), 0);
+}

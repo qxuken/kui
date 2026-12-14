@@ -161,6 +161,10 @@ function M.state(c, init)
    return st
 end
 
+function M.forget(inst)
+   states[inst] = nil
+end
+
 
 function M.peek(inst)
    return states[inst]
