@@ -53,6 +53,7 @@ gif = { version = "0.14", optional = true }
 # dev-dependency, so the published crate carries none of it; the cycle
 # (it depends on this crate) is the kind cargo allows for dev-dependencies.
 [dev-dependencies]
+kui-core = { workspace = true, features = ["conformance"] }
 kui-devtools.workspace = true
 
 [target.'cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))'.dependencies]
