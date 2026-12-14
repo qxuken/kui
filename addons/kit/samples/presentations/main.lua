@@ -4,8 +4,11 @@ local present = require("kit.presentation")
 local measurements = channel({ minute = { 0, 1, 2, 3, 4, 5 },
   before = { 86, 90, 96, 104, 112, 119 }, after = { 86, 82, 78, 75, 71, 69 } })
 
-local project_settings
+-- Use the tool palette in this sample unless the author or launcher
+-- selects another theme. Audience and presenter share the same settings.
+local project_settings = { roles = { accent = { light = 0x000000ff, dark = 0xffffffff } } }
 for _, arg in ipairs(kui.args) do
+  if arg == "--theme" then project_settings = nil end
   if arg == "--project-theme" then
     project_settings = {
       font_ui = { "Helvetica Neue", "sans" }, font_title = { "Georgia", "serif" },
@@ -13,6 +16,7 @@ for _, arg in ipairs(kui.args) do
       roles = { accent = 0x8c3e70ff },
       sizes = { heading = 58, content = 23, code = 18, chart = 14, gap = 24, pad = 56 },
     }
+    break
   end
 end
 

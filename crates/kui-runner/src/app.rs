@@ -4,11 +4,11 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use mlua::{Function, IntoLuaMulti, Lua, LuaSerdeExt, MultiValue, Table, Value};
+use mlua::{Function, IntoLuaMulti, Lua, MultiValue, Table, Value};
 
 use crate::kit;
 
-const ARGS: &str = include_str!("../../kui-cli/src/lua/args.lua");
+pub const ARGS_LUA: &str = include_str!("args.lua");
 pub const WEB_APP_DIR: &str = "/app";
 
 pub(crate) struct Metadata<'a> {
@@ -62,10 +62,38 @@ impl Paths {
 
 pub fn initialize(app: &kui_lua::LuaExtension) -> mlua::Result<Function> {
     let globals = app.lua().globals();
-    if let Some(init) = globals.get::<Option<Function>>("init")? {
+    if globals.get::<Value>("model")?.is_nil()
+        && let Some(init) = globals.get::<Option<Function>>("init")?
+    {
         globals.set("model", init.call::<Value>(())?)?;
     }
     globals.get("__kui_run_tasks")
+}
+
+/// A packaged frame drains once before layout. Check pending work after
+/// event delivery, including tasks enqueued by the last root fill.
+pub struct FrameTasks {
+    drain: Function,
+    pending: Function,
+}
+impl FrameTasks {
+    pub fn new(app: &kui_lua::LuaExtension) -> mlua::Result<Self> {
+        Ok(Self {
+            drain: initialize(app)?,
+            pending: app.lua().globals().get("__kui_tasks_pending")?,
+        })
+    }
+    pub fn before_frame(&self) {
+        if let Err(error) = self.drain.call::<()>(()) {
+            eprintln!("{error}");
+        }
+    }
+    pub fn pending(&self) -> bool {
+        self.pending.call::<bool>(()).unwrap_or_else(|error| {
+            eprintln!("{error}");
+            false
+        })
+    }
 }
 
 pub fn install_web(lua: &Lua, name: &str, id: &str, version: &str) -> mlua::Result<()> {
@@ -135,34 +163,7 @@ pub(crate) fn install(lua: &Lua, app: Metadata<'_>, paths: &Paths) -> mlua::Resu
             })
         })?,
     )?;
-    let json = lua.create_table()?;
-    json.set(
-        "try_decode",
-        lua.create_function(|lua, text: String| {
-            match serde_json::from_str::<serde_json::Value>(&text) {
-                Ok(value) => (true, lua.to_value(&value)?).into_lua_multi(lua),
-                Err(error) => (false, error.to_string(), "parse").into_lua_multi(lua),
-            }
-        })?,
-    )?;
-    json.set(
-        "encode",
-        lua.create_function(|lua, value: Value| {
-            let value: serde_json::Value = lua.from_value(value)?;
-            serde_json::to_string(&value).map_err(mlua::Error::external)
-        })?,
-    )?;
-    json.set(
-        "array",
-        lua.create_function(|lua, table: Option<Table>| {
-            let table = match table {
-                Some(table) => table,
-                None => lua.create_table()?,
-            };
-            table.set_metatable(Some(lua.array_metatable()))?;
-            Ok(table)
-        })?,
-    )?;
+    crate::json::install(lua, &kui)?;
     kui.set("args", lua.create_table()?)?;
     kui.set("env", lua.create_table()?)?;
     kui.set(
@@ -172,10 +173,15 @@ pub(crate) fn install(lua: &Lua, app: Metadata<'_>, paths: &Paths) -> mlua::Resu
             Ok(())
         })?,
     )?;
-    let started = std::time::Instant::now();
     kui.set(
         "now",
-        lua.create_function(move |_, ()| Ok(started.elapsed().as_secs_f64() * 1000.0))?,
+        lua.create_function(|_, ()| {
+            Ok(std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_secs_f64()
+                * 1000.0)
+        })?,
     )?;
     kui.set("name", app.name)?;
     kui.set("id", app.id)?;
@@ -191,7 +197,7 @@ pub(crate) fn install(lua: &Lua, app: Metadata<'_>, paths: &Paths) -> mlua::Resu
     packed.set("hash", app.packed_hash)?;
     kui.set("packed", packed)?;
     kui.set("fs", fs)?;
-    kui.set("json", json)?;
+
     let globals = lua.globals();
     globals.set("kui", kui.clone())?;
     let package: Table = globals.get("package")?;
@@ -222,7 +228,7 @@ pub(crate) fn install(lua: &Lua, app: Metadata<'_>, paths: &Paths) -> mlua::Resu
         Ok(crate::loader::load_file(lua, &path, env, false))
     })?;
     crate::loader::install(lua, loadfile, cfg!(target_os = "wasi"))?;
-    lua.load(ARGS).set_name("@kui:args").exec()?;
+    lua.load(ARGS_LUA).set_name("@kui:args").exec()?;
     lua.load(include_str!("app.lua"))
         .set_name("@kui:app")
         .exec()
@@ -245,18 +251,7 @@ fn write(path: &Path, bytes: &[u8]) -> io::Result<()> {
 }
 
 fn file_failure(lua: &Lua, path: &Path, error: io::Error) -> mlua::Result<MultiValue> {
-    use io::ErrorKind as K;
-    let code = match error.kind() {
-        K::NotFound => "not_found",
-        K::PermissionDenied | K::ReadOnlyFilesystem => "denied",
-        K::AlreadyExists => "exists",
-        K::DirectoryNotEmpty => "not_empty",
-        K::IsADirectory | K::NotADirectory | K::InvalidInput | K::InvalidFilename => "invalid",
-        K::InvalidData => "encoding",
-        K::TimedOut => "timeout",
-        K::StorageFull | K::QuotaExceeded | K::FileTooLarge => "full",
-        _ => "failed",
-    };
+    let code = crate::result::io_code(&error);
     (false, format!("{}: {error}", path.display()), code).into_lua_multi(lua)
 }
 

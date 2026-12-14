@@ -23,7 +23,7 @@ PAGES = pages.PAGES
 -- The app's state, made once; a --watch reload keeps it.
 function init()
   local m = {
-    page = "overview",
+    page = "overview", find = "", find_focus = 0,
     side = 0.18,
     -- The Theme panel: open or not, and what it sets.
     theme_open = false, theme_colors = false, theme = theme.defaults(),
@@ -76,12 +76,22 @@ function update(msg)
   local k = msg.kind
   if k == "tick" then live.tick(m, msg.steps)
   elseif k == "log" then live.log_line(m)
-  elseif k == "page" then m.page = msg.change.value
+  elseif k == "find" then m.find = msg.change.text
+  elseif k == "find_first" then
+    if m.find ~= "" then
+      local item = pages.find(m.find)[1]
+      if item then update({ kind = "page", change = { value = item.page }, card = item.card }) end
+    end
+  elseif k == "page" then
+    m.page, m.find = msg.change.value, ""
+    if msg.card then kui.next_frame(function(env) env.reveal("demo." .. msg.card) end) end
   elseif k == "keys" then
     -- ⌥↑ the previous page, ⌥↓ the next: the key sink around the app hears
     -- what a focused control leaves.
     local key = msg.key
-    if key and key.phase == "down" and key.alt and not (key.ctrl or key.super or key.shift) and not editing
+    if key and key.phase == "down" and key.code == "f" and (key.ctrl or key.super) and not (key.alt or key.shift) then
+      m.find_focus = (m.find_focus or 0) + 1
+    elseif key and key.phase == "down" and key.alt and not (key.ctrl or key.super or key.shift) and not editing
       and (key.code == "up" or key.code == "down") then
       m.page = pages.step(m.page, key.code == "up" and -1 or 1)
     elseif key and key.phase == "down" and key.code == "tab" and not (key.ctrl or key.alt or key.super) then
@@ -124,6 +134,10 @@ function view(env)
   -- The app's own `dark` / `light` rules (the Conditions card) read the
   -- appearance the Theme panel holds Kit to, as Kit's do: each origin
   -- says its own.
+  local current
+  for _, p in ipairs(PAGES) do
+    if p.value == m.page then current = p.label; break end
+  end
   local held = m.theme.appearance
   env.set_rules_appearance(held ~= "system" and held or nil)
   editing = env.focus ~= nil and env.edit_text(env.focus) ~= nil
@@ -142,6 +156,7 @@ function view(env)
       row { gap = 8, cross_align = "center",
         text("Kit", { size = 15, bold = true, family = "$kitUi", color = "$kitFg" }),
         kit.badge({ label = "v" .. kui.version, tone = "neutral" }),
+        text(" / " .. (current or m.page), { size = "$kitSize", family = "$kitUi", color = "$kitMuted" }),
       },
       trailing = {
         kit.switch({ label = "Live", on = m.live, on_toggle = { kind = "live" } }),
@@ -152,8 +167,11 @@ function view(env)
     kit.split({ fraction = m.side, min = 150, on_resize = { kind = "side" } }, {
       first = {
         column { width = "grow", height = "grow", bg = "$kitSide", pad = 8, gap = 2,
+          row { width = "grow", pad = { b = 6 },
+            kit.search({ key = "find", label = "Find a component or page", focus = m.find_focus,
+              placeholder = env.platform == "macos" and "Find   ⌘F" or "Find   Ctrl+F", value = m.find or "",
+              on_change = { kind = "find" }, on_submit = { kind = "find_first" } }) },
           pages.nav(m),
-          column { height = "grow" },
           text(pages.shortcut(env.platform), { size = 11, family = "$kitUi", color = "$kitMuted", max_lines = 1, ellipsis = true }),
         },
       },

@@ -691,6 +691,8 @@ function kui.process.kill(pid, sig, group) end
 ---This process's id.
 ---@type integer
 kui.process.pid = 0
+---@type string Absolute path to the current executable.
+kui.process.executable = ""
 ---The command `pid` was started with (waits), nil when none.
 ---@return string?
 function kui.process.command_line(pid) end

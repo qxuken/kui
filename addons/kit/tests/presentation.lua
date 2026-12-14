@@ -102,6 +102,28 @@ local env = { window = { id = 7 }, window_name = function() return "presenter" e
   focus_window = function(id) commands[#commands + 1] = { "focus", id } end,
   display_names = function() return { "Projector" } end,
 }
+-- Up next follows private navigation without advancing the audience.
+local function panel(node, title)
+  if type(node) ~= "table" then return end
+  if node.type == "component" and node.props and node.props.title == title then return node.props end
+  for _, child in pairs(node) do
+    local found = panel(child, title)
+    if found then return found end
+  end
+end
+local preview = presentation.new({ slides = { slide("one", 1), slide("two", 0) } })
+preview:update({ presentation = "live-sync", toggle = { on = false } })
+preview:update({ presentation = "help" })
+preview:update({ presentation = "keys", key = { phase = "down", code = "right" } })
+assert(preview.model.step == 0, "the shortcuts dialog keeps navigation away from the audience")
+preview:update({ presentation = "keys", key = { phase = "down", code = "escape" } })
+assert(panel(preview:presenter(env), "Up next").subtitle == "Reveal 1 of 1")
+preview:next("presenter")
+assert(panel(preview:presenter(env), "Up next").subtitle == "two")
+preview:next("presenter")
+assert(panel(preview:presenter(env), "End of presentation"))
+assert(preview.model.key == "one" and preview.model.step == 0)
+preview:dispose()
 fresh.model.display = "0"; fresh:update({ presentation = "audience" }); fresh:view(env)
 assert(commands[2][1] == "visible" and commands[2][2] == 0 and commands[2][3] == true)
 assert(commands[3][1] == "fullscreen" and commands[3][2] == 0 and commands[3][4] == 0)

@@ -2,6 +2,9 @@
 local graph=assert(load(...,'@kui:state-graph'))()
 function kui.__record(kind,value)
   if not kui.__record_enabled() then return end
+  kui.__record_active(kind,value)
+end
+function kui.__record_active(kind,value)
   kui.__record_graph(kind,graph.encode(value))
 end
 function kui.__record_wrap(service,tab)

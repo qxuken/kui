@@ -472,10 +472,8 @@ pub struct LuaExtension {
     /// The script's `contributes` global, read once at load: the
     /// components it adds to contribution slots (ADR 0067).
     contributions: Vec<kui_core::Contribution>,
-    /// The folder a file-loaded script came from, which an `svg`'s
-    /// relative `src` is read against (ADR 0063); `None` for a script
-    /// loaded from a string, whose paths are the process's.
-    dir: Option<std::rc::Rc<str>>,
+    /// Relative paths share the host's current root across windows.
+    dir: ScriptDir,
     /// The `tokens = { colors = …, lengths = …, families = … }` global the script
     /// declared at load, declared into the core under this
     /// extension's origin on the first `view` that finds none there;
@@ -546,6 +544,8 @@ impl LuaExtension {
         setup: Option<SetupFn<'_>>,
     ) -> mlua::Result<Self> {
         let lua = Lua::new();
+        let root = ScriptDir::default();
+        lua.set_app_data(root.clone());
         rows::register(&lua)?;
         channel::register(&lua)?;
         lua.load(PRELUDE).set_name("kui:prelude").exec()?;
@@ -558,7 +558,7 @@ impl LuaExtension {
             let d = dir.to_string_lossy();
             package.set("path", format!("{d}/?.lua;{d}/?/init.lua;{rest}"))?;
             // What `env.load_tokens` resolves a relative path against.
-            lua.set_named_registry_value("kui:dir", d.as_ref())?;
+            set_script_dir(&lua, dir)?;
         }
         if let Some(setup) = setup {
             setup(&lua)?;
@@ -615,7 +615,7 @@ impl LuaExtension {
             instance_names: Default::default(),
             components,
             contributions,
-            dir: dir.map(|d| d.to_string_lossy().into()),
+            dir: root,
             tokens,
         })
     }
@@ -718,6 +718,24 @@ pub fn root_rev(lua: &Lua) -> Option<u64> {
 pub fn root_moved(lua: &Lua) {
     if let Some(s) = lua.app_data_ref::<RootState>() {
         s.0.set(s.0.get().wrapping_add(1));
+    }
+}
+
+struct EventErrors(Box<dyn Fn(String) + Send + Sync>);
+
+/// Report event handler and return conversion failures to the host of this state.
+/// Without a handler the extension writes diagnostics to stderr.
+pub fn set_event_error_handler(lua: &Lua, report: impl Fn(String) + Send + Sync + 'static) {
+    lua.set_app_data(EventErrors(Box::new(report)));
+}
+
+impl LuaExtension {
+    fn event_error(&self, message: String) {
+        if let Some(handler) = self.lua.app_data_ref::<EventErrors>() {
+            (handler.0)(message);
+        } else {
+            eprintln!("{message}");
+        }
     }
 }
 
@@ -853,12 +871,12 @@ impl Extension for LuaExtension {
                 Ok(Value::List(emits)) => emits,
                 Ok(emit) => vec![emit],
                 Err(e) => {
-                    eprintln!("kui-lua: '{}' on_event answer: {e}", self.name);
+                    self.event_error(format!("kui-lua: '{}' on_event answer: {e}", self.name));
                     Vec::new()
                 }
             },
             Err(e) => {
-                eprintln!("kui-lua: '{}' on_event error: {e}", self.name);
+                self.event_error(format!("kui-lua: '{}' on_event error: {e}", self.name));
                 Vec::new()
             }
         }
@@ -1043,7 +1061,7 @@ impl LuaExtension {
     /// under its namespace (a component of its own, ADR 0060).
     fn build_root(&self, root: &Table, slot: &Instance<'_>, ui: &mut Ui<'_>) -> Result<(), String> {
         let outer = VIEW_ROOT.replace(root.to_pointer());
-        let outer_dir = BUILD_DIR.replace(self.dir.clone());
+        let outer_dir = BUILD_DIR.replace(self.dir.0.borrow().clone());
         let outer_ext = BUILD_EXT.replace(Some(BuildExt {
             ext: self as *const LuaExtension,
             namespace: slot.namespace.as_ptr(),
@@ -2517,13 +2535,20 @@ fn script_path(lua: &Lua, path: &str) -> std::path::PathBuf {
     p
 }
 
-/// Gives a script the folder its relative paths are read against —
-/// `env.load_tokens`, `env.load_font_file` — in place of the one it was
-/// loaded from, if any. A host that loads a script from source calls it
-/// to put the script under its own folder rules: `kui run` names the app's
-/// folder (a packed app's extracted one) for the app and for Kit.
+/// Kept on the interpreter and its extensions so lowering an element
+/// needs no registry lookup and a late host override reaches all windows.
+#[derive(Clone, Default)]
+struct ScriptDir(std::rc::Rc<std::cell::RefCell<Option<std::rc::Rc<str>>>>);
+
+/// Give scripts and components a root for relative assets, tokens and fonts.
+/// A host may do this during setup or after loading a bundled extension.
 pub fn set_script_dir(lua: &Lua, dir: &std::path::Path) -> mlua::Result<()> {
-    lua.set_named_registry_value("kui:dir", dir.to_string_lossy().as_ref())
+    let root = dir.to_string_lossy();
+    lua.set_named_registry_value("kui:dir", root.as_ref())?;
+    if let Some(state) = lua.app_data_ref::<ScriptDir>() {
+        *state.0.borrow_mut() = Some(root.into());
+    }
+    Ok(())
 }
 
 /// `env.load_font_file(path)` (backlog C117): the file registered with
@@ -4728,7 +4753,7 @@ impl mlua::FromLua for NodeKey {
                 ffi::LUA_TSTRING => {
                     let mut len = 0;
                     let ptr = ffi::lua_tolstring(state, idx, &mut len);
-                    NodeKey::of_bytes(std::slice::from_raw_parts(ptr as *const u8, len))
+                    NodeKey::of_bytes(std::slice::from_raw_parts(ptr.cast(), len))
                 }
                 ffi::LUA_TNUMBER if ffi::lua_isinteger(state, idx) != 0 => {
                     NodeKey::Int(ffi::lua_tointeger(state, idx))
@@ -5425,6 +5450,34 @@ pub const MAX_VALUE_DEPTH: usize = kui_value::lua::MAX_DEPTH;
 /// ```
 pub fn lua_to_value(v: &mlua::Value) -> mlua::Result<Value> {
     channel::from_lua(v)
+}
+
+/// A message crossing Lua states. Keep channel userdata alive until the
+/// receiving state resolves its handles, even if the sender has exited.
+pub struct QueuedValue {
+    value: Value,
+    _channels: Vec<kui_channel::Channel>,
+}
+
+impl QueuedValue {
+    pub fn from_lua(msg: &mlua::Value) -> mlua::Result<Self> {
+        let channels = std::cell::RefCell::new(Vec::new());
+        let value = kui_value::lua::from_lua_with(msg, &|ud| {
+            ud.is::<channel::LuaChannel>().then(|| {
+                let channel = ud.borrow::<channel::LuaChannel>()?;
+                channels.borrow_mut().push(channel.0.clone());
+                Ok(channel.0.handle())
+            })
+        })?;
+        Ok(Self {
+            value,
+            _channels: channels.into_inner(),
+        })
+    }
+
+    pub fn into_lua(self, lua: &Lua) -> mlua::Result<mlua::Value> {
+        value_to_lua(lua, &self.value)
+    }
 }
 
 /// Marks `t` a list, so that empty it converts to `[]` and not `{}`: the

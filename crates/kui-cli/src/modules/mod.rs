@@ -36,7 +36,7 @@ pub struct Shared {
     pub workers: Mutex<HashMap<u64, worker::Handle>>,
     /// Errors raised in tasks, handlers and `update`, newest last, for the
     /// window to show; each was printed as it came.
-    pub errors: Mutex<Vec<String>>,
+    pub errors: Mutex<ErrorHistory>,
     /// `kui.exit(code)` was called.
     pub exit: Mutex<Option<i32>>,
     /// Inside a worker: its id and the app's inbox, where its dispatches go.
@@ -49,6 +49,21 @@ pub struct Shared {
     pub devtools: Mutex<Option<(Option<bool>, Option<String>)>>,
 }
 
+#[derive(Default)]
+pub struct ErrorHistory {
+    pub entries: Vec<String>,
+    pub total: usize,
+}
+
+impl ErrorHistory {
+    pub fn since(&self, cursor: usize) -> &[String] {
+        &self.entries[self
+            .entries
+            .len()
+            .saturating_sub(self.total.saturating_sub(cursor))..]
+    }
+}
+
 impl Shared {
     /// Stop native owners before joining operations and deleting run files.
     /// Tests own a Shared even when they never start an app view.
@@ -57,9 +72,11 @@ impl Shared {
             .closed
             .store(true, std::sync::atomic::Ordering::Relaxed);
         self.ops.close();
+        self.timers.shutdown();
         self.children.kill_all();
         worker::stop_all(self);
         self.servers.lock().unwrap().clear();
+        self.run.retire(&self.ops);
     }
 
     pub fn new(dir: PathBuf, worker: Option<(u64, Ops)>) -> Arc<Self> {
@@ -118,18 +135,33 @@ impl Shared {
         }
     }
 
+    pub fn task_error(&self, msg: String) {
+        self.error(msg);
+        if self.worker.is_none() && TASK_ERROR_EXITS.load(std::sync::atomic::Ordering::Relaxed) {
+            let mut exit = self.exit.lock().unwrap();
+            if exit.unwrap_or(0) == 0 {
+                *exit = Some(1);
+            }
+            drop(exit);
+            self.ops.poke();
+        }
+    }
+
     pub fn error(&self, msg: String) {
         // `kui.parse_args` stopping the script after `--help`.
-        if msg.contains(EXIT_MARK) {
+        // Stopping a busy worker interrupts Lua through its instruction
+        // hook. The closed worker has no more user callbacks to report.
+        if msg.contains(EXIT_MARK) || (self.worker.is_some() && self.ops.closed()) {
             return;
         }
         eprintln!("kui: {msg}");
         log::push("error", msg.clone());
         let mut errors = self.errors.lock().unwrap();
-        errors.push(msg);
-        let n = errors.len();
+        errors.total += 1;
+        errors.entries.push(msg);
+        let n = errors.entries.len();
         if n > 20 {
-            errors.drain(..n - 20);
+            errors.entries.drain(..n - 20);
         }
     }
 }
@@ -277,120 +309,10 @@ pub fn shared(lua: &Lua) -> Arc<Shared> {
         .clone()
 }
 
-/// A Lua error carrying `msg` as it is.
-pub fn fail(msg: String) -> mlua::Error {
-    mlua::Error::runtime(msg)
-}
-
-/// A failure's message with its code in front, `[code] message`: what a
-/// `try_` form answers as its second and third values, the code split off
-/// by [`failure`] (or, for a waiting call, by [`answer_to_lua`]). The codes
-/// are one set across the runner, listed in its README.
-pub fn coded(code: &str, msg: impl std::fmt::Display) -> String {
-    format!("[{code}] {msg}")
-}
-
-/// [`fail`] with a code.
-pub fn fail_as(code: &str, msg: impl std::fmt::Display) -> mlua::Error {
-    fail(coded(code, msg))
-}
-
-/// The code an I/O error goes by: what the OS said, named alike on every
-/// OS, where the message is each OS's own.
-pub fn io_code(e: &std::io::Error) -> &'static str {
-    use std::io::ErrorKind as K;
-    match e.kind() {
-        K::NotFound => "not_found",
-        K::PermissionDenied | K::ReadOnlyFilesystem => "denied",
-        K::AlreadyExists => "exists",
-        K::DirectoryNotEmpty => "not_empty",
-        K::IsADirectory | K::NotADirectory | K::InvalidInput | K::InvalidFilename => "invalid",
-        K::InvalidData => "encoding",
-        K::TimedOut => "timeout",
-        K::ConnectionRefused
-        | K::ConnectionReset
-        | K::ConnectionAborted
-        | K::NotConnected
-        | K::HostUnreachable
-        | K::NetworkUnreachable
-        | K::NetworkDown => "refused",
-        K::AddrInUse | K::AddrNotAvailable => "in_use",
-        K::BrokenPipe => "closed",
-        K::StorageFull | K::QuotaExceeded | K::FileTooLarge => "full",
-        _ => "failed",
-    }
-}
-
-/// `msg` and its code, split: `failed` when it carries none.
-pub fn split(msg: &str) -> (String, String) {
-    if let Some(rest) = msg.strip_prefix('[')
-        && let Some((code, text)) = rest.split_once("] ")
-        && !code.is_empty()
-        && code.bytes().all(|b| b.is_ascii_lowercase() || b == b'_')
-    {
-        return (text.to_string(), code.to_string());
-    }
-    (msg.to_string(), "failed".to_string())
-}
-
+use kui_runner::app::ARGS_LUA;
+pub use kui_runner::result::{coded, fail, fail_as, failure, io_code, split, tried, try_fn};
 /// The runtime's Lua half (tasks, dispatch, the router).
 const RUNTIME: &str = include_str!("../lua/runtime.lua");
-const ARGS_LUA: &str = include_str!("../lua/args.lua");
-
-/// Installs `kui` and every module into `lua`, for the app (`ui`) or a
-/// worker.
-/// A runner call's `try_` form, the runner's convention for a call that
-/// can fail on its input or on the world: `true` and what `f` returns, or
-/// `false` and the error's message. Only an argument of the wrong type
-/// raises, before `f` runs. runtime.lua makes the plain call from it,
-/// raising the message at its caller's line.
-pub fn try_fn<A, R, F>(lua: &Lua, f: F) -> mlua::Result<mlua::Function>
-where
-    A: mlua::FromLuaMulti,
-    R: mlua::IntoLuaMulti,
-    F: Fn(&Lua, A) -> mlua::Result<R> + mlua::MaybeSend + 'static,
-{
-    lua.create_function(move |lua, a: A| tried(lua, f(lua, a)))
-}
-
-/// `f`'s result as a `try_` form answers it (see `try_fn`): for a method.
-pub fn tried(
-    lua: &Lua,
-    r: mlua::Result<impl mlua::IntoLuaMulti>,
-) -> mlua::Result<mlua::MultiValue> {
-    match r {
-        Ok(v) => {
-            let mut out = v.into_lua_multi(lua)?;
-            out.push_front(mlua::Value::Boolean(true));
-            Ok(out)
-        }
-        Err(e) => mlua::IntoLuaMulti::into_lua_multi(
-            {
-                let (msg, code) = failure(&e);
-                (false, msg, code)
-            },
-            lua,
-        ),
-    }
-}
-
-/// An error's message and code: the code its message carries, an I/O
-/// error's kind, `invalid` for a value Lua could not convert.
-pub fn failure(e: &mlua::Error) -> (String, String) {
-    match e {
-        mlua::Error::CallbackError { cause, .. } => failure(cause),
-        mlua::Error::RuntimeError(m) => split(m),
-        mlua::Error::ExternalError(x) => match x.downcast_ref::<std::io::Error>() {
-            Some(io) => (io.to_string(), io_code(io).to_string()),
-            None => split(&x.to_string()),
-        },
-        mlua::Error::FromLuaConversionError { .. } | mlua::Error::BadArgument { .. } => {
-            (e.to_string(), "invalid".to_string())
-        }
-        other => (other.to_string(), "failed".to_string()),
-    }
-}
-
 fn message(e: &mlua::Error) -> String {
     failure(e).0
 }
@@ -463,8 +385,8 @@ pub fn install(lua: &Lua, shared: Arc<Shared>) -> mlua::Result<()> {
     )?;
     kui.set(
         "__poke",
-        lua.create_function(|lua, ()| {
-            shared_of(lua).ops.poke();
+        lua.create_function(|lua, frame: Option<bool>| {
+            shared_of(lua).ops.queued(frame.unwrap_or(false));
             Ok(())
         })?,
     )?;
@@ -472,11 +394,7 @@ pub fn install(lua: &Lua, shared: Arc<Shared>) -> mlua::Result<()> {
         "__task_error",
         lua.create_function(|lua, msg: String| {
             let s = shared_of(lua);
-            s.error(msg);
-            if s.worker.is_none() && TASK_ERROR_EXITS.load(std::sync::atomic::Ordering::Relaxed) {
-                s.exit.lock().unwrap().get_or_insert(1);
-                s.ops.poke();
-            }
+            s.task_error(msg);
             Ok(())
         })?,
     )?;
@@ -496,7 +414,11 @@ pub fn install(lua: &Lua, shared: Arc<Shared>) -> mlua::Result<()> {
     kui.set(
         "exit",
         lua.create_function(|lua, code: Option<i32>| {
-            *shared_of(lua).exit.lock().unwrap() = Some(code.unwrap_or(0));
+            shared_of(lua)
+                .exit
+                .lock()
+                .unwrap()
+                .get_or_insert(code.unwrap_or(0));
             shared_of(lua).ops.poke();
             Ok(())
         })?,
@@ -552,10 +474,7 @@ pub fn install(lua: &Lua, shared: Arc<Shared>) -> mlua::Result<()> {
     // move hands `update` the message `open` was given, or rings the loop.
     let ops = shared.ops.clone();
     let wake: kui_trace::lua::Wake = Arc::new(move |msg| match msg {
-        Some(m) => ops.send(crate::ops::Inbound::Dispatch {
-            from: None,
-            msg: m.clone(),
-        }),
+        Some(m) => ops.send(crate::ops::Inbound::Dispatch(m.clone())),
         None => ops.poke(),
     });
     let trace = kui_trace::lua::register(lua, Some(wake))?;
@@ -642,17 +561,23 @@ fn install_env(lua: &Lua, kui: &Table) -> mlua::Result<()> {
 /// Returns whether anything ran.
 pub fn drain(lua: &Lua) -> mlua::Result<bool> {
     let s = shared(lua);
+    if !s.ops.needs_drain() {
+        return Ok(false);
+    }
     let kui: Table = lua.globals().get("kui")?;
     let resume: mlua::Function = kui.get("__resume")?;
     let request: mlua::Function = kui.get("__request")?;
     let from_worker: mlua::Function = kui.get("__from_worker")?;
     let worker_exit: mlua::Function = kui.get("__worker_exit")?;
     let dispatch_drain: mlua::Function = kui.get("__drain")?;
-    // A dispatch queued while this runs is delivered by it (`Ops::poke`).
-    let _draining = s.ops.draining();
+    // Bound each source by deliveries, including recursive Lua messages.
+    // A hot producer must leave time for input, drawing and other sources.
+    let draining = s.ops.draining();
     let mut any = false;
-    for _ in 0..64 {
-        let (answers, inbound) = s.ops.take();
+    let mut budget = 16_384usize;
+    loop {
+        let (answers, inbound) = s.ops.take_batch(budget / 3);
+        budget -= answers.len() + inbound.len();
         let fresh = !answers.is_empty() || !inbound.is_empty();
         for (id, a) in answers {
             let (ok, v, code) = answer_to_lua(lua, a);
@@ -660,10 +585,10 @@ pub fn drain(lua: &Lua) -> mlua::Result<bool> {
         }
         for msg in inbound {
             match msg {
-                crate::ops::Inbound::Dispatch { from: Some(w), msg } => {
-                    from_worker.call::<()>((w, kui_lua::value_to_lua(lua, &msg)?))?;
+                crate::ops::Inbound::WorkerDispatch { from: w, msg } => {
+                    from_worker.call::<()>((w, msg.into_lua(lua)?))?;
                 }
-                crate::ops::Inbound::Dispatch { from: None, msg } => {
+                crate::ops::Inbound::Dispatch(msg) => {
                     let dispatch: mlua::Function = kui.get("dispatch")?;
                     dispatch.call::<()>(kui_lua::value_to_lua(lua, &msg)?)?;
                 }
@@ -676,19 +601,153 @@ pub fn drain(lua: &Lua) -> mlua::Result<bool> {
                 }
                 crate::ops::Inbound::Message(msg) => {
                     if let Ok(f) = lua.globals().get::<mlua::Function>("on_message") {
-                        let v = kui_lua::value_to_lua(lua, &msg)?;
-                        if let Err(e) = f.call::<()>(v) {
-                            s.error(format!("on_message: {e}"));
-                        }
+                        let v = msg.into_lua(lua)?;
+                        f.call::<()>(v)
+                            .map_err(|e| fail(format!("on_message: {e}")))?;
                     }
                 }
             }
         }
-        let delivered: u64 = dispatch_drain.call(())?;
+        let (delivered, more): (usize, bool) = dispatch_drain.call(budget)?;
         any |= fresh || delivered > 0;
-        if !fresh {
+        budget -= delivered;
+        if !more && !s.ops.needs_drain() {
+            break;
+        }
+        if budget < 3 {
+            drop(draining);
+            s.ops.queued(false);
             break;
         }
     }
     Ok(any)
+}
+
+#[cfg(test)]
+#[test]
+fn error_cursor_survives_eviction() {
+    let app = Shared::new(PathBuf::new(), None);
+    for i in 1..=20 {
+        app.error(i.to_string());
+    }
+    let dismissed = app.errors.lock().unwrap().total;
+    app.error("latest".into());
+    let errors = app.errors.lock().unwrap();
+    assert_eq!(errors.since(0).len(), 20);
+    assert_eq!(errors.since(dismissed), ["latest"]);
+}
+
+#[cfg(test)]
+#[test]
+fn empty_turns_skip_lua_but_local_and_inbound_work_still_drain() {
+    let app = Shared::new(PathBuf::new(), None);
+    let lua = Lua::new();
+    install(&lua, app.clone()).unwrap();
+    lua.load(
+        r#"
+        local drain=kui.__drain
+        calls,seen=0,0
+        kui.__drain=function(limit) calls=calls+1 return drain(limit) end
+        function update(n)
+            seen=seen+n
+            if n==1 then kui.dispatch(2) end
+        end
+    "#,
+    )
+    .exec()
+    .unwrap();
+    assert!(!drain(&lua).unwrap());
+    assert_eq!(lua.globals().get::<i32>("calls").unwrap(), 0);
+    lua.load("kui.dispatch(1)").exec().unwrap();
+    app.ops
+        .send(crate::ops::Inbound::Dispatch(kui_core::Value::Int(4)));
+    assert!(drain(&lua).unwrap());
+    assert_eq!(lua.globals().get::<i32>("seen").unwrap(), 7);
+    assert!(!drain(&lua).unwrap());
+    assert_eq!(lua.globals().get::<i32>("calls").unwrap(), 1);
+}
+
+#[cfg(test)]
+#[test]
+fn long_dispatch_chains_yield_and_resume_in_order() {
+    let app = Shared::new(PathBuf::new(), None);
+    let lua = Lua::new();
+    install(&lua, app.clone()).unwrap();
+    lua.load(
+        r#"
+        seen=0
+        function update(n)
+            assert(n==seen+1)
+            seen=n
+            if n<100002 then kui.dispatch(n+1) end
+        end
+        kui.dispatch(1)
+    "#,
+    )
+    .exec()
+    .unwrap();
+    assert!(drain(&lua).unwrap());
+    assert_eq!(lua.globals().get::<usize>("seen").unwrap(), 16_384);
+    for _ in 0..6 {
+        assert!(drain(&lua).unwrap());
+    }
+    assert!(!drain(&lua).unwrap());
+    assert_eq!(lua.globals().get::<usize>("seen").unwrap(), 100_002);
+    assert_eq!(app.errors.lock().unwrap().total, 0);
+}
+
+#[cfg(test)]
+#[test]
+fn shutting_down_a_state_releases_the_listening_port() {
+    let app = Shared::new(PathBuf::new(), None);
+    let lua = Lua::new();
+    install(&lua, app.clone()).unwrap();
+    let port: u16 = lua
+        .load("return kui.http.serve({port=0}).port")
+        .eval()
+        .unwrap();
+    app.shutdown();
+    let start = std::time::Instant::now();
+    while std::net::TcpListener::bind(("127.0.0.1", port)).is_err() {
+        assert!(
+            start.elapsed() < std::time::Duration::from_secs(2),
+            "port {port} still in use"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn partially_drained_batches_release_payloads_and_keep_new_work_last() {
+    let app = Shared::new(PathBuf::new(), None);
+    let lua = Lua::new();
+    install(&lua, app.clone()).unwrap();
+    lua.load(
+        r#"
+        seen=0
+        weak=setmetatable({}, {__mode="v"})
+        function update(msg)
+            seen=seen+1
+            assert(msg.n==seen)
+            if seen==1 then kui.dispatch({n=40001}) end
+        end
+        for i=1,40000 do
+            local msg={n=i}
+            weak[i]=msg
+            kui.dispatch(msg)
+        end
+    "#,
+    )
+    .exec()
+    .unwrap();
+    assert!(drain(&lua).unwrap());
+    lua.load("collectgarbage(); assert(weak[1]==nil and weak[seen+1])")
+        .exec()
+        .unwrap();
+    assert!(drain(&lua).unwrap());
+    assert!(drain(&lua).unwrap());
+    assert!(!drain(&lua).unwrap());
+    assert_eq!(lua.globals().get::<usize>("seen").unwrap(), 40_001);
+    assert_eq!(app.errors.lock().unwrap().total, 0);
 }

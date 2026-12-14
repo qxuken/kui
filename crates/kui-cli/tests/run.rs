@@ -1304,6 +1304,35 @@ fn kit_app(name: &str, entry: &str) -> PathBuf {
 }
 
 #[test]
+fn gallery_finds_component_apis_and_exports_the_selected_theme() {
+    let dir = kit_app(
+        "kit-gallery-search",
+        r#"
+        local pages = require("pages")
+        local theme = require("theme")
+        assert(pages.find("LINE_CHART")[1].card == "charts/live_line")
+        assert(pages.find("Charts")[1].page == "charts")
+        assert(#pages.find("unknown_widget_name") == 0)
+        local m = { theme = theme.defaults() }
+        local copied
+        local kit = { settings = function(s) copied = s end }
+        assert(load(theme.lua(m.theme), "copy", "t", { kit = kit }))()
+        assert(copied.skin == "neutral")
+        assert(copied.roles.accent.light == 0x000000ff and copied.roles.accent.dark == 0xffffffff)
+        theme.update(m, {kind="theme", field="skin", change={value="ledger"}})
+        assert(theme.settings(m.theme).roles == nil)
+        theme.update(m, {kind="theme_accent", color=0x16a34aff})
+        assert(theme.settings(m.theme).roles.accent == 0x16a34aff)
+        theme.update(m, {kind="theme_reset"})
+        assert(theme.settings(m.theme).roles.accent.dark == 0xffffffff)
+        kui.exit(0)
+    "#,
+    );
+    let result = kui(&dir, &["run", "--headless", "walk.lua"], 60);
+    assert!(result.status.success(), "{}", out(&result));
+}
+
+#[test]
 fn the_kit_app_highlights_its_code_and_animates_the_content_shader() {
     let dir = kit_app(
         "kit-app-content",
@@ -1952,7 +1981,7 @@ fn the_kit_app_describes_its_design_system() {
           function() kui.input.key("down", { alt = true }) end, function() probe("paged") end,
           function() said = "foundations" end,
           function() kui.dispatch({ kind = "page", change = { value = "colours" } }) end,
-          function() said = "ledger" end,
+          function() said = "neutral" end,
           function() kui.dispatch({ kind = "theme", field = "skin", change = { value = "phosphor" } }) end,
           function() end, function() said = "phosphor" end,
           function() kui.dispatch({ kind = "page", change = { value = "type" } }) end, function() said = "type" end,
@@ -1990,7 +2019,7 @@ fn the_kit_app_describes_its_design_system() {
             .unwrap_or_else(|| panic!("no {name}:\n{s}"))
             .clone()
     };
-    for name in ["foundations", "ledger", "phosphor", "type", "icons"] {
+    for name in ["foundations", "neutral", "phosphor", "type", "icons"] {
         let d = at(name);
         assert!(
             d[2].parse::<usize>().unwrap() >= 60,
@@ -2003,7 +2032,7 @@ fn the_kit_app_describes_its_design_system() {
         );
     }
     assert_ne!(
-        at("ledger")[3],
+        at("neutral")[3],
         at("phosphor")[3],
         "the Colours page follows the skin:\n{s}"
     );
@@ -5210,4 +5239,591 @@ kui.worker("jobs/download.lua")
         out(&output)
     );
     server.join().unwrap();
+}
+
+#[test]
+fn runner_reports_errors_in_worker_exit_handlers() {
+    let dir = app(
+        "exit-handler",
+        &[
+            ("job.lua", "return"),
+            (
+                "main.lua",
+                r#"
+kui.worker("job.lua",function() error("bad-worker-handler") end)
+kui.timer.after(1500,function() kui.exit(0) end)
+"#,
+            ),
+        ],
+    );
+    let result = kui(&dir, &["run", "--headless"], 10);
+    assert_eq!(result.status.code(), Some(1), "{}", out(&result));
+    assert!(out(&result).contains("bad-worker-handler"));
+}
+
+#[test]
+fn runner_capture_reports_writer_failures_and_invalid_clocks() {
+    let dir = app(
+        "capture-failure",
+        &[
+            ("main.lua", "function view() return text('shot') end"),
+            ("blocker", "file"),
+        ],
+    );
+    for args in [
+        &["run", "--shot", "blocker/image.png", "--after", "0"][..],
+        &[
+            "run",
+            "--shot",
+            "blocker/clip.gif",
+            "--after",
+            "0",
+            "--record",
+            "50",
+        ],
+        &["run", "--shot", "invalid.abc", "--after", "0"],
+        &["run", "--shot", "invalid.png", "--after", "NaN"],
+        &["run", "--shot", "invalid.png", "--after", "1e300"],
+        &["run", "--export", "slides", "--shot", "invalid.png"],
+        &[
+            "run",
+            "--shot",
+            "invalid.png",
+            "--capture-time",
+            "10",
+            "--after",
+            "1",
+        ],
+        &["run", "--headless", "--record", "100"],
+        &["run", "--shot", "x.gif", "--record", "inf"],
+    ] {
+        let result = kui(&dir, args, 10);
+        assert!(
+            matches!(result.status.code(), Some(1 | 2)) && !out(&result).contains("kui: wrote"),
+            "{args:?} {}",
+            out(&result)
+        );
+    }
+}
+
+#[test]
+fn runner_transactions_isolate_other_tasks_and_recover_after_failed_commit() {
+    let dir = app(
+        "transaction-owner",
+        &[(
+            "main.lua",
+            r#"
+local db=kui.sqlite.open()
+db:exec("PRAGMA foreign_keys=ON; CREATE TABLE parent(id PRIMARY KEY); CREATE TABLE child(pid REFERENCES parent(id) DEFERRABLE INITIALLY DEFERRED)")
+local ok,_,code=db:try_transaction(function(tx) tx:exec("INSERT INTO child VALUES(42)") end)
+assert(not ok and code=="constraint")
+assert(db:first("SELECT COUNT(*) AS n FROM child").n==0)
+kui.spawn(function()
+  local blocked
+  local done=db:try_transaction(function(tx)
+    kui.spawn(function()
+      local wrote,_,reason=db:try_exec("INSERT INTO parent VALUES(7)")
+      blocked=not wrote and reason=="busy"
+    end)
+    tx:exec("INSERT INTO parent VALUES(8)")
+    error("cancel")
+  end)
+  assert(not done and blocked)
+  db:transaction(function(tx) tx:exec("INSERT INTO parent VALUES(9)") end)
+  assert(db:first("SELECT SUM(id) AS n FROM parent").n==9)
+  print("isolated")
+  kui.exit()
+end)
+"#,
+        )],
+    );
+    let result = kui(&dir, &["run", "--headless"], 10);
+    assert!(
+        result.status.success() && out(&result).contains("isolated"),
+        "{}",
+        out(&result)
+    );
+}
+
+#[test]
+fn runner_queued_messages_hold_nested_channels_through_delivery() {
+    let dir = app(
+        "retained-channel",
+        &[
+            (
+                "job.lua",
+                r#"
+kui.sleep(80)
+function on_message(m)
+  assert(m.nested[1].rows:get(0,'x')==7)
+  kui.dispatch({kind="rows",rows=channel{x={42}}})
+  kui.exit()
+end"#,
+            ),
+            (
+                "main.lua",
+                r#"
+function update(m)
+  if m.kind=="rows" then assert(m.rows:get(0,'x')==42);print("rows delivered");kui.exit() end
+end
+local w=kui.worker('job.lua')
+w:dispatch({nested={{rows=channel{x={7}}}}})
+collectgarbage("collect")
+kui.sleep(300)
+kui.timer.after(1500,function() kui.exit(9) end)
+"#,
+            ),
+        ],
+    );
+    let result = kui(&dir, &["run", "--headless"], 10);
+    assert!(
+        result.status.success() && out(&result).contains("rows delivered"),
+        "{}",
+        out(&result)
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn runner_process_drains_output_while_feeding_large_input() {
+    let dir = app(
+        "duplex",
+        &[(
+            "main.lua",
+            r#"
+local data=string.rep("abcdef",200000)
+local result=kui.process.run("/bin/cat",{},{stdin=data})
+assert(result.ok and result.stdout==data)
+print("echoed")
+kui.exit()
+"#,
+        )],
+    );
+    let result = kui(&dir, &["run", "--headless"], 8);
+    assert!(
+        result.status.success() && out(&result).contains("echoed"),
+        "{}",
+        out(&result)
+    );
+}
+
+#[test]
+fn runner_releases_finished_workers_and_cancelled_timer_callbacks() {
+    let dir = app(
+        "runner-lifetimes",
+        &[
+            ("job.lua", "kui.sleep(5)"),
+            (
+                "main.lua",
+                r#"
+local weak=setmetatable({},{__mode="v"})
+local function schedule()
+  local captured={}
+  weak.timer=captured
+  local t=kui.timer.after(60000,function() error(tostring(captured)) end)
+  t:cancel();t:cancel()
+end
+schedule()
+assert(kui.pending()==0)
+weak.worker=kui.worker("job.lua",function(m)
+  if m.kind=="worker_exit" then
+    kui.timer.after(10,function()
+      collectgarbage("collect");collectgarbage("collect")
+      assert(not weak.timer and not weak.worker)
+      print("released")
+      kui.exit()
+    end)
+  end
+end)
+"#,
+            ),
+        ],
+    );
+    let result = kui(&dir, &["run", "--headless"], 10);
+    assert!(
+        result.status.success() && out(&result).contains("released"),
+        "{}",
+        out(&result)
+    );
+}
+
+#[test]
+fn runner_early_exit_and_watch_close_the_run_once() {
+    for (name, when, watch) in [
+        ("early", "kui.exit(7)", false),
+        (
+            "watch-clean",
+            "kui.timer.after(250,function() kui.exit(7) end)",
+            true,
+        ),
+    ] {
+        let script = format!(
+            r#"
+local temp=kui.fs.temp_dir()
+kui.fs.write("temp-path",temp)
+function view() return text('run') end
+function on_exit() kui.fs.append('saved','x') end
+{when}"#
+        );
+        let dir = app(name, &[("main.lua", &script)]);
+        let mut args = vec!["run", "--headless"];
+        if watch {
+            args.push("--watch");
+        }
+        let result = kui(&dir, &args, 10);
+        assert_eq!(result.status.code(), Some(7), "{}", out(&result));
+        assert_eq!(std::fs::read_to_string(dir.join("saved")).unwrap(), "x");
+        let temp = std::fs::read_to_string(dir.join("temp-path")).unwrap();
+        assert!(!Path::new(&temp).exists(), "{temp}");
+    }
+}
+
+#[test]
+fn runner_failed_reload_keeps_live_model_modules_and_work() {
+    let dir = app(
+        "rollback-watch",
+        &[
+            ("dep.lua", "return {value=42}"),
+            ("rejected.lua", "kui.fs.write('leaked','started')"),
+            (
+                "listener.lua",
+                "function on_message() kui.fs.write('leaked','message') end",
+            ),
+            (
+                "main.lua",
+                r#"
+local old=require("dep")
+local original={__index={count=42}}
+model=setmetatable({data={n=7}, worker=kui.worker("listener.lua")},original)
+model.self=model
+function view() return text("old") end
+function update(msg)
+  assert(msg=="check" and model.self==model and model.data.n==7 and require("dep")==old)
+  assert(getmetatable(model)==original and model.count==42)
+  print("original")
+  kui.fs.write("main.lua",[[assert(model.data.n==7)
+    kui.timer.after(80,function() print("recovered") kui.exit() end)]])
+end
+kui.timer.after(350,function()
+  kui.fs.write("dep.lua", "error('broken dependency')")
+  kui.fs.write("main.lua",[[model.data.n=99
+    getmetatable(model).__index.count=0
+    setmetatable(model,{__metatable="locked"})
+    model.worker:dispatch("rejected")
+    function update() kui.exit(9) end
+    kui.timer.after(1,function() kui.exit(8) end)
+    kui.dispatch("leaked")
+    kui.worker("rejected.lua")
+    kui.sleep(70)
+    require("dep")]])
+end)
+kui.timer.after(1200,function() kui.dispatch("check") end)
+"#,
+            ),
+        ],
+    );
+    let result = kui(&dir, &["run", "--headless", "--watch"], 12);
+    let s = out(&result);
+    assert!(
+        !dir.join("leaked").exists(),
+        "work ran during a failed reload"
+    );
+    assert!(
+        result.status.success()
+            && s.contains("broken dependency")
+            && s.contains("original")
+            && s.contains("recovered"),
+        "{s}"
+    );
+}
+
+#[test]
+fn runner_custom_packed_entry_and_relative_svg_match_source() {
+    let dir = app(
+        "packed-custom",
+        &[
+            (
+                "custom.lua",
+                r#"function view() return column{svg{src="logo.svg",width=64,height=64}} end"#,
+            ),
+            (
+                "kui.config.lua",
+                r#"return {name="Probe",id="dev.kui.test.probe", version="1.0.0"}"#,
+            ),
+            (
+                "logo.svg",
+                r##"<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64"><rect width="64" height="64" fill="#ff0000"/></svg>"##,
+            ),
+        ],
+    );
+    let pack = kui(
+        &dir,
+        &["pack", "custom.lua", "--format", "kui", "--out", "dist"],
+        20,
+    );
+    assert!(pack.status.success(), "{}", out(&pack));
+    let packed = std::fs::read_dir(dir.join("dist"))
+        .unwrap()
+        .flatten()
+        .map(|e| e.path())
+        .find(|p| p.extension().is_some_and(|x| x == "kui"))
+        .unwrap();
+    let other = app("svg-parent", &[("placeholder", "")]);
+    for path in [packed, dir.join("custom.lua")] {
+        let result = kui(
+            &other,
+            &[
+                "run",
+                path.to_str().unwrap(),
+                "--shot",
+                "shot.png",
+                "--size",
+                "128x128",
+                "--after",
+                "0",
+            ],
+            15,
+        );
+        assert!(result.status.success(), "{}", out(&result));
+        let bytes = std::fs::read(other.join("shot.png")).unwrap();
+        let mut reader = png::Decoder::new(std::io::Cursor::new(bytes))
+            .read_info()
+            .unwrap();
+        let mut img = vec![0; reader.output_buffer_size().unwrap()];
+        let info = reader.next_frame(&mut img).unwrap();
+        let pixel = 30 * info.line_size + 30 * info.color_type.samples();
+        assert_eq!(img[pixel..pixel + 3], [255, 0, 0], "{}", out(&result));
+        std::fs::remove_file(other.join("shot.png")).unwrap();
+    }
+}
+
+#[test]
+fn runner_disabled_recording_skips_task_payloads() {
+    let dir = app(
+        "record-payload",
+        &[(
+            "main.lua",
+            r#"
+local original=tostring
+local calls=0
+tostring=function(v)
+  if type(v)=="thread" then calls=calls+1 end
+  return original(v)
+end
+kui.spawn(function()
+  kui.sleep(1)
+  assert(calls==0,"formatted task identity while recording disabled")
+  kui.exit()
+end)
+"#,
+        )],
+    );
+    let result = kui(&dir, &["run", "--headless"], 10);
+    assert!(result.status.success(), "{}", out(&result));
+}
+
+#[test]
+fn runner_watch_recovers_from_failed_initialization() {
+    let dir = app(
+        "watch-init",
+        &[(
+            "main.lua",
+            r#"
+        function view() return text("old") end
+        function init()
+            kui.exit(9)
+            error("init failed")
+        end
+    "#,
+        )],
+    );
+    let write = dir.clone();
+    let fix = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(1100));
+        std::fs::write(
+            write.join("main.lua"),
+            r#"
+            local quit=kui.exit
+            function init() return 42 end
+            function view() return text("ready") end
+            kui.timer.after(1,function() assert(model==42); print("fixed init"); quit() end)
+        "#,
+        )
+        .unwrap();
+    });
+    let result = kui(&dir, &["run", "--headless", "--watch"], 12);
+    fix.join().unwrap();
+    assert!(
+        result.status.success() && out(&result).contains("fixed init"),
+        "{}",
+        out(&result)
+    );
+}
+
+#[test]
+fn runner_recording_waits_for_written_frames() {
+    let dir = app(
+        "saved-record",
+        &[("main.lua", r#"function view() return text("record") end"#)],
+    );
+    let result = kui(
+        &dir,
+        &[
+            "run", "--shot", "clip.gif", "--record", "55", "--size", "128x128", "--after", "0",
+        ],
+        15,
+    );
+    assert!(result.status.success(), "{}", out(&result));
+    let data = std::fs::read(dir.join("clip.gif")).unwrap();
+    assert!(data.starts_with(b"GIF") && data.ends_with(b";"));
+}
+
+#[test]
+fn runner_exiting_early_cannot_claim_an_unwritten_capture() {
+    for (name, exit) in [
+        ("before-window", "kui.exit()"),
+        (
+            "before-shot",
+            "kui.timer.after(20,function() kui.exit() end)",
+        ),
+    ] {
+        let script = format!("function view() return text('early') end\n{exit}");
+        let dir = app(name, &[("main.lua", &script)]);
+        let result = kui(
+            &dir,
+            &["run", "--shot", "missing.png", "--after", "3000"],
+            10,
+        );
+        assert!(
+            !result.status.success() && !dir.join("missing.png").exists(),
+            "{}",
+            out(&result)
+        );
+    }
+}
+
+#[test]
+fn runner_reload_preserves_live_workers_and_replaces_timer_subscriptions() {
+    let dir = app(
+        "watch-worker",
+        &[
+            ("job.lua", r#"function on_message(m) kui.dispatch(m) end"#),
+            (
+                "main.lua",
+                r#"
+function view() return text("ready") end
+model=model or {worker=kui.worker("job.lua"),loads=0}
+model.loads=model.loads+1
+if model.loads==1 then
+  model.feeds={tick=kui.timer.every(25,function()
+    if model.loads>1 then model.ticking=true end
+  end)}
+  kui.timer.every(25,function()
+    if model.loads>1 then kui.exit(8) end
+  end)
+  kui.timer.after(400,function() kui.fs.append("main.lua","\n-- reload\n") end)
+else
+  function update(m) if m=="ok" then assert(model.ticking,"retained timer stopped");print("still running"); kui.exit() end end
+  kui.timer.after(200,function() model.worker:dispatch("ok") end)
+end
+"#,
+            ),
+        ],
+    );
+    let result = kui(&dir, &["run", "--headless", "--watch"], 12);
+    assert!(
+        result.status.success() && out(&result).contains("still running"),
+        "{}",
+        out(&result)
+    );
+}
+
+#[test]
+fn intentionally_stopping_a_busy_worker_is_quiet() {
+    let dir = app(
+        "busy-stop",
+        &[
+            (
+                "job.lua",
+                "function on_message() kui.dispatch('running'); while true do end end",
+            ),
+            (
+                "main.lua",
+                r#"
+function view() return text("ready") end
+local w=kui.worker("job.lua",function(m,worker)
+  if m=="running" then worker:stop();print("stopped");kui.exit() end
+end)
+w:dispatch("run")
+"#,
+            ),
+        ],
+    );
+    let result = kui(&dir, &["run", "--headless"], 10);
+    let s = out(&result);
+    assert!(
+        result.status.success() && s.contains("stopped") && !s.contains("worker stopped"),
+        "{s}"
+    );
+}
+
+/// File associations must route documents to the inspector. Even a valid
+/// executable archive must stay inert until a separate Run action.
+#[test]
+fn desktop_previews_a_bundle_instead_of_running_it() {
+    let dir = packer("desktop-bundle");
+    std::fs::write(dir.join("main.lua"), "kui.exit(42)").unwrap();
+    let packed = kui(&dir, &["pack", "--format", "kui", "--out", "dist"], 60);
+    assert!(packed.status.success(), "{}", out(&packed));
+    let bundle = dir.join("dist/packer-2.0.0.kui");
+    let file = "Example App.KUI";
+    std::fs::rename(bundle, dir.join(file)).unwrap();
+    let mut cmd = Command::new(KUI);
+    cmd.current_dir(&dir)
+        .env("KUI_CACHE_DIR", dir.join("cache"))
+        .args([
+            "desktop",
+            file,
+            "--shot",
+            "preview.png",
+            "--size",
+            "480x420",
+        ]);
+    let preview = run_kui(cmd, 60);
+    assert!(preview.status.success(), "{}", out(&preview));
+    assert!(dir.join("preview.png").is_file());
+    let run = kui(&dir, &["run", file, "--headless"], 60);
+    assert_eq!(run.status.code(), Some(42), "{}", out(&run));
+}
+
+#[test]
+fn throwing_worker_message_reaches_the_parent_instead_of_parking() {
+    let dir = app(
+        "throwing-worker-message",
+        &[
+            (
+                "job.lua",
+                "function on_message() error('message failed') end",
+            ),
+            (
+                "main.lua",
+                r#"
+          local worker = kui.worker("job.lua", function(event)
+            assert(event.kind=="worker_exit")
+            assert(event.error:find("on_message") and event.error:find("message failed"))
+            print("error delivered")
+            kui.exit(0)
+          end)
+          worker:dispatch("start")
+          kui.timer.after(3000,function() kui.exit(4) end)
+        "#,
+            ),
+        ],
+    );
+    let result = kui(&dir, &["run", "--headless"], 8);
+    assert!(
+        result.status.success() && out(&result).contains("error delivered"),
+        "{}",
+        out(&result)
+    );
 }

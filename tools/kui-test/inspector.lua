@@ -9,15 +9,20 @@ local function label(s,opts)
   return text(tostring(s or ''),p)
 end
 local function title(s,size) return label(s,{size=size or 16,bold=true,color='$kitFg'}) end
+local button_tips={
+  previous='Previous frame (←)',next_frame='Next frame (→)',latest='Follow the latest frame',
+  headed='Run in a visible window',debug='Open the inspector and pause before each action',
+}
 local function button(s,kind,extra,disabled,variant)
   local msg={kind=kind};for k,v in pairs(extra or {}) do msg[k]=v end
-  return kit.button{label=s,on_press=msg,disabled=disabled,variant=variant or 'ghost'}
+  return kit.button{label=s,name=(kind=='previous' or kind=='next_frame') and button_tips[kind] or nil,
+    tooltip=button_tips[kind],on_press=msg,disabled=disabled,variant=variant or 'ghost'}
 end
 local function path_controls(path,line)
   if not path or path=='' then return nil end
   local name=path:match('[^/\\]+$') or path
   return row{width='grow',gap=6,
-    column{width='grow',tooltip=path,label((line and name..':'..line..' · ' or '')..path,{max_lines=1})},
+    column{width='grow',tooltip=path,label(line and name..':'..line or name)},
     button('Copy path','copy_path',{path=path}),button('Reveal','path_action',{action='reveal',path=path}),button('Open in editor','path_action',{action='editor',path=path,line=line})}
 end
 local function short(s) return tostring(s or ''):match('[^\n]+') or 'Unknown error' end
@@ -58,6 +63,7 @@ local function load_output(m)
   if file and bridge.output then local ok,out=attempt(m,function()return bridge.output(file)end);if ok then m.output=out end end
 end
 local function select(m,index)
+  m.frame_menu=false
   m.payloads=nil
   local list=frames(m);m.selected=math.max(1,math.min(index,#list));m.node=0;m.override=nil;m.snapshot=nil
   local frame=list[m.selected];m.detail=nil;m.before=nil;m.diffs={}
@@ -134,10 +140,10 @@ function I.update(m,msg)
     local field=k:sub(8);m.layout[field]=fraction(msg.resize and msg.resize.fraction,field=='preview' and 0.15 or 0.10,field=='preview' and 0.85 or 0.45,m.layout[field])
   elseif k=='reset_layout' then m.layout={preview=0.62}
   elseif k=='mode' then m.mode=msg.change.value
-  elseif k=='sidebar' then m.sidebar=msg.change.value
+  elseif k=='sidebar' then m.sidebar=msg.change.value;m.visible_action=nil
   elseif k=='event' then m.event=msg.select.row+1
   elseif k=='case' then m.all=false;m.case=msg.name;m.case_file=msg.file;m.live=false;select(m,1);if msg.failed then m.tab='errors' end
-  elseif k=='all' then m.all=true;m.case=nil;m.case_file=nil;select(m,1)
+  elseif k=='all' then m.all=true;m.case=nil;m.case_file=nil;m.query='';select(m,1)
   elseif k=='select' then m.live=false;select(m,msg.index)
   elseif k=='previous' then m.live=false;select(m,m.selected-1)
   elseif k=='next_frame' then m.live=false;select(m,m.selected+1)
@@ -147,6 +153,14 @@ function I.update(m,msg)
   elseif k=='copy_path' then m.clipboard=msg.path;m.notice='Path copied'
   elseif k=='path_action' then attempt(m,function()bridge.path_action(msg.action,msg.path,msg.line)end)
   elseif k=='path_error' then m.error=msg.error
+  elseif k=='frame_menu' then m.frame_menu=msg.open
+  elseif k=='frame_action' then
+    m.frame_menu=false
+    local action=msg.choose.value
+    if action=='reveal' or action=='editor' then
+      I.update(m,{kind='path_action',action=action,path=msg.path})
+    else I.update(m,{kind=action,path=msg.path}) end
+  elseif k=='filmstrip' then m.show_frames=msg.show
   elseif k=='markers' then m.hide_markers=not m.hide_markers
   elseif k=='copy_payload' then local p=(m.payloads or {})[msg.key];m.clipboard=p and p.source
   elseif k=='copy_payload_range' then m.clipboard=selected_payload((m.payloads or {})[msg.key],msg.selectionrange)
@@ -156,7 +170,8 @@ function I.update(m,msg)
     m.node=0;for i,n in ipairs(m.detail.tree or {}) do local r=n.rect;if r and msg.pick.x>=r.x and msg.pick.y>=r.y and msg.pick.x<r.x+r.w and msg.pick.y<r.y+r.h then m.node=i end end;m.tab='tree'
   elseif k=='run' or k=='run_all' or k=='headed' or k=='debug' or k=='update' then
     if busy(m) or not m.data.can_run then return end
-    local filter=k=='run_all' and nil or m.case or (m.query~='' and m.query or nil)
+    local filter
+    if k~='run_all' then filter=m.case or (m.query~='' and m.query or nil) end
     local ok,started=attempt(m,function()return bridge.rerun(filter,k=='headed' or k=='debug',k=='debug',k=='update',k~='run_all' and m.case_file or nil)end)
     if ok and started~=false then m.pending=true;m.live=true end
   elseif k=='control' then local f=running_file(m);if f then attempt(m,function()bridge.command(f,msg.command,msg.enabled)end) end
@@ -170,27 +185,43 @@ local function counts(m)
     for _,c in ipairs((f.results or {}).cases or {}) do if c.ok then pass=pass+1 else fail=fail+1 end end
   end;return pass,fail,total
 end
+local function selectable_card(chosen,props)
+  props.role='button'
+  props.focus_ring='$kitFocus'
+  props.cursor='pointer'
+  props.bg=chosen and '$kitSel' or props.bg
+  props.hover_bg=chosen and '$kitSel' or '$kitHover'
+  props.pressed_bg='$kitPress'
+  props.border=chosen and {w=1,color='$kitAccent'} or props.border
+  return column(props)
+end
+-- Give the 10 px scrollbar track its own gutter, including while the
+-- thumb is faded. Move the outer padding inside the scrolling region.
+local function card_list(key,gap)
+  return {key=key,width='grow',height='grow',scroll_y=true,pad={r=12},gap=gap}
+end
 local function tests(m,width)
-  local body={key='case-list',width='grow',height='grow',scroll_y=true,gap=5}
+  local body=card_list('case-list',5)
   for _,f in ipairs(m.data.files or {}) do
     local outcomes={};for _,c in ipairs((f.results or {}).cases or {}) do outcomes[c.name]=c end
     for _,c in ipairs((f.collection or {}).cases or (f.results or {}).cases or {}) do if m.query=='' or c.name:lower():find(m.query:lower(),1,true) then
       local r=outcomes[c.name];local chosen=m.case==c.name and (not m.case_file or m.case_file==(f.collection or {}).file)
-      body[#body+1]=column{key=f.name..c.name,width='grow',pad=10,gap=6,radius=5,bg=chosen and '$kitPanel' or nil,on_click={kind='case',name=c.name,file=(f.collection or {}).file,failed=r and not r.ok},label=c.name,
+      body[#body+1]=selectable_card(chosen,{key=f.name..c.name,width='grow',pad=10,gap=6,radius=2,on_click={kind='case',name=c.name,file=(f.collection or {}).file,failed=r and not r.ok},label=c.name,
         row{width='grow',gap=8,kit.badge{label=r and (r.ok and 'PASS' or 'FAIL') or (busy(m) and ((f.status or {}).paused and 'PAUSED' or 'RUNNING') or 'NOT RUN'),tone=r and (r.ok and 'ok' or 'danger') or 'neutral'},column{width='grow'},r and label(string.format('%.2f s',r.seconds)) or nil},
         label(c.name,{color='$kitFg',size=13,wrap='word',max_lines=3}),
         label(basename(c.file or (f.collection or {}).file)..(c.line and ':'..c.line or '')),
-        r and r.error and label(message(r.error),{color='$kitDanger',wrap='word',max_lines=2}) or nil}
+        r and r.error and label(message(r.error),{color='$kitDanger',wrap='word',max_lines=2}) or nil})
     end end
   end
-  return column{key='tests-pane',width=width or 'grow',height='grow',pad=12,gap=12,bg='$kitSide',
-    row{width='grow',title('Tests',15),column{width='grow'},button('All tests','all')},
-    kit.search{key='search',value=m.query,label='Filter tests',placeholder='Filter tests…',on_change={kind='query'}},
-    #body==0 and kit.empty{title='Collecting tests',detail='Cases appear as each file loads.'} or nil,column(body)}
+  return column{key='tests-pane',width=width or 'grow',height='grow',pad={l=12,y=12},gap=12,bg='$kitSide',
+    row{width='grow',pad={r=12},title('Tests',15),column{width='grow'},button('All tests','all')},
+    row{width='grow',pad={r=12},kit.search{key='search',value=m.query,label='Filter tests',placeholder='Filter tests…',on_change={kind='query'}}},
+    #body==0 and kit.empty{title=m.query~='' and 'No matching tests' or busy(m) and 'Collecting tests' or 'No tests found',
+      detail=m.query~='' and 'Try another name or clear the filter.' or busy(m) and 'Cases appear as each file loads.' or nil} or nil,column(body)}
 end
 local names={start='Launch app',press='Press control',click='Click',type='Type text',key='Press key',dispatch='Dispatch message',frames='Advance frames',advance='Advance time',task='Run app task',eval='Evaluate app code',resize='Resize viewport',expect_tree='Compare tree',expect_quads='Compare drawing',expect_shot='Compare screenshot',expect_table='Compare state',['case end']='Final state'}
 local function action_name(frame)
-  if not frame then return 'Test history' end
+  if not frame or not frame.step then return 'Test history' end
   local name=names[frame.step] or frame.step
   if frame.target and frame.target.label then name=name..' · '..frame.target.label end
   if frame.expectation then name=name..' · '..(frame.expectation.name or '') end
@@ -211,37 +242,64 @@ local function actions(m)
     if i==m.selected then action.selected=true end
   end;return rows
 end
-local function steps(m,width)
-  local body={key='action-list',width='grow',height='grow',scroll_y=true,gap=4}
-  for i,a in ipairs(actions(m)) do
-    body[#body+1]=column{key='action-'..i,width='grow',pad={x=10,y=9},gap=5,radius=5,bg=a.selected and '$kitPanel' or nil,on_click={kind='select',index=a.index},label='Step '..i..': '..action_name(a.frame),
+local function steps(m,env)
+  local body=card_list('action-list',4)
+  local rows=actions(m)
+  for i,a in ipairs(rows) do
+    if a.selected and m.visible_action~=i then
+      env.reveal('action-'..i)
+      m.visible_action=i
+    end
+    body[#body+1]=selectable_card(a.selected,{key='action-'..i,width='grow',pad={x=10,y=9},gap=5,radius=2,on_click={kind='select',index=a.index},label='Step '..i..': '..action_name(a.frame),
       row{width='grow',gap=8,label(string.format('%02d',i),{color=a.selected and '$kitAccent' or '$kitMuted',family='$kitData'}),column{width='grow',label(action_name(a.frame),{color='$kitFg',size=13,max_lines=3,wrap='word'})},outcome(a.frame) and kit.badge{label=outcome(a.frame),tone=outcome(a.frame)=='FAIL' and 'danger' or 'ok'} or nil},
-      row{width='grow',gap=8,label(string.format('%.1f ms',a.frame.time or 0)),column{width='grow'},label(a.count..(a.count==1 and ' frame' or ' frames'))}}
+      row{width='grow',gap=8,label(string.format('%.1f ms',a.frame.time or 0)),column{width='grow'},label(a.count..(a.count==1 and ' frame' or ' frames'))}})
   end
-  return column{key='steps-pane',width=width or 'grow',height='grow',bg='$kitSide',pad=12,gap=12,title('Actions',15),label(#actions(m)..' steps · select to inspect'),column(body)}
+  return column{key='steps-pane',width='grow',height='grow',bg='$kitSide',pad={l=12,y=12},gap=12,title('Actions',15),label(#rows..(#rows==1 and ' step' or ' steps')..' · select to inspect'),column(body)}
 end
 local function image(frame,width,height,path,highlight,annotation)
   if not frame or not (path or frame.shot_path) then return column{width='grow',height=height,main_align='center',cross_align='center',kit.empty{title='No captured frame',detail='Launch an app or select an action.'}} end
   return component('testmedia/image',{key=(frame.path or '')..(path or frame.shot_path),path=path or frame.shot_path,width=width,height=height,logical_width=frame.logical_width,logical_height=frame.logical_height,highlight=highlight,target=annotation and annotation.target,expectation=annotation and annotation.expectation,on_pick={kind='pick_pixel'}})
 end
-local function filmstrip(m,width,compact)
+local function frame_menu(m,frame,path)
+  return row{key='frame-tools',
+    kit.button{label='Frame tools',icon='chevron_down',pressed=m.frame_menu,disabled=not frame,
+      tooltip='Replay, inspect performance or open the screenshot',on_press={kind='frame_menu',open=true}},
+    m.frame_menu and kit.menu{on_choose={kind='frame_action',path=path},on_dismiss={kind='frame_menu',open=false},items={
+      {value='drawing',label='Replay drawing'},
+      {value='render_state',label='Render from state',disabled=not (frame and frame.state and frame.state.adapter)},
+      {value='perf',label='Open performance trace',disabled=not (frame and frame.perf)},
+      {value='copy_path',label='Copy screenshot path',disabled=not path},
+      {value='reveal',label='Reveal screenshot',disabled=not path},
+      {value='editor',label='Open screenshot in editor',disabled=not path},
+    }} or nil}
+end
+local function filmstrip(m,width,compact,expanded)
   local list=frames(m);local indices={};local current=1
   for i,f in ipairs(list) do if f.shot_path then indices[#indices+1]=i;if i<=m.selected then current=#indices end end end
-  local visible=math.max(3,math.floor(width/128));local first=math.max(1,math.min(current-math.floor(visible/2),#indices-visible+1))
+  local controls=row{width='grow',gap=6,cross_align='center',
+    label(#list>0 and string.format('Frame %d of %d',m.selected,#list) or 'No frames'),
+    column{width='grow'},
+    #indices>0 and button(expanded and 'Hide thumbnails' or 'Show thumbnails','filmstrip',{show=not expanded}) or nil,
+    button('←','previous',nil,m.selected<=1),
+    button('→','next_frame',nil,m.selected>=#list),
+    button('Latest','latest',nil,#list==0 or (m.live and m.selected==#list))}
+  if not expanded or #indices==0 then return controls end
+  local visible=math.max(1,math.floor(width/128))
+  local first=math.max(1,math.min(current-math.floor(visible/2),#indices-visible+1))
   local cards={key='film-cards',width='fit',gap=8}
   for n=first,math.min(#indices,first+visible-1) do local i=indices[n];local f=list[i]
-    cards[#cards+1]=column{key='film-'..i,width=120,pad=4,gap=4,bg=i==m.selected and '$kitPanel' or '$kitSide',border={color=i==m.selected and '$kitAccent' or '$kitRule',w=1},radius=4,on_click={kind='select',index=i},role='button',label='Screenshot '..i..': '..action_name(f),
+    cards[#cards+1]=selectable_card(i==m.selected,{key='film-'..i,width=120,pad=4,gap=4,bg='$kitSide',border={color='$kitRule',w=1},radius=2,on_click={kind='select',index=i},label='Screenshot '..i..': '..action_name(f),
       component('testmedia/image',{path=f.shot_path,width=110,height=compact and 44 or 58,on_pick={kind='select',index=i}}),
-      label((outcome(f) and outcome(f)..' ' or '')..i..' · '..action_name(f),{size=11,color=i==m.selected and '$kitAccent' or '$kitFg'}),label(string.format('%.1f ms · %s',f.time or 0,f.phase or ''),{size=10})}
+      label((outcome(f) and outcome(f)..' ' or '')..i..' · '..action_name(f),{size=11,color=i==m.selected and '$kitAccent' or '$kitFg'}),label(string.format('%.1f ms · %s',f.time or 0,f.phase or ''),{size=10})})
   end
   return column{key='filmstrip',width='grow',gap=6,
-    row{width='grow',gap=6,title('Screenshots',12),label(#indices..' captured'),column{width='grow'},button('←','previous'),button('→','next_frame'),button('Latest','latest')},
+    controls,
     row{width='grow',scroll_x=true,row(cards)}}
 end
 local function errors(m)
   local body={width='grow',gap=12}
   for i,d in ipairs(diagnostics(m)) do
-    body[#body+1]=column{key='diagnostic-'..i,width='grow',pad=12,gap=6,bg='$kitPanel',radius=5,
+    body[#body+1]=column{key='diagnostic-'..i,width='grow',pad=12,gap=6,bg='$kitPanel',radius=2,
       row{width='grow',gap=10,kit.badge{label=d.severity or 'error',tone=d.severity=='warning' and 'warn' or 'danger'},label(d.case or 'Runner',{color='$kitFg'})},
       label(message(d.message),{size=14,color='$kitFg',wrap='word',max_lines=4}),
       d.source and path_controls(d.source.file,d.source.line) or nil,
@@ -259,7 +317,7 @@ local function payload(m,env,key,value,height)
     cached={value=value,source=source,lines=lines};m.payloads[key]=cached
   end
   if #cached.lines<=60 then return kit.code{key=key,text=cached.source,max_lines=60,copy=true} end
-  return column{key=key,width='grow',gap=6,pad=8,bg='$kitSunken',radius=4,
+  return column{key=key,width='grow',gap=6,pad=8,bg='$kitSunken',radius=2,
     row{width='grow',label(#cached.lines..' lines'),column{width='grow'},button('Copy all','copy_payload',{key=key})},
     uniform_list(env,{key='payload-'..key,width='grow',height=height,rows=#cached.lines,row_h=18,overscan=3,selectable=true,scroll_x=true,on_selection_range={kind='copy_payload_range',key=key}},function(i)
       return row{width='fit',height=18,text(cached.lines[i+1]~='' and cached.lines[i+1] or ' ',{family='$kitData',color='$kitFg',size=12,line_height=18,wrap='none'})}
@@ -292,7 +350,9 @@ local function details(m,env,height)
     content=column{width='grow',gap=10,row{width='grow',title('Snapshot comparisons',14),column{width='grow'},button('Update snapshots','update',nil,busy(m) or not m.data.can_run)},column(buttons),compare}
   else
     local field=m.tab=='core' and 'core' or m.tab=='kit' and 'kit_view' or 'state_view';local key=m.tab=='core' and 'core' or m.tab=='kit' and 'kit' or 'state'
-    content=column{width='grow',gap=12,title('Changes in this action',13),payload(m,env,'changes-'..field,(m.diffs or {})[key] or {},math.min(180,height)),row{width='grow',gap=12,column{width='50%',gap=6,title('Before',12),payload(m,env,'before-'..field,m.before and m.before[field] or {},height)},column{width='grow',gap=6,title('After',12),payload(m,env,'after-'..field,detail[field] or {},height)}}}
+    local diff=(m.diffs or {})[key]
+    local changes=type(diff)=='table' and next(diff) and payload(m,env,'changes-'..field,diff,math.min(180,height)) or nil
+    content=column{width='grow',gap=12,changes and title('Changes in this action',13) or label(diff and 'No changes in this action' or 'No earlier state to compare'),changes,row{width='grow',gap=12,column{width='50%',gap=6,title('Before',12),payload(m,env,'before-'..field,m.before and m.before[field] or {},height)},column{width='grow',gap=6,title('After',12),payload(m,env,'after-'..field,detail[field] or {},height)}}}
   end
   local n=#diagnostics(m)
   return kit.tabs({key='details',value=m.tab,tabs={{value='state',label='App state'},{value='core',label='Core'},{value='kit',label='Kit'},{value='tree',label='Nodes'},{value='effects',label='Messages & I/O'},{value='assertions',label='Snapshots'},{value='output',label='Output'},{value='errors',label='Errors'..(n>0 and ' ('..n..')' or '')}},on_change={kind='tab'}},{column{key='detail-content',width='grow',height='grow',scroll_y=true,pad=12,content}})
@@ -306,7 +366,7 @@ function I.view(m,env)
   local main_width=math.max(160,(wide and remaining*(1-action_fraction)-6 or remaining)-32)
   local frame=m.detail;local before=m.before;local recorded=selected(m);local annotation=not m.hide_markers and recorded or nil;local active=running_file(m);local paused,interact=false,false;local pause_reason;local failure_pause=false
   for _,f in ipairs(m.data.files or {}) do if f.name==active then local status=f.status or {};paused=status.paused;interact=status.interact;pause_reason=status.reason;failure_pause=status.failed end end
-  local pass,fail,total=counts(m);local run_status=busy(m) and (paused and 'Paused' or 'Running') or ((m.data.run or {}).status or 'Ready');if run_status=='complete' then run_status=fail>0 and 'failed' or 'passed' end
+  local pass,fail,total=counts(m);local run_status=busy(m) and (paused and 'Paused' or 'Running') or ((m.data.run or {}).status or 'Ready');if run_status=='complete' then run_status=fail>0 and 'failed' or total==0 and 'No tests' or 'passed' end
   local no_run=busy(m) or not m.data.can_run
   local has_error=fail>0 or run_status=='error' or run_status=='failed'
   local diagnostic_count=#diagnostics(m)
@@ -316,29 +376,44 @@ function I.view(m,env)
   local source=m.case or (selected(m) and selected(m).case) or 'All tests'
   local failure
   for _,f in ipairs(m.data.files or {}) do for _,c in ipairs((f.results or {}).cases or {}) do if c.ok==false and (not m.case or c.name==m.case) and (not m.case_file or (f.collection or {}).file==m.case_file) then failure=c end end end
-  local available=math.max(240,h-270-(not wide and 32 or 0)-(location and 32 or 0)-(recorded and recorded.expectation and 30 or 0)-(failure and 44 or 0)-(paused and 60 or 0))
-  local stage_h=math.max(40,available*m.layout.preview-(h<820 and 110 or 128)-22)
+  local available=math.max(240,h-238-(location and 32 or 0)-(recorded and recorded.expectation and 30 or 0)-(failure and 44 or 0)-(paused and 60 or 0))
+  local shown=m.mode=='before' and before or frame
+  local screenshot=m.mode~='before' and m.override or (shown and shown.shot_path)
+  local caption=shown and shown.logical_width and shown.logical_height and string.format('%g × %g',shown.logical_width,shown.logical_height)
+  local show_frames=m.show_frames
+  if show_frames==nil then show_frames=h>=760 end
+  local strip_h=show_frames and (h<820 and 110 or 128) or 24
+  local stage_h=math.max(40,available*m.layout.preview-strip_h-(m.mode=='compare' and 43 or 22))
   local previews
   if m.mode=='compare' then previews=row{width='grow',gap=10,column{width='50%',gap=5,label(before and 'BEFORE' or 'INITIAL STATE'),image(before or frame,(main_width-16)/2,stage_h,nil,node and node.rect,annotation)},column{width='grow',gap=5,label('AFTER'),image(frame,(main_width-16)/2,stage_h,m.override,node and node.rect,annotation)}}
   else previews=image(m.mode=='before' and (before or frame) or frame,main_width,stage_h,m.mode~='before' and m.override or nil,node and node.rect,annotation) end
-  local left=wide and tests(m) or column{key='sidebar',width='grow',height='grow',bg='$kitSide',kit.segmented{key='sidebar-mode',value=m.sidebar,options={{value='tests',label='Tests'},{value='steps',label='Actions'}},on_change={kind='sidebar'}},m.sidebar=='tests' and tests(m) or steps(m)}
+  local left=wide and tests(m) or column{key='sidebar',width='grow',height='grow',bg='$kitSide',pad={t=10},row{pad={x=12},kit.segmented{key='sidebar-mode',value=m.sidebar,options={{value='tests',label='Tests'},{value='steps',label='Actions'}},on_change={kind='sidebar'}}},m.sidebar=='tests' and tests(m) or steps(m,env)}
   local main=column{key='main',width='grow',height='grow',pad=12,gap=10,
     row{width='grow',gap=10,cross_align='center',column{width='grow',gap=4,title(action_name(recorded or frame),17),label(source)},
       busy(m) and row{gap=5,not paused and button('Pause','control',{command='pause'}) or nil,button('Step','control',{command='next'},not paused),button('Frame','control',{command='frame'},not paused),button(interact and 'End interaction' or 'Interact','control',{command='interact',enabled=not interact},not paused),button('Stop','control',{command='cancel'})} or nil},
     paused and row{key='paused-prompt',width='grow',pad=10,gap=12,bg='$kitPanel',column{width='grow',gap=4,title(failure_pause and 'Test failed — paused for inspection' or 'Paused — ready when you are',14),label(pause_reason or 'Resume to run the test, or Step to execute one action.',{wrap='word',max_lines=2})},button(failure_pause and 'Finish test' or 'Resume test','control',{command='resume'},false,'primary')} or nil,
     location and path_controls(location.file,location.line) or nil,
     failure and row{width='grow',pad=10,gap=10,bg='$kitPanel',label(message(failure.error),{color='$kitDanger',size=13,wrap='word',max_lines=2}),column{width='grow'},button('View error','tab',{change={value='errors'}})} or nil,
-    row{key='preview-controls',width='grow',scroll_x=true,gap=8,kit.segmented{key='preview-mode',value=m.mode,options={{value='before',label='Before'},{value='after',label='After'},{value='compare',label='Compare'}},on_change={kind='mode'}},label(frame and string.format('%.1f ms%s',frame.time or 0,m.mode=='before' and not before and ' · initial state' or frame.reconstructed and ' · drawing playback' or '') or ''),column{width=12},wide and row{gap=8,button('Replay drawing','drawing',nil,not frame),button('Render state','render_state',nil,not (frame and frame.state and frame.state.adapter)),button('Perf','perf',nil,not (frame and frame.perf)),button(m.hide_markers and 'Show markers' or 'Hide markers','markers'),recorded and recorded.expectation and button('View comparison','snapshot',{file=recorded.file,index=recorded.snapshot_index}) or nil} or nil},
-    not wide and row{width='grow',scroll_x=true,gap=8,button('Replay drawing','drawing',nil,not frame),button('Render state','render_state',nil,not (frame and frame.state and frame.state.adapter)),button('Perf','perf',nil,not (frame and frame.perf)),button(m.hide_markers and 'Show markers' or 'Hide markers','markers'),recorded and recorded.expectation and button('View comparison','snapshot',{file=recorded.file,index=recorded.snapshot_index}) or nil} or nil,
+    row{key='preview-controls',width='grow',gap=8,cross_align='center',wrap_children=true,
+      kit.segmented{key='preview-mode',value=m.mode,options={{value='before',label='Before'},{value='after',label='After'},{value='compare',label='Compare'}},on_change={kind='mode'}},
+      label(frame and string.format('%.1f ms%s',shown.time or 0,m.mode=='before' and not before and ' · initial state' or shown.reconstructed and ' · drawing playback' or '') or ''),
+      caption and row{tooltip=screenshot,label(caption)} or nil,column{width='grow'},
+      recorded and recorded.expectation and button('View comparison','snapshot',{file=recorded.file,index=recorded.snapshot_index}) or nil,
+      button(m.hide_markers and 'Show markers' or 'Hide markers','markers'),frame_menu(m,frame,screenshot)},
     recorded and recorded.expectation and row{width='grow',gap=8,kit.badge{label=outcome(recorded),tone=outcome(recorded)=='FAIL' and 'danger' or 'ok'},label('Visual expectation · '..(recorded.expectation.name or ''))} or nil,
-    frame and path_controls(m.override or (m.mode=='before' and before and before.shot_path) or frame.shot_path) or nil,
     kit.split({key='preview-detail-split',axis='column',fraction=m.layout.preview,min=110,on_resize={kind='resize_preview'}},{
-      first={column{key='preview-pane',width='grow',height='grow',gap=10,scroll_y=true,column{key='stage',width='grow',bg='$kitPanel',radius=5,pad=4,previews},filmstrip(m,main_width,h<820)}},
+      first={column{key='preview-pane',width='grow',height='grow',gap=10,scroll_y=true,column{key='stage',width='grow',bg='$kitPanel',radius=2,pad=4,previews},filmstrip(m,main_width,h<820,show_frames)}},
       second={column{key='detail-pane',width='grow',height='grow',details(m,env,math.max(110,available*(1-m.layout.preview)-130))}}})}
-  local right=wide and kit.split({key='actions-main-split',fraction=action_fraction,min=180,on_resize={kind='resize_actions'}},{first={steps(m)},second={main}}) or main
+  local right=wide and kit.split({key='actions-main-split',fraction=action_fraction,min=180,on_resize={kind='resize_actions'}},{first={steps(m,env)},second={main}}) or main
   return column{key='inspector',width='grow',height='grow',bg='$kitBg',on_key={kind='keys'},key_focus=env.focus==nil or nil,
-    kit.settings{skin='phosphor',density='compact',hair=1.5,font_ui={'Berkeley Mono Variable','sans'},font_data={'Berkeley Mono Variable','mono'},roles={accent=0xffd400ff}},
-    row{key='header',width='grow',pad={x=16,y=12},gap=14,cross_align='center',title('kui test',20),kit.badge{label=run_status,tone=has_error and 'danger' or busy(m) and 'accent' or 'ok',dot=true},label(pass..' passed',{color='$kitOk'}),label(fail..' failed',{color=fail>0 and '$kitDanger' or '$kitMuted'}),label(total..' tests'),diagnostic_count>0 and kit.badge{label=diagnostic_count..' diagnostics',tone='danger'} or nil,column{width='grow'},button('Run all','run_all',nil,no_run,'primary'),button('Run selected','run',nil,no_run or not m.case),button('Headed','headed',nil,no_run),button('Debug','debug',nil,no_run)},
+    kit.settings{skin='neutral',density='compact',radius=3,roles={accent={light=0x000000ff,dark=0xffffffff}}},
+    row{key='header',width='grow',pad={x=16,y=12},gap=12,cross_align='center',bg='$kitSide',
+      title('kui test',18),kit.badge{label=run_status,tone=has_error and 'danger' or busy(m) and 'accent' or pass>0 and 'ok' or 'neutral',dot=true},
+      label(total..(total==1 and ' test' or ' tests')..'  ·  '..pass..' passed  ·  '..fail..' failed'),
+      diagnostic_count>0 and kit.badge{label=diagnostic_count..' diagnostics',tone='danger'} or nil,column{width='grow'},
+      button('Debug','debug',nil,no_run),button('Headed','headed',nil,no_run),
+      button('Run selected','run',nil,no_run or not m.case,'default'),button('Run all','run_all',nil,no_run,'primary')},
+    row{width='grow',height='$kitHair',bg='$kitRule'},
     m.error and row{width='grow',pad=10,gap=12,bg='$kitPanel',label(m.error,{color='$kitDanger',wrap='word',max_lines=2}),column{width='grow'},button('Dismiss','dismiss')} or nil,
     kit.split({key='tests-workspace-split',fraction=tests_fraction,min=180,on_resize={kind='resize_tests'}},{first={left},second={right}}),
     kit.statusbar({key='status'},{label((m.data.run or {}).root or 'Test artifacts'),trailing={button('Copy path','copy_path',{path=m.data.artifact_path}),button('Reveal','path_action',{path=m.data.artifact_path,action='reveal'}),label(m.notice or 'Drag dividers to resize · ← → frames'),button('Reset panes','reset_layout')}})}

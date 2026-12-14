@@ -4,7 +4,7 @@
 //! operation, so a task waits on it without blocking the frame.
 //! `db:transaction(fn)` is Lua over `exec` (lua/runtime.lua).
 
-use std::sync::mpsc;
+use std::sync::{Arc, Weak, mpsc};
 
 use kui_core::Value;
 use mlua::{Lua, Table, UserData, UserDataMethods};
@@ -15,8 +15,23 @@ use super::{fail, shared, tried, try_fn};
 
 type Job = Box<dyn FnOnce(&mut rusqlite::Connection) + Send>;
 
+// The thread owns the interrupt handle. Only Lua keeps the sender alive,
+// so dropping the last Db still disconnects an idle receiver.
+pub(crate) struct Stop {
+    interrupt: rusqlite::InterruptHandle,
+    jobs: Weak<mpsc::Sender<Job>>,
+}
+impl Stop {
+    pub fn shutdown(&self) {
+        self.interrupt.interrupt();
+        if let Some(tx) = self.jobs.upgrade() {
+            let _ = tx.send(Box::new(|_| {}));
+        }
+    }
+}
+
 struct Db {
-    jobs: mpsc::Sender<Job>,
+    jobs: Arc<mpsc::Sender<Job>>,
     ops: Ops,
 }
 
@@ -194,32 +209,34 @@ pub fn install(lua: &Lua, kui: &Table) -> mlua::Result<()> {
                 fail(sql_err(e).replacen("] ", &format!("] sqlite.open {target}: "), 1))
             })?;
             let _ = conn.pragma_update(None, "journal_mode", "WAL");
-            s.run
-                .databases
-                .lock()
-                .unwrap()
-                .push(conn.get_interrupt_handle());
-            let run = std::sync::Arc::downgrade(&s.run);
             let (tx, rx) = mpsc::channel::<Job>();
+            let tx = Arc::new(tx);
+            let stop = Arc::new(Stop {
+                interrupt: conn.get_interrupt_handle(),
+                jobs: Arc::downgrade(&tx),
+            });
+            {
+                let mut dbs = s.run.databases.lock().unwrap();
+                dbs.retain(|db| db.strong_count() > 0);
+                dbs.push(Arc::downgrade(&stop));
+            }
+            let closed = s.run.closed.clone();
             let thread = std::thread::Builder::new()
                 .name("kui-sqlite".into())
                 .spawn(move || {
                     let mut conn = conn;
-                    while run
-                        .upgrade()
-                        .is_some_and(|r| !r.closed.load(std::sync::atomic::Ordering::Relaxed))
-                    {
-                        match rx.recv_timeout(std::time::Duration::from_millis(20)) {
-                            Ok(job) => job(&mut conn),
-                            Err(mpsc::RecvTimeoutError::Timeout) => {}
-                            Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                    let _stop = stop;
+                    while let Ok(job) = rx.recv() {
+                        if closed.load(std::sync::atomic::Ordering::Relaxed) {
+                            break;
                         }
+                        job(&mut conn);
                     }
                 })
                 .map_err(|e| fail(format!("sqlite.open: {e}")))?;
-            if s.run.testing {
-                s.run.background.lock().unwrap().push(thread);
-            }
+            let mut threads = s.run.background.lock().unwrap();
+            threads.retain(|t| !t.is_finished());
+            threads.push(thread);
             Ok(Db {
                 jobs: tx,
                 ops: s.ops.clone(),

@@ -35,12 +35,29 @@ M.PAGES = {
 
 -- Every card's module, by its name.
 M.DEMOS = {}
+local entries = {}
 for _, p in ipairs(M.PAGES) do
+  entries[#entries + 1] = { title = p.label, page = p.value, keywords = p.label:lower() }
   for _, c in ipairs(p.cards or {}) do
     for _, name in ipairs(type(c) == "table" and c or { c }) do
-      M.DEMOS[name] = require("demos." .. name:gsub("/", "."))
+      local demo = require("demos." .. name:gsub("/", "."))
+      M.DEMOS[name] = demo
+      local keywords = { demo.title, name:match("[^/]+$") }
+      for component in demo.call:gmatch("kit%.(%w[%w_]*)") do keywords[#keywords + 1] = component end
+      entries[#entries + 1] = { title = demo.title, section = p.label, page = p.value, card = name,
+        keywords = table.concat(keywords, " "):lower():gsub("_", " ") }
     end
   end
+end
+
+-- Match page names, card titles and API names such as line_chart.
+function M.find(query)
+  local matches = {}
+  local needle = query:lower():gsub("_", " ")
+  for _, entry in ipairs(entries) do
+    if entry.keywords:find(needle, 1, true) then matches[#matches + 1] = entry end
+  end
+  return matches
 end
 
 -- What every card keeps in the app's model, made once.
@@ -137,7 +154,7 @@ local function card(m, name)
       { size = 11, family = "$kitUi", color = "$kitMuted" }) }
   end
   local has_guide = #design.guides_of(d.call) > 0
-  return kit.panel({ title = d.title, subtitle = d.note }, {
+  return column { key = "demo." .. name, width = "grow", kit.panel({ title = d.title, subtitle = d.note }, {
     column { width = "grow", gap = 12, d.view(m) },
     actions = {
       has_guide and kit.button({ label = "Guide", icon = "info", variant = "ghost", pressed = guided, name = "Guide to " .. d.title,
@@ -147,7 +164,7 @@ local function card(m, name)
         tooltip = open and "Show the call" or "Show the card's whole file", on_press = { kind = "source", name = name } }),
     },
     footer = { column { width = "grow", pad = 10, gap = 8, table.unpack(foot) } },
-  })
+  }) }
 end
 
 -- A line of cards sharing its width, each 320 px at least: they wrap
@@ -159,18 +176,16 @@ local function grid(m, names)
 end
 
 -- What the Overview page says before its card.
-local function overview(m)
-  local rows = m.rows and #m.rows or 0
-  return text("Kit is kui's UI kit: components written once, placed from every binding.",
-      { size = 18, bold = true, family = "$kitUi", color = "$kitFg", wrap = "word" }),
-    text("This app is Lua on the kui runner. A worker built the 100,000 rows on the Data page and handed them over as a channel; timers feed the live chart and log; the switch in the status bar serves this app's state over HTTP. The Theme button tweaks Kit's look for every page, and each card's Source button shows the file it is.",
+local function overview()
+  return text("Kit component gallery",
+      { size = 21, bold = true, family = "$kitUi", color = "$kitFg" }),
+    text("Search for a component or browse by category. Open Guide for usage tips or Source for the Lua example.",
       { size = "$kitSize", family = "$kitUi", color = "$kitMuted", wrap = "word" }),
-    row { width = "grow", gap = 16, cross_gap = 16, min_column = 200,
-      kit.stat({ label = "Components", value = "43" }),
-      kit.stat({ label = "Rows in the table", value = tostring(rows),
-        delta = m.rows_ms and string.format("built in %.0f ms off the UI thread", m.rows_ms), tone = "ok" }),
-      kit.stat({ label = "Skins", value = "3", delta = "Ledger · Phosphor · Neutral" }),
-      kit.stat({ label = "Live samples", value = tostring(#m.series.t) }) }
+    row { width = "grow", gap = 8, cross_gap = 8, wrap_children = true,
+      kit.button({ label = "Buttons and fields", on_press = { kind = "page", change = { value = "inputs" } } }),
+      kit.button({ label = "Tables and lists", on_press = { kind = "page", change = { value = "data" } } }),
+      kit.button({ label = "Live charts", on_press = { kind = "page", change = { value = "charts" } } }),
+      kit.button({ label = "Slide deck", on_press = { kind = "page", change = { value = "presentations" } } }) }
 end
 
 local HEADS = {
@@ -209,7 +224,25 @@ function M.page(m, value, env)
   return column(t)
 end
 
+local function results(query)
+  local t = { key = "results", width = "grow", height = "grow", scroll_y = true, gap = 4 }
+  for _, item in ipairs(M.find(query)) do
+    t[#t + 1] = column { width = "grow", gap = 3, pad = 8, radius = "$kitRadius",
+      key = "match." .. (item.card or item.page), role = "button", label = item.title, cursor = "pointer",
+      hover_bg = "$kitHover", pressed_bg = "$kitPress", focus_ring = "$kitFocus",
+      on_click = { kind = "page", change = { value = item.page }, card = item.card },
+      text(item.title, { size = "$kitSize", bold = true, family = "$kitUi", color = "$kitFg", wrap = "word" }),
+      text(item.section or "Page", { size = "$kitSizeLabel", family = "$kitUi", color = "$kitMuted" }) }
+  end
+  if #t == 0 then
+    t[1] = text("No matches. Try a page or component name.",
+      { size = "$kitSize", family = "$kitUi", color = "$kitMuted", wrap = "word" })
+  end
+  return column(t)
+end
+
 function M.nav(m)
+  if m.find and m.find ~= "" then return results(m.find) end
   local t = {}
   local section = nil
   for _, p in ipairs(M.PAGES) do
@@ -230,14 +263,15 @@ function M.nav(m)
       pad = { x = 10 },
       cross_align = "center",
       radius = "$kitRadius",
-      bg = here and "$kitSel" or nil,
-      hover_bg = here and "$kitSel" or "$kitHover",
+      bg = here and "$kitChosen" or nil,
+      hover_bg = here and "$kitChosen" or "$kitHover",
+      focus_ring = "$kitFocus",
       cursor = "pointer",
       on_click = { kind = "page", change = { value = p.value } },
-      text(p.label, { size = "$kitSize", family = "$kitUi", bold = here, color = here and "$kitSelFg" or "$kitFg" }),
+      text(p.label, { size = "$kitSize", family = "$kitUi", bold = here, color = here and "$kitChosenFg" or "$kitFg" }),
     }
   end
-  return column { role = "tabList", width = "grow", gap = 2, table.unpack(t) }
+  return column { key = "navigation", role = "tabList", width = "grow", height = "grow", scroll_y = true, gap = 2, table.unpack(t) }
 end
 
 -- The page `by` away from `value` in the sidebar's order, round from the

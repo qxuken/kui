@@ -44,32 +44,59 @@ pub fn load_app(
             crate::teal::install(lua)?;
             crate::kit::install_ui(lua)?;
             modules::install(lua, shared.clone())?;
+            let errors = shared.clone();
+            kui_lua::set_event_error_handler(lua, move |message| errors.task_error(message));
             let loaded: mlua::Table = lua.globals().get::<mlua::Table>("package")?.get("loaded")?;
             let mut names = Vec::new();
             for pair in loaded.pairs::<String, mlua::Value>() {
                 names.push(pair?.0);
+            }
+            if fallback {
+                let reload: mlua::Function = lua
+                    .load(include_str!("lua/reload.lua"))
+                    .set_name("@kui:reload")
+                    .call((
+                        lua.create_function(|_, t: mlua::Table| Ok(t.metatable()))?,
+                        lua.create_function(|_, (t, mt): (mlua::Table, Option<mlua::Table>)| {
+                            t.set_metatable(mt)
+                        })?,
+                    ))?;
+                lua.set_named_registry_value("kui:reload", reload)?;
             }
             *baseline.borrow_mut() = names;
             Ok(())
         }
     };
     let entry = &project.entry;
-    let source = std::fs::read_to_string(entry).map_err(|e| format!("{}: {e}", entry.display()))?;
-    let attempt = crate::teal::source_for(entry, &source).and_then(|src| {
-        let mut s = setup.clone();
-        LuaExtension::from_source_with(format!("@{}", entry.display()), &src, &mut s)
-    });
+    let attempt = (|| -> mlua::Result<_> {
+        let source = std::fs::read_to_string(entry)
+            .map_err(|e| mlua::Error::runtime(format!("{}: {e}", entry.display())))?;
+        let src = crate::teal::source_for(entry, &source)?;
+        let ext =
+            LuaExtension::from_source_with(format!("@{}", entry.display()), &src, setup.clone())?;
+        init(ext.lua())?;
+        Ok(ext)
+    })();
     let ext = match attempt {
         Ok(ext) => ext,
-        Err(e) if fallback => {
+        Err(e) if fallback && !e.to_string().contains(modules::EXIT_MARK) => {
+            // The first entry has no previous generation. Discard its
+            // native producers before installing the empty watch state.
+            shared.exit.lock().unwrap().take();
+            modules::worker::stop_all(&shared);
+            shared.timers.shutdown();
+            shared.servers.lock().unwrap().clear();
+            shared.ops.take();
             let mut s = setup.clone();
             let ext =
                 LuaExtension::from_source_with("kui-app", "", &mut s).map_err(|e| e.to_string())?;
+            eprintln!("kui: {e}");
+            kui_lua::keep_root(ext.lua());
             return Ok((ext, baseline, Some(e.to_string())));
         }
         Err(e) => return Err(e.to_string()),
     };
-    init(ext.lua()).map_err(|e| e.to_string())?;
+
     // The app's root fill is kept while an animation runs and replayed on
     // a frame only that animation asks for (backlog C138): the runner says
     // when the app's state may have moved (`kui_lua::root_moved`).
@@ -100,6 +127,8 @@ fn init(lua: &Lua) -> mlua::Result<()> {
 /// that polls the app's folder and rings the loop.
 pub struct Watch {
     changed: Arc<AtomicBool>,
+    stop: std::sync::mpsc::Sender<()>,
+    thread: Option<std::thread::JoinHandle<()>>,
 }
 
 impl Watch {
@@ -109,22 +138,30 @@ impl Watch {
         let dir = project.dir.clone();
         let include = project.watch_include.clone();
         let exclude = project.watch_exclude.clone();
-        std::thread::Builder::new()
+        let ops = shared.ops.clone();
+        let (stop, rx) = std::sync::mpsc::channel();
+        let thread = std::thread::Builder::new()
             .name("kui-watch".into())
             .spawn(move || {
                 let mut last = snapshot(&dir, &include, &exclude);
-                loop {
-                    std::thread::sleep(Duration::from_millis(200));
+                while matches!(
+                    rx.recv_timeout(Duration::from_millis(200)),
+                    Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+                ) {
                     let now = snapshot(&dir, &include, &exclude);
                     if now != last {
                         last = now;
                         flag.store(true, Ordering::Relaxed);
-                        shared.ops.poke();
+                        ops.poke();
                     }
                 }
             })
             .expect("spawn the watcher");
-        Watch { changed }
+        Watch {
+            changed,
+            stop,
+            thread: Some(thread),
+        }
     }
 
     fn take(&self) -> bool {
@@ -132,31 +169,53 @@ impl Watch {
     }
 }
 
-/// A file the watcher follows: the app's code, and what the manifest adds.
-fn watched(path: &Path, include: &[String], exclude: &[String]) -> bool {
-    let name = path.to_string_lossy();
-    if exclude.iter().any(|g| crate::project::glob(g, &name)) {
-        return false;
+impl Drop for Watch {
+    fn drop(&mut self) {
+        let _ = self.stop.send(());
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
     }
-    name.ends_with(".lua")
-        || name.ends_with(".tl")
-        || include.iter().any(|g| crate::project::glob(g, &name))
+}
+
+fn matches_watch(dir: &Path, path: &Path, pattern: &str) -> bool {
+    let name = path.strip_prefix(dir).unwrap_or(path).to_string_lossy();
+    let full = path.to_string_lossy();
+    if cfg!(windows) && crate::project::glob(pattern, &name.replace('\\', "/")) {
+        return true;
+    }
+    crate::project::glob(pattern, &name) || crate::project::glob(pattern, &full)
 }
 
 fn snapshot(dir: &Path, include: &[String], exclude: &[String]) -> Vec<(PathBuf, SystemTime)> {
     let mut out = Vec::new();
-    crate::project::walk(dir, &mut |p| {
-        if watched(p, include, exclude)
+    // A trailing /** excludes the complete subtree. Other globs may
+    // match individual files only, so still visit their siblings.
+    let mut descend = |entry: &std::fs::DirEntry| {
+        !exclude
+            .iter()
+            .filter_map(|g| g.strip_suffix("/**"))
+            .any(|prefix| {
+                matches_watch(dir, &entry.path(), prefix)
+                    && entry.file_type().is_ok_and(|ty| ty.is_dir())
+            })
+    };
+    crate::project::walk_filtered(dir, &mut descend, &mut |p| {
+        let matches = |g: &String| matches_watch(dir, p, g);
+        if (p.extension().is_some_and(|ext| ext == "lua" || ext == "tl")
+            || include.iter().any(matches))
+            && !exclude.iter().any(matches)
             && let Ok(m) = std::fs::metadata(p).and_then(|m| m.modified())
         {
             out.push((p.to_path_buf(), m));
         }
     });
-    out.sort();
+    out.sort_unstable();
     out
 }
 
 pub struct Runner {
+    kit: kui_core::OriginId,
     lua: Lua,
     shared: Arc<Shared>,
     entry: PathBuf,
@@ -196,26 +255,65 @@ pub struct Shot {
     pub path: PathBuf,
     pub after: f64,
     at: Option<f64>,
-    /// Frames since the capture was asked: it is written once drawn.
-    since: u32,
+    awaiting_write: bool,
     /// `--record`: how long to record, in seconds, and when it stops.
     record: Option<f64>,
     stop_at: Option<f64>,
     fixed_time: Option<f64>,
     warmup: u32,
+    request: Option<f64>,
 }
 
 impl Shot {
+    fn advance(&mut self, core: &mut kui_core::Core) {
+        if let Some(time) = self.fixed_time {
+            core.set_time(time);
+            core.env.system.motion = kui_core::MotionPref::Reduced;
+        }
+        self.request = None;
+        if self.awaiting_write {
+            return;
+        }
+        let now = core.now();
+        let at = *self.at.get_or_insert(now + self.after);
+        if self.fixed_time.is_some() && self.warmup < 3 {
+            // Count actual frames, even if Core needs a second layout pass.
+            self.warmup += 1;
+            self.request = Some(now);
+        } else if now < at {
+            self.request = Some(at);
+        } else if let Some(stop) = self.stop_at {
+            if now >= stop {
+                core.stop_recording();
+                self.awaiting_write = true;
+            } else {
+                self.request = Some(stop);
+            }
+        } else {
+            let path = self.path.to_string_lossy().into_owned();
+            let msg = Some(Value::map([("kui", Value::str("shot"))]));
+            if let Some(len) = self.record {
+                core.record_to(path, msg);
+                self.stop_at = Some(now + len);
+                self.request = Some(now);
+            } else {
+                core.capture_to(path, msg);
+                self.awaiting_write = true;
+            }
+        }
+    }
+
     pub fn new(path: PathBuf, after_ms: f64) -> Self {
         Shot {
             path,
             after: after_ms / 1000.0,
             at: None,
-            since: 0,
+            awaiting_write: false,
             record: None,
             stop_at: None,
             fixed_time: None,
             warmup: 0,
+            request: None,
         }
     }
 
@@ -233,32 +331,42 @@ impl Shot {
 
 impl Runner {
     pub fn new(
-        lua: Lua,
+        extensions: (LuaExtension, LuaExtension),
         shared: Arc<Shared>,
         project: &Project,
         baseline: Baseline,
         watch: Option<Watch>,
         load_error: Option<String>,
         shot: Option<Shot>,
-    ) -> Self {
-        Runner {
-            shot,
-            lua,
-            shared,
-            entry: project.entry.clone(),
-            baseline,
-            watch,
-            load_error,
-            closing: false,
-            dismissed: 0,
-            log: None,
-            log_rev: u64::MAX,
-            devtools_tab: Some("kui:log".into()),
-            menu: DefaultMenu {
-                devtools: project.devtools_reachable,
-                ..Default::default()
+    ) -> Result<(Self, kui_core::Extensions), String> {
+        use kui_core::Fill;
+        let (app, kit) = extensions;
+        let lua = app.lua().clone();
+        let mut exts = kui_core::Extensions::new();
+        exts.push_as("app", Box::new(app))?;
+        let kit = exts.add(crate::kit::NAMESPACE, Box::new(kit))?;
+        Ok((
+            Runner {
+                shot,
+                kit,
+                lua,
+                shared,
+                entry: project.entry.clone(),
+                baseline,
+                watch,
+                load_error,
+                closing: false,
+                dismissed: 0,
+                log: None,
+                log_rev: u64::MAX,
+                devtools_tab: Some("kui:log".into()),
+                menu: DefaultMenu {
+                    devtools: project.devtools_reachable,
+                    ..Default::default()
+                },
             },
-        }
+            exts,
+        ))
     }
 
     /// The menu bar an app gets when it declares none, on macOS where the
@@ -301,30 +409,17 @@ impl Runner {
     /// kept. A load that fails keeps the code that ran before.
     fn reload(&mut self) {
         let result = (|| -> mlua::Result<()> {
-            let loaded: mlua::Table = self
-                .lua
-                .globals()
-                .get::<mlua::Table>("package")?
-                .get("loaded")?;
-            let keep = self.baseline.borrow();
-            let mut drop = Vec::new();
-            for pair in loaded.pairs::<String, mlua::Value>() {
-                let name = pair?.0;
-                if !keep.contains(&name) {
-                    drop.push(name);
-                }
-            }
-            for name in drop {
-                loaded.set(name, mlua::Value::Nil)?;
-            }
             let source = std::fs::read_to_string(&self.entry)
                 .map_err(|e| mlua::Error::runtime(format!("{}: {e}", self.entry.display())))?;
             let source = crate::teal::source_for(&self.entry, &source)?;
-            self.lua
+            let chunk = self
+                .lua
                 .load(&source)
                 .set_name(format!("@{}", self.entry.display()))
-                .exec()?;
-            init(&self.lua)
+                .into_function()?;
+            let reload: mlua::Function = self.lua.named_registry_value("kui:reload")?;
+            let initialize = self.lua.create_function(|lua, ()| init(lua))?;
+            reload.call::<()>((chunk, self.baseline.borrow().clone(), initialize))
         })();
         match result {
             Ok(()) => {
@@ -407,14 +502,14 @@ impl Runner {
 
     fn overlay(&mut self, ui: &mut Ui<'_>) {
         let errors = self.shared.errors.lock().unwrap();
-        let fresh = errors.len().saturating_sub(self.dismissed);
+        let fresh = errors.total.saturating_sub(self.dismissed);
         let text = match (&self.load_error, fresh) {
             (Some(e), _) => {
                 format!("The app failed to load; the last code that loaded is running.\n\n{e}")
             }
             (None, 0) => return,
             (None, n) => {
-                let last = errors.last().cloned().unwrap_or_default();
+                let last = errors.entries.last().cloned().unwrap_or_default();
                 if n > 1 {
                     format!("{last}\n\n(and {} more, printed to the terminal)", n - 1)
                 } else {
@@ -471,23 +566,11 @@ impl App for Runner {
         // A wake is the app's own work arriving: its state may move.
         kui_lua::root_moved(&self.lua);
         if let Err(e) = modules::drain(&self.lua) {
-            self.shared.error(e.to_string());
+            self.shared.task_error(e.to_string());
         }
     }
 
-    fn view(&mut self, ui: &mut Ui<'_>) {
-        if let Some(time) = self.shot.as_ref().and_then(|s| s.fixed_time) {
-            ui.core().set_time(time);
-            ui.core().env.system.motion = kui_core::MotionPref::Reduced;
-        }
-        ui.configure_root(NodeSpec::column().fill());
-        // Kit's palette before the app's first node: the app's root is
-        // lowered before the `kit.settings` inside it runs, so its
-        // `$kitBg` would find nothing on the first frame. Kit is the
-        // second extension (`main` loads the app first).
-        if !ui.core().tokens_declared(kui_core::OriginId(2)) {
-            ui.component("kit/settings", &Value::Null);
-        }
+    fn before_frame(&mut self, core: &mut kui_core::Core) {
         if self.watch.as_ref().is_some_and(Watch::take) {
             self.reload();
         }
@@ -496,61 +579,40 @@ impl App for Runner {
             Ok(false) => {}
             Err(e) => {
                 kui_lua::root_moved(&self.lua);
-                self.shared.error(e.to_string());
+                self.shared.task_error(e.to_string());
             }
         }
-        if let Some(shot) = &mut self.shot
-            && let Some(len) = shot.record
+        if self.shared.ops.take_frame() {
+            kui_lua::root_moved(&self.lua);
+            if let Err(error) = self
+                .lua
+                .globals()
+                .get::<mlua::Table>("kui")
+                .and_then(|k| k.get::<mlua::Function>("__prepare_frame"))
+                .and_then(|f| f.call::<()>(()))
+            {
+                self.shared.task_error(error.to_string());
+            }
+        }
+        if core.env.window.id == WindowId::MAIN
+            && let Some(shot) = &mut self.shot
         {
-            // A recording: started at `after`, stopped `len` later, and the
-            // run ends when the file is written (its `capture` event).
-            let now = ui.now();
-            let at = *shot.at.get_or_insert(now + shot.after);
-            match shot.stop_at {
-                None if now >= at => {
-                    ui.record_to(
-                        shot.path.to_string_lossy().into_owned(),
-                        Some(Value::map([("kui", Value::str("recorded"))])),
-                    );
-                    shot.stop_at = Some(now + len);
-                    ui.request_frame();
-                }
-                None => ui.request_frame_at(at),
-                Some(stop) if shot.since == 0 && now >= stop => {
-                    ui.stop_recording();
-                    shot.since = 1;
-                    ui.request_frame();
-                }
-                Some(stop) if shot.since == 0 => ui.request_frame_at(stop),
-                Some(_) => {}
-            }
-        } else if let Some(shot) = &mut self.shot {
-            let now = ui.now();
-            let at = *shot.at.get_or_insert(now + shot.after);
-            if shot.fixed_time.is_some() && shot.warmup < 3 {
-                // Geometry-reading components settle their layout events
-                // before export samples the fixed-clock composition.
-                shot.warmup += 1;
-                ui.request_frame();
-            } else if shot.since > 0 {
-                shot.since += 1;
-                if shot.since > 3 {
-                    eprintln!("kui: wrote {}", shot.path.display());
-                    self.shared.exit.lock().unwrap().get_or_insert(0);
-                } else {
-                    ui.request_frame();
-                }
-            } else if now >= at {
-                ui.capture_to(shot.path.to_string_lossy().into_owned(), None);
-                shot.since = 1;
-                ui.request_frame();
-            } else {
-                ui.request_frame_at(at);
-            }
+            shot.advance(core);
         }
         if self.shared.exit.lock().unwrap().is_some() && !self.closing {
             self.closing = true;
-            ui.window_command(WindowCommand::Close(WindowId::MAIN));
+            core.push_window_command(WindowCommand::Close(WindowId::MAIN));
+        }
+    }
+
+    fn view(&mut self, ui: &mut Ui<'_>) {
+        ui.configure_root(NodeSpec::column().fill());
+        crate::kit::seed(ui, self.kit);
+        // Core resets frame requests at the beginning of every layout pass.
+        if ui.core().env.window.id == WindowId::MAIN
+            && let Some(at) = self.shot.as_ref().and_then(|s| s.request)
+        {
+            ui.request_frame_at(at);
         }
         self.default_menu(ui);
         self.devtools(ui);
@@ -561,7 +623,7 @@ impl App for Runner {
     /// revision, which the runner moves with every wake, every event and
     /// every drain that did something.
     fn view_state(&self) -> Option<u64> {
-        if self.shot.as_ref().is_some_and(|s| s.fixed_time.is_some()) {
+        if self.shot.is_some() {
             None
         } else {
             kui_lua::root_rev(&self.lua)
@@ -571,7 +633,7 @@ impl App for Runner {
     fn on_event(&mut self, ev: UiEvent) {
         kui_lua::root_moved(&self.lua);
         match ev.payload.get_str("kui") {
-            Some("dismiss") => self.dismissed = self.shared.errors.lock().unwrap().len(),
+            Some("dismiss") => self.dismissed = self.shared.errors.lock().unwrap().total,
             // The default menu's Toggle Developer Tools: on at the Log tab
             // when hidden, away when shown.
             Some("menu") if ev.data().and_then(|d| d.get_str("item")) == Some("kui:devtools") => {
@@ -580,26 +642,106 @@ impl App for Runner {
             }
             _ => {}
         }
-        if ev.payload.get_str("kui") == Some("recorded")
+        if ev.payload.get_str("kui") == Some("shot")
             && let Some(shot) = &self.shot
+            && shot.awaiting_write
+            && let kui_core::Event::Capture(result) = ev.read()
+            && result.path == shot.path.to_string_lossy()
         {
-            eprintln!("kui: wrote {}", shot.path.display());
-            self.shared.exit.lock().unwrap().get_or_insert(0);
+            self.shot = None;
+            match result.phase {
+                kui_core::CapturePhase::Saved => {
+                    eprintln!("kui: wrote {}", result.path);
+                    self.shared.exit.lock().unwrap().get_or_insert(0);
+                }
+                kui_core::CapturePhase::Failed => {
+                    eprintln!(
+                        "kui: capturing to {}: {}",
+                        result.path,
+                        result.error.as_deref().unwrap_or("write failed")
+                    );
+                    *self.shared.exit.lock().unwrap() = Some(1);
+                }
+            }
         }
     }
 
     /// The app's `on_exit()` first — it may save, or stop what it started
     /// gently — then whatever it spawned that still runs, then its servers.
     fn teardown(&mut self) {
-        if let Ok(f) = self.lua.globals().get::<mlua::Function>("on_exit")
-            && let Err(e) = f.call::<()>(())
-        {
-            if self.shared.run.testing {
-                self.shared.error(format!("on_exit: {e}"));
-            } else {
-                eprintln!("kui: on_exit: {e}");
-            }
+        self.watch.take();
+        if let Some(shot) = self.shot.take() {
+            self.shared.task_error(format!(
+                "app closed before capture completed: {}",
+                shot.path.display()
+            ));
         }
-        self.shared.shutdown();
+        finish(&self.lua, &self.shared);
+    }
+}
+
+pub fn finish(lua: &Lua, shared: &Shared) {
+    if shared.ops.closed() {
+        return;
+    }
+    if let Ok(f) = lua.globals().get::<mlua::Function>("on_exit")
+        && let Err(e) = f.call::<()>(())
+    {
+        shared.task_error(format!("on_exit: {e}"));
+    }
+    shared.shutdown();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn a_repeat_layout_cannot_consume_next_frame_work_or_advance_capture() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("main.lua"),
+            r#"
+          count=0
+          function view()
+            if not scheduled then
+              scheduled=true
+              kui.next_frame(function() count=count+1 end)
+            end
+            return text("ready")
+          end
+        "#,
+        )
+        .unwrap();
+        let project = crate::project::find(dir.path()).unwrap();
+        let shared = Shared::new(project.dir.clone(), None);
+        let (ext, baseline, err) = load_app(&project, shared.clone(), false).unwrap();
+        let lua = ext.lua().clone();
+        let shot = Shot::new(dir.path().join("shot.png"), 0.0).fixed_time(Some(100.0));
+        let (mut host, mut extensions) = Runner::new(
+            (ext, crate::kit::extension().unwrap()),
+            shared,
+            &project,
+            baseline,
+            None,
+            err,
+            Some(shot),
+        )
+        .unwrap();
+        let mut core = kui_core::Core::new();
+        for i in 0..4 {
+            host.before_frame(&mut core);
+            for _ in 0..2 {
+                core.build_settled(
+                    kui_core::Size::new(160., 80.),
+                    1.,
+                    Some(&mut extensions),
+                    |ui| host.view(ui),
+                );
+                assert_eq!(lua.globals().get::<i32>("count").unwrap(), i32::from(i > 0));
+            }
+            assert_eq!(core.now(), 0.1);
+            assert_eq!(core.take_capture_commands().len(), usize::from(i == 3));
+        }
+        host.teardown();
     }
 }

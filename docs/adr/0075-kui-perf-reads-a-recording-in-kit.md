@@ -137,11 +137,10 @@ date: 2026-10-27
       selection; `0` the whole recording; `/` the name search; `Esc`
       clears the selection or the range. No vim mode: nothing else
       wants `hjkl`.
-    - **Look**: Kit's Phosphor, compact, hairlines of 1.5, Berkeley Mono
-      first in both families and the generic faces after it, its green
-      roles — ink, text, selection, focus, accent, rules — replaced by a
-      yellow set around `#ffd400`, through `kit.settings` as any Kit app
-      sets them.
+    - **Look** uses Kit's compact Neutral skin. The tool sets the accent
+      to black in light mode and white in dark mode. Trace data retains
+      its own colors. On compact displays, a filter button and a pane
+      selector leave more room for the waterfall.
     - **Preferences** — lanes and their order per app, splits, look,
       recent files, the filters as last set — in one file in the app's
       own folder, `kui.data_dir` (ADR 0068: `~/Library/Application
@@ -221,8 +220,8 @@ date: 2026-10-27
 - **Attaching to a running app over a socket in v1**: the file covers
   every case ADR 0058 named; the transport trait leaves the socket a
   second implementation.
-- **A hue setting in Kit's Phosphor**: Kit's settings already take
-  roles; the yellow is the app's settings, not a skin.
+- **A new skin for the inspector**: Kit's settings already take
+  roles. The viewer can choose its own accent.
 
 ## Consequences
 

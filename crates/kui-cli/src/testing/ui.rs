@@ -496,19 +496,19 @@ pub fn install(lua: &mlua::Lua, kui: &mlua::Table) -> mlua::Result<()> {
             if current != last || current_busy != last_busy {
                 last_busy = current_busy;
                 last = current;
-                ops.send(crate::ops::Inbound::Dispatch {
-                    from: None,
-                    msg: Value::map([("kind", Value::str("refresh"))]),
-                });
+                ops.send(crate::ops::Inbound::Dispatch(Value::map([(
+                    "kind",
+                    Value::str("refresh"),
+                )])));
             }
             if let (Some(old), Some((root, _))) = (&mut sources, &watch) {
                 let current = super::source_stamp(root, &output);
                 if *old != current {
                     *old = current;
-                    ops.send(crate::ops::Inbound::Dispatch {
-                        from: None,
-                        msg: Value::map([("kind", Value::str("source_changed"))]),
-                    });
+                    ops.send(crate::ops::Inbound::Dispatch(Value::map([(
+                        "kind",
+                        Value::str("source_changed"),
+                    )])));
                 }
             }
         }
@@ -525,13 +525,10 @@ pub fn install(lua: &mlua::Lua, kui: &mlua::Table) -> mlua::Result<()> {
                 let ops = ops.clone();
                 super::paths::spawn(command, move |result| {
                     if let Err(error) = result {
-                        ops.send(crate::ops::Inbound::Dispatch {
-                            from: None,
-                            msg: Value::map([
-                                ("kind", Value::str("path_error")),
-                                ("error", Value::str(error)),
-                            ]),
-                        });
+                        ops.send(crate::ops::Inbound::Dispatch(Value::map([
+                            ("kind", Value::str("path_error")),
+                            ("error", Value::str(error)),
+                        ])));
                     }
                 })
                 .map_err(mlua::Error::runtime)
@@ -1206,6 +1203,29 @@ I.update(m,{kind='latest'});assert(m.selected==3)
             )
             .unwrap();
         lua.load(script).exec().unwrap();
+    }
+    #[test]
+    fn run_all_ignores_selected_case_and_query() {
+        inspector(
+            r#"
+local calls = {}
+kui.test_inspector.rerun = function(filter, _, _, _, file)
+  calls[#calls + 1] = { filter = filter, file = file }
+end
+local I = assert(load(inspector_source))()
+local function run(kind)
+  local m = I.new()
+  m.data.can_run = true
+  m.case, m.case_file, m.query = "first", "test/a.lua", "unrelated"
+  I.update(m, { kind = kind })
+end
+run("run")
+run("run_all")
+assert(#calls == 2)
+assert(calls[1].filter == "first" and calls[1].file == "test/a.lua")
+assert(calls[2].filter == nil and calls[2].file == nil, "Run all must ignore selection and search")
+"#,
+        );
     }
     #[test]
     fn reruns_do_not_submit_while_busy_or_discard_the_selected_frame() {

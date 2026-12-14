@@ -272,9 +272,15 @@ fn answer_line(ops: &Ops, id: u64, line: Option<String>) {
     ops.answer(id, Ok(line.map_or(Value::Null, Value::Str)));
 }
 
-fn reader(ops: Ops, state: Arc<Mutex<State>>, src: impl std::io::Read + Send + 'static, err: bool) {
+fn reader(
+    ops: Ops,
+    owned: bool,
+    state: Arc<Mutex<State>>,
+    src: impl std::io::Read + Send + 'static,
+    err: bool,
+) {
     let tracked = ops.clone();
-    ops::background(&tracked, move || {
+    ops::background_owned(owned.then_some(&tracked), move || {
         let mut r = BufReader::new(src);
         let mut buf = Vec::new();
         loop {
@@ -402,13 +408,22 @@ pub fn install(lua: &Lua, kui: &Table) -> mlua::Result<()> {
                         .map_err(|e| super::coded(super::io_code(&e), format!("{cmd}: {e}")))?;
                     let pid=child.id();
                     if !o.detach||testing {children.add(pid,o.group);}
-                    if let Some(input) = o.stdin
-                        && let Some(mut w) = child.stdin.take()
-                    {
-                        let _ = w.write_all(&input);
+                    // The child can fill stdout before consuming all input.
+                    // Feed its pipe alongside wait_with_output's two readers.
+                    let writer = o.stdin.zip(child.stdin.take()).map(|(input, mut pipe)| {
+                        std::thread::Builder::new().name("kui-stdin".into())
+                            .spawn(move || pipe.write_all(&input))
+                    });
+                    if matches!(writer, Some(Err(_))) {
+                        let _ = child.kill();
                     }
                     let out = child.wait_with_output();
                     children.remove(pid);
+                    if let Some(writer) = writer {
+                        writer.and_then(|thread| thread.join()
+                            .unwrap_or_else(|_| Err(std::io::Error::other("stdin writer panicked"))))
+                            .map_err(|e| super::coded(super::io_code(&e), format!("{cmd} stdin: {e}")))?;
+                    }
                     let out=out.map_err(|e| super::coded(super::io_code(&e), format!("{cmd}: {e}")))?;
                     Ok(Value::map([
                         (
@@ -450,30 +465,33 @@ pub fn install(lua: &Lua, kui: &Table) -> mlua::Result<()> {
                     .map_err(|e| super::fail_as(super::io_code(&e), format!("{cmd}: {e}")))?;
                 let s = shared(lua);
                 let state = Arc::new(Mutex::new(State::default()));
+                let owned = !o.detach || s.run.testing;
                 reader(
                     s.ops.clone(),
+                    owned,
                     state.clone(),
                     child.stdout.take().unwrap(),
                     false,
                 );
                 reader(
                     s.ops.clone(),
+                    owned,
                     state.clone(),
                     child.stderr.take().unwrap(),
                     true,
                 );
                 let stdin = Arc::new(Mutex::new(child.stdin.take()));
                 let pid = child.id();
-                if !o.detach || s.run.testing {
+                if owned {
                     s.children.add(pid, o.group);
                 }
                 {
                     // The exit: a thread that owns the child and waits on it,
                     // so nothing polls; `kill` goes by pid.
-                    let (state, ops, shared) = (state.clone(), s.ops.clone(), s.clone());
-                    ops::background(&s.ops,move || {
+                    let (state, ops, children) = (state.clone(), s.ops.clone(), s.children.clone());
+                    ops::background_owned(owned.then_some(&s.ops),move || {
                         let code = child.wait().ok().and_then(|st| st.code());
-                        shared.children.remove(pid);
+                        children.remove(pid);
                         let mut st = state.lock().unwrap();
                         st.code = Some(code);
                         for id in st.exit_waiting.drain(..) {
@@ -503,6 +521,9 @@ pub fn install(lua: &Lua, kui: &Table) -> mlua::Result<()> {
         )?,
     )?;
     process.set("pid", std::process::id())?;
+    if let Ok(exe) = std::env::current_exe() {
+        process.set("executable", exe.to_string_lossy().as_ref())?;
+    }
     // `kui.process.command_line(pid)` (waits): the command a process was
     // started with, nil when there is none — what tells a stale pid that
     // is still ours from one the OS gave to another program.

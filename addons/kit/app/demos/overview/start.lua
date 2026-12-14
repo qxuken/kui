@@ -13,10 +13,10 @@ local demo = {
 function demo.view()
   return row { gap = 8,
       kit.button({ label = "Primary", variant = "primary", icon = "play", on_press = { kind = "press", what = "Primary" } }),
-      kit.button({ label = "Default", shortcut = "⌘D", on_press = { kind = "press", what = "Default" } }),
+      kit.button({ label = "Default", on_press = { kind = "press", what = "Default" } }),
       kit.button({ label = "Ghost", variant = "ghost", on_press = { kind = "press", what = "Ghost" } }),
       kit.button({ label = "Delete", variant = "danger", icon = "trash", on_press = { kind = "press", what = "Delete" } }) },
-    text("On Ledger the primary button's face lifts under the pointer and sinks onto its shadow while it is held.",
+    text("Try each button or press Tab to move between them. Delete is a demo and leaves your files alone.",
       { size = 11, family = "$kitUi", color = "$kitMuted", wrap = "word" })
 end
 

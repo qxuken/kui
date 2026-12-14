@@ -18,13 +18,14 @@ use super::{Shared, fail, shared, try_fn};
 pub struct Handle {
     ops: Ops,
     stop: Arc<AtomicBool>,
-    join: Option<std::thread::JoinHandle<()>>,
+    join: std::thread::JoinHandle<()>,
+    activate: Option<std::sync::mpsc::Sender<()>>,
 }
 
 pub fn install(lua: &Lua, kui: &Table) -> mlua::Result<()> {
     kui.set(
         "__try_worker_start",
-        try_fn(lua, |lua, path: String| {
+        try_fn(lua, |lua, (path, staged): (String, bool)| {
             let app = shared(lua);
             let file = app.path(&path);
             let file = if file.extension().is_none() && !file.exists() {
@@ -45,14 +46,16 @@ pub fn install(lua: &Lua, kui: &Table) -> mlua::Result<()> {
                 .unwrap_or_else(|| app.dir.clone());
             let inner = Shared::in_run(dir, Some((id, app.ops.clone())), app.run.clone());
             let stop = Arc::new(AtomicBool::new(false));
-            app.workers.lock().unwrap().insert(
-                id,
-                Handle {
-                    ops: inner.ops.clone(),
-                    stop: stop.clone(),
-                    join: None,
-                },
-            );
+            // A candidate can send messages to the worker while loading.
+            // Dropping its activation sender aborts before any user code.
+            let (activate, gate) = if staged {
+                let (tx, rx) = std::sync::mpsc::channel();
+                (Some(tx), Some(rx))
+            } else {
+                (None, None)
+            };
+            let ops = inner.ops.clone();
+            let stopped = stop.clone();
             let to_app = app.ops.clone();
             let join = std::thread::Builder::new()
                 .name(format!(
@@ -60,6 +63,11 @@ pub fn install(lua: &Lua, kui: &Table) -> mlua::Result<()> {
                     file.file_stem().unwrap_or_default().to_string_lossy()
                 ))
                 .spawn(move || {
+                    if let Some(gate) = gate
+                        && gate.recv().is_err()
+                    {
+                        return;
+                    }
                     let result = run(&file, inner, &stop);
                     let error = if stop.load(Ordering::Relaxed) {
                         None
@@ -69,34 +77,72 @@ pub fn install(lua: &Lua, kui: &Table) -> mlua::Result<()> {
                     to_app.send(Inbound::WorkerExit { id, error });
                 })
                 .map_err(|e| fail(format!("kui.worker: {e}")))?;
-            if let Some(handle) = app.workers.lock().unwrap().get_mut(&id) {
-                handle.join = Some(join);
-            }
+            app.workers.lock().unwrap().insert(
+                id,
+                Handle {
+                    ops,
+                    stop: stopped,
+                    join,
+                    activate,
+                },
+            );
             Ok(id)
         })?,
     )?;
     kui.set(
-        "__try_worker_send",
-        try_fn(lua, |lua, (id, msg): (u64, mlua::Value)| {
-            let msg = kui_lua::lua_to_value(&msg)?;
-            match shared(lua).workers.lock().unwrap().get(&id) {
-                Some(w) => w.ops.send(Inbound::Message(msg)),
-                None => return Err(super::fail_as("closed", "the worker has stopped")),
+        "__worker_activate",
+        lua.create_function(|lua, id: u64| {
+            if let Some(tx) = shared(lua)
+                .workers
+                .lock()
+                .unwrap()
+                .get_mut(&id)
+                .and_then(|w| w.activate.take())
+            {
+                let _ = tx.send(());
             }
             Ok(())
         })?,
+    )?;
+    kui.set(
+        "__try_worker_send",
+        try_fn(
+            lua,
+            |lua, (id, msg, defer): (u64, mlua::Value, Option<bool>)| {
+                let msg = kui_lua::QueuedValue::from_lua(&msg)?;
+                let ops = match shared(lua).workers.lock().unwrap().get(&id) {
+                    Some(w) if !w.ops.closed() => w.ops.clone(),
+                    _ => return Err(super::fail_as("closed", "the worker has stopped")),
+                };
+                if defer == Some(true) {
+                    let mut pending = Some(msg);
+                    return lua
+                        .create_function_mut(move |_, ()| {
+                            if let Some(msg) = pending.take() {
+                                ops.send(Inbound::Message(msg));
+                            }
+                            Ok(())
+                        })
+                        .map(Some);
+                }
+                ops.send(Inbound::Message(msg));
+                Ok(None)
+            },
+        )?,
     )?;
     kui.set(
         "__worker_stop",
         lua.create_function(|lua, id: u64| {
             if let Some(w) = shared(lua).workers.lock().unwrap().remove(&id) {
-                w.stop.store(true, Ordering::Relaxed);
                 w.ops.close();
-                if let Some(join) = w.join {
-                    let _ = join.join();
-                }
+                w.stop.store(true, Ordering::Relaxed);
+                // The unactivated thread returns without a WorkerExit event.
+                let unstarted = w.activate.is_some();
+                drop(w.activate);
+                let _ = w.join.join();
+                return Ok(unstarted);
             }
-            Ok(())
+            Ok(false)
         })?,
     )?;
     kui.set(
@@ -106,9 +152,9 @@ pub fn install(lua: &Lua, kui: &Table) -> mlua::Result<()> {
             let Some((id, app)) = &s.worker else {
                 return Err(fail("kui.__to_app outside a worker".into()));
             };
-            app.send(Inbound::Dispatch {
-                from: Some(*id),
-                msg: kui_lua::lua_to_value(&msg)?,
+            app.send(Inbound::WorkerDispatch {
+                from: *id,
+                msg: kui_lua::QueuedValue::from_lua(&msg)?,
             });
             Ok(())
         })?,
@@ -123,7 +169,11 @@ fn run(file: &std::path::Path, shared: Arc<Shared>, stop: &Arc<AtomicBool>) -> R
     struct Descendants<'a>(&'a Shared);
     impl Drop for Descendants<'_> {
         fn drop(&mut self) {
+            self.0.ops.close();
+            self.0.timers.shutdown();
             stop_all(self.0);
+            self.0.servers.lock().unwrap().clear();
+            self.0.run.retire(&self.0.ops);
         }
     }
     let _descendants = Descendants(&shared);
@@ -182,7 +232,7 @@ fn run(file: &std::path::Path, shared: Arc<Shared>, stop: &Arc<AtomicBool>) -> R
         if !listens && pending(&lua) == 0 {
             return Ok(());
         }
-        shared.ops.wait_any(Duration::from_millis(250));
+        shared.ops.wait_for_work();
     }
 }
 
@@ -196,21 +246,17 @@ pub fn stop_all(shared: &Shared) {
         .map(|(_, w)| w)
         .collect::<Vec<_>>();
     for w in &workers {
-        w.stop.store(true, Ordering::Relaxed);
         w.ops.close();
+        w.stop.store(true, Ordering::Relaxed);
     }
     // Run shutdown cancels shared clients; a worker's normal exit must not
     // close clients still used by its app and siblings.
     if shared.run.closed.load(Ordering::Relaxed) {
-        super::http::shutdown(&shared.run.http);
-        for client in shared.run.clients.lock().unwrap().iter() {
-            super::http::shutdown(client);
-        }
+        shared.run.shutdown_http();
     }
     for w in workers {
-        if let Some(join) = w.join {
-            let _ = join.join();
-        }
+        drop(w.activate);
+        let _ = w.join.join();
         if shared.run.testing && !w.ops.wait_idle(Duration::from_secs(5)) {
             shared.error("worker operations did not stop during teardown".into());
         }

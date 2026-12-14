@@ -892,3 +892,49 @@ fn timeout_after_a_case_failure_is_visible_in_file_diagnostics() {
             .contains("timed out")
     );
 }
+
+#[test]
+fn a_throwing_button_handler_fails_the_case_like_a_direct_dispatch() {
+    for action in ["t.click('Go')", "t.dispatch({kind='go'})"] {
+        let case =
+            format!("local t=require('kui.test');t.it('call',function() t.start();{action} end)");
+        let dir = app(&[
+            (
+                "main.lua",
+                r#"
+function update(m) if m.kind=='go' then error('bad-handler') end end
+function view() return column{row{role='button',label='Go',width=120,height=40,on_click={kind='go'},text('Go')}} end"#,
+            ),
+            ("test/main.lua", &case),
+        ]);
+        let output = run(dir.path(), &[]);
+        assert!(
+            !output.status.success() && text(&output).contains("bad-handler"),
+            "{}",
+            text(&output)
+        );
+    }
+}
+
+#[test]
+fn a_click_cannot_return_a_non_serializable_message() {
+    let dir = app(&[
+        (
+            "main.lua",
+            r#"
+function on_event(m) if m.kind=="go" then return function() end end end
+function view() return column{row{role="button",label="Go",width=120,height=40,on_click={kind="go"},text("Go")}} end
+"#,
+        ),
+        (
+            "test/main.lua",
+            "local t=require('kui.test');t.it('call',function() t.start();t.click('Go') end)",
+        ),
+    ]);
+    let output = run(dir.path(), &[]);
+    assert!(
+        !output.status.success() && text(&output).contains("on_event answer"),
+        "{}",
+        text(&output)
+    );
+}

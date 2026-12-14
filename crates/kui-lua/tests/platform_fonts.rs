@@ -124,3 +124,26 @@ fn a_script_lists_the_fonts_and_loads_a_file_from_its_folder() {
     );
     std::fs::remove_dir_all(&dir).ok();
 }
+
+#[test]
+fn a_host_can_set_a_component_asset_root_after_loading() {
+    let mut exts = Extensions::new();
+    let ext = LuaExtension::from_source(
+        "component",
+        r#"
+      components={icon=function() return svg{src="icon.svg",width=16,height=16} end}
+    "#,
+    )
+    .unwrap();
+    let root = std::env::temp_dir().join("kit-assets");
+    kui_lua::set_script_dir(ext.lua(), &root).unwrap();
+    exts.push_as("demo", Box::new(ext)).unwrap();
+    let mut core = Core::new();
+    frame(&mut core, &mut exts, "demo/icon");
+    let requests = core.take_svg_asset_requests();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(
+        std::path::Path::new(requests[0].path()),
+        root.join("icon.svg")
+    );
+}

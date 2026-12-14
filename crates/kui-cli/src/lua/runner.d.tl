@@ -341,6 +341,8 @@
     -- A signal to any process, or to the group it leads; `0` asks whether
     -- it is alive. Whether it arrived.
     kill: function(pid: integer, sig?: string | integer, group?: boolean): boolean
+    -- Absolute path to the current executable.
+    executable: string
     -- This process's id.
     pid: integer
     -- The command `pid` was started with (waits), nil when none.

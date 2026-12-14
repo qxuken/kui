@@ -249,7 +249,7 @@ pub fn install(lua: &Lua, kui: &Table) -> mlua::Result<()> {
                 dirs = o.get::<Option<bool>>("dirs")?.unwrap_or(false);
             }
             let id = s.ops.id();
-            crate::ops::run(&s.ops, id, move || {
+            s.run.files.submit(&s.ops, id, move || {
                 let mut out = Vec::new();
                 walk(&root, &root, &skip, pattern.as_deref(), dirs, &mut out)
                     .map_err(|e| super::coded(io_code(&e), format!("{}: {e}", root.display())))?;
@@ -275,7 +275,7 @@ pub fn install(lua: &Lua, kui: &Table) -> mlua::Result<()> {
                 )?;
             }
             let id = s.ops.id();
-            crate::ops::run(&s.ops, id, move || {
+            s.run.files.submit(&s.ops, id, move || {
                 Ok(kui_core::Value::List(
                     full.iter()
                         .map(|p| match std::fs::read(p) {

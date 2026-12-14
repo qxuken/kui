@@ -10,6 +10,17 @@ kui perf session.kuitrace            # the runner carries it
 kui run tools/kui-perf -- session.kuitrace
 ```
 
+Kui Desktop (`kui desktop [file]`) uses this inspector for the system file
+associations. Open a trace from the file manager, the File menu or a drop
+on the window. The viewer displays one recording at a time. If loading
+fails, the previous recording stays available. On compact windows, open
+**Filters** to change the visible frames, durations and origins.
+
+An app archive from `kui pack --format kui` contains executable code. The
+viewer asks before running it in a separate process with your permissions.
+Cancel or press Escape to keep inspecting the trace. The viewer never adds
+apps to recent recordings.
+
 The design is [shared perf exploration in the viewer and
 terminal](../../docs/adr/0078-perf-exploration-shares-one-query-model.md):
 named queries, text/JSON results, stable frame/span references, scoped

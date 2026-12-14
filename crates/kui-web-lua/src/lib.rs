@@ -6,7 +6,7 @@ use std::{
     path::Path,
 };
 
-use kui_core::{DevtoolsDock as Dock, Extensions, Session, SvgFileUpdate, Ui};
+use kui_core::{DevtoolsDock as Dock, Extensions, Fill, Session, SvgFileUpdate, Ui};
 use kui_lua::LuaExtension;
 use kui_runner::{app, kit};
 use kui_web::{App, Runner};
@@ -18,13 +18,18 @@ mod playground;
 
 thread_local! {
     static APP: RefCell<Option<Extensions>> = const { RefCell::new(None) };
-    static TASKS: OnceCell<mlua::Function> = const { OnceCell::new() };
+    static TASKS: OnceCell<(app::FrameTasks,kui_core::OriginId)> = const { OnceCell::new() };
 }
 
 struct AppModel;
 
 impl App for AppModel {
-    fn view(&mut self, _ui: &mut Ui<'_>) {}
+    fn before_frame(&mut self, _core: &mut kui_core::Core) {
+        TASKS.with(|t| t.get().unwrap().0.before_frame());
+    }
+    fn view(&mut self, ui: &mut Ui<'_>) {
+        TASKS.with(|t| kit::seed(ui, t.get().unwrap().1));
+    }
 }
 
 fn make_runner() -> Runner<AppModel> {
@@ -96,17 +101,18 @@ fn load() -> Result<(), Box<dyn std::error::Error>> {
         }
         app::install_web(lua, name, id, version)
     })?;
-    let drain = app::initialize(&app)?;
+    let frames = app::FrameTasks::new(&app)?;
     let mut extensions = Extensions::new();
     let kit = kit::extension()?;
+    kui_lua::set_script_dir(kit.lua(), root)?;
     if editable {
         playground::install(kit.lua())?;
     }
-    extensions.push_as(kit::NAMESPACE, Box::new(kit))?;
+    let origin = extensions.add(kit::NAMESPACE, Box::new(kit))?;
     extensions.push_as("app", Box::new(app))?;
     TASKS.with(|tasks| {
         tasks
-            .set(drain)
+            .set((frames, origin))
             .map_err(|_| "packed app tasks already initialized")
     })?;
     APP.with_borrow_mut(|app| *app = Some(extensions));
@@ -149,15 +155,8 @@ pub extern "C" fn frame_for_gpu(width: f32, height: f32, scale: f32, time: f64) 
 
 #[unsafe(no_mangle)]
 pub extern "C" fn run_tasks() -> u32 {
-    TASKS.with(|tasks| {
-        tasks.get().map_or(0, |run| match run.call::<bool>(()) {
-            Ok(worked) => u32::from(worked),
-            Err(error) => {
-                eprintln!("{error}");
-                0
-            }
-        })
-    })
+    // Kept for the existing JS host ABI. Work runs before layout.
+    TASKS.with(|tasks| u32::from(tasks.get().is_some_and(|(frames, _)| frames.pending())))
 }
 
 #[unsafe(no_mangle)]

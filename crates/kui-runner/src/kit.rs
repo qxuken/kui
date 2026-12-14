@@ -34,3 +34,10 @@ pub fn install_ui(lua: &Lua) -> mlua::Result<()> {
         include_str!("../../../addons/kit/host/lua/kit/presentation.lua"),
     )
 }
+
+/// Declare palette tokens before the first app node in each window.
+pub fn seed(ui: &mut kui_core::Ui<'_>, origin: kui_core::OriginId) {
+    if !ui.core().tokens_declared(origin) {
+        ui.component("kit/settings", &kui_core::Value::Null);
+    }
+}

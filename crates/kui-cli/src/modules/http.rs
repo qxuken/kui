@@ -20,7 +20,21 @@ mod progress;
 /// One running server: what stops it and the requests waiting on a handler.
 pub struct Server {
     inner: Arc<tiny_http::Server>,
+    listener: Option<std::thread::JoinHandle<()>>,
+    done: std::sync::mpsc::Receiver<()>,
     pending: Arc<Mutex<HashMap<u64, tiny_http::Request>>>,
+}
+
+impl Drop for Server {
+    fn drop(&mut self) {
+        self.inner.unblock();
+        // A peer may still be sending a body. Never hang the app on it.
+        if self.done.recv_timeout(Duration::from_secs(1)).is_ok()
+            && let Some(listener) = self.listener.take()
+        {
+            let _ = listener.join();
+        }
+    }
 }
 
 #[derive(Clone, Default)]
@@ -71,7 +85,7 @@ struct PoolState {
 }
 
 #[derive(Default)]
-struct Pool {
+pub(crate) struct Pool {
     state: Mutex<PoolState>,
     drained: Condvar,
 }
@@ -154,7 +168,7 @@ impl Pool {
         }
     }
 
-    fn destroy(&self) {
+    pub(crate) fn destroy(&self) {
         let mut state = self.state.lock().unwrap();
         state.closed = true;
         state.destroyed = true;
@@ -823,7 +837,10 @@ pub fn install(lua: &Lua, kui: &Table) -> mlua::Result<()> {
         try_fn(lua, |lua, table: Option<Table>| {
             let options = ClientOptions::parse(lua, table, "http.client")?;
             let client = Arc::new(Client::new(options));
-            shared(lua).run.clients.lock().unwrap().push(client.clone());
+            let owner = shared(lua);
+            let mut clients = owner.run.clients.lock().unwrap();
+            clients.retain(|p| p.strong_count() > 0);
+            clients.push(Arc::downgrade(&client.pool));
             client_table(lua, Some(client))
         })?,
     )?;
@@ -852,7 +869,8 @@ pub fn install(lua: &Lua, kui: &Table) -> mlua::Result<()> {
             let inner = Arc::new(inner);
             let pending: Arc<Mutex<HashMap<u64, tiny_http::Request>>> = Arc::default();
             let server_id = s.ops.id();
-            {
+            let (finished, done) = std::sync::mpsc::channel();
+            let listener = {
                 let (inner, pending, ops) = (inner.clone(), pending.clone(), s.ops.clone());
                 std::thread::Builder::new()
                     .name(format!("kui-http-{bound}"))
@@ -905,22 +923,26 @@ pub fn install(lua: &Lua, kui: &Table) -> mlua::Result<()> {
                                 req: Value::map(v),
                             });
                         }
+                        let _ = finished.send(());
                     })
-                    .map_err(|e| fail(format!("http.serve: {e}")))?;
-            }
-            s.servers
-                .lock()
-                .unwrap()
-                .insert(server_id, Server { inner, pending });
+                    .map_err(|e| fail(format!("http.serve: {e}")))?
+            };
+            s.servers.lock().unwrap().insert(
+                server_id,
+                Server {
+                    inner,
+                    pending,
+                    listener: Some(listener),
+                    done,
+                },
+            );
             Ok((server_id, bound))
         })?,
     )?;
     kui.set(
         "__serve_stop",
         lua.create_function(|lua, id: u64| {
-            if let Some(s) = shared(lua).servers.lock().unwrap().remove(&id) {
-                s.inner.unblock();
-            }
+            shared(lua).servers.lock().unwrap().remove(&id);
             Ok(())
         })?,
     )?;
@@ -975,4 +997,19 @@ pub fn install(lua: &Lua, kui: &Table) -> mlua::Result<()> {
         })?,
     )?;
     Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn client_pool_lives_only_while_in_use() {
+    let app = super::Shared::new(std::path::PathBuf::new(), None);
+    let lua = Lua::new();
+    super::install(&lua, app.clone()).unwrap();
+    lua.load("c=kui.http.client({})").exec().unwrap();
+    let pool = app.run.clients.lock().unwrap()[0].clone();
+    assert!(pool.upgrade().is_some());
+    lua.load("c=nil; collectgarbage(); collectgarbage()")
+        .exec()
+        .unwrap();
+    assert!(pool.upgrade().is_none());
 }
