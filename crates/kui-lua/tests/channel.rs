@@ -72,6 +72,7 @@ fn a_script_makes_reads_and_publishes_its_own() {
         bad = tostring(select(2, pcall(channel, { a = { 1 }, b = { 1, 2 } })))
         mixed = tostring(select(2, pcall(channel, { a = { 1, "x" } })))
         handle_of = ch
+        held_publication = next
         function view(env) return column {} end
         "#,
     )
@@ -100,9 +101,18 @@ fn a_script_makes_reads_and_publishes_its_own() {
     // A script's channel crosses to Rust as its handle, which names the
     // identity: it resolves to the latest revision, the published one.
     let v = kui_lua::lua_to_value(&g.get::<mlua::Value>("handle_of").unwrap()).unwrap();
+    ext.lua().gc_collect().unwrap();
     let ch = Channel::resolve(&v).expect("held by the script");
     assert_eq!((ch.len(), ch.rev()), (3, 2));
     assert_eq!(ch.get(0, ch.col("name").unwrap()), Cell::Str("a"));
+    ext.lua()
+        .load("branch = handle_of:publish { name = { 'other' } }")
+        .exec()
+        .unwrap();
+    assert_eq!(Channel::resolve(&v).unwrap().rev(), 3);
+    ext.lua().load("branch = nil").exec().unwrap();
+    ext.lua().gc_collect().unwrap();
+    assert_eq!(Channel::resolve(&v), Some(ch));
 }
 
 /// Backlog C95: a script buckets a range in Rust and reads a flat list
