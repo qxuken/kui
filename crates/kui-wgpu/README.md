@@ -69,7 +69,12 @@ fn shot(core: &mut kui_core::Core) -> Result<kui_wgpu::Capture, Box<dyn std::err
 
 A game that wants its world and Kui on one encoder uses `render_into`, then
 `submit` after every host command has been recorded. `LoadOp::Load` preserves
-the world; no offscreen texture or composite pass is needed.
+the world. Backdrop blur uses an intermediate texture and needs a single-mip,
+single-layer host texture with `COPY_SRC` to include the world in the blur.
+
+Each renderer supports one outstanding recording. Finish it before drawing or
+capturing another frame. If you abandon the frame, drop its encoder or command
+buffer and call `renderer.discard_recording()`.
 
 ```rust,no_run
 let (list, atlas) = core.output();

@@ -146,6 +146,9 @@ struct FragmentParams {
 #[derive(Clone)]
 pub struct Gpu(std::sync::Arc<GpuInner>);
 
+// A recording holds each image revision until submit. A concurrent window
+// can reuse the same pixels, but must allocate to publish different pixels.
+type ImageReads = Vec<std::sync::Arc<u32>>;
 type ImageCache = std::collections::HashMap<u64, std::sync::Arc<ImageTexture>>;
 type TextureBinds = std::collections::HashMap<u64, TextureBind>;
 
@@ -191,28 +194,38 @@ struct GpuInner {
 }
 
 /// A texture-backed image on the device: the texture, and what was
-/// uploaded into it. A new `Arc` is made when the size changes, which is
-/// what tells a renderer its bind group is stale.
+/// uploaded into it. A size change or an update while another window
+/// is recording creates a new texture and invalidates stale bindings.
 struct ImageTexture {
     texture: wgpu::Texture,
     view: wgpu::TextureView,
     width: u32,
     height: u32,
-    /// The revision the pixels in the texture came from, behind a lock
-    /// because the texture is shared and the upload is per device.
-    rev: std::sync::Mutex<u32>,
+    /// Shared by prepared frames through submission. The mutex keeps the
+    /// check for active readers and the following upload atomic.
+    rev: std::sync::Mutex<std::sync::Arc<u32>>,
 }
 
 impl ImageTexture {
     fn matches(&self, px: &kui_core::display::TexturePixels) -> bool {
         self.width == px.width && self.height == px.height
     }
-    fn sync(&self, gpu: &Gpu, px: &kui_core::display::TexturePixels) {
+    fn acquire(
+        &self,
+        gpu: &Gpu,
+        px: &kui_core::display::TexturePixels,
+        reads: &mut ImageReads,
+    ) -> bool {
         let mut rev = self.rev.lock().unwrap_or_else(|e| e.into_inner());
-        if *rev != px.rev {
+        if **rev != px.rev {
+            let Some(current) = std::sync::Arc::get_mut(&mut rev) else {
+                return false;
+            };
             upload_image(gpu, &self.texture, px);
-            *rev = px.rev;
+            *current = px.rev;
         }
+        reads.push(rev.clone());
+        true
     }
 }
 
@@ -710,6 +723,7 @@ impl Gpu {
         &self,
         id: u64,
         px: &kui_core::display::TexturePixels,
+        reads: &mut ImageReads,
     ) -> Option<std::sync::Arc<ImageTexture>> {
         // Degenerate, or past what this device can hold in one texture
         // (8192 on many adapters, 16384 on Metal): draws nothing, which is
@@ -725,9 +739,10 @@ impl Gpu {
             .get(&id)
             .filter(|t| t.matches(px))
             .cloned();
-        if let Some(t) = existing {
-            t.sync(self, px);
-            return Some(t);
+        if let Some(t) = &existing
+            && t.acquire(self, px, reads)
+        {
+            return existing;
         }
         // No device calls under the shared cache lock. Another window
         // may have installed an equivalent texture while we were creating it.
@@ -747,19 +762,27 @@ impl Gpu {
         });
         upload_image(self, &texture, px);
         let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+        let revision = std::sync::Arc::new(px.rev);
         let fresh = std::sync::Arc::new(ImageTexture {
             texture,
             view,
             width: px.width,
             height: px.height,
-            rev: std::sync::Mutex::new(px.rev),
+            rev: std::sync::Mutex::new(revision.clone()),
         });
         let mut cache = self.image_cache();
-        if let Some(t) = cache.get(&id).filter(|t| t.matches(px)).cloned() {
+        if let Some(t) = cache.get(&id).filter(|t| t.matches(px)).cloned()
+            && existing
+                .as_ref()
+                .is_none_or(|old| !std::sync::Arc::ptr_eq(old, &t))
+        {
             drop(cache);
-            t.sync(self, px);
-            return Some(t);
+            if t.acquire(self, px, reads) {
+                return Some(t);
+            }
+            cache = self.image_cache();
         }
+        reads.push(revision);
         if cache.insert(id, fresh.clone()).is_some() {
             self.invalidate_texture_binds();
         }
@@ -959,6 +982,8 @@ pub struct Renderer {
     slots: Vec<FrameSlot>,
     /// The slot this frame writes and draws.
     slot: usize,
+    /// A host encoder still references this renderer's mutable frame resources.
+    recording: Option<ImageReads>,
     bind_layout: wgpu::BindGroupLayout,
     /// The two samplers every group-0 bind group carries: linear at
     /// binding 2, nearest at 3.
@@ -1033,6 +1058,7 @@ struct Ground {
     pipeline: wgpu::RenderPipeline,
     bind: wgpu::BindGroup,
     uv: wgpu::Buffer,
+    pending_uv: Option<[f32; 4]>,
     /// Kept for the bind group, which holds a view of it.
     _texture: wgpu::Texture,
 }
@@ -1669,6 +1695,7 @@ impl Renderer {
             specialized,
             slots: vec![slot],
             slot: 0,
+            recording: None,
             bind_layout,
             samplers,
             texture_binds: Default::default(),
@@ -1857,6 +1884,7 @@ impl Renderer {
             pipeline,
             bind,
             uv,
+            pending_uv: None,
             _texture: texture,
         });
     }
@@ -1866,10 +1894,8 @@ impl Renderer {
     /// first. Outside 0..1 the picture's edge is stretched. Nothing without
     /// a ground.
     pub fn set_ground_uv(&mut self, uv: [f32; 4]) {
-        if let Some(g) = &self.ground {
-            self.gpu
-                .queue()
-                .write_buffer(&g.uv, 0, bytemuck::cast_slice(&uv));
+        if let Some(g) = &mut self.ground {
+            g.pending_uv = Some(uv);
         }
     }
 
@@ -2000,9 +2026,7 @@ impl Renderer {
         rect @ [x, y, w, h]: [u32; 4],
         rgba: &[u8],
     ) -> Result<(), RenderError> {
-        if self.gpu.lost() {
-            return Err(RenderError::DeviceLost);
-        }
+        self.check_frame()?;
         if w == 0
             || h == 0
             || size > self.gpu.device().limits().max_texture_dimension_2d
@@ -2532,10 +2556,19 @@ impl Renderer {
         self.present_display_list(dl)
     }
 
-    fn surface_ready(&self) -> Result<(), RenderError> {
+    // Check before atlas synchronization, cache updates, or any queue write.
+    fn check_frame(&self) -> Result<(), RenderError> {
         if self.gpu.lost() {
             return Err(RenderError::DeviceLost);
         }
+        if self.recording.is_some() {
+            return Err(RenderError::Validation);
+        }
+        Ok(())
+    }
+
+    fn surface_ready(&self) -> Result<(), RenderError> {
+        self.check_frame()?;
         if self.surface.is_none() {
             return Err(RenderError::Skip);
         }
@@ -2606,9 +2639,7 @@ impl Renderer {
         atlas: &mut GlyphAtlas,
         target: &wgpu::Texture,
     ) -> Result<(), RenderError> {
-        if self.gpu.lost() {
-            return Err(RenderError::DeviceLost);
-        }
+        self.check_frame()?;
         if target.format() != self.config.format
             || !target
                 .usage()
@@ -2650,6 +2681,9 @@ impl Renderer {
     /// when changed and its `dirty` flag cleared, as [`Renderer::render`] does,
     /// so this is the renderer for that core.
     ///
+    /// One recording may be outstanding per renderer. Another draw or
+    /// capture returns [`RenderError::Validation`] until the host submits
+    /// this encoder or drops it and calls [`Renderer::discard_recording`].
     /// Call [`Renderer::submit`] after every host command has been recorded:
     /// on a device with mapped frame buffers, that is what unmaps the frame's
     /// slot and asks for it back. Calling the queue directly would leave the
@@ -2665,9 +2699,7 @@ impl Renderer {
         target: &wgpu::TextureView,
         load: wgpu::LoadOp<wgpu::Color>,
     ) -> Result<(), RenderError> {
-        if self.gpu.lost() {
-            return Err(RenderError::DeviceLost);
-        }
+        self.check_frame()?;
         self.sync_atlas(atlas, true);
         atlas.mark_uploaded();
         // A view does not expose the selected mip or layer. Never read
@@ -2689,6 +2721,7 @@ impl Renderer {
             );
         }
         self.draw_with_load(encoder, dl, &prep, target, load);
+        self.recording = Some(prep.image_reads);
         Ok(())
     }
 
@@ -2749,9 +2782,7 @@ impl Renderer {
         dl: &DisplayList,
         atlas: &GlyphAtlas,
     ) -> Result<PendingCapture, RenderError> {
-        if self.gpu.lost() {
-            return Err(RenderError::DeviceLost);
-        }
+        self.check_frame()?;
         let format = self.config.format;
         let bgra = match format {
             wgpu::TextureFormat::Rgba8Unorm => false,
@@ -2873,6 +2904,13 @@ impl Renderer {
         {
             self.image_work = ImageWork::default();
         }
+        if let Some(g) = &mut self.ground
+            && let Some(uv) = g.pending_uv.take()
+        {
+            self.gpu
+                .queue()
+                .write_buffer(&g.uv, 0, bytemuck::cast_slice(&uv));
+        }
         self.instances.clear();
         let mut any_backdrop = false;
         let mut any_group = false;
@@ -2939,23 +2977,22 @@ impl Renderer {
         self.image_frame = self.image_frame.wrapping_add(1);
         self.gpu
             .refresh_texture_binds(&mut self.texture_epoch, &mut self.texture_binds);
+        let mut image_reads = ImageReads::new();
         let mut texture_binds: Vec<Option<u64>> = Vec::new();
         if !dl.textures.is_empty() {
             texture_binds.reserve(dl.textures.len());
             for (draw, px) in dl.textures.iter().zip(&dl.texture_pixels) {
                 let id = draw.id.to_ffi();
-                if let Some(b) = self
+                let cached = self
                     .texture_binds
                     .get(&id)
-                    .filter(|b| b.texture.matches(px))
-                {
-                    if b.prepared == (self.image_frame, px.rev) {
-                        texture_binds.push(Some(id));
-                        continue;
-                    }
-                    b.texture.sync(&self.gpu, px);
-                } else {
-                    let Some(texture) = self.gpu.image_texture(id, px) else {
+                    .filter(|b| b.texture.matches(px));
+                if cached.is_some_and(|b| b.prepared == (self.image_frame, px.rev)) {
+                    texture_binds.push(Some(id));
+                    continue;
+                }
+                if !cached.is_some_and(|b| b.texture.acquire(&self.gpu, px, &mut image_reads)) {
+                    let Some(texture) = self.gpu.image_texture(id, px, &mut image_reads) else {
                         texture_binds.push(None);
                         continue;
                     };
@@ -3033,6 +3070,7 @@ impl Renderer {
                 - uploads;
         }
         Prepared {
+            image_reads,
             outlines,
             texture_binds,
             fragment_pipelines,
@@ -3175,6 +3213,13 @@ impl Renderer {
         }
     }
 
+    /// Releases a host recording after the host drops its encoder or
+    /// command buffer. The abandoned commands must never be submitted.
+    /// Queue uploads are still valid and the slot remains ready for reuse.
+    pub fn discard_recording(&mut self) {
+        self.recording = None;
+    }
+
     /// Submits a frame's commands, its frame slot unmapped around them on a
     /// device with mapped frames and asked for again after submission. A host
     /// using [`Renderer::render_into`] calls this after recording its world
@@ -3188,6 +3233,7 @@ impl Renderer {
             slot.buf.unmap();
         }
         self.gpu.queue().submit([commands]);
+        self.recording = None;
         if mapped {
             // Back to the CPU once the GPU is done with it, which the next
             // frame's poll or a later submit notices.
@@ -3298,6 +3344,7 @@ impl PendingCapture {
 /// image whose bind group it uses (`None` draws nothing), and per
 /// fragment draw, its pipeline.
 struct Prepared {
+    image_reads: ImageReads,
     outlines: Vec<outline::Plan>,
     texture_binds: Vec<Option<u64>>,
     fragment_pipelines: Vec<wgpu::RenderPipeline>,
@@ -3465,7 +3512,9 @@ pub enum RenderError {
     /// Nothing can be presented right now (the window is occluded, or the
     /// acquire timed out): try again next frame.
     Skip,
-    /// The surface is configured wrong for the window: call
+    /// A host recording is still pending (submit or discard it), the target
+    /// is invalid, or the surface is configured wrong for the window. For
+    /// the latter, call
     /// [`Renderer::resize`] with the window's size and draw again. A
     /// surface that stays wrong is best given up with its device.
     Validation,

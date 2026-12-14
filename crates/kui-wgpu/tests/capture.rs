@@ -309,6 +309,158 @@ fn render_into_loads_the_host_s_existing_pass() {
 }
 
 #[test]
+fn host_recording_owns_its_frame_until_submission_or_discard() {
+    let Some(gpu) = gpu() else { return };
+    let device = gpu.device();
+    let mut renderer = Renderer::windowless(&gpu, wgpu::TextureFormat::Rgba8Unorm).unwrap();
+    let target = device.create_texture(&wgpu::TextureDescriptor {
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+        ..target_desc(8, 8)
+    });
+    let other = device.create_texture(&target_desc(8, 8));
+    let view = target.create_view(&Default::default());
+    let load = wgpu::LoadOp::Clear(wgpu::Color::BLACK);
+    let mut core = Core::new();
+    let id = core.resources.add_image(1, 1, vec![255; 4]);
+    let draw = |core: &mut Core, pixel: [u8; 4]| {
+        assert!(core.update_image(id, 1, 1, pixel.to_vec()));
+        let mut ui = core.frame(Size::new(8., 8.), 1.);
+        ui.image(id, NodeSpec::column().size(8., 8.));
+        ui.finish();
+    };
+    draw(&mut core, [255, 0, 0, 255]);
+    let mut enc = device.create_command_encoder(&Default::default());
+    let (dl, atlas) = core.output();
+    renderer
+        .render_into(dl, atlas, &mut enc, &view, load)
+        .unwrap();
+    draw(&mut core, [0, 0, 255, 255]);
+    let (dl, atlas) = core.output();
+    atlas.dirty = true;
+    let second = other.create_view(&Default::default());
+    assert!(matches!(
+        renderer.render_into(dl, atlas, &mut enc, &second, load),
+        Err(RenderError::Validation)
+    ));
+    assert!(renderer.render_to(dl, atlas, &other).is_err());
+    assert!(renderer.capture_begin(dl, atlas).is_err());
+    assert!(renderer.render(dl, atlas).is_err());
+    assert!(atlas.dirty);
+    // Shared textures must also survive another window submitting the
+    // newer revision while the host is still recording the old one.
+    let mut peer = Renderer::windowless(&gpu, wgpu::TextureFormat::Rgba8Unorm).unwrap();
+    assert_eq!(peer.capture(dl, atlas).unwrap().rgba[..4], [0, 0, 255, 255]);
+    assert_eq!(
+        submit_row(device, &mut renderer, enc, &target, 1),
+        [255, 0, 0, 255]
+    );
+
+    let mut abandoned = device.create_command_encoder(&Default::default());
+    renderer
+        .render_into(dl, atlas, &mut abandoned, &second, load)
+        .unwrap();
+    drop(abandoned);
+    renderer.discard_recording();
+    assert_eq!(
+        renderer.capture(dl, atlas).unwrap().rgba[..4],
+        [0, 0, 255, 255]
+    );
+}
+
+fn submit_row(
+    device: &wgpu::Device,
+    renderer: &mut Renderer,
+    mut enc: wgpu::CommandEncoder,
+    target: &wgpu::Texture,
+    width: u32,
+) -> Vec<u8> {
+    let buf = device.create_buffer(&wgpu::BufferDescriptor {
+        label: None,
+        size: u64::from(width) * 4,
+        usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    });
+    enc.copy_texture_to_buffer(
+        target.as_image_copy(),
+        wgpu::TexelCopyBufferInfo {
+            buffer: &buf,
+            layout: Default::default(),
+        },
+        wgpu::Extent3d {
+            width,
+            height: 1,
+            depth_or_array_layers: 1,
+        },
+    );
+    renderer.submit(enc.finish());
+    buf.slice(..).map_async(wgpu::MapMode::Read, |r| r.unwrap());
+    device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+    buf.slice(..).get_mapped_range().unwrap().to_vec()
+}
+
+#[test]
+fn an_unsubmitted_frame_keeps_its_atlas_texel_and_ground_crop() {
+    use kui_core::{Clip, DisplayList, Quad, QuadKind, Rect, atlas::GlyphAtlas};
+    let Some(gpu) = gpu() else { return };
+    let device = gpu.device();
+    let mut renderer = Renderer::windowless(&gpu, wgpu::TextureFormat::Rgba8Unorm).unwrap();
+    let target = device.create_texture(&wgpu::TextureDescriptor {
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+        ..target_desc(2, 1)
+    });
+    let view = target.create_view(&Default::default());
+    let mut dl = DisplayList {
+        viewport: Size::new(2., 1.),
+        scale: 1.,
+        clips: vec![Clip::NONE],
+        ..Default::default()
+    };
+    dl.quads.push(Quad {
+        rect: Rect::new(0., 0., 1., 1.),
+        color: Color::WHITE,
+        border_color: Color::TRANSPARENT,
+        radius: [0.; 4],
+        border_w: 1.,
+        blur: 0.,
+        kind: QuadKind::Image,
+        clip: 0,
+        uv: [0, 0, 1, 1],
+    });
+    let red = [255, 0, 0, 255];
+    let blue = [0, 0, 255, 255];
+    let mut atlas = GlyphAtlas::with_size(8);
+    atlas.clear();
+    atlas.pixels[..4].copy_from_slice(&red);
+    renderer.set_ground(&[blue, red].concat(), 2, 1);
+    renderer.set_ground_uv([0.25, 0.5, 0.25, 0.5]);
+    let mut enc = device.create_command_encoder(&Default::default());
+    renderer
+        .render_into(
+            &dl,
+            &mut atlas,
+            &mut enc,
+            &view,
+            wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+        )
+        .unwrap();
+    atlas.clear();
+    atlas.pixels[..4].copy_from_slice(&blue);
+    renderer.set_ground_uv([0.75, 0.5, 0.75, 0.5]);
+    assert!(matches!(
+        renderer.capture_begin(&dl, &atlas),
+        Err(RenderError::Validation)
+    ));
+    assert_eq!(
+        submit_row(device, &mut renderer, enc, &target, 2),
+        [red, blue].concat()
+    );
+    assert_eq!(
+        renderer.capture(&dl, &atlas).unwrap().rgba,
+        [blue, red].concat()
+    );
+}
+
+#[test]
 fn a_list_with_no_viewport_is_refused() {
     let Some(gpu) = gpu() else { return };
     let mut core = Core::new();
