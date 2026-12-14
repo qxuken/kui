@@ -877,3 +877,41 @@ fn a_large_outline_can_draw_into_a_hosts_smaller_mip_view() {
         "scissors must fit the actual attachment, including a host mip"
     );
 }
+
+#[test]
+fn image_uniforms_follow_the_surface_and_the_fragment_clock() {
+    let Some(gpu) = gpu() else { return };
+    let mut renderer = Renderer::windowless(&gpu, wgpu::TextureFormat::Rgba8Unorm).unwrap();
+    let mut core = Core::new();
+    let image = core.resources.add_image(1, 1, vec![255; 4]);
+    assert!(core.update_image(image, 1, 1, vec![255; 4]));
+    let shader = core
+        .add_fragment(
+            "fn fragment(in: FragmentIn, params: array<vec4<f32>, 4>) -> vec4<f32> {
+            return kui_sample(vec2<f32>(0.5)) * vec4<f32>(in.time % 2.0, 0., 0., 1.);
+        }",
+        )
+        .unwrap();
+    for (width, time, fragment, expected) in [
+        (16, 0., false, [255; 4]),
+        (32, 1., false, [255; 4]),
+        (32, 2., false, [255; 4]),
+        (32, 3., true, [255, 0, 0, 255]),
+        (32, 4., true, [0, 0, 0, 255]),
+    ] {
+        core.set_time(time);
+        let mut ui = core.frame(Size::new(width as f32, 8.), 1.);
+        ui.configure_root(NodeSpec::column().fill().bg(Color::rgb8(0, 255, 0)));
+        let spec = NodeSpec::column().size(8., 8.);
+        if fragment {
+            ui.fragment(shader.with_image(image), &[], spec);
+        } else {
+            ui.image(image, spec);
+        }
+        ui.finish();
+        let (dl, atlas) = core.output();
+        let c = renderer.capture(dl, atlas).unwrap();
+        assert_eq!(&c.rgba[4 * 4..4 * 5], &expected);
+        assert_eq!(&c.rgba[12 * 4..13 * 4], &[0, 255, 0, 255]);
+    }
+}

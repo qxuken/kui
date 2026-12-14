@@ -91,6 +91,24 @@ fn main() {
     effects(&gpu);
     overflow(&gpu);
     rows(&gpu);
+    // Same quad count as the repeating textures below, each with
+    // independent storage and a separate group-0 uniform buffer.
+    let mut distinct = Core::new();
+    let images: Vec<_> = (0..1000)
+        .map(|i| {
+            let image = distinct.resources.add_image(1, 1, vec![255; 4]);
+            assert!(distinct.update_image(image, 1, 1, vec![i as u8, 128, 0, 255]));
+            image
+        })
+        .collect();
+    let mut ui = distinct.frame(Size::new(32., 1000.), 1.);
+    for image in images {
+        ui.image(image, NodeSpec::column().size(8., 1.));
+    }
+    ui.finish();
+    let (dl, atlas) = distinct.output();
+    assert_eq!(dl.textures.len(), 1000);
+    sample(&gpu, dl, atlas, "texture-distinct");
     for group in [1000, 10, 1] {
         let mut c = Core::new();
         let ids = [0x20, 0x80].map(|x| {
