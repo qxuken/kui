@@ -1044,11 +1044,9 @@ pub struct Renderer {
     /// The frame's groups (ADR 0056), inner before outer, each placed in
     /// one of `group_targets`; empty on a frame that draws none.
     groups: Vec<groups::Plan>,
-    /// The groups each group draws, and the frame's, by `groups` index:
-    /// `group_kids[group_kids_at[p]..group_kids_at[p + 1]]` for plan `p`,
-    /// the frame's last.
-    group_kids: Vec<u32>,
-    group_kids_at: Vec<u32>,
+    group_stack: Vec<u32>,
+    group_kids: groups::Order,
+    group_depths: groups::Order,
     group_targets: groups::Targets,
 }
 
@@ -1725,8 +1723,9 @@ impl Renderer {
             backdrop_pipes: None,
             backdrop: backdrop::Targets::default(),
             groups: Vec::new(),
-            group_kids: Vec::new(),
-            group_kids_at: Vec::new(),
+            group_stack: Vec::new(),
+            group_kids: groups::Order::default(),
+            group_depths: groups::Order::default(),
             group_targets: groups::Targets::default(),
             blurs: Vec::new(),
         }
@@ -2187,21 +2186,23 @@ impl Renderer {
             return;
         };
         let slot = align as usize;
-        let mut bytes = vec![0u8; self.blurs.len() * slot];
+        // These bytes are uploaded before fragment parameter packing.
+        let bytes = &mut self.fragment_bytes;
+        bytes.clear();
+        bytes.resize(self.blurs.len() * slot, 0);
         for (i, b) in self.blurs.iter().enumerate() {
             bytes[i * slot..i * slot + std::mem::size_of::<backdrop::Params>()]
                 .copy_from_slice(bytemuck::bytes_of(&scratch.params(b)));
         }
-        self.gpu.queue().write_buffer(&pipes.params, 0, &bytes);
+        self.gpu.queue().write_buffer(&pipes.params, 0, bytes);
     }
 
     /// Plans the frame's groups (ADR 0056): each placed in one of the two
     /// textures, its picture's place written into its end marker's
     /// instance, the textures fitted, and LCD coverage marked for drawing
     /// onto a transparent picture. `any` is
-    /// whether the list has a begin marker, noticed while the instances
-    /// were written, so a frame without one scans nothing and drops the
-    /// textures.
+    /// whether the list has a begin marker, noticed during visibility
+    /// planning, so a frame without one drops the textures immediately.
     ///
     /// Groups too many for a texture the device can make are drawn as
     /// they would be with groups off: each one's fade folded into the
@@ -2212,7 +2213,7 @@ impl Renderer {
             self.group_targets.clear();
             return;
         }
-        groups::plan(&dl.quads, &mut self.groups);
+        groups::plan(&dl.quads, &mut self.groups, &mut self.group_stack);
         let device = self.gpu.device();
         let max = device.limits().max_texture_dimension_2d;
         let width = dl.viewport.w.ceil() as u32;
@@ -2235,38 +2236,26 @@ impl Renderer {
                 }
             }
         }
-        // Each group's children, then the frame's, as runs of one list.
         let n = self.groups.len();
-        let mut order: Vec<u32> = (0..n as u32).collect();
-        let parent = |i: u32| match self.groups[i as usize].parent {
-            groups::FRAME => n as u32,
-            p => p,
-        };
-        order.sort_by_key(|&i| (parent(i), self.groups[i as usize].begin));
-        self.group_kids_at.clear();
-        self.group_kids_at.resize(n + 2, 0);
-        for &i in &order {
-            self.group_kids_at[parent(i) as usize + 1] += 1;
-        }
-        for k in 1..self.group_kids_at.len() {
-            self.group_kids_at[k] += self.group_kids_at[k - 1];
-        }
-        self.group_kids = order;
+        self.group_kids
+            .build(&self.groups, n + 1, |p| (p.parent as usize).min(n));
+        let levels = self
+            .groups
+            .iter()
+            .map(|p| p.depth as usize + 1)
+            .max()
+            .unwrap_or(0);
+        self.group_depths
+            .build(&self.groups, levels, |p| p.depth as usize);
     }
 
-    /// The groups drawn into plan `p`'s picture, or the frame's for
-    /// [`groups::FRAME`], in paint order.
-    fn group_kids(&self, p: u32) -> &[u32] {
+    fn group_kids(&self, parent: u32) -> &[u32] {
         if self.groups.is_empty() {
             return &[];
         }
-        let i = if p == groups::FRAME {
-            self.groups.len()
-        } else {
-            p as usize
-        };
-        let (from, to) = (self.group_kids_at[i], self.group_kids_at[i + 1]);
-        &self.group_kids[from as usize..to as usize]
+        // FRAME follows the last group.
+        self.group_kids
+            .get((parent as usize).min(self.groups.len()))
     }
 
     /// Draws `range` into `pass` as [`Self::draw_quads`] does, except that
@@ -2282,22 +2271,26 @@ impl Renderer {
         pictures: &[Option<wgpu::BindGroup>; 2],
     ) {
         let mut at = range.start;
-        for &k in self.group_kids(parent) {
+        let children = self.group_kids(parent);
+        let first = children.partition_point(|&k| self.groups[k as usize].begin < range.start);
+        for &k in &children[first..] {
             let g = &self.groups[k as usize];
-            if g.begin < range.start || g.end >= range.end {
-                continue;
+            if g.end >= range.end {
+                break;
             }
-            self.draw_primitives(pass, dl, at..g.begin, parent, prep);
+            if at < g.begin {
+                self.draw_primitives(pass, dl, at..g.begin, parent, prep);
+            }
             if let Some(bind) = &pictures[g.tex()] {
-                let frame = &self.slots[self.slot];
-                pass.set_vertex_buffer(0, frame.buf.slice(frame.instances_at..));
                 pass.set_pipeline(&self.pipeline);
                 pass.set_bind_group(0, bind, &[]);
                 pass.draw(0..6, g.end..g.end + 1);
             }
             at = g.end + 1;
         }
-        self.draw_primitives(pass, dl, at..range.end, parent, prep);
+        if at < range.end {
+            self.draw_primitives(pass, dl, at..range.end, parent, prep);
+        }
     }
 
     fn draw_primitives(
@@ -2310,26 +2303,18 @@ impl Renderer {
     ) {
         let mut at = range.start;
         if parent == groups::FRAME {
-            for plan in prep.outlines.iter().filter(|p| range.contains(&p.quad)) {
-                self.draw_quads(
-                    pass,
-                    dl,
-                    at..plan.quad,
-                    &prep.fragment_pipelines,
-                    &prep.texture_binds,
-                );
+            let first = prep.outlines.partition_point(|p| p.quad < range.start);
+            for plan in prep.outlines[first..]
+                .iter()
+                .take_while(|p| p.quad < range.end)
+            {
+                self.draw_quads(pass, dl, at..plan.quad, prep);
                 for &[x, y, w, h] in &plan.pieces {
                     if w == 0 || h == 0 {
                         continue;
                     }
                     pass.set_scissor_rect(x, y, w, h);
-                    self.draw_quads(
-                        pass,
-                        dl,
-                        plan.quad..plan.quad + 1,
-                        &prep.fragment_pipelines,
-                        &prep.texture_binds,
-                    );
+                    self.draw_quads(pass, dl, plan.quad..plan.quad + 1, prep);
                 }
                 pass.set_scissor_rect(
                     0,
@@ -2340,13 +2325,7 @@ impl Renderer {
                 at = plan.quad + 1;
             }
         }
-        self.draw_quads(
-            pass,
-            dl,
-            at..range.end,
-            &prep.fragment_pipelines,
-            &prep.texture_binds,
-        );
+        self.draw_quads(pass, dl, at..range.end, prep);
     }
 
     /// Draws every group's picture into its texture, deepest first: one
@@ -2359,13 +2338,13 @@ impl Renderer {
         prep: &Prepared,
         pictures: &[Option<wgpu::BindGroup>; 2],
     ) {
-        let Some(deepest) = self.groups.iter().map(|g| g.depth).max() else {
+        if self.groups.is_empty() {
             return;
-        };
+        }
         let (vw, vh) = (dl.viewport.w.max(1.0), dl.viewport.h.max(1.0));
         let mut cleared = [false; 2];
-        for depth in (0..=deepest).rev() {
-            let t = (depth % 2) as usize;
+        for depth in (0..self.group_depths.len()).rev() {
+            let t = depth % 2;
             let Some(view) = self.group_targets.view(t) else {
                 continue;
             };
@@ -2392,14 +2371,18 @@ impl Renderer {
                 multiview_mask: None,
             });
             cleared[t] = true;
-            for (i, g) in self.groups.iter().enumerate() {
-                if g.depth != depth || g.w == 0 || g.h == 0 {
+            // All pictures in this pass draw from the same frame slot.
+            let frame = &self.slots[self.slot];
+            pass.set_vertex_buffer(0, frame.buf.slice(frame.instances_at..));
+            for &i in self.group_depths.get(depth) {
+                let g = &self.groups[i as usize];
+                if g.w == 0 || g.h == 0 {
                     continue;
                 }
                 let [ox, oy] = g.offset();
                 pass.set_viewport(ox, oy, vw, vh, 0.0, 1.0);
                 pass.set_scissor_rect(g.at.0, g.at.1, g.w, g.h);
-                self.draw_span(&mut pass, dl, g.begin + 1..g.end, i as u32, prep, pictures);
+                self.draw_span(&mut pass, dl, g.begin + 1..g.end, i, prep, pictures);
             }
         }
     }
@@ -2448,14 +2431,14 @@ impl Renderer {
         pass: &mut wgpu::RenderPass<'_>,
         dl: &DisplayList,
         range: std::ops::Range<u32>,
-        fragment_pipelines: &[wgpu::RenderPipeline],
-        texture_binds: &[Option<u64>],
+        prep: &Prepared,
     ) {
         if range.is_empty() {
             return;
         }
         let frame = &self.slots[self.slot];
-        pass.set_vertex_buffer(0, frame.buf.slice(frame.instances_at..));
+        let fragment_pipelines = &prep.fragment_pipelines;
+        let texture_binds = &prep.texture_binds;
         if fragment_pipelines.is_empty() && texture_binds.is_empty() {
             // Ordinary quads need no texture/fragment binding changes.
             pass.set_bind_group(0, &frame.bind, &[]);
@@ -3180,7 +3163,11 @@ impl Renderer {
                     backdrop::composite(&mut pass, pipes, scratch, b, slot);
                     pass.set_scissor_rect(0, 0, frame.size.0, frame.size.1);
                 }
-                self.draw_span(&mut pass, dl, start..stop, groups::FRAME, prep, &pictures);
+                if start < stop {
+                    let frame = &self.slots[self.slot];
+                    pass.set_vertex_buffer(0, frame.buf.slice(frame.instances_at..));
+                    self.draw_span(&mut pass, dl, start..stop, groups::FRAME, prep, &pictures);
+                }
             }
             let (Some(b), Some((pipes, frame, scratch))) = (self.blurs.get(next), offscreen) else {
                 break;
