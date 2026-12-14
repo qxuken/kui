@@ -1205,6 +1205,29 @@ I.update(m,{kind='latest'});assert(m.selected==3)
         lua.load(script).exec().unwrap();
     }
     #[test]
+    fn run_all_ignores_selected_case_and_query() {
+        inspector(
+            r#"
+local calls = {}
+kui.test_inspector.rerun = function(filter, _, _, _, file)
+  calls[#calls + 1] = { filter = filter, file = file }
+end
+local I = assert(load(inspector_source))()
+local function run(kind)
+  local m = I.new()
+  m.data.can_run = true
+  m.case, m.case_file, m.query = "first", "test/a.lua", "unrelated"
+  I.update(m, { kind = kind })
+end
+run("run")
+run("run_all")
+assert(#calls == 2)
+assert(calls[1].filter == "first" and calls[1].file == "test/a.lua")
+assert(calls[2].filter == nil and calls[2].file == nil, "Run all must ignore selection and search")
+"#,
+        );
+    }
+    #[test]
     fn reruns_do_not_submit_while_busy_or_discard_the_selected_frame() {
         inspector(
             r#"
