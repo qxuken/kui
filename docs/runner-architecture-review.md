@@ -6,6 +6,8 @@
 
 Fix test error reporting and capture completion first so the regression suite can be trusted. Next address transaction ownership, channel lifetime, subprocess I/O and failed reloads. These are independent fixes. None requires a large refactor of Core or the renderer.
 
+The [implementation measurements](runner-performance.md) track the fixes, release timings and regression checks against this baseline.
+
 ## Scope and evidence
 
 This review covers source, Teal and packed entry, Lua and Kit startup, desktop windowed and headless execution, test driving, input, scheduling, effects, assets, rendering, capture, reload, shutdown and the shared mobile and web paths. CLI authoring commands, release signing, the platform IME implementations and GPU internals are outside the runtime review.
