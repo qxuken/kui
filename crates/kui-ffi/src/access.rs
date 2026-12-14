@@ -2,6 +2,13 @@
 
 use super::*;
 
+#[derive(Default)]
+pub(crate) struct NodeStrings {
+    pub name: Option<String>,
+    pub description: Option<String>,
+    pub value: Option<String>,
+}
+
 /// The access tree of the last finished frame, which is what assistive
 /// technology sees: fills `out` with up to `cap` nodes in tree order (the
 /// root first) and returns the total count, so a short buffer can be
@@ -16,8 +23,10 @@ pub extern "C" fn kui_access_tree(ptr: *mut KuiCtx, out: *mut KuiAccessNode, cap
         if out.is_null() || cap == 0 {
             return c.core().access_tree().nodes.len();
         }
-        c.last_access = c.core().access_tree().clone();
-        let total = c.last_access.nodes.len();
+        let mut strings = std::mem::take(&mut c.last_access);
+        let nodes = &c.core().access_tree().nodes;
+        let total = nodes.len();
+        strings.resize_with(total.min(cap), Default::default);
         let s = |s: &Option<String>| match s {
             Some(s) => KuiStr {
                 ptr: s.as_ptr(),
@@ -28,7 +37,10 @@ pub extern "C" fn kui_access_tree(ptr: *mut KuiCtx, out: *mut KuiAccessNode, cap
                 len: 0,
             },
         };
-        for (i, n) in c.last_access.nodes.iter().take(cap).enumerate() {
+        for (i, (n, buf)) in nodes.iter().zip(&mut strings).enumerate() {
+            buf.name.clone_from(&n.name);
+            buf.description.clone_from(&n.description);
+            buf.value.clone_from(&n.value);
             let mut flags = 0;
             if n.value.is_some() {
                 flags |= KUI_ACCESS_HAS_VALUE;
@@ -115,9 +127,9 @@ pub extern "C" fn kui_access_tree(ptr: *mut KuiCtx, out: *mut KuiAccessNode, cap
                     role: role_code(n.role),
                     flags,
                     actions: n.actions,
-                    name: s(&n.name),
-                    description: s(&n.description),
-                    value: s(&n.value),
+                    name: s(&buf.name),
+                    description: s(&buf.description),
+                    value: s(&buf.value),
                     x: n.rect.x,
                     y: n.rect.y,
                     w: n.rect.w,
@@ -147,6 +159,7 @@ pub extern "C" fn kui_access_tree(ptr: *mut KuiCtx, out: *mut KuiAccessNode, cap
                 })
             };
         }
+        c.last_access = strings;
         total
     })
 }
@@ -183,6 +196,16 @@ pub extern "C" fn kui_input_access(ptr: *mut KuiCtx, key: u64, action: u32, valu
     });
 }
 
+/// Only pointer-backed fields need to outlive the call.
+#[derive(Default)]
+pub(crate) struct RunStorage {
+    text: String,
+    lengths: Vec<u8>,
+    positions: Vec<f32>,
+    widths: Vec<f32>,
+    words: Vec<u8>,
+}
+
 /// The laid-out text of editor node `key` as runs (see `KuiAccessRun`):
 /// fills `out` with up to `cap` of them and returns the total. Runs are
 /// what `KuiAccessNode.anchor_run` / `focus_run` and
@@ -202,15 +225,24 @@ pub extern "C" fn kui_access_runs(
         };
         // The node's runs alone, held apart: replacing `last_access` here
         // freed every string the host's last kui_access_tree still held.
-        c.last_runs = match c.core().access_tree().get(Key(key)) {
-            Some(node) => node.runs.clone(),
-            None => Vec::new(),
-        };
-        let total = c.last_runs.len();
+        let mut storage = std::mem::take(&mut c.last_runs);
+        let runs = c
+            .core()
+            .access_tree()
+            .get(Key(key))
+            .map_or(&[][..], |n| &n.runs);
+        let total = runs.len();
         if out.is_null() || cap == 0 {
+            c.last_runs = storage;
             return total;
         }
-        for (i, r) in c.last_runs.iter().take(cap).enumerate() {
+        storage.resize_with(cap.min(total), RunStorage::default);
+        for (i, (r, buf)) in runs.iter().zip(&mut storage).enumerate() {
+            buf.text.clone_from(&r.text);
+            buf.lengths.clone_from(&r.char_lengths);
+            buf.positions.clone_from(&r.char_positions);
+            buf.widths.clone_from(&r.char_widths);
+            buf.words.clone_from(&r.word_starts);
             unsafe {
                 out.add(i).write(KuiAccessRun {
                     key: r.key.0,
@@ -218,7 +250,7 @@ pub extern "C" fn kui_access_runs(
                     start: r.start as u32,
                     end: r.end as u32,
                     text: KuiStr {
-                        ptr: r.text.as_ptr(),
+                        ptr: buf.text.as_ptr(),
                         len: r.text.len(),
                     },
                     x: r.rect.x,
@@ -226,15 +258,16 @@ pub extern "C" fn kui_access_runs(
                     w: r.rect.w,
                     h: r.rect.h,
                     char_count: r.char_lengths.len() as u32,
-                    char_lengths: r.char_lengths.as_ptr(),
-                    char_positions: r.char_positions.as_ptr(),
-                    char_widths: r.char_widths.as_ptr(),
+                    char_lengths: buf.lengths.as_ptr(),
+                    char_positions: buf.positions.as_ptr(),
+                    char_widths: buf.widths.as_ptr(),
                     word_start_count: r.word_starts.len() as u32,
-                    word_starts: r.word_starts.as_ptr(),
+                    word_starts: buf.words.as_ptr(),
                     rtl: r.rtl as u32,
                 })
             };
         }
+        c.last_runs = storage;
         total
     })
 }

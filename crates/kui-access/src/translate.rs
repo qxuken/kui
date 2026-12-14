@@ -373,7 +373,15 @@ fn text_run(r: &kui_core::AccessRun) -> Node {
     run.set_value(r.text.as_str());
     run.set_bounds(rect_of(r.rect));
     run.set_character_lengths(r.char_lengths.clone());
-    run.set_character_positions(r.char_positions.clone());
+    // Kui stores left edges relative to the clipped bounds. AccessKit
+    // measures from the leading edge in the run's direction.
+    let mut positions = r.char_positions.clone();
+    if r.rtl {
+        for (x, width) in positions.iter_mut().zip(&r.char_widths) {
+            *x = r.rect.w - (*x + width);
+        }
+    }
+    run.set_character_positions(positions);
     run.set_character_widths(r.char_widths.clone());
     run.set_word_starts(r.word_starts.clone());
     run.set_text_direction(if r.rtl {
@@ -572,6 +580,34 @@ fn translate_tree(
 mod tests {
     use super::*;
     use kui_core::{Core, NodeSpec, Size, TextStyle};
+
+    #[test]
+    fn rtl_character_offsets_start_at_the_right_edge_and_end_at_the_newline() {
+        let mut core = Core::new();
+        let mut ui = core.frame(Size::new(400., 200.), 1.);
+        ui.text_edit(
+            "doc",
+            "אבגדה\nsecond",
+            &kui_core::EditOptions {
+                multiline: true,
+                ..Default::default()
+            },
+            NodeSpec::column().width(300.),
+        );
+        ui.finish();
+        let update = tree_update(core.access_tree(), 1., &[]);
+        let (_, run) = update
+            .nodes
+            .iter()
+            .find(|(_, node)| node.role() == AkRole::TextRun)
+            .unwrap();
+        assert_eq!(run.text_direction(), Some(TextDirection::RightToLeft));
+        let positions = run.character_positions().unwrap();
+        assert_eq!(positions.len(), 6);
+        assert!(positions[0].abs() < 0.001, "{positions:?}");
+        assert!(positions.windows(2).all(|w| w[0] <= w[1]));
+        assert!((positions[5] as f64 - run.bounds().unwrap().width()).abs() < 0.001);
+    }
 
     /// A static text reaches every platform with its words: AccessKit
     /// names a `Label` by its value, which is what UIA's Name and

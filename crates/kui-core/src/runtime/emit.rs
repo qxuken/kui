@@ -798,6 +798,10 @@ impl Core {
         // Keep the first occurrence, just like Tree::index_of.
         let mut lookups = 0;
         let mut index = None;
+        // When a whole subtree missed, its stationary children cannot
+        // be visible either. Moving and layout cycles still check their
+        // own reach. The range is only a hint, independent of visit order.
+        let mut hidden = 0..0;
         anim.settle_cycles(|key| {
             lookups += 1;
             let pos = if lookups <= 8 {
@@ -808,13 +812,13 @@ impl Core {
                     .get(&key)
                     .copied()
             };
-            pos.is_some_and(|i| self.cycle_drawn(i, window))
+            pos.is_some_and(|i| self.cycle_drawn(i, window, &mut hidden))
         });
         self.anim = anim;
     }
 
     /// Whether the cycling node at `i` is drawn, for [`Self::settle_cycles`].
-    fn cycle_drawn(&self, i: usize, window: Rect) -> bool {
+    fn cycle_drawn(&self, i: usize, window: Rect, hidden: &mut std::ops::Range<usize>) -> bool {
         let frames = &self.tree.specs[i].anim().keyframes;
         if frames
             .iter()
@@ -840,7 +844,17 @@ impl Core {
             }
             r
         }) * 2.0;
-        (i..self.tree.subtree_end(i)).any(|j| {
+        // A zero-size transform origin can still move overflowing children.
+        // Its own dimensions provide no bound on their reach.
+        if reach == 0. && self.tree.first_child[i] != NIL && frames.iter().any(|k| k.slots.turns())
+        {
+            return true;
+        }
+        if reach == 0. && hidden.contains(&i) {
+            return false;
+        }
+        let end = self.tree.subtree_end(i);
+        let drawn = (i..end).any(|j| {
             let rect = Rect::from_pos_size(self.tree.pos[j], self.tree.size[j]);
             let rect = Rect::new(
                 rect.x - reach,
@@ -848,15 +862,46 @@ impl Core {
                 rect.w + 2.0 * reach,
                 rect.h + 2.0 * reach,
             );
-            let seen = match self.clips.get(j) {
-                // Under a turn the clip is in the node's own space; the
-                // window is not.
-                Some(c) if c.turned() => rect.intersect(&c.visible()),
-                Some(c) => rect.intersect(&c.visible()).intersect(&window),
-                None => rect.intersect(&window),
+            let clip = self.clips.get(j).unwrap_or(&Clip::NONE);
+            // A moving transform can bring a currently hidden node in.
+            if clip.turned() && reach > 0. {
+                let possible = rect.intersect(&clip.visible());
+                return possible.w > 0. && possible.h > 0.;
+            }
+            let local_clip = if clip.turned() { clip.inner } else { clip.rect };
+            let meets_window = |local: Rect| {
+                // A line can have a nonempty bounding box after rotation.
+                if local.w <= 0. || local.h <= 0. {
+                    return false;
+                }
+                let shown = if clip.turned() {
+                    clip.transform.bounds(local).intersect(&clip.rect)
+                } else {
+                    local
+                };
+                let seen = shown.intersect(&window);
+                seen.w > 0. && seen.h > 0.
             };
-            seen.w > 0.0 && seen.h > 0.0
-        })
+            // Emission culls the box against the local clip before painting
+            // its shadow. Either may reach the window independently.
+            let local = rect.intersect(&local_clip);
+            if local.w <= 0. || local.h <= 0. {
+                return false;
+            }
+            if meets_window(local) {
+                return true;
+            }
+            let style = &self.tree.specs[j].style;
+            if !style.shadow.is_visible() {
+                return false;
+            }
+            let shadow = shadow_rect(style, rect, self.scale).scaled(self.scale.recip());
+            meets_window(shadow.intersect(&local_clip))
+        });
+        if !drawn && reach == 0. {
+            *hidden = i..end;
+        }
+        drawn
     }
 
     /// The frame's first half: layout, then everything that resolves
@@ -4235,25 +4280,7 @@ fn push_marks(
 fn shadow_quad(style: &crate::spec::VisualStyle, rect: Rect, clip_id: ClipId, scale: f32) -> Quad {
     let sh = style.shadow;
     let blur = sh.blur.max(0.0);
-    let shape = Rect::new(
-        rect.x + sh.dx - sh.spread,
-        rect.y + sh.dy - sh.spread,
-        (rect.w + 2.0 * sh.spread).max(0.0),
-        (rect.h + 2.0 * sh.spread).max(0.0),
-    );
-    let shadow = if style.pixel_snap {
-        // Snapped with its box, so it stays under it; the blur around it.
-        let s = shape.scaled(scale).on_pixels();
-        let b = blur * scale;
-        Rect::new(s.x - b, s.y - b, s.w + 2.0 * b, s.h + 2.0 * b)
-    } else {
-        Rect::new(
-            (shape.x - blur) * scale,
-            (shape.y - blur) * scale,
-            (shape.w + 2.0 * blur) * scale,
-            (shape.h + 2.0 * blur) * scale,
-        )
-    };
+    let shadow = shadow_rect(style, rect, scale);
     // The node's own box, where its background is drawn (`paint_box`),
     // knocked out of the shadow so a translucent or faded node shows what
     // is under it rather than its shadow, as CSS's `box-shadow` does.
@@ -4277,6 +4304,31 @@ fn shadow_quad(style: &crate::spec::VisualStyle, rect: Rect, clip_id: ClipId, sc
         kind: QuadKind::Shadow,
         clip: clip_id,
         uv,
+    }
+}
+
+/// Physical extent shared by shadow emission and cycle visibility.
+fn shadow_rect(style: &crate::spec::VisualStyle, rect: Rect, scale: f32) -> Rect {
+    let sh = style.shadow;
+    let blur = sh.blur.max(0.0);
+    let shape = Rect::new(
+        rect.x + sh.dx - sh.spread,
+        rect.y + sh.dy - sh.spread,
+        (rect.w + 2.0 * sh.spread).max(0.0),
+        (rect.h + 2.0 * sh.spread).max(0.0),
+    );
+    if style.pixel_snap {
+        // Snapped with its box, so it stays under it; the blur around it.
+        let s = shape.scaled(scale).on_pixels();
+        let b = blur * scale;
+        Rect::new(s.x - b, s.y - b, s.w + 2.0 * b, s.h + 2.0 * b)
+    } else {
+        Rect::new(
+            (shape.x - blur) * scale,
+            (shape.y - blur) * scale,
+            (shape.w + 2.0 * blur) * scale,
+            (shape.h + 2.0 * blur) * scale,
+        )
     }
 }
 

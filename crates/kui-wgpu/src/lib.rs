@@ -995,10 +995,12 @@ pub struct Renderer {
     /// Per texture-backed image this window has drawn: the device's
     /// texture, and a bind group of this window's own — group 0 with that
     /// texture in the atlas's place and a globals copy whose `atlas_size`
-    /// is the texture's, rewritten each frame the image is drawn.
+    /// is the texture's. Only changes to the other uniforms need a write.
     texture_binds: TextureBinds,
     texture_epoch: u64,
     image_frame: u64,
+    image_globals: Globals,
+    image_globals_since: u64,
     #[cfg(test)]
     image_work: ImageWork,
     atlas_tex: wgpu::Texture,
@@ -1706,6 +1708,8 @@ impl Renderer {
             texture_binds: Default::default(),
             texture_epoch: 0,
             image_frame: 0,
+            image_globals: Globals::default(),
+            image_globals_since: 1,
             #[cfg(test)]
             image_work: ImageWork::default(),
             atlas_tex,
@@ -3001,13 +3005,36 @@ impl Renderer {
         }
         // A drop or replacement carried by another window can stale
         // local binds. Steady frames need no shared map lock.
-        self.image_frame = self.image_frame.wrapping_add(1);
+        if self.image_frame == u64::MAX {
+            self.texture_binds.clear();
+            self.image_frame = 0;
+            self.image_globals_since = 1;
+        }
+        self.image_frame += 1;
         self.gpu
             .refresh_texture_binds(&mut self.texture_epoch, &mut self.texture_binds);
         let mut image_reads = ImageReads::new();
         let mut texture_binds = Vec::new();
         let mut image_groups = Vec::new();
         if !dl.textures.is_empty() {
+            // The stock shader reads only viewport and atlas_size. The
+            // texture dimensions are fixed for a bind's lifetime. Custom
+            // fragments can also read the clock and scale. Remember when
+            // the shared inputs last changed, including for images that
+            // skipped frames, without storing another Globals per image.
+            let shared = Globals {
+                atlas_size: [0.; 2],
+                time: if dl.fragments.is_empty() {
+                    0.
+                } else {
+                    globals.time
+                },
+                ..globals
+            };
+            if bytemuck::bytes_of(&self.image_globals) != bytemuck::bytes_of(&shared) {
+                self.image_globals = shared;
+                self.image_globals_since = self.image_frame;
+            }
             texture_binds.reserve(dl.textures.len());
             for (draw, px) in dl.textures.iter().zip(&dl.texture_pixels) {
                 let id = draw.id.to_ffi();
@@ -3049,20 +3076,21 @@ impl Renderer {
                         },
                     );
                 }
-                #[cfg(test)]
-                {
-                    self.image_work.writes += 1;
-                }
                 let b = self.texture_binds.get_mut(&id).expect("resolved texture");
+                if b.prepared.0 < self.image_globals_since {
+                    #[cfg(test)]
+                    {
+                        self.image_work.writes += 1;
+                    }
+                    let mine = Globals {
+                        atlas_size: [b.texture.width as f32, b.texture.height as f32],
+                        ..shared
+                    };
+                    self.gpu
+                        .queue()
+                        .write_buffer(&b.globals, 0, bytemuck::bytes_of(&mine));
+                }
                 b.prepared = (self.image_frame, px.rev);
-                let texture = &b.texture;
-                let mine = Globals {
-                    atlas_size: [texture.width as f32, texture.height as f32],
-                    ..globals
-                };
-                self.gpu
-                    .queue()
-                    .write_buffer(&b.globals, 0, bytemuck::bytes_of(&mine));
                 b.frame_index = image_groups.len();
                 image_groups.push(b.bind.clone());
                 texture_binds.push(Some(b.frame_index));
@@ -4147,6 +4175,7 @@ mod tests {
             for i in 0..18 {
                 renderer.render_to(dl, atlas, &target).unwrap();
                 if i == 0 {
+                    assert_eq!(renderer.image_work.writes, unique);
                     assert_eq!(renderer.image_work.uploads, unique);
                     assert_eq!(renderer.image_work.map_locks, 2 * unique);
                 }
@@ -4160,7 +4189,7 @@ mod tests {
                 samples[7], renderer.image_work
             );
             assert_eq!(renderer.image_work.map_locks, 0);
-            assert_eq!(renderer.image_work.writes, unique);
+            assert_eq!(renderer.image_work.writes, 0);
             assert_eq!(renderer.image_work.uploads, 0);
             let frame = renderer.prepare(dl);
             assert_eq!(frame.image_reads.len(), unique);
@@ -4169,6 +4198,12 @@ mod tests {
             for (i, binding) in frame.texture_binds.iter().enumerate() {
                 assert_eq!(*binding, Some(i % unique));
             }
+            drop(frame);
+            let (resized, _) = core.output_for_surface(kui_core::Size::new(12., 1000.));
+            renderer.prepare(resized);
+            assert_eq!(renderer.image_work.writes, unique);
+            renderer.prepare(resized);
+            assert_eq!(renderer.image_work.writes, 0);
         }
     }
 

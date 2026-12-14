@@ -4172,7 +4172,8 @@ mod borrows {
         assert!(kui_access_runs(ctx, key, runs.as_mut_ptr(), runs.len()) >= 1);
         assert_eq!(&*kstr(runs[0].text), "hello world");
         let held = unsafe { &(*ctx).last_access };
-        let node = held.get(Key(key)).unwrap();
+        let index = nodes[..n].iter().position(|n| n.key == key).unwrap();
+        let node = &held[index];
         assert_eq!(
             node.name.as_deref().unwrap().as_ptr(),
             ed.name.ptr,

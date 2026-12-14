@@ -51,6 +51,14 @@ const BULK_MIN: usize = 32;
 /// (backlog C57).
 const LANES: usize = 8;
 
+const WORD_FACTOR: u64 = 0x517c_c1b7_2722_0a95;
+
+/// One round of the word mixer for transient text-cache keys.
+#[inline]
+pub(crate) fn mix_word(h: u64, word: u64) -> u64 {
+    (h.rotate_left(5) ^ word).wrapping_mul(WORD_FACTOR)
+}
+
 /// A word-wide hash of `bytes` (eight a round where [`fnv`] takes one),
 /// for the bulk a text cache key is made of. Fx's round (rotate, xor,
 /// multiply) with the length mixed first and murmur's finalizer after, so
@@ -61,8 +69,7 @@ const LANES: usize = 8;
 /// keeps across versions.
 #[inline]
 pub fn hash_bulk(bytes: &[u8]) -> u64 {
-    const K: u64 = 0x517c_c1b7_2722_0a95;
-    let seed = FNV_OFFSET ^ (bytes.len() as u64).wrapping_mul(K);
+    let seed = FNV_OFFSET ^ (bytes.len() as u64).wrapping_mul(WORD_FACTOR);
     let (blocks, rest) = bytes.as_chunks::<{ 8 * LANES }>();
     let mut h = seed;
     if !blocks.is_empty() {
@@ -70,22 +77,22 @@ pub fn hash_bulk(bytes: &[u8]) -> u64 {
         for b in blocks {
             let (w, _) = b.as_chunks::<8>();
             for (l, w) in lanes.iter_mut().zip(w) {
-                *l = (l.rotate_left(5) ^ u64::from_le_bytes(*w)).wrapping_mul(K);
+                *l = mix_word(*l, u64::from_le_bytes(*w));
             }
         }
         h = lanes[0];
         for l in &lanes[1..] {
-            h = (h.rotate_left(5) ^ l).wrapping_mul(K);
+            h = mix_word(h, *l);
         }
     }
     let (words, tail) = rest.as_chunks::<8>();
     for w in words {
-        h = (h.rotate_left(5) ^ u64::from_le_bytes(*w)).wrapping_mul(K);
+        h = mix_word(h, u64::from_le_bytes(*w));
     }
     if !tail.is_empty() {
         let mut t = [0u8; 8];
         t[..tail.len()].copy_from_slice(tail);
-        h = (h.rotate_left(5) ^ u64::from_le_bytes(t)).wrapping_mul(K);
+        h = mix_word(h, u64::from_le_bytes(t));
     }
     h ^= h >> 33;
     h = h.wrapping_mul(0xff51_afd7_ed55_8ccd);

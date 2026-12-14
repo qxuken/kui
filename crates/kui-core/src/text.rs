@@ -2159,8 +2159,7 @@ impl TextSystem {
         &self,
         id: TextId,
         src: crate::access::RunSource,
-        run_no: &mut usize,
-        out: &mut Vec<crate::access::AccessRun>,
+        writer: &mut crate::access::RunWriter<'_>,
     ) {
         use crate::access::{RowGlyphs, push_row_runs};
         let Some(ft) = self.frame.get(id.0 as usize) else {
@@ -2168,7 +2167,7 @@ impl TextSystem {
         };
         let line = match self.entries.get(&ft.cache_key) {
             Some(Entry::Run(e)) => {
-                crate::access::runs_of_buffer(&e.buffer, src, run_no, out, |i| e.shift(i));
+                crate::access::runs_of_buffer(&e.buffer, src, writer, |i| e.shift(i));
                 return;
             }
             Some(Entry::Long(line)) => line,
@@ -2213,8 +2212,7 @@ impl TextSystem {
                         newline: last && src.newline_after_last,
                     },
                     &src,
-                    run_no,
-                    out,
+                    writer,
                 );
             }
         }
@@ -2878,11 +2876,18 @@ impl TextSystem {
     /// span's text and attributes in order. Never a plain text's key for
     /// the same content.
     fn rich_key(spans: &[Span<'_>], base: &TextStyle, scale: f32) -> u64 {
+        use crate::key::{mix_content, mix_word};
+
+        let pair = |a: f32, b: f32| u64::from(a.to_bits()) | (u64::from(b.to_bits()) << 32);
         let mut key = Self::style_key("", base, scale) ^ 0x9e37_79b9_7f4a_7c15;
         for s in spans {
-            key = crate::key::mix_content(key, s.text.as_bytes());
-            let mut mix = |bytes: &[u8]| key = crate::key::fnv(key, bytes);
-            mix(&[
+            // Frame the text explicitly. A span's attributes can otherwise
+            // be indistinguishable from literal bytes in a longer span.
+            key = mix_word(key, s.text.len() as u64);
+            key = mix_content(key, s.text.as_bytes());
+            // Highlighted editor rows have many short spans. Mix fixed
+            // fields a word at a time without hashing padding or pointers.
+            let flags = u64::from_le_bytes([
                 s.bold as u8,
                 s.italic as u8,
                 s.color.is_some() as u8,
@@ -2892,25 +2897,21 @@ impl TextSystem {
                 s.underline_style as u8,
                 s.underline_color.is_some() as u8,
             ]);
-            mix(&s.bg_radius.to_bits().to_le_bytes());
-            mix(&s.bg_pad.to_bits().to_le_bytes());
-            // The span's own face and size: a different shaping, so a
-            // different entry.
+            key = mix_word(key, flags);
+            key = mix_word(key, pair(s.bg_radius, s.bg_pad));
             let (tag, font) = match s.family {
-                None => (0u8, 0u64),
+                None => (0u64, 0),
                 Some(FontFamily::Sans) => (1, 0),
                 Some(FontFamily::Serif) => (2, 0),
                 Some(FontFamily::Mono) => (3, 0),
                 Some(FontFamily::Custom(id)) => (4, id.to_ffi()),
             };
-            mix(&[tag]);
-            mix(&font.to_le_bytes());
-            mix(&s.size.map_or(0, f32::to_bits).to_le_bytes());
+            let size = s.size.map_or(0, |px| (1 << 32) | u64::from(px.to_bits()));
+            key = mix_word(key, (tag << 40) | size);
+            key = mix_word(key, font);
             for c in [s.color, s.bg, s.underline_color].into_iter().flatten() {
-                mix(&c.r.to_bits().to_le_bytes());
-                mix(&c.g.to_bits().to_le_bytes());
-                mix(&c.b.to_bits().to_le_bytes());
-                mix(&c.a.to_bits().to_le_bytes());
+                key = mix_word(key, pair(c.r, c.g));
+                key = mix_word(key, pair(c.b, c.a));
             }
         }
         key

@@ -414,3 +414,19 @@ fn a_measure_between_frames_leaves_a_drawn_text_its_rows() {
     let m = core.measure_text(text, &mono(), None);
     assert_eq!((m.lines, (m.width / w).round()), (1, 11.0));
 }
+
+#[test]
+fn embedded_nuls_do_not_turn_into_a_span_boundary_in_the_text_cache() {
+    let mut core = Core::new();
+    // A former cache key wrote 29 zero bytes after a plain span with
+    // no delimiter. Those same bytes can be literal text in one span.
+    let literal = format!("a{}b", "\0".repeat(29));
+    let mut ui = core.frame(Size::new(500., 200.), 1.);
+    let first = ui.child_key_indexed(0);
+    ui.rich_text(&[Span::new("a"), Span::new("b")], mono());
+    let second = ui.child_key_indexed(1);
+    ui.rich_text(&[Span::new(&literal)], mono());
+    ui.finish();
+    assert_eq!(core.text_of(first).as_deref(), Some("ab"));
+    assert_eq!(core.text_of(second).as_deref(), Some(literal.as_str()));
+}

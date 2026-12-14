@@ -1712,12 +1712,12 @@ impl EditStore {
         node: Key,
         origin: Vec2,
         scale: f32,
+        mut out: Vec<crate::access::AccessRun>,
     ) -> Vec<crate::access::AccessRun> {
         let Some(s) = self.states.get(&key) else {
             return Vec::new();
         };
-        let mut out = Vec::new();
-        let mut n = 0;
+        let mut writer = crate::access::RunWriter::refill(&mut out);
         // Where the glyphs are, not where they would be unscrolled: a
         // screen reader's character rects have to land on the pixels
         // emission drew (a scrolled field, F41).
@@ -1733,11 +1733,11 @@ impl EditStore {
                     scale,
                     newline_after_last: false,
                 },
-                &mut n,
-                &mut out,
+                &mut writer,
                 |_| (0.0, 0.0),
             )
         });
+        writer.finish();
         out
     }
 

@@ -4266,6 +4266,25 @@ test('editors expose runs and take selection requests; custom editors get them a
   assert.equal(app.warnings.length, 0);
 });
 
+test('a new RTL edit keeps the previous access snapshot intact', () => {
+  const ctx = new Ctx();
+  const frame = () => {
+    const doc = el('edit', { initial: 'hello', label: 'Doc', autofocus: true, width: 240 }, [], 'doc');
+    ctx.frame(320, 240, 1, box({}, [doc]));
+    return ctx.accessTree().nodes.find((n) => n.name === 'Doc').runs[0];
+  };
+  const old = frame();
+  ctx.key('selectall');
+  ctx.commit('אבגדה');
+  const run = frame();
+  assert.equal(run.text, 'אבגדה');
+  assert.equal(run.rtl, true);
+  assert.ok(run.rect.w > 0);
+  assert.deepEqual(run.charLengths, [2, 2, 2, 2, 2]);
+  assert.equal(old.text, 'hello');
+  assert.deepEqual(old.charLengths, [1, 1, 1, 1, 1]);
+});
+
 test('unnamed controls and unlabelled images warn once', () => {
   const ctx = new Ctx();
   const id = ctx.addImage(1, 1, Buffer.alloc(4, 255));
