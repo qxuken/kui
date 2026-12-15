@@ -59,6 +59,39 @@ use crate::key::Key;
 use crate::rules::Platform;
 use crate::tree::OriginId;
 use crate::value::Value;
+use std::borrow::Cow;
+use std::cell::RefCell;
+
+// The builders precede the choice of Core. Reuse only empty, short string
+// buffers from discarded bars. Live bars always own all of their strings.
+thread_local! {
+    static TEXT: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+}
+
+const MAX_TEXT_BYTES: usize = 256;
+
+pub(crate) fn recycle_text(mut text: String) {
+    if (1..=MAX_TEXT_BYTES).contains(&text.capacity()) {
+        let _ = TEXT.try_with(|cell| {
+            let mut spare = cell.borrow_mut();
+            if spare.len() < 192 {
+                text.clear();
+                spare.push(text);
+            }
+        });
+    }
+}
+
+fn menu_text(text: Cow<'_, str>) -> String {
+    if let Cow::Borrowed(s) = text
+        && (1..=MAX_TEXT_BYTES).contains(&s.len())
+        && let Ok(Some(mut buf)) = TEXT.try_with(|cell| cell.borrow_mut().pop())
+    {
+        buf.push_str(s);
+        return buf;
+    }
+    text.into_owned()
+}
 
 /// What an item *means*, as far as anything outside the app is concerned.
 ///
@@ -411,9 +444,9 @@ impl MenuItem {
     }
 
     /// An item of the app's own, by label.
-    pub fn new(label: impl Into<String>) -> Self {
+    pub fn new<'a>(label: impl Into<Cow<'a, str>>) -> Self {
         Self {
-            label: label.into(),
+            label: menu_text(label.into()),
             role: MenuRole::Custom,
             enabled: true,
             checked: false,
@@ -455,7 +488,7 @@ impl MenuItem {
     /// ]);
     /// assert!(sort.has_submenu());
     /// ```
-    pub fn submenu(label: impl Into<String>, items: Vec<MenuItem>) -> Self {
+    pub fn submenu<'a>(label: impl Into<Cow<'a, str>>, items: Vec<MenuItem>) -> Self {
         Self {
             submenu: items,
             ..Self::new(label)
@@ -534,8 +567,8 @@ impl MenuItem {
         })
     }
 
-    pub fn accel(mut self, a: impl Into<String>) -> Self {
-        self.accel = Some(a.into());
+    pub fn accel<'a>(mut self, a: impl Into<Cow<'a, str>>) -> Self {
+        self.accel = Some(menu_text(a.into()));
         self
     }
 
@@ -613,10 +646,11 @@ impl MenuItem {
     /// menu parses the same string into the same key.
     pub(crate) fn normalize_accels(items: &mut [MenuItem], platform: Platform) {
         for item in items {
-            if let Some(accel) = &item.accel
-                && let std::borrow::Cow::Owned(display) = Accel::label_on(accel, platform)
+            if let Some(label) = &mut item.accel
+                && let Some(accel) = Accel::parse_on(label, platform)
             {
-                item.accel = Some(display);
+                label.clear();
+                accel.write_display(label, platform);
             }
             Self::normalize_accels(&mut item.submenu, platform);
         }
@@ -794,9 +828,9 @@ pub struct BarMenu {
 }
 
 impl BarMenu {
-    pub fn new(label: impl Into<String>, items: Vec<MenuItem>) -> Self {
+    pub fn new<'a>(label: impl Into<Cow<'a, str>>, items: Vec<MenuItem>) -> Self {
         Self {
-            label: label.into(),
+            label: menu_text(label.into()),
             items,
             enabled: true,
         }
@@ -971,38 +1005,35 @@ impl Accel {
             if part.is_empty() {
                 return None;
             }
-            let lower = part.to_ascii_lowercase();
-            match lower.as_str() {
-                // The one token that is not a key on any keyboard:
-                // whichever modifier this platform puts shortcuts behind.
-                "mod" | "cmdorctrl" => {
-                    if platform == Platform::MacOs {
-                        mods.super_key = true;
-                    } else {
-                        mods.ctrl = true;
-                    }
+            let is = |name: &str| part.eq_ignore_ascii_case(name);
+            if is("mod") || is("cmdorctrl") {
+                if platform == Platform::MacOs {
+                    mods.super_key = true;
+                } else {
+                    mods.ctrl = true;
                 }
-                "cmd" | "command" | "super" | "meta" | "win" => mods.super_key = true,
-                "ctrl" | "control" => mods.ctrl = true,
-                "alt" | "option" | "opt" => mods.alt = true,
-                "shift" => mods.shift = true,
-                // The key, and only one of them: `"s+s"` is a typo.
-                _ if code.is_some() => return None,
-                // A key as `display` writes it reads back as that key, so
-                // the menu that normalized `"mod+backspace"` into `⌘⌫`
-                // binds Backspace and not a `⌫` no keyboard types.
-                // A letter is the key, whichever case it is written in:
-                // `"⇧⌘S"` and `"cmd+shift+s"` are one chord, and what
-                // `spelling` and `display` write reads back to it
-                // (backlog FZ1). Shift is a modifier of its own.
-                _ => {
-                    code = Some(if part.chars().count() == 1 {
-                        let c = part.chars().next().unwrap();
-                        key_from_label(part).unwrap_or(KeyCode::Char(c.to_ascii_lowercase()))
-                    } else {
-                        KeyCode::from_name(&lower).or_else(|| key_from_label(part))?
-                    });
+            } else if is("cmd") || is("command") || is("super") || is("meta") || is("win") {
+                mods.super_key = true;
+            } else if is("ctrl") || is("control") {
+                mods.ctrl = true;
+            } else if is("alt") || is("option") || is("opt") {
+                mods.alt = true;
+            } else if is("shift") {
+                mods.shift = true;
+            } else {
+                // The key, and only one of them: "s+s" is a typo.
+                if code.is_some() {
+                    return None;
                 }
+                // No named key has a single ASCII letter or symbol for a
+                // label. Non-ASCII glyphs like ⌫ must still round trip
+                // through display. Shift is a modifier of its own (FZ1).
+                code = Some(match KeyCode::parse_name(part, true) {
+                    Some(KeyCode::Char(c)) if c.is_ascii() => KeyCode::Char(c.to_ascii_lowercase()),
+                    Some(KeyCode::Char(c)) => key_from_label(part).unwrap_or(KeyCode::Char(c)),
+                    Some(key) => key,
+                    None => key_from_label(part)?,
+                });
             }
         }
         let code = code?;
@@ -1041,10 +1072,16 @@ impl Accel {
     /// on another platform than the build's draws (backlog F220), so a
     /// picture taken on Windows of a Mac's menu reads `⌥⌘8`.
     pub fn display_on(&self, platform: Platform) -> String {
+        let mut out = String::new();
+        self.write_display(&mut out, platform);
+        out
+    }
+
+    fn write_display(&self, out: &mut String, platform: Platform) {
+        use crate::input::KeyCode;
+        use std::fmt::Write;
         let mac = platform == Platform::MacOs;
-        let key = key_label_on(self.code, mac);
         if mac {
-            let mut out = String::new();
             for (on, glyph) in [
                 (self.mods.ctrl, '\u{2303}'),
                 (self.mods.alt, '\u{2325}'),
@@ -1055,10 +1092,7 @@ impl Accel {
                     out.push(glyph);
                 }
             }
-            out.push_str(&key);
-            out
         } else {
-            let mut parts = Vec::new();
             for (on, name) in [
                 (self.mods.ctrl, "Ctrl"),
                 (self.mods.super_key, "Super"),
@@ -1066,11 +1100,16 @@ impl Accel {
                 (self.mods.shift, "Shift"),
             ] {
                 if on {
-                    parts.push(name);
+                    out.push_str(name);
+                    out.push('+');
                 }
             }
-            parts.push(&key);
-            parts.join("+")
+        }
+        match self.code {
+            // Full Unicode uppercase can expand a single key (ß → SS).
+            KeyCode::Char(c) => out.push(c.to_ascii_uppercase()),
+            KeyCode::F(n) => write!(out, "F{n}").unwrap(),
+            key => out.push_str(key_label_on(key, mac)),
         }
     }
 
@@ -1155,17 +1194,9 @@ fn key_from_label(label: &str) -> Option<crate::input::KeyCode> {
 /// What a menu writes a key as: the macOS glyph a user reads a shortcut by
 /// (`⇧`, `⌫`, `↩`) when `mac`, and the spelled word otherwise. A key name
 /// is wire vocabulary (`"pageup"`); this is the label beside a row.
-fn key_label_on(code: crate::input::KeyCode, mac: bool) -> String {
+fn key_label_on(code: crate::input::KeyCode, mac: bool) -> &'static str {
     use crate::input::KeyCode;
-    match code {
-        // ASCII alone: `ß` uppercases to `SS`, two characters that read
-        // back as no key, and a layout's own letters never reach a
-        // shortcut's code (`KeyCode::Char`).
-        KeyCode::Char(c) => return c.to_ascii_uppercase().to_string(),
-        KeyCode::F(n) => return format!("F{n}"),
-        _ => {}
-    }
-    let s = match (code, mac) {
+    match (code, mac) {
         (KeyCode::Left, true) => "\u{2190}",
         (KeyCode::Right, true) => "\u{2192}",
         (KeyCode::Up, true) => "\u{2191}",
@@ -1226,8 +1257,7 @@ fn key_label_on(code: crate::input::KeyCode, mac: bool) -> String {
         (KeyCode::VolumeMute, _) => "Mute",
         // Neither reachable from a parsed accelerator nor worth a lie.
         (KeyCode::Unknown, _) | (KeyCode::Char(_), _) | (KeyCode::F(_), _) => "",
-    };
-    s.to_string()
+    }
 }
 
 #[cfg(test)]
@@ -1366,12 +1396,29 @@ mod tests {
             assert_eq!(Accel::parse(&a.display()), Some(a), "{}", a.display());
             for mac in [true, false] {
                 let label = key_label_on(*code, mac);
-                assert_eq!(key_from_label(&label), Some(*code), "{label}");
+                assert_eq!(key_from_label(label), Some(*code), "{label}");
             }
         }
         let trash = Accel::parse(&Accel::label("mod+backspace")).unwrap();
         assert_eq!(trash.code, KeyCode::Backspace);
         assert_eq!(trash.key_equivalent().as_deref(), Some("\u{8}"));
+    }
+
+    #[test]
+    fn normalization_reuses_the_menu_label_and_preserves_unknown_chords() {
+        let mut label = String::with_capacity(48);
+        label.push_str("mod+alt+shift+F12");
+        let original = label.as_ptr();
+        let mut items = [
+            MenuItem::new("Action").accel(label),
+            MenuItem::new("Other").accel("my chord"),
+        ];
+        MenuItem::normalize_accels(&mut items, Platform::MacOs);
+        assert_eq!(items[0].accel.as_deref(), Some("⌥⇧⌘F12"));
+        assert_eq!(items[0].accel.as_ref().unwrap().as_ptr(), original);
+        MenuItem::normalize_accels(&mut items, Platform::Windows);
+        assert_eq!(items[0].accel.as_deref(), Some("Super+Alt+Shift+F12"));
+        assert_eq!(items[1].accel.as_deref(), Some("my chord"));
     }
 
     #[test]

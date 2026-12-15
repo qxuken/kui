@@ -403,7 +403,7 @@ impl Shape {
             .fields
             .iter()
             .map(|Field { key, bind, .. }| quote!((#key, #k::MessageField::to_value(#bind))));
-        quote!(#k::Value::map([("kind", #k::Value::str(#kind)), #(#entries),*]))
+        quote!(#k::message::storage::encode(#kind, [#(#entries),*]))
     }
 
     /// The constructor reading every field from the map `v`.
