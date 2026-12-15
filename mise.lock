@@ -277,9 +277,9 @@ url = "https://github.com/odin-lang/Odin/releases/download/dev-2026-10/odin-wind
 url_api = "https://api.github.com/repos/odin-lang/Odin/releases/assets/615725640"
 
 [[tools.rust]]
-version = "1.99.1"
+version = "1.100.1"
 backend = "core:rust"
-specifiers = ["1.99.1"]
+specifiers = ["1.100.1"]
 
 [tools.rust.options]
 components = "clippy,rustfmt"

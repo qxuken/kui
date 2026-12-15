@@ -1628,13 +1628,13 @@ impl ShapeLine {
 
         if forward {
             let mut glyph_end = start_glyph_pos;
-            for glyph_idx in start_glyph_pos..end_glyph_pos {
-                let g_w = word.glyphs[glyph_idx].width(font_size);
+            for glyph in &word.glyphs[start_glyph_pos..end_glyph_pos] {
+                let g_w = glyph.width(font_size);
                 if currently_used_width + glyphs_w + g_w > total_available_width {
                     break;
                 }
                 glyphs_w += g_w;
-                glyph_end = glyph_idx + 1;
+                glyph_end += 1;
             }
             (glyph_end, glyphs_w)
         } else {
@@ -1807,8 +1807,8 @@ impl ShapeLine {
                         word, start, span_index, word_idx, direction, congruent,
                     );
                     let mut w = 0.;
-                    for glyph_idx in start_glyph_pos..end_glyph_pos {
-                        w += word.glyphs[glyph_idx].width(font_size);
+                    for glyph in &word.glyphs[start_glyph_pos..end_glyph_pos] {
+                        w += glyph.width(font_size);
                     }
                     w
                 } else {

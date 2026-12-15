@@ -894,8 +894,8 @@ type Declared = (usize, Min, f32, Min, f32);
 fn declared_clamps(tree: &Tree) -> Vec<Declared> {
     let mut out = Vec::new();
     for (c, end, _) in node_floats(tree) {
-        for i in c..end {
-            let l = &tree.specs[i].layout;
+        for (i, spec) in tree.specs.iter().enumerate().take(end).skip(c) {
+            let l = &spec.layout;
             if l.min_w.deferred() || l.min_h.deferred() || l.max_w < 0.0 || l.max_h < 0.0 {
                 out.push((i, l.min_w, l.max_w, l.min_h, l.max_h));
             }

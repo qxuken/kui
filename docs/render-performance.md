@@ -4,7 +4,7 @@
 
 The [application audit](app-performance.md) follows these measurements through Carnet, Kawoosh, editor access, C snapshots and image uniforms.
 
-From the checkout root, run the [offscreen workload](../scripts/render-cost.rs) with the pinned Rust toolchain. The optional Git revision builds a second, compatible renderer against the current core and dependencies. Comparison mode needs Python 3 and tar. Without a revision the script measures only the checkout and prints capture hashes.
+From the checkout root, run the [offscreen workload](../scripts/render-cost.rs) with the pinned Rust toolchain and Nushell. The optional Git revision builds a second, compatible renderer against the current core and dependencies. Comparison mode also needs tar. Without a revision the script measures only the checkout and prints capture hashes.
 
 ```sh
 KUI_MAPPED_FRAMES=1 sh scripts/render-cost.sh 7424cc5b

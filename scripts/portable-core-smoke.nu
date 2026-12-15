@@ -3,6 +3,13 @@
 
 const ROOT = (path self | path dirname | path dirname)
 
+use rustc-deps.nu
+
+def build-core [target_args: list<string>] {
+    ^cargo build --locked -p kui-core --lib ...$target_args --message-format=json-render-diagnostics
+        | rustc-deps kui_core | lines
+}
+
 def main [] {
     cd $ROOT
     let target = "wasm32-unknown-unknown"
@@ -11,12 +18,12 @@ def main [] {
     let wasm = $"($work)/smoke.wasm"
     mkdir $work
 
-    ^cargo build --locked -p kui-core --lib
-    ^rustc --edition=2024 -L dependency=target/debug/deps --extern kui_core=target/debug/libkui_core.rlib scripts/portable-core-smoke.rs -o $native
+    let native_deps = (build-core [])
+    ^rustc --edition=2024 ...$native_deps scripts/portable-core-smoke.rs -o $native
     let expected = (^$native | str trim)
 
-    ^cargo build --locked -p kui-core --lib --target $target
-    ^rustc --edition=2024 --target $target --crate-type cdylib -L dependency=target/debug/deps -L $"dependency=target/($target)/debug/deps" --extern $"kui_core=target/($target)/debug/libkui_core.rlib" scripts/portable-core-smoke.rs -o $wasm
+    let wasm_deps = (build-core ["--target" $target])
+    ^rustc --edition=2024 --target $target --crate-type cdylib ...$wasm_deps scripts/portable-core-smoke.rs -o $wasm
     let actual = (^node -e 'const fs = require("node:fs"); const mod = new WebAssembly.Module(fs.readFileSync(process.argv[1])); console.log(new WebAssembly.Instance(mod).exports.portable_core_smoke());' $wasm | str trim)
 
     if $expected != $actual {
