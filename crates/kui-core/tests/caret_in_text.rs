@@ -217,3 +217,77 @@ fn the_rect_is_logical_px_at_the_frame_scale() {
     assert!(rows(&laid) >= 2);
     assert_eq!(asked(&mut core, &spans, &style, 90.0), laid);
 }
+
+#[test]
+fn clipped_row_keeps_one_layout_after_other_rows_use_its_scratch() {
+    let mut core = Core::new();
+    let style = mono().nowrap();
+    let spans = [
+        Span::new("fn office() {\t"),
+        Span::new("אב e\u{301}").bold(),
+        Span::new(" } // a row long enough to need horizontal scrolling"),
+    ];
+    let wide = drawn(&mut core, &spans, style, 720., 1.);
+    let original = asked(&mut core, &spans, &style, 720.);
+    let intrinsic = core.measure_rich_text(&spans, &style, None).width;
+    assert!(intrinsic > 180.);
+    // Exercise different word boundaries, glyph counts and bidi levels.
+    for text in ["z".repeat(160), "x y\tא ".repeat(20)] {
+        core.measure_text(&text, &style, None);
+    }
+    let entries = core.text_cache_len();
+    for width in [64., 180., 720.] {
+        let metrics = core.measure_rich_text(&spans, &style, Some(width));
+        assert_eq!(metrics.width, width.min(intrinsic));
+        assert_eq!(asked(&mut core, &spans, &style, width), original);
+        assert_eq!(core.text_cache_len(), entries);
+    }
+    assert_eq!(drawn(&mut core, &spans, style, 64., 1.), wide);
+}
+
+#[test]
+fn right_to_left_row_still_moves_with_its_clipping_width() {
+    let mut core = Core::new();
+    let style = mono().nowrap();
+    let spans = [Span::new("אבגדהוזחטיכלמנסעפצקרשת").bold()];
+    let wide = asked(&mut core, &spans, &style, 110.);
+    let narrow = asked(&mut core, &spans, &style, 40.);
+    assert!((wide[0].x - narrow[0].x - 70.).abs() < 0.001);
+    assert_eq!(asked(&mut core, &spans, &style, 110.), wide);
+}
+
+#[test]
+fn a_shared_caret_row_survives_an_edit_while_another_node_reads_it() {
+    let style = mono().nowrap();
+    let text = "a".repeat(100);
+    for previous in [true, false] {
+        let mut core = Core::new();
+        let size = Size::new(1200., 100.);
+        for n in 90..94 {
+            let mut ui = core.frame(size, 1.);
+            ui.caret_in_text(&text[..n], &style, None, n).unwrap();
+            ui.finish();
+        }
+        // The oldest caret layout is also a label, with no caret query.
+        let mut ui = core.frame(size, 1.);
+        let label = ui.text_in(NodeSpec::row(), &text[..90], style);
+        ui.finish();
+        let expected = core.caret_rect(label, 90).unwrap();
+        if !previous {
+            core.frame(size, 1.).finish();
+        }
+        let mut ui = core.frame(size, 1.);
+        if !previous {
+            assert_eq!(label, ui.text_in(NodeSpec::row(), &text[..90], style));
+        }
+        let edited = ui.caret_in_text(&text, &style, None, text.len()).unwrap();
+        assert!(edited.x > expected.x);
+        if previous {
+            assert_eq!(ui.caret_rect(label, 90), Some(expected));
+        }
+        ui.finish();
+        if !previous {
+            assert_eq!(core.caret_rect(label, 90), Some(expected));
+        }
+    }
+}

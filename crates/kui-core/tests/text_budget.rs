@@ -17,11 +17,13 @@ use kui_core::{Color, Core, DEFAULT_TEXT_CACHE_BYTES, NodeSpec, QuadKind, Size, 
 
 struct Counting;
 static REQUESTS: AtomicUsize = AtomicUsize::new(0);
+static REQUESTED_BYTES: AtomicUsize = AtomicUsize::new(0);
 static LIVE: AtomicUsize = AtomicUsize::new(0);
 
 unsafe impl GlobalAlloc for Counting {
     unsafe fn alloc(&self, l: Layout) -> *mut u8 {
         REQUESTS.fetch_add(1, Ordering::Relaxed);
+        REQUESTED_BYTES.fetch_add(l.size(), Ordering::Relaxed);
         LIVE.fetch_add(l.size(), Ordering::Relaxed);
         unsafe { System.alloc(l) }
     }
@@ -65,15 +67,27 @@ fn line(row: usize, salt: usize, cols: usize) -> String {
 /// One frame of `rows` lines, all new for this `salt`; returns the glyph
 /// quads it emitted.
 fn stream_frame(core: &mut Core, salt: usize, rows: usize, cols: usize) -> usize {
+    stream_with_style(
+        core,
+        salt,
+        rows,
+        cols,
+        TextStyle::new(13.0).mono().line_height(18.0),
+    )
+}
+
+fn stream_with_style(
+    core: &mut Core,
+    salt: usize,
+    rows: usize,
+    cols: usize,
+    style: TextStyle,
+) -> usize {
     let mut ui = core.frame(Size::new(1920.0, 1080.0), 2.0);
     ui.configure_root(NodeSpec::column().fill().bg(Color::rgb8(0, 0, 0)));
     for r in 0..rows {
         let t = line(r, salt, cols);
-        ui.text_in(
-            NodeSpec::row().height(18.0),
-            &t,
-            TextStyle::new(13.0).mono().line_height(18.0),
-        );
+        ui.text_in(NodeSpec::row().height(18.0), &t, style);
     }
     ui.finish();
     let (dl, _) = core.output();
@@ -132,20 +146,23 @@ fn a_stream_of_new_text_settles_at_the_budget() {
 #[test]
 fn the_estimate_tracks_the_allocator() {
     let _serial = serial();
-    let mut core = Core::new();
-    stream_frame(&mut core, 0, 50, 200);
-    let b0 = live();
-    let e0 = core.text_cache_bytes();
-    for salt in 1..=4 {
-        stream_frame(&mut core, salt, 50, 200);
+    let regular = TextStyle::new(13.0).mono().line_height(18.0);
+    for style in [regular, regular.nowrap()] {
+        let mut core = Core::new();
+        stream_with_style(&mut core, 0, 50, 200, style);
+        let b0 = live();
+        let e0 = core.text_cache_bytes();
+        for salt in 1..=4 {
+            stream_with_style(&mut core, salt, 50, 200, style);
+        }
+        let measured = live() - b0;
+        let estimated = core.text_cache_bytes() - e0;
+        let ratio = estimated as f64 / measured as f64;
+        assert!(
+            (0.7..=1.6).contains(&ratio),
+            "estimate {estimated} B against {measured} B live: ratio {ratio:.2}"
+        );
     }
-    let measured = live() - b0;
-    let estimated = core.text_cache_bytes() - e0;
-    let ratio = estimated as f64 / measured as f64;
-    assert!(
-        (0.7..=1.6).contains(&ratio),
-        "estimate {estimated} B against {measured} B live: ratio {ratio:.2}"
-    );
 }
 
 /// The promise the budget must not break: what the last frame drew is
@@ -279,4 +296,153 @@ fn editing_one_line_reuses_the_other_access_runs() {
         "{requests} allocations for {} runs",
         runs.len()
     );
+}
+
+/// An editor measures both edges of the caret cell, then draws the row
+/// with syntax highlighting. Every keystroke changes all three cache keys.
+/// Count allocation traffic including replacement buffers on growth.
+#[test]
+fn typing_into_a_highlighted_row_bounds_requested_bytes() {
+    let bytes = highlighted_edit_bytes(false);
+    assert!(bytes < 100_000, "{bytes} bytes per edit");
+}
+
+/// Both caret queries and paint share a single rich layout in Kawoosh.
+#[test]
+fn typing_with_shared_caret_layout_bounds_requested_bytes() {
+    let bytes = highlighted_edit_bytes(true);
+    assert!(bytes < 10_000, "{bytes} bytes per edit");
+}
+
+fn highlighted_edit_bytes(shared: bool) -> usize {
+    use kui_core::text::Span;
+    let _guard = serial();
+    let mut core = Core::new();
+    let mut prefix = "a".repeat(128);
+    let mut row = String::with_capacity(256);
+    let mut frame = |prefix: &str| {
+        row.clear();
+        row.push_str(prefix);
+        row.push_str("pub fn double(x: usize) -> usize { x * 2 }");
+        let style = TextStyle::new(14.0).mono().nowrap();
+        let mut ui = core.frame(Size::new(2400., 100.), 1.);
+        ui.configure_root(NodeSpec::column().fill());
+        let spans = [
+            Span::new(prefix),
+            Span::new("pub fn").color(Color::rgb8(180, 80, 40)),
+            Span::new(&row[prefix.len() + 6..]),
+        ];
+        let mut edge = |offset| {
+            if shared {
+                ui.caret_in_rich_text(&spans, &style, None, offset)
+                    .unwrap()
+                    .x
+            } else {
+                ui.measure_text(&row[..offset], &style, None).width
+            }
+        };
+        let left = edge(prefix.len());
+        assert!(edge(prefix.len() + 1) > left);
+        ui.rich_text(&spans, style);
+        ui.finish();
+        assert!(core.output().0.quads.len() >= prefix.len());
+    };
+    for _ in 0..8 {
+        frame(&prefix);
+        prefix.push('a');
+    }
+    let before = REQUESTED_BYTES.load(Ordering::Relaxed);
+    for _ in 0..32 {
+        frame(&prefix);
+        prefix.push('a');
+    }
+    (REQUESTED_BYTES.load(Ordering::Relaxed) - before) / 32
+}
+
+/// Moving a style boundary well beyond the visible text rekeys the
+/// whole line. Only the chunks that need shaping should collect spans.
+#[test]
+fn hashing_offscreen_rich_chunks_does_not_allocate_per_chunk() {
+    use kui_core::text::Span;
+    let _guard = serial();
+    let mut core = Core::new();
+    let text = "some text ".repeat(16_000);
+    let style = TextStyle::new(14.).mono().nowrap();
+    let mut measure = |at| {
+        core.measure_rich_text(
+            &[
+                Span::new(&text[..at]),
+                Span::new(&text[at..]).color(Color::rgb8(180, 80, 40)),
+            ],
+            &style,
+            None,
+        )
+    };
+    let first = measure(80_000);
+    let before = REQUESTS.load(Ordering::Relaxed);
+    let second = measure(80_001);
+    let requests = REQUESTS.load(Ordering::Relaxed) - before;
+    assert_eq!(first.width, second.width);
+    assert!(requests < 48, "{requests} requests to rekey a long line");
+}
+
+#[test]
+fn rolling_caret_rows_keep_recent_undo_and_release_their_budget() {
+    let _guard = serial();
+    let mut core = Core::new();
+    let style = TextStyle::new(14.).mono().nowrap();
+    let text = "x".repeat(512);
+    let frame = |core: &mut Core, n| {
+        let mut ui = core.frame(Size::new(4800., 100.), 1.);
+        ui.configure_root(NodeSpec::column().fill());
+        ui.text(&text[..n], style);
+        let caret = ui.caret_in_text(&text[..n], &style, None, n).unwrap();
+        ui.finish();
+        caret
+    };
+    let mut seen = Vec::new();
+    for n in (128..=512).rev().step_by(4) {
+        seen.push((n, frame(&mut core, n)));
+    }
+    assert_eq!(core.text_cache_len(), 4);
+    // The backing vectors still have room for their longest version.
+    assert!(core.text_cache_bytes() >= 4 * 500 * 100);
+    let charge = core.text_cache_bytes();
+    for &(n, caret) in seen.iter().rev().take(4) {
+        assert_eq!(frame(&mut core, n), caret);
+        assert_eq!(core.text_cache_bytes(), charge, "undo should hit");
+    }
+    core.set_text_cache_budget(1);
+    for _ in 0..2 {
+        core.frame(Size::new(4800., 100.), 1.).finish();
+    }
+    assert_eq!(core.text_cache_bytes(), 0);
+    assert_eq!(core.text_cache_len(), 0);
+    assert_eq!(frame(&mut core, 128), seen.last().unwrap().1);
+}
+
+#[test]
+fn returning_to_an_older_edit_keeps_the_redo_path_hot() {
+    let _guard = serial();
+    let mut core = Core::new();
+    let style = TextStyle::new(14.).mono().nowrap();
+    let text = "a".repeat(200);
+    let mut visit = |n| {
+        let mut ui = core.frame(Size::new(2400., 100.), 1.);
+        ui.configure_root(NodeSpec::column().fill());
+        ui.text(&text[..n], style);
+        let caret = ui.caret_in_text(&text[..n], &style, None, n).unwrap();
+        ui.finish();
+        caret
+    };
+    let positions: Vec<_> = (128..=192).map(&mut visit).collect();
+    for n in (160..192).rev() {
+        assert_eq!(visit(n), positions[n - 128]);
+    }
+    let before = REQUESTED_BYTES.load(Ordering::Relaxed);
+    for n in 161..=192 {
+        assert_eq!(visit(n), positions[n - 128]);
+    }
+    let bytes = REQUESTED_BYTES.load(Ordering::Relaxed) - before;
+    assert!(bytes < 8_192, "{bytes} bytes for redo");
 }

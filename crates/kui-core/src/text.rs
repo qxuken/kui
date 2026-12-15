@@ -31,6 +31,8 @@ use crate::value::Value;
 /// weight and a glyph marked for synthetic bold is drawn bold, neither of
 /// which cosmic-text's cache does.
 pub(crate) struct Raster {
+    /// Scratch for the next decorated or multicolour run.
+    places: Places,
     ctx: swash::scale::ScaleContext,
     /// Each face's `wght` axis, read once: `None` for a face without one.
     axes: FxHashMap<cosmic_text::fontdb::ID, Option<crate::weights::WghtAxis>>,
@@ -59,6 +61,7 @@ pub(crate) fn hints_at(scale: f32, platform: crate::rules::Platform) -> bool {
 impl Raster {
     fn new(hint: bool) -> Self {
         Self {
+            places: Places::default(),
             ctx: swash::scale::ScaleContext::new(),
             axes: FxHashMap::default(),
             subpixel: false,
@@ -260,14 +263,17 @@ pub const DEFAULT_TEXT_CACHE_BYTES: usize = 64 << 20;
 /// What one cache entry costs, estimated: a fixed floor (the `Buffer`, its
 /// line, the attrs list, the entry itself) plus a per-glyph rate that
 /// covers cosmic-text's `ShapeGlyph` and `LayoutGlyph`, our
-/// `GlyphTemplate`, and the entry's share of the shape-run cache. Measured
-/// on 2026-09-07 with a counting allocator around a `Core` drawing 50 new
-/// lines a frame: 7.6 KB per 10-glyph line, 22 KB per 40, 92 KB per 200
-/// (cosmic-text's own `Buffer` is 284 B/glyph of that and the shape-run
-/// cache 118 B/glyph). The estimate lands within ~10% of those, on the
-/// high side, so the budget errs toward evicting.
+/// `GlyphTemplate`, and the entry's share of the shape-run cache.
+/// The original rate included growth slack in the layout and template
+/// vectors. Keep that headroom for wrapping and rich text. With those
+/// vectors sized from glyph counts, the random ASCII stream in
+/// `tests/text_budget.rs` held about 6.9, 18 and 76 KB per 10-, 40- and
+/// 200-column line on arm64 macOS, roughly 75% of the charge.
 const ENTRY_BASE_BYTES: usize = 4096;
 const ENTRY_GLYPH_BYTES: usize = 480;
+// A fixed layout gives back its ShapeLine. At 200 columns the stream
+// holds about 54 KB live per line, versus 75 KB for the reflowable case.
+const FIXED_GLYPH_BYTES: usize = 336;
 
 /// A non-wrapping text at least this long is shaped in chunks: a minified
 /// bundle, a log line with a blob in it, a base64 field.
@@ -293,6 +299,52 @@ const COPY_SALT: u64 = 0x5f5f_636f_7079_5f5f;
 const EVICT_TO_NUMERATOR: usize = 3;
 const EVICT_TO_DENOMINATOR: usize = 4;
 
+/// The last four distinct fixed layouts queried for a caret, newest
+/// first. Store only keys. The normal text budget owns every buffer.
+#[derive(Default)]
+struct CaretRows {
+    recent: [Option<u64>; 4],
+    recycled: std::collections::VecDeque<u64>,
+}
+
+impl CaretRows {
+    fn visit(&mut self, key: u64) {
+        if self.recent[0] == Some(key) {
+            return;
+        }
+        let end = self
+            .recent
+            .iter()
+            .position(|k| *k == Some(key))
+            .unwrap_or(self.recent.len() - 1);
+        self.recent[..=end].rotate_right(1);
+        self.recent[0] = Some(key);
+    }
+
+    fn recycle_oldest(&mut self, key: u64) {
+        // Remember just enough history to distinguish continued typing
+        // from revisiting dropped edits. Give revisits fresh storage so
+        // walking backward doesn't consume the layouts needed for redo.
+        const HISTORY: usize = 32;
+        if self.recycled.capacity() == 0 {
+            self.recycled.reserve_exact(HISTORY);
+        } else if self.recycled.len() == HISTORY {
+            self.recycled.pop_front();
+        }
+        self.recycled.push_back(key);
+        self.recent[self.recent.len() - 1] = None;
+    }
+}
+
+/// Only the backing stores survive an edit. Layout validity, access data,
+/// frame claims and atlas stamps are initialized afresh in `CachedText::new`.
+struct RunStorage {
+    buffer: Buffer,
+    glyphs: Vec<GlyphTemplate>,
+    deco: Vec<DecoTemplate>,
+    span_deco: Vec<SpanDeco>,
+}
+
 pub(crate) struct CachedText {
     access: std::sync::OnceLock<u64>,
     buffer: Buffer,
@@ -309,6 +361,8 @@ pub(crate) struct CachedText {
     /// The content may run past the node's width (no-wrap, ellipsis):
     /// report the box width and clip glyphs to it.
     clamp_w: bool,
+    /// The box can clip this layout at any width without moving glyphs.
+    fixed_layout: bool,
     last_used: u64,
     /// What this entry costs the budget (see `ENTRY_BASE_BYTES`).
     bytes: usize,
@@ -717,19 +771,18 @@ struct OwnedSpan {
 /// side, with the same attributes — its background rects meet at the cut.
 fn chunk_spans<'a>(
     content: &'a str,
-    spans: &[OwnedSpan],
+    spans: &'a [OwnedSpan],
     start: usize,
     end: usize,
-) -> Vec<Span<'a>> {
+) -> impl Iterator<Item = Span<'a>> {
     let first = spans.partition_point(|s| s.end <= start);
     spans[first..]
         .iter()
-        .take_while(|s| s.start < end)
-        .filter_map(|s| {
+        .take_while(move |s| s.start < end)
+        .filter_map(move |s| {
             let (a, b) = (s.start.max(start), s.end.min(end));
             (a < b).then(|| s.attrs.span(&content[a..b]))
         })
-        .collect()
 }
 
 struct FrameText {
@@ -1378,6 +1431,7 @@ pub struct TextSystem {
     /// Every shaped run and every long line, by key — a long line's key
     /// is salted (`LONG_SALT`) and its chunks are runs beside it.
     entries: FxHashMap<u64, Entry>,
+    caret_rows: CaretRows,
     /// The sum of the entries' `bytes`, kept exact against inserts and
     /// removals so a frame inside its budget costs one comparison.
     bytes: usize,
@@ -1801,6 +1855,7 @@ impl TextSystem {
             raster: Raster::new(hint),
             joins: Vec::new(),
             entries: FxHashMap::default(),
+            caret_rows: CaretRows::default(),
             bytes: 0,
             budget: DEFAULT_TEXT_CACHE_BYTES,
             frame: Kept::default(),
@@ -1940,8 +1995,7 @@ impl TextSystem {
         self.joins.clear();
         // Scale change invalidates every physical-px measurement.
         if (scale - self.scale).abs() > f32::EPSILON {
-            self.entries.clear();
-            self.bytes = 0;
+            self.forget_shaped();
         }
         self.scale = scale;
         self.frame.begin(keep_prev);
@@ -1995,7 +2049,68 @@ impl TextSystem {
     /// weights a family is asked at changed under them.
     pub(crate) fn forget_shaped(&mut self) {
         self.entries.clear();
+        self.caret_rows = CaretRows::default();
         self.bytes = 0;
+    }
+
+    /// Recycle the oldest caret row on a nearby miss. Test last use
+    /// independently of the caret history. Another node may still draw
+    /// this version, or a query may read it from the previous frame.
+    fn take_caret_row(
+        &mut self,
+        incoming: u64,
+        content: &str,
+        style: &TextStyle,
+    ) -> Option<CachedText> {
+        let key = self.caret_rows.recent.last().copied().flatten()?;
+        if style.wrap != TextWrap::None
+            || style.ellipsis
+            || style.initial_letter >= 2
+            || content.len() >= LONG_LINE_BYTES
+        {
+            return None;
+        }
+        let old = self.run(key)?;
+        if !old.fixed_layout
+            || old.last_used >= self.frame_no.saturating_sub(1)
+            || !nearby_edit(&old.content, content)
+            || has_line_break(content)
+            || self.caret_rows.recycled.contains(&incoming)
+        {
+            return None;
+        }
+        let Entry::Run(row) = self.entries.remove(&key)? else {
+            unreachable!("checked above")
+        };
+        self.caret_rows.recycle_oldest(key);
+        self.bytes -= row.bytes;
+        Some(row)
+    }
+
+    fn run_storage(&mut self, key: u64, content: &str, style: &TextStyle) -> RunStorage {
+        let mut buffer = new_buffer(style, self.scale);
+        if let Some(mut old) = self.take_caret_row(key, content, style) {
+            // Both set_text and set_rich_text_ranges invalidate and refill
+            // every line. The shaper drains its old layout glyph vectors.
+            buffer.lines = old.buffer.lines;
+            old.glyphs.clear();
+            old.deco.clear();
+            old.span_deco.clear();
+            RunStorage {
+                buffer,
+                glyphs: old.glyphs,
+                deco: old.deco,
+                span_deco: old.span_deco,
+            }
+        } else {
+            buffer.lines.reserve_exact(1);
+            RunStorage {
+                buffer,
+                glyphs: Vec::new(),
+                deco: Vec::new(),
+                span_deco: Vec::new(),
+            }
+        }
     }
 
     /// Inserts a fresh entry, charging it to the budget.
@@ -2088,14 +2203,13 @@ impl TextSystem {
         fs: &mut FontSystem,
     ) -> u64 {
         let frame_no = self.frame_no;
-        let scale = self.scale;
         if !self.entries.contains_key(&key) {
             self.shaped += 1;
-            let mut buffer = new_buffer(fs, style, scale);
+            let mut storage = self.run_storage(key, content, style);
             // At the family's regular (or its bold, F150), as a span or a
             // cell is: a family with no 400 face asked at 400 falls back
             // to another family (F100).
-            buffer.set_text(
+            storage.buffer.set_text(
                 &one_paragraph(content),
                 &res.weights_of(style.family).apply(
                     Attrs::new()
@@ -2106,14 +2220,9 @@ impl TextSystem {
                 Shaping::Advanced,
                 None,
             );
-            let entry = CachedText::new(
-                buffer,
-                content.to_string(),
-                style,
-                vec![SpanDeco::of_style(style)],
-                fs,
-                frame_no,
-            );
+            storage.span_deco.reserve_exact(1);
+            storage.span_deco.push(SpanDeco::of_style(style));
+            let entry = CachedText::new(storage, content.to_string(), style, fs, frame_no);
             self.insert(key, Entry::Run(entry));
         }
         self.entries
@@ -2358,7 +2467,7 @@ impl TextSystem {
         if !could_be_long(len, base) {
             return self.intern_rich(spans, base, res, fs);
         }
-        let key = Self::rich_key(spans, base, self.scale);
+        let key = Self::rich_key(spans.iter().copied(), base, self.scale);
         let long_key = key ^ LONG_SALT;
         let frame_no = self.frame_no;
         if let Some(e) = self.entries.get_mut(&long_key) {
@@ -2420,7 +2529,8 @@ impl TextSystem {
                 key: if spans.is_empty() {
                     Self::style_key(&content[start..end], style, scale)
                 } else {
-                    Self::rich_key(&chunk_spans(&content, &spans, start, end), style, scale)
+                    // Hash all chunks directly. Only a chunk we shape needs a span vector.
+                    Self::rich_key(chunk_spans(&content, &spans, start, end), style, scale)
                 },
                 width: None,
                 tab: None,
@@ -2489,7 +2599,7 @@ impl TextSystem {
         if spans.is_empty() {
             self.intern(&content[start..end], style, res, fs)
         } else {
-            let spans = chunk_spans(content, spans, start, end);
+            let spans: Vec<_> = chunk_spans(content, spans, start, end).collect();
             self.intern_rich(&spans, style, res, fs)
         }
     }
@@ -2764,6 +2874,9 @@ impl TextSystem {
         let scale = self.scale;
         let entry = self.run_mut(key).expect("just interned");
         let target = wrap_target(entry, max_w, scale);
+        if entry.fixed_layout {
+            return (key, target);
+        }
         let key = if entry.claimed != u64::MAX && wrap_differs(entry.wrap, target) {
             self.wrap_copy(key, target, fs)
         } else {
@@ -2833,7 +2946,11 @@ impl TextSystem {
             return Some(Rect::new(x / scale, y / scale, 0.0, line_h / scale));
         }
         let (key, _) = self.laid_at(key, fs, max_w);
-        let (x, top, h) = self.run(key)?.caret_local(byte)?;
+        let row = self.run(key)?;
+        let (x, top, h) = row.caret_local(byte)?;
+        if row.fixed_layout {
+            self.caret_rows.visit(key);
+        }
         Some(Rect::new(x / scale, top / scale, 0.0, h / scale))
     }
 
@@ -2868,14 +2985,14 @@ impl TextSystem {
         res: &Resources,
         fs: &mut FontSystem,
     ) -> u64 {
-        let key = Self::rich_key(spans, base, self.scale);
+        let key = Self::rich_key(spans.iter().copied(), base, self.scale);
         self.intern_rich_keyed(key, spans, base, res, fs)
     }
 
     /// The cache key of a rich paragraph: the base style's, then every
     /// span's text and attributes in order. Never a plain text's key for
     /// the same content.
-    fn rich_key(spans: &[Span<'_>], base: &TextStyle, scale: f32) -> u64 {
+    fn rich_key<'a>(spans: impl Iterator<Item = Span<'a>>, base: &TextStyle, scale: f32) -> u64 {
         use crate::key::{mix_content, mix_word};
 
         let pair = |a: f32, b: f32| u64::from(a.to_bits()) | (u64::from(b.to_bits()) << 32);
@@ -2929,7 +3046,6 @@ impl TextSystem {
         let frame_no = self.frame_no;
         let scale = self.scale;
         if !self.entries.contains_key(&key) {
-            let mut buffer = new_buffer(fs, base, scale);
             let family = res.family_of(base.family);
             let weights = res.weights_of(base.family);
             let features = cosmic_features(&base.features);
@@ -2938,7 +3054,10 @@ impl TextSystem {
             // glyph that names its own, so a line holding only a smaller
             // span would otherwise come out shorter than the paragraph's.
             let sized = spans.iter().any(|s| s.size.is_some());
-            let texts: Vec<_> = spans.iter().map(|s| one_paragraph(s.text)).collect();
+            let mut content = String::with_capacity(spans.iter().map(|s| s.text.len()).sum());
+            for span in spans {
+                content.push_str(span.text);
+            }
             let metrics_of = |size: Option<f32>| {
                 let size = size.unwrap_or(base.size);
                 let ratio = if base.size > 0.0 {
@@ -2951,7 +3070,11 @@ impl TextSystem {
             // Each span's index rides its glyphs as metadata, which is how
             // the decoration rects find their span after layout. A span
             // with a face of its own is shaped in it, at its weights.
-            buffer.set_rich_text(
+            // one_paragraph preserves byte offsets, including at span boundaries.
+            let mut end = 0;
+            let mut storage = self.run_storage(key, &content, base);
+            storage.buffer.set_rich_text_ranges(
+                &one_paragraph(&content),
                 spans.iter().enumerate().map(|(i, s)| {
                     let (family, weights) = match s.family {
                         Some(f) => (res.family_of(f), res.weights_of(f)),
@@ -2969,7 +3092,9 @@ impl TextSystem {
                     if sized {
                         attrs = attrs.metrics(metrics_of(s.size));
                     }
-                    (&*texts[i], attrs)
+                    let start = end;
+                    end += s.text.len();
+                    (attrs, start..end)
                 }),
                 &{
                     let attrs = weights.apply(
@@ -2985,32 +3110,31 @@ impl TextSystem {
                 Shaping::Advanced,
                 None,
             );
-            let content = spans.iter().map(|s| s.text).collect::<String>();
             let mut start = 0u32;
-            let decos = spans
-                .iter()
-                .map(|s| SpanDeco {
-                    start: {
-                        let at = start;
-                        start += s.text.len() as u32;
-                        at
-                    },
-                    color: s.color.map(shaped_color),
-                    underline: s.underline || base.underline,
-                    // The span's own where it says, else the paragraph's.
-                    underline_color: s.underline_color.or(base.underline_color),
-                    underline_style: if s.underline {
-                        s.underline_style
-                    } else {
-                        base.underline_style
-                    },
-                    strikethrough: s.strikethrough || base.strikethrough,
-                    bg: s.bg,
-                    bg_radius: s.bg_radius,
-                    bg_pad: s.bg_pad,
-                })
-                .collect();
-            let entry = CachedText::new(buffer, content, base, decos, fs, frame_no);
+            if storage.span_deco.capacity() == 0 {
+                storage.span_deco.reserve_exact(spans.len());
+            }
+            storage.span_deco.extend(spans.iter().map(|s| SpanDeco {
+                start: {
+                    let at = start;
+                    start += s.text.len() as u32;
+                    at
+                },
+                color: s.color.map(shaped_color),
+                underline: s.underline || base.underline,
+                // The span's own where it says, else the paragraph's.
+                underline_color: s.underline_color.or(base.underline_color),
+                underline_style: if s.underline {
+                    s.underline_style
+                } else {
+                    base.underline_style
+                },
+                strikethrough: s.strikethrough || base.strikethrough,
+                bg: s.bg,
+                bg_radius: s.bg_radius,
+                bg_pad: s.bg_pad,
+            }));
+            let entry = CachedText::new(storage, content, base, fs, frame_no);
             self.insert(key, Entry::Run(entry));
         }
         self.entries
@@ -3034,6 +3158,9 @@ impl TextSystem {
     fn ensure_wrap(&mut self, id: TextId, max_w_logical: f32, fs: &mut FontSystem) {
         let (scale, frame_no) = (self.scale, self.frame_no);
         let entry = self.entry_mut(id);
+        if entry.fixed_layout {
+            return;
+        }
         let target = wrap_target(entry, Some(max_w_logical), scale);
         if entry.claimed == frame_no && wrap_differs(entry.claimed_wrap, target) {
             self.own_wrap(id, target, fs);
@@ -3697,6 +3824,18 @@ fn build_templates(
             entry.glyphs.clear();
             entry.deco.clear();
             let lines = line_cap(entry.max_lines);
+            // Usually one template per laid-out glyph. Ink split across
+            // colours can still grow the vector. Only count visible runs
+            // on the first build, never on hits or atlas refreshes.
+            if entry.glyphs.capacity() == 0 {
+                let count = entry
+                    .buffer
+                    .layout_runs()
+                    .take(lines)
+                    .map(|r| r.glyphs.len())
+                    .sum();
+                entry.glyphs.reserve_exact(count);
+            }
             let decorated = entry.span_deco.iter().any(SpanDeco::any);
             // Spans painted apart: a glyph's ink may lie over another's
             // place (backlog F162). One colour throughout costs nothing.
@@ -3706,7 +3845,7 @@ fn build_templates(
             } else {
                 Vec::new()
             };
-            let mut places = Places::default();
+            let mut places = std::mem::take(&mut raster.places);
             for run in entry.buffer.layout_runs().take(lines) {
                 // Where this run's templates start: moved together once
                 // built, when the run is drawn away from where the buffer
@@ -3778,6 +3917,14 @@ fn build_templates(
                         (d.y, d.h) = (i.rect.y, i.rect.h);
                     }
                 }
+            }
+            // Keep one line of scratch. An unusually large paragraph
+            // or ligature should not set the high-water mark forever.
+            if places.parts.capacity() <= LONG_LINE_BYTES
+                && places.by_x.capacity() <= LONG_LINE_BYTES
+                && places.cuts.capacity() <= LONG_LINE_BYTES
+            {
+                raster.places = places;
             }
             // Emission stops at the first line below the clip, so the
             // templates go line by line: an initial's run comes first and
@@ -3924,6 +4071,26 @@ fn could_be_long(len: usize, style: &TextStyle) -> bool {
         && style.initial_letter < 2
 }
 
+/// A small contiguous change to a caret row is a candidate for reuse.
+/// This only selects storage to evict. Cache hits always use the full key.
+fn nearby_edit(old: &str, new: &str) -> bool {
+    let (a, b) = (old.as_bytes(), new.as_bytes());
+    // Leave at least three quarters of the shorter row in common.
+    // Limit the splice on long rows so a large paste gets fresh storage.
+    let limit = (a.len().min(b.len()) / 4).min(32);
+    if a.len().abs_diff(b.len()) > limit || a == b {
+        return false;
+    }
+    let prefix = a.iter().zip(b).take_while(|(x, y)| x == y).count();
+    let suffix = a[prefix..]
+        .iter()
+        .rev()
+        .zip(b[prefix..].iter().rev())
+        .take_while(|(x, y)| x == y)
+        .count();
+    a.len().max(b.len()) - prefix - suffix <= limit
+}
+
 /// Whether the content breaks lines of its own — a byte scan, since the
 /// `str` pattern search is per character, 32 bytes a step with no exit
 /// inside one: a loop that can stop at any byte is a loop the compiler
@@ -3999,6 +4166,7 @@ impl Places {
     ) {
         use unicode_segmentation::UnicodeSegmentation;
         self.parts.clear();
+        self.parts.reserve(run.glyphs.len());
         let last = spans.len().saturating_sub(1);
         for (gi, g) in run.glyphs.iter().enumerate() {
             // A glyph's metadata is the span its first byte is in.
@@ -4046,6 +4214,7 @@ impl Places {
         self.by_x.clear();
         if painted {
             let parts = &self.parts;
+            self.by_x.reserve(parts.len());
             self.by_x.extend(
                 (0..parts.len() as u32).filter(|&k| parts[k as usize].x1 > parts[k as usize].x0),
             );
@@ -5382,7 +5551,29 @@ fn caret_x(run: &cosmic_text::LayoutRun<'_>, index: usize) -> f32 {
         .iter()
         .find(|g| g.start <= index && index < g.end)
     {
-        return if g.level.is_rtl() { g.x + g.w } else { g.x };
+        // Use the same equal grapheme shares as Places when a ligature
+        // spans several characters. An interior byte of a grapheme
+        // stays at its leading edge, even inside a UTF-8 scalar.
+        use unicode_segmentation::UnicodeSegmentation;
+        let offset = if index == g.start {
+            0.0
+        } else {
+            let cluster = &run.text[g.start..g.end];
+            let mut before = 0;
+            let mut total = 0;
+            for (start, _) in cluster.grapheme_indices(true) {
+                if g.start + start <= index {
+                    before = total;
+                }
+                total += 1;
+            }
+            g.w / total.max(1) as f32 * before as f32
+        };
+        return if g.level.is_rtl() {
+            g.x + g.w - offset
+        } else {
+            g.x + offset
+        };
     }
     match run.glyphs.last() {
         Some(g) if !g.level.is_rtl() => g.x + g.w,
@@ -5521,14 +5712,24 @@ impl CachedText {
     }
 
     fn new(
-        mut buffer: Buffer,
+        storage: RunStorage,
         content: String,
         style: &TextStyle,
-        span_deco: Vec<SpanDeco>,
         fs: &mut FontSystem,
         frame_no: u64,
     ) -> Self {
-        buffer.shape_until_scroll(fs, false);
+        let RunStorage {
+            mut buffer,
+            glyphs: templates,
+            deco,
+            span_deco,
+        } = storage;
+        let fixed_layout = if style.initial_letter < 2 {
+            buffer.layout_for_display(fs)
+        } else {
+            buffer.shape_until_scroll(fs, false);
+            false
+        };
         let max_lines = line_budget(style);
         // A drop cap where the text asks for one and can have it: not
         // under a line budget, which counts the lines it moves, and not
@@ -5540,17 +5741,37 @@ impl CachedText {
             .map(Box::new);
         let (intrinsic, _) = measure_run(&buffer, max_lines, initial.as_deref());
         let glyphs: usize = buffer.layout_runs().map(|r| r.glyphs.len()).sum();
+        let glyph_bytes = if fixed_layout {
+            FIXED_GLYPH_BYTES
+        } else {
+            ENTRY_GLYPH_BYTES
+        };
+        // An edit can repeatedly shorten a row. Its vectors keep their
+        // high-water capacity, so charge at least the storage we carry.
+        let retained = if let [line] = &buffer.lines[..] {
+            line.layout_opt()
+                .and_then(|layout| layout.first())
+                .map_or(0, |l| {
+                    l.glyphs.capacity() * size_of::<cosmic_text::LayoutGlyph>()
+                })
+                + templates.capacity() * size_of::<GlyphTemplate>()
+                + deco.capacity() * size_of::<DecoTemplate>()
+                + span_deco.capacity() * size_of::<SpanDeco>()
+        } else {
+            0
+        };
         Self {
             buffer,
-            bytes: ENTRY_BASE_BYTES + content.len() + ENTRY_GLYPH_BYTES * glyphs,
+            bytes: ENTRY_BASE_BYTES + content.len() + (glyph_bytes * glyphs).max(retained),
             content,
             wrap: None,
             intrinsic,
             max_lines,
             clamp_w: style.wrap == TextWrap::None || style.ellipsis,
+            fixed_layout,
             last_used: frame_no,
-            glyphs: Vec::new(),
-            deco: Vec::new(),
+            glyphs: templates,
+            deco,
             span_deco,
             access: Default::default(),
             glyphs_built_for: None,
@@ -5573,6 +5794,7 @@ impl CachedText {
             intrinsic: self.intrinsic,
             max_lines: self.max_lines,
             clamp_w: self.clamp_w,
+            fixed_layout: self.fixed_layout,
             last_used: frame_no,
             bytes: self.bytes,
             glyphs: Vec::new(),
@@ -5693,9 +5915,9 @@ pub(crate) fn one_paragraph(s: &str) -> std::borrow::Cow<'_, str> {
 
 /// A buffer set up for the style's line breaking: cosmic-text's wrap mode,
 /// plus tail ellipsizing at the line budget when asked for.
-fn new_buffer(fs: &mut FontSystem, style: &TextStyle, scale: f32) -> Buffer {
+fn new_buffer(style: &TextStyle, scale: f32) -> Buffer {
     let metrics = shaper_metrics(style.size * scale, style.line_height * scale);
-    let mut buffer = Buffer::new(fs, metrics);
+    let mut buffer = Buffer::new_empty(metrics);
     buffer.set_wrap(match style.wrap {
         TextWrap::Word | TextWrap::BreakSpaces => Wrap::WordOrGlyph,
         TextWrap::Glyph => Wrap::Glyph,

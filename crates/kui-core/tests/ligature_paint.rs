@@ -95,6 +95,18 @@ fn a_ligature_across_two_colours_is_painted_in_slices_at_the_caret_between_them(
         "f's place is half the ligature: {bg:?}"
     );
     let caret_x = bg.rect.x + bg.rect.w;
+    let caret = core
+        .caret_in_rich_text(
+            &[
+                Span::new("f").color(RED).bg(GRAY),
+                Span::new("i").color(BLUE),
+            ],
+            &style,
+            None,
+            1,
+        )
+        .unwrap();
+    assert!((caret.x - bg.rect.w).abs() < 0.01, "{caret:?} vs {bg:?}");
 
     let slices = glyphs(&mut core);
     assert_eq!(slices.len(), 2, "one slice a colour: {slices:?}");
@@ -224,5 +236,34 @@ fn a_coding_font_s_ligature_keeps_each_character_s_colour_in_its_cell() {
                 }
             }
         }
+    }
+}
+
+#[test]
+fn reused_word_and_paint_buffers_follow_the_current_spans() {
+    let mut core = Core::new();
+    let style = TextStyle::new(20.).font(fixture(&mut core)).nowrap();
+    for (prefix, a, b) in [
+        ("", RED, BLUE),
+        ("a ", RED, BLUE),
+        ("b ", BLUE, RED),
+        ("", RED, BLUE),
+    ] {
+        draw(
+            &mut core,
+            &[
+                Span::new(prefix),
+                Span::new("f").color(a),
+                Span::new("i").color(b).underline(),
+            ],
+            style,
+        );
+        let glyphs = glyphs(&mut core);
+        let end = glyphs.len();
+        assert_eq!(glyphs[end - 2].color, a);
+        assert_eq!(glyphs[end - 1].color, b);
+        let lines = solids(&mut core);
+        assert_eq!(lines.len(), 1);
+        assert_eq!(lines[0].color, b);
     }
 }

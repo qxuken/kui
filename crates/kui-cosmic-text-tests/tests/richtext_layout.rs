@@ -70,3 +70,40 @@ fn empty_lines_use_span_metrics() {
         line_heights[5]
     );
 }
+
+/// Two caret measurements can share a long word even when its byte
+/// offset changes. Editing the word should replace that cached run.
+#[test]
+fn adjacent_queries_share_only_the_latest_long_run() {
+    use cosmic_text::{AttrsList, AttrsOwned, ShapeLine, ShapeRunKey};
+
+    let mut db = fontdb::Database::new();
+    db.load_font_data(include_bytes!("../fonts/FiraMono-Medium.ttf").to_vec());
+    let mut fs = FontSystem::new_with_locale_and_db("en-US".into(), db);
+    let attrs = Attrs::new().family(fontdb::Family::Name("Fira Mono"));
+    let list = AttrsList::new(&attrs);
+    let key = |text: String| ShapeRunKey {
+        text,
+        default_attrs: AttrsOwned::new(&attrs),
+        attrs_spans: Vec::new(),
+        rtl: false,
+    };
+    let first = key("a".repeat(132));
+    let edited = key("a".repeat(133));
+    ShapeLine::new(&mut fs, &first.text, &list, Shaping::Advanced, 8);
+    assert!(fs.shape_run_cache.get(&first).is_some());
+
+    let shifted = format!("let {}", first.text);
+    let line = ShapeLine::new(&mut fs, &shifted, &list, Shaping::Advanced, 8);
+    let word = line.spans[0].words.last().unwrap();
+    assert_eq!(word.glyphs[0].start, 4);
+    assert_eq!(word.glyphs.last().unwrap().end, shifted.len());
+    assert_eq!(fs.shape_run_cache.get(&first).unwrap()[0].start, 0);
+
+    ShapeLine::new(&mut fs, &edited.text, &list, Shaping::Advanced, 8);
+    assert!(fs.shape_run_cache.get(&first).is_none());
+    assert_eq!(fs.shape_run_cache.get(&edited).unwrap().len(), 133);
+    assert!(fs.shape_run_cache.get(&key("let".into())).is_some());
+    fs.shape_run_cache.trim(0);
+    assert!(fs.shape_run_cache.get(&edited).is_none());
+}

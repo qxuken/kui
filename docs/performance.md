@@ -285,6 +285,61 @@ default) and evicts the least recently drawn entries past it, never what
 the last frame drew, so the stream that used to park 3.6 GB of shaped lines
 settles at the budget (backlog C16, `tests/text_budget.rs`).
 
+**Allocation traffic while typing.** A caret measured with two calls to
+`measure_text` on different prefixes and a row drawn with `rich_text`
+produce three distinct layouts. When the row is available, query
+`Ui::caret_in_rich_text` at both byte offsets with the same spans, style
+and width used for drawing. This shares the layout and keeps ligatures
+and bidirectional text in context.
+
+The two typing tests in `crates/kui-core/tests/text_budget.rs` count
+requested bytes, including replacement buffers during growth. Each
+number is a mean over 32 edits to a growing ASCII identifier on an
+M3 Pro with Rust 1.100.1. The stream tests separately check live memory.
+
+| Work per edit | alpha.90 | With scratch buffers | With rolling storage | Test ceiling |
+| --- | ---: | ---: | ---: | ---: |
+| Measure two prefixes and draw one highlighted row | 343,481 B | 78,305 B | 78,305 B | 100,000 B |
+| Query two carets and draw the same highlighted row | 163,969 B | 35,596 B | 4,351 B | 10,000 B |
+
+The baseline uses `bb3bdcd6` built with the same compiler. The middle
+column isolates scratch and sizing changes before reusing cached layouts.
+The figures cover Kui text work alone. They exclude an application's
+document edits, syntax updates and completion indexing.
+
+For a changing row, Kui remembers the keys of the last four distinct
+fixed layouts queried for a caret. On a cache miss it can reuse the oldest
+one's line, positioned glyphs, paint templates and decoration vectors.
+Anything used in this frame or the previous one stays available. The
+incoming text must differ by one contiguous change of at most 32 bytes,
+bounded by a quarter of the shorter row. This comparison only decides
+whether to recycle storage. The full key still determines cache hits.
+
+Undo beyond the four recent versions can require shaping again. Kui
+remembers the last 32 recycled keys so revisiting them gets fresh
+storage and preserves the redo path. Ordinary cache eviction still
+applies. The budget includes a floor for retained vector capacities as
+the text shrinks. Growing past a vector's capacity can still allocate.
+
+A single unwrapped, left-to-right paragraph keeps its positioned glyphs
+and paint templates at every clipping width. Once laid out, it returns
+the intermediate words and glyphs to the font system. Short labels and
+longer rows have separate scratch buffers, each capped at 512 KiB.
+Right-to-left paragraphs, wrapping, ellipsis and drop caps can change
+positions with width and keep their shapes for relayout.
+
+Rich text streams byte ranges from the same string used for accessibility.
+Word-cache hits can reuse lookup storage, and decorated rows share paint
+scratch space. The secondary word cache keeps short runs and one reusable
+slot for runs over 64 UTF-8 bytes. The slot drops buffers above 4,096
+glyphs. The layout cache still holds earlier rows for reuse.
+
+Long rich lines hash each chunk directly from the spans that overlap it.
+Only chunks selected for shaping need a span vector. In the 160,000-byte
+offscreen style change test, that reduced allocation requests from 169
+to 12. The test keeps the count below 48 to catch a return to allocating
+for every chunk.
+
 **The text rows measure the platform's font as much as the machine.**
 `Mono` resolves to a face per platform: SF Mono on macOS, Cascadia Mono
 on Windows, DejaVu Sans Mono on Linux (backlog C32). Shaping cost
