@@ -4630,11 +4630,10 @@ macro_rules! core_methods {
             }
 
             /// The rect the last frame laid `key` out at, `{x, y, w, h}`
-            /// in logical viewport px, for a node that declared `onLayout`
-            /// — the `layout` event's numbers, read back during the next
-            /// build with no event and no model field; `null` for any
-            /// other key. Read while building, it
-            /// describes the previous frame, like `scrollGeometry`.
+            /// in logical viewport px. Use `trackLayout` for queries alone
+            /// or `onLayout` to receive events too. Returns `null` for any
+            /// other key. Like `scrollGeometry`, a query during a build
+            /// describes the previous frame.
             #[napi(ts_return_type = "{ x: number, y: number, w: number, h: number } | null")]
             pub fn layout_of(&mut self, key: String) -> Result<Option<Json>> {
                 let Some(key) = resolve_query(self.$core(), &key) else {

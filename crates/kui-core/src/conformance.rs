@@ -7904,6 +7904,7 @@ fn build_sampler(ui: &mut Ui<'_>, f: &Fixtures, _phase: u32) {
             .expanded(true)
             .on_click(tag("card"))
             .on_hover(tag("hov"))
+            .track_layout()
             .on_layout(tag("lay"))
             .on_typeahead(tag("ta"))
             .on_item_key(tag("ik"))

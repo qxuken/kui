@@ -659,6 +659,8 @@ export interface GeneratedSpecProps {
   slide?: boolean;
   /** The colour of every text under this node that names none, as a box's CSS `color` is inherited (backlog C130): the nearest declaration above a text wins, else the theme's foreground. A `when` entry may set it, so a row that recolours its label while hovered or pressed — a danger menu item's label on its danger fill — says so once, on the row, where a text has no box of its own for a rule: `textColor: '$danger', when: [{ hovered: true, textColor: '$onDanger' }]`. A text's own `color` wins; spans keep theirs. */
   textColor?: ColorProp;
+  /** Keep the last frame’s rect for layout queries without sending layout events. An `onLayout` handler already keeps the rect and still receives its events if both are set. */
+  trackLayout?: boolean;
   /** Animate sizing/colors/radius changes over this many ms — and, on a scroll container, the offset a reveal or a set_scroll moves it to (needs a stable key). */
   transition?: LengthProp;
   /** A `slider`, `progress` or `meter` role's maximum. */

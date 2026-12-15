@@ -935,6 +935,9 @@ Spec :: struct {
 	// — `paths` the OS paths as strings, `x`/`y` the pointer in logical
 	// viewport coordinates (absent on `leave`).
 	on_drop: any,
+	// Keep the last frame’s rect for layout queries without sending layout
+	// events.
+	track_layout: bool,
 	// Layout handler: the node's laid-out rect arrives as this message with
 	// `layout: {x, y, w, h, parent, scale}` in it (ADR 0047) on its first frame
 	// and whenever it changes (needs a stable key).
@@ -1234,6 +1237,7 @@ spec_to_c :: proc(s: Spec, out: ^c.Spec, scratch: ^Scratch) {
 	out.reveal_on_hover = 1 if s.reveal_on_hover else 0
 	out.opens_on_press = 1 if s.opens_on_press else 0
 	out.on_drop = borrow(scratch, s.on_drop)
+	out.track_layout = 1 if s.track_layout else 0
 	out.on_layout = borrow(scratch, s.on_layout)
 	out.on_range = borrow(scratch, s.on_range)
 	out.active_index = borrow(scratch, s.active_index)

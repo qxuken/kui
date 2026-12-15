@@ -2061,6 +2061,7 @@ scene_sampler :: proc(ui: ^kui.Ui, f: ^Fixtures, phase: int) {
 			cursor         = .Pointer,
 			selected       = true,
 			expanded       = .Expanded,
+			track_layout   = true,
 			on_layout      = msg("lay"),
 			on_typeahead   = msg("ta"),
 			on_item_key    = msg("ik"),

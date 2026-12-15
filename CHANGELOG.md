@@ -21,6 +21,36 @@ listed under both (backlog F61, from the alpha.12 field reports: the list
 is what the release knows it broke, and a fix it did not think of as one
 was the first bare bump to break an app in five releases).
 
+## Unreleased
+
+**What breaks.**
+
+- Recompile C and Odin hosts for ABI 43. Zero-initialize the new
+  `KuiSpec.track_layout` field. It occupies the old tail padding on 64-bit
+  targets. Rust struct literals that list every `NodeSpec` field need
+  `track_layout: false`.
+- Rust wrappers for `NodeSpec::label`, `description` and `value_text`
+  now need `impl AsRef<str> + Into<Label>`. Both conversions must give the
+  same text. A wrapper can also convert to `Label` before calling Kui.
+- Rust wrappers for `MenuItem::new`, `submenu`, `accel` and `BarMenu::new`
+  now take `impl Into<std::borrow::Cow<'a, str>>`. Passing a string slice
+  lets Kui reuse a discarded buffer. To keep an existing `Into<String>`
+  wrapper, convert its argument to a `String` inside the wrapper.
+
+**What you can delete.**
+
+- Remove layout messages used only to make a rect available next frame.
+  Use `track_layout()` in Rust, `trackLayout` in JSX or `track_layout` in Lua.
+  A changed rect requests a follow-up frame. Keep `on_layout` for event delivery,
+  including handlers whose message is null.
+
+**What changed.**
+
+- The workspace uses stable Rust 1.100.1. Text layouts, memo recordings,
+  hit regions and frame declarations reuse storage across edits.
+  See the [performance notes](docs/performance.md) for the tradeoffs and
+  regression tests.
+
 ## 0.1.0-alpha.90 (2026-12-15)
 
 **What breaks.**

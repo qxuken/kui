@@ -48,7 +48,7 @@ Waker :: struct {}
 AnimationEncoder :: struct {}
 
 // -- Constants (the header's #defines and anonymous enums)
-ABI_VERSION :: 42
+ABI_VERSION :: 43
 
 MIN_FIT :: -1.0
 MIN_NONE :: -2.0
@@ -778,6 +778,7 @@ Spec :: struct {
 	scale_x: f32,
 	scale_y: f32,
 	host_hit: u32,
+	track_layout: u32,
 }
 
 Announcement :: struct {

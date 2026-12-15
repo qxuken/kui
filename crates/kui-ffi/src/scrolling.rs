@@ -122,7 +122,7 @@ pub extern "C" fn kui_scroll_offset(ptr: *mut KuiCtx, key: u64, x: *mut f32, y: 
 }
 
 /// The rect the last frame laid `key` out at, for a node that declared
-/// `on_layout`: the `layout` event's numbers, read back during the next
+/// `track_layout` or `on_layout`. Read the rect during the next
 /// build with no event. False for any other key, a bad context, a NULL
 /// `out` or a short `size`.
 #[unsafe(no_mangle)]
@@ -152,7 +152,7 @@ pub extern "C" fn kui_layout_of(ptr: *mut KuiCtx, key: u64, out: *mut KuiLayoutR
 /// is drawn under), `w`, `h` the node's size — over it while `0 <= x < w`
 /// and `0 <= y < h`. False while the pointer is outside the window, for a
 /// node the last frame gave neither a hit region (`hoverable`, `on_hover`,
-/// anything that takes the pointer) nor an `on_layout` rect, a bad
+/// anything that takes the pointer) nor a retained rect, a bad
 /// context, a NULL `out` or a short `size`.
 #[unsafe(no_mangle)]
 pub extern "C" fn kui_pointer_in(ptr: *mut KuiCtx, key: u64, out: *mut KuiLayoutRect) -> bool {

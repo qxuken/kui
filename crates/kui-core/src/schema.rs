@@ -208,6 +208,7 @@ pub const P_TEXT_COLOR: u32 = 156;
 pub const P_SCALE_X: u32 = 157;
 pub const P_SCALE_Y: u32 = 158;
 pub const P_HOST_HIT: u32 = 159;
+pub const P_TRACK_LAYOUT: u32 = 160;
 
 /// The `mainAlign` / `crossAlign` rows and a float's attach points, in
 /// `Align`'s order. Append-only: the Lua and Node wires carry the index,
@@ -1125,6 +1126,13 @@ pub const PROPS: &[PropDef] = &[
         kind: Kind::Handler,
         apply: Apply::SpecMsg(|s, v| s.on_drop(v)),
         doc: "Drop-zone handler (`docs/adr/0031-a-drop-zone-is-a-row-and-the-files-are-an-event.md`): files dragged in from the OS over this node arrive as this message with `drop: {phase: \"enter\" | \"move\" | \"leave\" | \"drop\", paths, x, y}` in it (ADR 0047) — `paths` the OS paths as strings, `x`/`y` the pointer in logical viewport coordinates (absent on `leave`). The zone under the files is the topmost zone by paint order: a node inside a zone is the zone's (a button in it, a field in it), and a node that is no zone and has none enclosing it is looked past, so an overlay shown on `enter` cannot make the zone lose the files. No `leave` follows a `drop`; a drop off every zone is refused by the driver. Implies hover tracking. No access row — a screen-reader user's way in is a button beside the zone. On Windows and Linux the position is the OS cursor at enter and release only, so `move` never fires there.",
+    },
+    PropDef {
+        name: "trackLayout",
+        id: P_TRACK_LAYOUT,
+        kind: Kind::Flag,
+        apply: Apply::SpecFlag(|s| s.track_layout()),
+        doc: "Keep the last frame’s rect for layout queries without sending layout events. An `onLayout` handler already keeps the rect and still receives its events if both are set.",
     },
     PropDef {
         name: "onLayout",

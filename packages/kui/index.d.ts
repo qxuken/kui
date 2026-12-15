@@ -1552,10 +1552,9 @@ export type WarningCode =
    *  close, the core's own menu and devtools panel included, landed inside the
    *  open one. Raised once per innermost open node. */
   | 'unclosed-node'
-  /** `layout_of` was asked for a node that declares no `on_layout`, and
-   *  answered nothing: it keeps the rects of those nodes alone. Declare
-   *  `on_layout` on it, or read every node's rect from the inspection snapshot
-   *  (`set_inspect` and `nodes`). Raised once per key. */
+  /** `layout_of` was asked for a node that retains no rect. Declare
+   *  `track_layout` or `on_layout` on it, or read every node's rect from the
+   *  inspection snapshot (`set_inspect` and `nodes`). Raised once per key. */
   | 'layout-of-without-handler'
   /** An extension's `view` returned an error. The message is drawn in red where
    *  the fill would have been, and reported here once per extension and
@@ -4408,11 +4407,10 @@ export declare class Ctx {
   scrollGeometry(key: string): ScrollGeometry | null
   /**
    * The rect the last frame laid `key` out at, `{x, y, w, h}`
-   * in logical viewport px, for a node that declared `onLayout`
-   * — the `layout` event's numbers, read back during the next
-   * build with no event and no model field; `null` for any
-   * other key. Read while building, it
-   * describes the previous frame, like `scrollGeometry`.
+   * in logical viewport px. Use `trackLayout` for queries alone
+   * or `onLayout` to receive events too. Returns `null` for any
+   * other key. Like `scrollGeometry`, a query during a build
+   * describes the previous frame.
    */
   layoutOf(key: string): { x: number, y: number, w: number, h: number } | null
   /**
@@ -6179,11 +6177,10 @@ export declare class KuiWindow {
   scrollGeometry(key: string): ScrollGeometry | null
   /**
    * The rect the last frame laid `key` out at, `{x, y, w, h}`
-   * in logical viewport px, for a node that declared `onLayout`
-   * — the `layout` event's numbers, read back during the next
-   * build with no event and no model field; `null` for any
-   * other key. Read while building, it
-   * describes the previous frame, like `scrollGeometry`.
+   * in logical viewport px. Use `trackLayout` for queries alone
+   * or `onLayout` to receive events too. Returns `null` for any
+   * other key. Like `scrollGeometry`, a query during a build
+   * describes the previous frame.
    */
   layoutOf(key: string): { x: number, y: number, w: number, h: number } | null
   /**

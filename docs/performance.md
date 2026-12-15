@@ -472,3 +472,28 @@ side by side, `--node` adds Node's); `npm test` in `packages/kui` covers the
 Node encoder and the corpus scenes. The smoke round
 (`cargo run -p kui-devtools --bin smoke`) opens eight windows at a time. [CHANGELOG.md](../CHANGELOG.md)
 lists per release what was added and, separately, what an app can delete.
+
+**Frame allocation tests.** Run the declaration and frame checks with
+the message derive enabled.
+
+```sh
+cargo test -p kui-core --features derive --test access_allocations \
+  --test declaration_allocations --test frame_allocations \
+  --test message_allocations --test shortcut_allocations
+```
+
+These tests count allocation requests on the test thread, including
+zeroed allocations and resizes. They warm the view before checking
+reuse. Compare a handler with its scalar equivalent to isolate the
+cost of copying a map. Test changed data as well as steady frames so
+an unchanged output cannot hide stale values.
+
+Builders can run before they know their node or window. They reuse
+storage from discarded declarations on the same thread. Each property
+group keeps at most 256 boxes. Short access names can match by exact
+content during the next build. Unused names expire when the build
+finishes. Messages keep up to 64 maps per field count for zero to three
+fields. Menus keep at most 192 empty strings of at most 256 bytes.
+Interleaved windows may miss reuse. Live handlers, journal entries and
+menu labels own their data. Large inputs still work and can allocate
+normally.
