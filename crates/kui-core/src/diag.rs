@@ -517,10 +517,9 @@ warnings! {
     /// devtools panel included, landed inside the open one. Raised once
     /// per innermost open node.
     pub const UNCLOSED_NODE: &str = "unclosed-node";
-    /// `layout_of` was asked for a node that declares no `on_layout`, and
-    /// answered nothing: it keeps the rects of those nodes alone. Declare
-    /// `on_layout` on it, or read every node's rect from the inspection
-    /// snapshot (`set_inspect` and `nodes`). Raised once per key.
+    /// `layout_of` was asked for a node that retains no rect. Declare
+    /// `track_layout` or `on_layout` on it, or read every node's rect from
+    /// the inspection snapshot (`set_inspect` and `nodes`). Raised once per key.
     pub const LAYOUT_OF_WITHOUT_HANDLER: &str = "layout-of-without-handler";
     /// An extension's `view` returned an error. The message is drawn in
     /// red where the fill would have been, and reported here once per
@@ -789,8 +788,7 @@ pub fn layout_of_without_handler(key: Key) -> Warning {
     Warning {
         code: LAYOUT_OF_WITHOUT_HANDLER,
         key,
-        message: "layout_of was asked for a node that declares no on_layout, and keeps no \
-                  rect for it; declare on_layout on the node"
+        message: "layout_of needs a retained rect. Declare track_layout or on_layout on the node"
             .into(),
     }
 }

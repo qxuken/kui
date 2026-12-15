@@ -1194,7 +1194,12 @@ impl Core {
             }
             return;
         };
-        let mut sinks = Vec::new();
+        let mut sinks = self
+            .focus_home
+            .take()
+            .map(|home| home.sinks)
+            .unwrap_or_default();
+        sinks.clear();
         let mut n = self.tree.parent[i];
         while n != crate::tree::NIL {
             let j = n as usize;

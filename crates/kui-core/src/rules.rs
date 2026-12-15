@@ -1552,12 +1552,6 @@ pub(crate) fn mark_hidden(tree: &mut Tree, i: usize) {
         return;
     }
     let matched = rules.live.matched;
-    let hide: Vec<(bool, Key)> = rules
-        .live
-        .hide
-        .iter()
-        .map(|&(e, k)| (matched & (1 << e) != 0, k))
-        .collect();
     if tree.rule_hidden.len() < tree.len() {
         tree.rule_hidden.resize(tree.len(), false);
     }
@@ -1566,10 +1560,10 @@ pub(crate) fn mark_hidden(tree: &mut Tree, i: usize) {
         let key = tree.keys[c as usize];
         let mut named = false;
         let mut hidden = false;
-        for &(on, k) in &hide {
+        for &(entry, k) in &rules.live.hide {
             if k == key {
                 named = true;
-                hidden |= on;
+                hidden |= matched & (1 << entry) != 0;
             }
         }
         if named {

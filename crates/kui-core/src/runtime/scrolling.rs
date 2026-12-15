@@ -145,11 +145,8 @@ impl Core {
     }
 
     /// The rect the last frame laid `key` out at, in logical viewport px —
-    /// for a node that declared `on_layout`, whose rect the core keeps for
-    /// the event's edge trigger anyway. The query
-    /// shape of the `layout` event: the same numbers, read during the next
-    /// build with no event, no tag and no model field. `None` for a key
-    /// that did not declare `on_layout` last frame — with diagnostics on,
+    /// for a node that declared `track_layout` or `on_layout`. Returns
+    /// `None` if neither was declared last frame. With diagnostics on,
     /// a node that declares none raises `layout-of-without-handler` when
     /// the frame finishes; read during a build it describes the previous
     /// frame, like [`Self::scroll_geometry`].
@@ -175,8 +172,11 @@ impl Core {
         let last = self.frame_no - u64::from(self.building);
         self.layouts
             .get(&key)
-            .filter(|(_, seen)| *seen == last)
-            .map(|(r, _)| Rect::new(r.x - shift.x, r.y - shift.y, r.w, r.h))
+            .filter(|record| record.seen == last)
+            .map(|record| {
+                let r = record.rect;
+                Rect::new(r.x - shift.x, r.y - shift.y, r.w, r.h)
+            })
     }
 
     /// Sets the container `key`'s retained offset, the way the wheel would.

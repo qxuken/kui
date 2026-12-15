@@ -37,6 +37,8 @@
 //! assert!(title.ellipsis && code.wrap == TextWrap::Glyph);
 //! ```
 
+pub(crate) mod storage;
+
 use crate::anim::{Easing, Repeat, Transition};
 use crate::color::Color;
 use crate::cursor::CursorShape;
@@ -966,6 +968,8 @@ pub struct NodeSpec {
     /// retained state are kept, as they are for any node still declared.
     /// What a `when` entry sets to drop a node at a size or a setting.
     pub hidden: bool,
+    /// Keep this node's rect for layout queries (see [`Self::track_layout()`]).
+    pub track_layout: bool,
 
     /// See [`EventSpec`]. `None` when the node declares none of it.
     pub events: Option<Box<EventSpec>>,
@@ -980,12 +984,36 @@ pub struct NodeSpec {
     pub interact: Option<Box<InteractSpec>>,
 }
 
+/// Owned boxes from a discarded node. Replaying and replacing a journal
+/// both copy the declaration into these, never reuse resolved properties.
+#[derive(Default)]
+pub(crate) struct SpecStorage {
+    events: Option<Box<EventSpec>>,
+    anim: Option<Box<AnimSpec>>,
+    access: Option<Box<AccessSpec>>,
+    interact: Option<Box<InteractSpec>>,
+}
+
+impl SpecStorage {
+    pub(crate) fn take(spec: &mut NodeSpec) -> Self {
+        Self {
+            events: spec.events.take(),
+            anim: spec.anim.take(),
+            access: spec.access.take(),
+            interact: spec.interact.take(),
+        }
+    }
+}
+
 impl NodeSpec {
-    /// Replay's ordinary clone, except the handler box and its messages
-    /// can reuse storage from the discarded tree (F283). All declared
-    /// fields are restored; resolved hover/rules/layout state is never
-    /// carried back into the journal. Ordinary builds do not call this.
-    pub(crate) fn clone_reusing_events(&self, mut reuse: Option<Box<EventSpec>>) -> Self {
+    pub(crate) fn has_storage(&self) -> bool {
+        self.events.is_some()
+            || self.anim.is_some()
+            || self.access.is_some()
+            || self.interact.is_some()
+    }
+
+    pub(crate) fn clone_reusing(&self, mut reuse: SpecStorage) -> Self {
         // Exhaustive, deliberately without `..`: a new field must be
         // accounted for here instead of silently inheriting its default.
         let Self {
@@ -1004,19 +1032,23 @@ impl NodeSpec {
             disabled,
             cursor,
             hidden,
+            track_layout,
             events,
             anim,
             access,
             interact,
         } = self;
-        let events = match (events, reuse.as_deref_mut()) {
+        let events = match (events, reuse.events.as_deref_mut()) {
             (Some(source), Some(target)) => {
                 target.clone_from_reusing(source);
-                reuse
+                reuse.events
             }
             (Some(source), None) => Some(source.clone()),
             (None, _) => None,
         };
+        reuse.anim.clone_from(anim);
+        reuse.access.clone_from(access);
+        reuse.interact.clone_from(interact);
         Self {
             layout: *layout,
             style: *style,
@@ -1033,10 +1065,11 @@ impl NodeSpec {
             disabled: *disabled,
             cursor: *cursor,
             hidden: *hidden,
+            track_layout: *track_layout,
             events,
-            anim: anim.clone(),
-            access: access.clone(),
-            interact: interact.clone(),
+            anim: reuse.anim,
+            access: reuse.access,
+            interact: reuse.interact,
         }
     }
 }
@@ -1311,6 +1344,16 @@ pub struct EventSpec {
     /// and assistive technology still reach a focusable node in it — it
     /// is the pointer's press alone that stops moving focus.
     pub keep_focus: bool,
+}
+
+impl Drop for EventSpec {
+    fn drop(&mut self) {
+        // Only declarations still owned here. A handler taken for delivery
+        // or an EventSpec retained for replay keeps its original payload.
+        for (_, value) in &mut self.handlers {
+            crate::message::storage::recycle(value);
+        }
+    }
 }
 
 impl EventSpec {
@@ -2139,10 +2182,11 @@ impl NodeSpec {
         self.events.as_deref().unwrap_or(&EMPTY)
     }
 
-    /// Allocates the group on first write.
+    /// Takes a cleared group on first write, allocating one if needed.
     #[inline]
     pub fn events_mut(&mut self) -> &mut EventSpec {
-        self.events.get_or_insert_with(Box::default)
+        self.events
+            .get_or_insert_with(|| storage::take(|s| s.events.pop()))
     }
 
     /// Animation declarations, empty if this node has none.
@@ -2152,10 +2196,11 @@ impl NodeSpec {
         self.anim.as_deref().unwrap_or(&EMPTY)
     }
 
-    /// Allocates the group on first write.
+    /// Takes a cleared group on first write, allocating one if needed.
     #[inline]
     pub fn anim_mut(&mut self) -> &mut AnimSpec {
-        self.anim.get_or_insert_with(Box::default)
+        self.anim
+            .get_or_insert_with(|| storage::take(|s| s.anim.pop()))
     }
 
     /// Declared accessibility properties, empty if this node declares none.
@@ -2165,10 +2210,11 @@ impl NodeSpec {
         self.access.as_deref().unwrap_or(&EMPTY)
     }
 
-    /// Allocates the group on first write.
+    /// Takes a cleared group on first write, allocating one if needed.
     #[inline]
     pub fn access_mut(&mut self) -> &mut AccessSpec {
-        self.access.get_or_insert_with(Box::default)
+        self.access
+            .get_or_insert_with(|| storage::take(|s| s.access.pop()))
     }
 
     /// The node's rules (ADR 0069), empty if it declares none.
@@ -2219,10 +2265,11 @@ impl NodeSpec {
         self.interact.as_deref().unwrap_or(&EMPTY)
     }
 
-    /// Allocates the group on first write.
+    /// Takes a cleared group on first write, allocating one if needed.
     #[inline]
     pub fn interact_mut(&mut self) -> &mut InteractSpec {
-        self.interact.get_or_insert_with(Box::default)
+        self.interact
+            .get_or_insert_with(|| storage::take(|s| s.interact.pop()))
     }
 
     /// Whether the core registers a hit region for this node (any of the
@@ -3068,6 +3115,14 @@ impl NodeSpec {
         self
     }
 
+    /// Keep the rect for [`crate::Ui::layout_of`]. A first or changed
+    /// rect requests a follow-up frame so the next build can read it.
+    /// No event is built unless [`Self::on_layout`] is also declared.
+    pub fn track_layout(mut self) -> Self {
+        self.track_layout = true;
+        self
+    }
+
     /// Reports this node's laid-out rect as an event whenever it changes
     /// (see the `on_layout` field). Pass a message the handler can match
     /// on; `Value::Null` if the node key is identification enough.
@@ -3168,15 +3223,18 @@ impl NodeSpec {
 
     /// The accessible name (see the `label` field). Takes an `Arc<str>`
     /// as well as a `&str`, so a view can keep one and hand it out every
-    /// frame without allocating.
-    pub fn label(mut self, label: impl Into<Label>) -> Self {
-        self.access_mut().label = Some(label.into());
+    /// frame without allocating. The builder may reuse a previously
+    /// declared string with identical contents. Custom inputs must expose
+    /// the same text through `AsRef<str>` and `Into<Label>`.
+    pub fn label(mut self, label: impl AsRef<str> + Into<Label>) -> Self {
+        self.access_mut().label = Some(storage::label(label));
         self
     }
 
     /// The accessible description (see the `description` field).
-    pub fn description(mut self, description: impl Into<Label>) -> Self {
-        self.access_mut().description = Some(description.into());
+    /// Accepts the same text inputs as [`Self::label`].
+    pub fn description(mut self, description: impl AsRef<str> + Into<Label>) -> Self {
+        self.access_mut().description = Some(storage::label(description));
         self
     }
 
@@ -3275,8 +3333,9 @@ impl NodeSpec {
     }
 
     /// What a slider's position reads as (see the `value_text` field).
-    pub fn value_text(mut self, text: impl Into<Label>) -> Self {
-        self.access_mut().value_text = Some(text.into());
+    /// Accepts the same text inputs as [`Self::label`].
+    pub fn value_text(mut self, text: impl AsRef<str> + Into<Label>) -> Self {
+        self.access_mut().value_text = Some(storage::label(text));
         self
     }
 
@@ -3980,6 +4039,7 @@ impl PartialEq for NodeSpec {
             && self.access() == other.access()
             && self.interact() == other.interact()
             && self.hidden == other.hidden
+            && self.track_layout == other.track_layout
     }
 }
 
@@ -3988,7 +4048,7 @@ mod size_tests {
     use super::*;
 
     #[test]
-    fn replay_clone_restores_every_field_and_reuses_only_event_storage() {
+    fn replay_clone_restores_every_field_and_reuses_boxes() {
         let payload = |kind: &str| Value::map([("kind", Value::str(kind)), ("row", Value::Int(7))]);
         let source = NodeSpec::row()
             .size(90.0, 30.0)
@@ -4007,7 +4067,13 @@ mod size_tests {
             .get_str("kind")
             .unwrap()
             .as_ptr();
-        let mut cloned = source.clone_reusing_events(previous.events.take());
+        let old_access = previous.access.as_deref().unwrap() as *const AccessSpec;
+        previous.access_mut().label = Some("stale".into());
+        let mut cloned = source.clone_reusing(SpecStorage::take(&mut previous));
+        assert_eq!(
+            cloned.access.as_deref().unwrap() as *const AccessSpec,
+            old_access
+        );
         assert_eq!(cloned, source.clone());
         assert_eq!(
             cloned.events.as_deref().unwrap() as *const EventSpec,
@@ -4032,7 +4098,7 @@ mod size_tests {
         );
         assert!(
             NodeSpec::default()
-                .clone_reusing_events(cloned.events.take())
+                .clone_reusing(SpecStorage::take(&mut cloned))
                 .events
                 .is_none()
         );
@@ -4060,7 +4126,13 @@ mod size_tests {
                 events.scroll_axes = ScrollAxes::Y;
                 events.scroll_mods = crate::input::KeyMods::NONE.with_shift();
                 events.keep_focus = true;
-                assert_eq!(source.clone_reusing_events(Some(old)), source.clone());
+                assert_eq!(
+                    source.clone_reusing(SpecStorage {
+                        events: Some(old),
+                        ..Default::default()
+                    }),
+                    source.clone()
+                );
             }
         }
     }

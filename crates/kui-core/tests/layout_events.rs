@@ -301,3 +301,55 @@ fn a_still_track_is_silent_while_its_bar_and_its_sibling_animate() {
     }
     assert_eq!(fired, 0, "the track never moved, so it never reported");
 }
+
+#[test]
+fn tracked_geometry_wakes_only_on_change_and_preserves_explicit_events() {
+    let mut core = Core::new();
+    let build = |core: &mut Core, width, spec: NodeSpec| {
+        let mut ui = core.frame(Size::new(400., 300.), 1.);
+        let key = ui.leaf_keyed("panel", spec.size(width, 10.));
+        ui.layout_of(key);
+        ui.finish();
+        key
+    };
+    for (w, wake) in [(20., true), (20., false), (25., true), (25., false)] {
+        let key = build(&mut core, w, NodeSpec::row().track_layout());
+        assert_eq!(core.layout_of(key).unwrap().w, w);
+        assert_eq!(core.owed().requested, wake);
+        assert!(rects(&core.take_pending_events()).is_empty());
+        assert!(core.take_warnings().is_empty());
+    }
+    // Adding a listener to a tracked key must deliver its initial rect.
+    build(
+        &mut core,
+        25.,
+        NodeSpec::row().track_layout().on_layout(Value::Null),
+    );
+    assert_eq!(rects(&core.take_pending_events()), [(0., 0., 25., 10.)]);
+    let key = build(&mut core, 25., NodeSpec::row());
+    assert_eq!(core.layout_of(key), None);
+    build(&mut core, 25., NodeSpec::row().track_layout());
+    assert!(core.owed().requested);
+    assert!(rects(&core.take_pending_events()).is_empty());
+}
+
+#[test]
+fn replayed_nodes_keep_tracking_when_the_parent_resizes() {
+    let mut core = Core::new();
+    let mut key = None;
+    let mut builds = 0;
+    for width in [300., 320., 320.] {
+        let mut ui = core.frame(Size::new(width, 100.), 1.);
+        ui.memo("row", &Value::Null, |ui| {
+            builds += 1;
+            key = Some(ui.leaf_keyed(
+                "panel",
+                NodeSpec::row().grow_width().height(10.).track_layout(),
+            ));
+        });
+        ui.finish();
+        assert_eq!(core.layout_of(key.unwrap()).unwrap().w, width);
+        assert!(rects(&core.take_pending_events()).is_empty());
+    }
+    assert_eq!(builds, 1);
+}

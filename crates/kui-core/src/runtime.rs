@@ -333,7 +333,7 @@ pub struct Core {
     /// The fills a memo nested in them set aside while its own is kept
     /// (backlog F285), innermost last: each resumes when the memo ends.
     suspended: Vec<replay::Recording>,
-    keep_next: Option<(Key, Value)>,
+    keep_next: Option<(Key, replay::Buffers)>,
     /// What each component instance kept, by its key (ADR 0060): an
     /// instance is replayed by default, so most of these are replayed
     /// every frame.
@@ -343,9 +343,9 @@ pub struct Core {
     /// (F284): set once at `emit_frame`, so `emit_node` reads one byte
     /// instead of walking into the reuse state per node.
     paint_cache_on: bool,
-    /// A replay put recyclable handler storage in the current tree
+    /// A replay put recyclable spec storage in the current tree
     /// (F283). Frames without such a replay never scan the journals.
-    replay_events_pending: bool,
+    replay_storage_pending: bool,
     /// The fills being drawn right now, innermost last: what a fill's
     /// `children()` asks of, and what the host's children are built
     /// against (ADR 0060).
@@ -426,8 +426,8 @@ pub struct Core {
     dt_dock: Option<devtools::Dock>,
     dt_window: bool,
     /// Keys `layout_of` answered `None` for while diagnostics are on,
-    /// checked when the frame finishes for a node that declared no
-    /// `on_layout` (backlog F231). `layout_of` reads through `&self`.
+    /// checked when the frame finishes for nodes without tracking via
+    /// `track_layout` or `on_layout` (backlog F231). `layout_of` reads through `&self`.
     layout_misses: std::cell::RefCell<Vec<Key>>,
     dt_theme: Option<(ThemeSource, ThemeSource)>,
     /// The menu mode the host had before the panel's override went on —
@@ -490,12 +490,6 @@ pub struct Core {
     /// handed to `interaction` with them at the end of
     /// emission; the previous frame's buffers, cleared, in between.
     pub(crate) hit_shapes: crate::input::HitShapes,
-    /// The previous frame's click messages, out of its hit regions:
-    /// emission writes each new region's message over one of them
-    /// (`Value::clone_from`), so a message like last frame's at a node
-    /// costs no allocation where a clone was one per string in it
-    /// (backlog F281). Emptied at the end of emission.
-    pub(crate) hit_payloads: Vec<Value>,
     /// The painted boxes that are no hit region, filled by emission and
     /// installed with the hits (backlog F233) — only once a host has
     /// asked (`host_asked`), so a window nobody asks about pays nothing.
@@ -731,6 +725,8 @@ pub struct Core {
     ghost_clip: Vec<Clip>,
     /// The interned index of each of those, as `clip_ids` is for `clips`.
     ghost_clip_ids: Vec<ClipId>,
+    // Shared across live and departing tables, one table at a time.
+    rule_scratch: emit::RuleScratch,
     ghost_rect: Vec<Rect>,
     /// A view asked for one more frame (`request_frame`); cleared by
     /// `begin_frame`, reported through `animating`.
@@ -792,10 +788,8 @@ pub struct Core {
     output_no: u64,
     /// Builds begun so far, used to age per-key stores.
     frame_no: u64,
-    /// The rect last reported for each `on_layout` node and the frame it
-    /// was seen: a different rect, or a node not seen last frame, posts a
-    /// `layout` event (see `emit_layout_events`).
-    layouts: FxHashMap<Key, (Rect, u64)>,
+    /// Geometry retained for queries and change notifications.
+    layouts: FxHashMap<Key, LayoutRecord>,
     /// The data rows each `on_range` node last reported, and in which
     /// frame (ADR 0065).
     ranges: FxHashMap<Key, ((u64, u64), u64)>,
@@ -1030,6 +1024,14 @@ impl Owed {
     pub fn beyond_cycles(self) -> bool {
         self.transition || self.depart || self.requested || self.autoscroll || self.scroll
     }
+}
+
+struct LayoutRecord {
+    rect: Rect,
+    seen: u64,
+    /// A new listener must receive its first event even if a query
+    /// already kept the same rect for this key.
+    reported: bool,
 }
 
 impl Core {
@@ -1520,7 +1522,7 @@ impl Core {
             kept_instances: Default::default(),
             layout_reuse: Default::default(),
             paint_cache_on: false,
-            replay_events_pending: false,
+            replay_storage_pending: false,
             fill_frames: Vec::new(),
             placing_slot: None,
             ns_depth: usize::MAX,
@@ -1564,7 +1566,6 @@ impl Core {
             fragments: Default::default(),
             stock_polygon: None,
             hit_shapes: Default::default(),
-            hit_payloads: Vec::new(),
             blockers: Vec::new(),
             host_asked: Default::default(),
             record_blockers: false,
@@ -1659,6 +1660,7 @@ impl Core {
             ghost_opacity: Vec::new(),
             ghost_clip: Vec::new(),
             ghost_clip_ids: Vec::new(),
+            rule_scratch: Default::default(),
             ghost_rect: Vec::new(),
             frame_requested: false,
             frame_due: None,
@@ -2519,7 +2521,7 @@ impl Core {
         // every by-last-use store sweeps on (`retain::sweep_cutoff`, AR45).
         let geometry = self.span_begin_as("prepare geometry", kui_trace::Origin::Kui);
         if let Some(cutoff) = crate::retain::sweep_cutoff(self.frame_no) {
-            self.layouts.retain(|_, (_, seen)| *seen >= cutoff);
+            self.layouts.retain(|_, record| record.seen >= cutoff);
             self.ranges.retain(|_, (_, seen)| *seen >= cutoff);
         }
         self.span_end(geometry);
@@ -2571,15 +2573,18 @@ impl Core {
             .and_then(|i| i.hover_group);
         let tree = self.span_begin_as("prepare tree", kui_trace::Origin::Kui);
         let keep_prev = self.tree.any_exit;
-        if self.replay_events_pending {
-            self.replay_events_pending = false;
-            self.recycle_replayed_events(keep_prev);
+        if self.replay_storage_pending {
+            self.replay_storage_pending = false;
+            self.recycle_replayed_storage(keep_prev);
         }
         if keep_prev {
             std::mem::swap(&mut self.tree, &mut self.prev_tree);
         } else {
             self.prev_tree.clear();
         }
+        // Only after replay has reclaimed its own boxes and any tree
+        // kept for exit animation has moved out of the way.
+        crate::spec::storage::recycle(&mut self.tree.specs);
         self.tree.clear();
         // The drops a frame carried and no backend read - a frame built
         // twice before one is drawn, a window that framed and did not

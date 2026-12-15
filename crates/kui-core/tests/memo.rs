@@ -449,3 +449,89 @@ fn a_failed_inner_memo_never_leaves_a_replayable_outer() {
         "the failed outer was rebuilt, then replayed"
     );
 }
+
+#[test]
+fn a_failed_refill_discards_both_the_previous_and_partial_recordings() {
+    let mut core = new_core();
+    let mut built = 0;
+    for (revision, fail, expected) in [
+        (0, false, Ok(FillAnswer::NotKept)),
+        (1, true, Err("incomplete")),
+        (1, false, Ok(FillAnswer::NotKept)),
+        (1, false, Ok(FillAnswer::Replayed)),
+    ] {
+        let mut ui = core.frame(VIEW, 1.0);
+        let answer = ui.try_memo("row", &Value::Int(revision), |ui| {
+            built += 1;
+            let label = if fail {
+                "partial"
+            } else if revision == 0 {
+                "old"
+            } else {
+                "new"
+            };
+            ui.leaf_keyed(label, NodeSpec::row().size(20.0, 10.0));
+            if fail { Err("incomplete") } else { Ok(()) }
+        });
+        ui.finish();
+        assert_eq!(answer, expected);
+    }
+    assert_eq!(built, 3);
+    assert!(core.key_of("new").is_some());
+    assert!(core.key_of("old").is_none());
+    assert!(core.key_of("partial").is_none());
+}
+
+#[test]
+fn a_refill_can_rekey_shorten_and_replace_the_journals_nodes() {
+    use kui_core::{Role, Span};
+    let mut core = new_core();
+    let mut key = Key::ROOT;
+    let style = TextStyle::new(12.);
+    for revision in [0, 0, 1, 1, 2, 2, 0, 0] {
+        let mut ui = core.frame(VIEW, 1.);
+        let expected = ["left", "right", "stack"][revision];
+        let role = if revision == 0 {
+            Role::Button
+        } else {
+            Role::None
+        };
+        ui.memo("body", &Value::Int(revision as i64), |ui| {
+            key = ui.child_key(expected);
+            ui.with_keyed(
+                expected,
+                NodeSpec::column().role(role).on_click(expected),
+                |ui| {
+                    if revision == 2 {
+                        ui.text("different op", style);
+                    } else {
+                        let mut spans = vec![Span::new(expected).bold()];
+                        if revision == 0 {
+                            spans.extend([Span::new("!"); 5]);
+                        }
+                        ui.rich_text(&spans, style);
+                        if revision == 0 {
+                            ui.text("only on the left", style);
+                        }
+                    }
+                },
+            );
+        });
+        ui.finish();
+        let nodes = core.nodes();
+        let kept = nodes.iter().find(|n| n.key == key).unwrap();
+        assert_eq!(kept.label.as_deref(), Some(expected));
+        assert_eq!(kept.role, Some(role));
+        assert!(
+            kept.events
+                .iter()
+                .any(|(kind, tag)| *kind == "click" && tag.as_str() == Some(expected))
+        );
+        let texts: Vec<_> = nodes.iter().filter_map(|n| n.text.as_deref()).collect();
+        match revision {
+            0 => assert_eq!(texts, ["left!!!!!", "only on the left"]),
+            1 => assert_eq!(texts, ["right"]),
+            _ => assert_eq!(texts, ["different op"]),
+        }
+    }
+}

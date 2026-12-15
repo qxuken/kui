@@ -93,13 +93,17 @@ impl PathOp {
 
     /// Appends the op's wire form: the code and its operands.
     pub fn write(&self, out: &mut Vec<f32>) {
+        self.wire(|values| out.extend_from_slice(values));
+    }
+
+    /// Feed the exact wire words to a writer or a hash without an
+    /// intermediate allocation for every path.
+    fn wire(&self, emit: impl FnOnce(&[f32])) {
         match *self {
-            PathOp::MoveTo(p) => out.extend_from_slice(&[OP_MOVE, p.x, p.y]),
-            PathOp::LineTo(p) => out.extend_from_slice(&[OP_LINE, p.x, p.y]),
-            PathOp::QuadTo(c, p) => out.extend_from_slice(&[OP_QUAD, c.x, c.y, p.x, p.y]),
-            PathOp::CubicTo(a, b, p) => {
-                out.extend_from_slice(&[OP_CUBIC, a.x, a.y, b.x, b.y, p.x, p.y])
-            }
+            PathOp::MoveTo(p) => emit(&[OP_MOVE, p.x, p.y]),
+            PathOp::LineTo(p) => emit(&[OP_LINE, p.x, p.y]),
+            PathOp::QuadTo(c, p) => emit(&[OP_QUAD, c.x, c.y, p.x, p.y]),
+            PathOp::CubicTo(a, b, p) => emit(&[OP_CUBIC, a.x, a.y, b.x, b.y, p.x, p.y]),
             PathOp::ArcTo {
                 rx,
                 ry,
@@ -107,7 +111,7 @@ impl PathOp {
                 large,
                 sweep,
                 to,
-            } => out.extend_from_slice(&[
+            } => emit(&[
                 OP_ARC,
                 rx,
                 ry,
@@ -117,7 +121,7 @@ impl PathOp {
                 to.x,
                 to.y,
             ]),
-            PathOp::Close => out.push(OP_CLOSE),
+            PathOp::Close => emit(&[OP_CLOSE]),
         }
     }
 
@@ -1091,13 +1095,12 @@ pub fn hash_ops(ops: &[PathOp]) -> u64 {
             h = h.wrapping_mul(PRIME);
         }
     };
-    let mut scratch = Vec::with_capacity(8);
     for op in ops {
-        scratch.clear();
-        op.write(&mut scratch);
-        for v in &scratch {
-            mix(v.to_bits());
-        }
+        op.wire(|values| {
+            for v in values {
+                mix(v.to_bits());
+            }
+        });
     }
     h
 }

@@ -3151,9 +3151,8 @@ impl TextSystem {
         self.run_mut(key).expect("frame text missing from cache")
     }
 
-    /// Wraps text `id`'s run to `max_w_logical`: layout at the node's
-    /// width, and emission again, since the run is shared by every node
-    /// drawing the same text. The first node of a frame claims it; one
+    /// Wraps text `id`'s run to the available width during layout.
+    /// The first node of a frame claims it; one
     /// asking another width the same frame moves to a copy of its own.
     fn ensure_wrap(&mut self, id: TextId, max_w_logical: f32, fs: &mut FontSystem) {
         let (scale, frame_no) = (self.scale, self.frame_no);
@@ -3387,13 +3386,23 @@ impl TextSystem {
             );
             return;
         }
-        self.ensure_wrap(id, node.w, fs);
         let raster = &mut self.raster;
         let entry = self
             .entries
             .get_mut(&key)
             .and_then(Entry::run_mut)
             .expect("frame text missing from cache");
+
+        // Layout claims the run at the available width. The measured box
+        // may be narrower (ragged lines) or wider (overflow). Claiming
+        // that width again would fork a run that neither the painter nor
+        // the recorded text place uses. Only unlaid runs need a width.
+        if !entry.fixed_layout && entry.claimed != self.frame_no {
+            let target = wrap_target(entry, Some(node.w), scale);
+            entry.claimed = self.frame_no;
+            entry.claimed_wrap = target;
+            wrap_entry(entry, fs, target);
+        }
 
         // Overflowing modes own their box: a line that runs past the node's
         // width is clipped there rather than painted over siblings.
