@@ -21,6 +21,106 @@ listed under both (backlog F61, from the alpha.12 field reports: the list
 is what the release knows it broke, and a fix it did not think of as one
 was the first bare bump to break an app in five releases).
 
+## 0.1.0-alpha.90 (2026-12-15)
+
+**What breaks.**
+
+- `Renderer::render_into` allows one outstanding recording per renderer.
+  Call `Renderer::submit` before drawing or capturing again. To abandon a
+  frame, drop its encoder or command buffer and call `discard_recording()`.
+  Overlapping recordings now return `RenderError::Validation`.
+- With `LoadOp::Load`, backdrop blur preserves the host image. For blur,
+  supply a single-layer, single-mip texture with `COPY_SRC`. Otherwise
+  Kui draws the UI over the image and skips the blur.
+- `Core::build_settled` and hosts that use it may call `view` twice when a
+  lazy layout crosses a breakpoint. Keep one-time effects outside `view`.
+  Hit tests use the last completed frame's viewport during resize.
+- `Channel::publish` and `Channel::append` assign distinct revisions from the
+  same snapshot. An append uses that snapshot's rows. `Channel::resolve`
+  returns the newest live revision. `Channel::from_snapshot` rejects
+  revisions above `i64::MAX`.
+- On mobile and web, `kui.now()` returns Unix time in milliseconds.
+  Subtract a saved start time if you need elapsed time. `kui.json.decode`
+  returns `nil` for `null` and preserves empty arrays on re-encoding.
+- A second task using a SQLite connection while its owner has yielded
+  inside a transaction gets `busy`. Failed commits roll back.
+- `kui run` reports callback errors and returns a nonzero exit code for
+  failed or incomplete captures. Use `--capture-time` only with a still
+  `--shot` and zero delay. `--record` requires `--shot` and a positive
+  duration. Choose either `--export` or `--shot`.
+- A successful `--watch` reload replaces timer subscriptions. Keep timer
+  handles in the model or globals to retain them.
+- Adding or removing a font can change text widths in all windows.
+  `Session` refreshes previously cached fallback glyphs and family choices.
+
+### Added
+
+- Open a `.kuitrace` in [Kui Desktop](https://github.com/qxuken/kui/blob/v0.1.0-alpha.90/docs/book/src/runner.md#open-a-recording-or-a-shared-app)
+  or start it with `kui desktop [file]`. Desktop asks before launching a
+  `.kui` app in a separate process. The CLI still runs it immediately.
+  [Desktop packages](https://github.com/qxuken/kui/blob/v0.1.0-alpha.90/docs/releasing.md#kui-desktop) cover macOS, Windows
+  and Linux.
+- Lua apps can read the current executable's absolute path from
+  `kui.process.executable` when the OS provides it.
+- Search the Kit gallery by component API and export the selected palette.
+  The presenter shows the next reveal and speaker notes. The trace viewer
+  keeps its dock and filter state when the window narrows.
+
+### Fixed
+
+- Replaying a frame keeps window handlers, looping audio and shape placement
+  intact. Lua and Kit release replaced instances without disturbing another
+  window. Visible shadows keep animating even when their owner is clipped.
+- Accessibility snapshots track virtual row indices, edited text and
+  right-to-left character positions. Rich text containing embedded NULs
+  no longer collides in the text cache. Adding or removing fonts refreshes
+  family selection and glyph measurements across windows.
+- A failed `--watch` reload restores Lua tables, globals and loaded modules.
+  It cannot undo file writes or changes inside native objects. Packed apps
+  use the manifest entry and resolve relative assets like the source app.
+- Queued messages keep nested channels alive through delivery. The runner
+  drains subprocess output while writing input, releases finished workers
+  and cancelled timers, and processes long message queues in batches.
+
+### Performance
+
+On an Apple M3 Pro, preparing fonts once per file reduced median first-frame
+time in the standalone Iosevka probe from 58.45 to 31.56 ms. Batching short
+Metal runs reduced the alternating solid and mask benchmark from 5.24 to
+0.53 ms with mapped uploads. The measurements cover specific workloads.
+[Startup](https://github.com/qxuken/kui/blob/v0.1.0-alpha.90/docs/startup-performance.md) ·
+[Rendering](https://github.com/qxuken/kui/blob/v0.1.0-alpha.90/docs/render-performance.md) ·
+[Frames](https://github.com/qxuken/kui/blob/v0.1.0-alpha.90/docs/frame-performance.md) ·
+[Editing](https://github.com/qxuken/kui/blob/v0.1.0-alpha.90/docs/app-performance.md) ·
+[Runner](https://github.com/qxuken/kui/blob/v0.1.0-alpha.90/docs/runner-performance.md)
+
+### What you can delete
+
+- Custom hosts can replace their lazy-layout retry loop with
+  `Core::build_settled`. Keep input handling and event delivery outside it.
+- Lua apps can drop extra references held solely to keep a channel alive
+  until its queued message arrives.
+- Capture scripts can use the runner's exit status instead of a fixed delay
+  to wait for the last frame to reach disk.
+
+### Native verification
+
+On Apple silicon, all 59 windowed examples drew 120 frames in both light
+and dark themes. The compiled macOS accessibility audit passed all 106
+checks. Both Metal upload paths passed all 93 renderer tests with capture
+stress enabled. The Rust and Node suites passed 3,791 tests with 24 ignored.
+
+All 11 C checks passed and Odin matched all 67 reference scenes. The
+separate Odin GPU host passed both shaders on the M3 Pro after a local
+workaround for a compiler assertion. A temporary copy of the pinned Odin
+runtime marked `objc_lookUpClass` and `sel_registerName` as required.
+
+The local macOS build passed ad hoc signature and disk image checks.
+A clean install of the four macOS npm tarballs loaded the native addon
+and ran `kui -V` from the platform packages. The [installer checks](https://github.com/qxuken/kui/actions/runs/49403521653)
+covered Windows installation and removal and macOS notarization on the
+earlier Desktop build at `0f72761d`.
+
 ## 0.1.0-alpha.89 (2026-12-08)
 
 **What breaks.** The public API is unchanged. On wide-gamut macOS displays,

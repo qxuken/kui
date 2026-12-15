@@ -180,14 +180,18 @@ fn kui(dir: &Path, args: &[&str], secs: u64) -> Output {
     run_kui(cmd, secs)
 }
 
-/// Both launch helpers drain pipes while running and report their deadline.
-fn run_kui(mut cmd: Command, secs: u64) -> Output {
-    use std::io::Read;
+fn scaled_timeout(secs: u64) -> Duration {
     let scale: f64 = std::env::var("KUI_TEST_TIMEOUT_SCALE")
         .ok()
         .and_then(|v| v.parse().ok())
         .unwrap_or(1.0);
-    let secs = (secs as f64 * scale).ceil() as u64;
+    Duration::from_secs((secs as f64 * scale).ceil() as u64)
+}
+
+/// Both launch helpers drain pipes while running and report their deadline.
+fn run_kui(mut cmd: Command, secs: u64) -> Output {
+    use std::io::Read;
+    let timeout = scaled_timeout(secs);
     let description = format!("{cmd:?}");
     let mut child = cmd
         .stdout(std::process::Stdio::piped())
@@ -208,9 +212,9 @@ fn run_kui(mut cmd: Command, secs: u64) -> Output {
         if let Some(status) = child.try_wait().unwrap() {
             break status;
         }
-        if start.elapsed() > Duration::from_secs(secs) {
+        if start.elapsed() > timeout {
             let _ = child.kill();
-            eprintln!("{description}: killed after {secs} s");
+            eprintln!("{description}: killed after {} s", timeout.as_secs());
             break child.wait().unwrap();
         }
         std::thread::sleep(Duration::from_millis(20));
@@ -468,15 +472,11 @@ fn kui_perf_drives_and_checks() {
     let mut menus = Command::new(KUI);
     menus
         .current_dir(&tool)
-        // This is the whole file's budget, including all four cases and
-        // their intermediate captures on Windows' software adapter.
-        .args([
-            "test",
-            "test/fixtures/menus.lua",
-            "--timeout",
-            "60000",
-            "--output",
-        ])
+        // All cases share one file deadline. Scale it with the outer process
+        // deadline for captures on the Windows software adapter.
+        .args(["test", "test/fixtures/menus.lua", "--timeout"])
+        .arg(scaled_timeout(60).as_millis().to_string())
+        .arg("--output")
         .arg(dir.join("menu-results"))
         .env("KUI_PERF_TEST_RECORDING", &recording)
         .env("KUI_PERF_TEST_GROWING", &growing)
