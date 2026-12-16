@@ -21,7 +21,7 @@ listed under both (backlog F61, from the alpha.12 field reports: the list
 is what the release knows it broke, and a fix it did not think of as one
 was the first bare bump to break an app in five releases).
 
-## 0.1.0-alpha.91 (unreleased)
+## 0.1.0-alpha.91 (2026-12-16)
 
 **What breaks.**
 
@@ -62,6 +62,13 @@ was the first bare bump to break an app in five releases).
   frees the compositing canvas before converting the last frame.
   On two saved inputs on an Apple M3 Pro, peak process memory fell from
   492 to 113 MiB for the path and from 943 to 694 MiB for the animation.
+
+### Native verification
+
+On an Apple M3 Pro, all 59 windowed examples drew 120 frames each in
+both light and dark themes. The compiled macOS accessibility audit
+passed all 106 checks. The Rust and Node suites passed 3,839 tests
+with 24 ignored.
 
 ## 0.1.0-alpha.90 (2026-12-15)
 
