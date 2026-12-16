@@ -814,3 +814,46 @@ fn a_flat_form_that_is_not_one_warns_and_draws_nothing() {
     frame(&mut core, build);
     assert!(core.take_warnings().is_empty(), "once per key");
 }
+
+#[test]
+fn a_long_turning_path_keeps_only_its_painted_strip_and_reuses_it() {
+    let mut core = Core::new();
+    let mut ids = Vec::new();
+    for turns in [0., 0.25, 0.375] {
+        let bar = Path::parse("M0 0 H2100 V10 H0 Z")
+            .unwrap()
+            .rotated(turns)
+            .stroked(Stroke::new(2., Color::WHITE));
+        frame(&mut core, |ui| {
+            ui.with(NodeSpec::column().fill(), |ui| {
+                ui.path_keyed("bar", &bar, NodeSpec::column().bg(Color::WHITE));
+            });
+        });
+        let dl = core.output().0;
+        let textures: Vec<_> = dl
+            .quads
+            .iter()
+            .filter(|q| q.kind == QuadKind::Texture)
+            .collect();
+        assert_eq!(textures.len(), 2);
+        for (i, q) in textures.iter().enumerate() {
+            let tex = &dl.texture_pixels[i];
+            assert!(tex.height <= 16, "a thin bar needs no square texture");
+            assert_eq!(q.rect.center(), Vec2::new(1050., 5.));
+            assert_eq!((q.rect.w, q.rect.h), (tex.width as f32, tex.height as f32));
+            assert_eq!(dl.textures[i].uv, [0, 0, tex.width, tex.height]);
+            assert_eq!(tex.rgba.len(), (tex.width * tex.height * 4) as usize);
+            assert!(tex.rgba.chunks_exact(4).any(|p| p[3] != 0));
+            assert!(
+                tex.rgba[..tex.width as usize * 4]
+                    .chunks_exact(4)
+                    .all(|p| p[3] == 0)
+            );
+            if turns == 0. {
+                ids.push(dl.textures[i].id);
+            } else {
+                assert_eq!(dl.textures[i].id, ids[i]);
+            }
+        }
+    }
+}

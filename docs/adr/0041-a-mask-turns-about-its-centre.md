@@ -337,3 +337,12 @@ turning under the real shader.
       checking that it stays one atlas mask while it turns.
 - [x] The benches and tests above, run, and the amendment that records
       them.
+
+## Amendment on large turning masks (2026-12-16)
+
+The layout box and the initial raster remain square. When a turning mask
+is large enough to bypass the atlas, the core removes matching transparent
+margins on opposite sides before expanding the mask to RGBA. It leaves a
+transparent texel for linear filtering and insets the texture quad by the
+same whole pixels. The pivot stays at the quad's centre, so every angle
+still uses the same texture. The fill and stroke can have different margins.
