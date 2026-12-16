@@ -274,26 +274,40 @@ fn build_and_round(release: bool, run: bool) -> Result<(), String> {
         .collect()
     };
 
-    // One build for both: the library the C hosts link, and the Rust host
-    // that loads the same plugin they do (whose link, on Windows, is what
-    // writes the import library panel-host.dll is linked against).
-    cargo(&[
-        "build",
-        "--profile",
-        profile,
-        "-p",
-        "kui-ffi",
-        "--lib",
-        "--example",
-        "c_panel",
-    ])?;
     let ffi_lib = format!("{bin}/kui_ffi.dll.lib");
     let host_lib = format!("{ex}/c_panel.lib");
-    if cc.msvc && !Path::new(&host_lib).exists() {
-        return Err(format!(
-            "{host_lib} missing: the host exported no kui_*, so link.exe wrote no import \
-             library. crates/kui-ffi/build.rs is what asks for them."
-        ));
+    if cc.msvc {
+        // Cargo 1.100 copies the executable out of its per-target build
+        // directory, leaving link.exe's import library behind. Give only
+        // the example an explicit destination for panel-host.dll to use.
+        cargo(&["build", "--profile", profile, "-p", "kui-ffi", "--lib"])?;
+        let path = manifest::root().join(&host_lib);
+        cargo(&[
+            "rustc",
+            "--profile",
+            profile,
+            "-p",
+            "kui-ffi",
+            "--example",
+            "c_panel",
+            "--",
+            "-C",
+            &format!("link-arg=/IMPLIB:{}", path.display()),
+        ])?;
+        if !Path::new(&host_lib).is_file() {
+            return Err(format!("link.exe did not write {host_lib} for c_panel.exe"));
+        }
+    } else {
+        cargo(&[
+            "build",
+            "--profile",
+            profile,
+            "-p",
+            "kui-ffi",
+            "--lib",
+            "--example",
+            "c_panel",
+        ])?;
     }
 
     // --- kui.h against the Rust layout (see the header) --------------------

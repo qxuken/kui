@@ -17,8 +17,8 @@
 //! **Windows.** A DLL cannot have an unresolved import: the plugin names the
 //! module each `kui_*` comes from in its own import table, and it gets that
 //! name from an import library at link time. So the host has to *export* the
-//! symbols, which makes link.exe write the `c_panel.lib` beside the exe that
-//! the `cbuild` tool then links the plugin against on Windows. `/DEF:` is how they
+//! symbols. The `cbuild` tool uses `/IMPLIB:` to put `c_panel.lib` beside
+//! the example and links the plugin against it. `/DEF:` is how exports
 //! are named — one `/EXPORT:` link arg each would do the same, but 135 of
 //! them do not survive rustc's quoting, and a response file is quoted too.
 //! (rustc's own spelling of this is `-Z export-executable-symbols`; it is
