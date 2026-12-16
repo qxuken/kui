@@ -4059,6 +4059,11 @@ impl Painter<'_> {
             angle,
         } = mask;
         let (w, h) = (at.w as u32, at.h as u32);
+        // A departing path was sized at its last live scale. A change
+        // of display can put the ghost over the texture limit.
+        if w.max(h) > crate::path::MAX_MASK_SIDE {
+            return;
+        }
         let key = crate::path::mask_key(hash, scale, bin, paint);
         let texels = u64::from(w) * u64::from(h);
         let slot = if animating || texels >= crate::path::MAX_ATLAS_MASK_TEXELS {

@@ -818,14 +818,15 @@ fn a_flat_form_that_is_not_one_warns_and_draws_nothing() {
 #[test]
 fn a_long_turning_path_keeps_only_its_painted_strip_and_reuses_it() {
     let mut core = Core::new();
+    core.set_opacity_groups(true);
     let mut ids = Vec::new();
     for turns in [0., 0.25, 0.375] {
-        let bar = Path::parse("M0 0 H2100 V10 H0 Z")
+        let bar = Path::parse("M-900 95 H1200 V105 H-900 Z")
             .unwrap()
             .rotated(turns)
             .stroked(Stroke::new(2., Color::WHITE));
         frame(&mut core, |ui| {
-            ui.with(NodeSpec::column().fill(), |ui| {
+            ui.with(NodeSpec::column().fill().opacity(0.5), |ui| {
                 ui.path_keyed("bar", &bar, NodeSpec::column().bg(Color::WHITE));
             });
         });
@@ -836,19 +837,25 @@ fn a_long_turning_path_keeps_only_its_painted_strip_and_reuses_it() {
             .filter(|q| q.kind == QuadKind::Texture)
             .collect();
         assert_eq!(textures.len(), 2);
+        if turns == 0.25 {
+            let group = dl
+                .quads
+                .iter()
+                .find(|q| q.kind == QuadKind::GroupBegin)
+                .unwrap();
+            assert_eq!(group.rect.h, VIEW.h);
+            assert!(group.rect.w <= 18., "only the turned strip needs a picture");
+        }
         for (i, q) in textures.iter().enumerate() {
             let tex = &dl.texture_pixels[i];
             assert!(tex.height <= 16, "a thin bar needs no square texture");
-            assert_eq!(q.rect.center(), Vec2::new(1050., 5.));
+            assert_eq!(q.rect.center(), Vec2::new(150., 100.));
             assert_eq!((q.rect.w, q.rect.h), (tex.width as f32, tex.height as f32));
             assert_eq!(dl.textures[i].uv, [0, 0, tex.width, tex.height]);
             assert_eq!(tex.rgba.len(), (tex.width * tex.height * 4) as usize);
-            assert!(tex.rgba.chunks_exact(4).any(|p| p[3] != 0));
-            assert!(
-                tex.rgba[..tex.width as usize * 4]
-                    .chunks_exact(4)
-                    .all(|p| p[3] == 0)
-            );
+            let pixels = tex.rgba.as_chunks::<4>().0;
+            assert!(pixels.iter().any(|p| p[3] != 0));
+            assert!(pixels[..tex.width as usize].iter().all(|p| p[3] == 0));
             if turns == 0. {
                 ids.push(dl.textures[i].id);
             } else {
@@ -856,4 +863,28 @@ fn a_long_turning_path_keeps_only_its_painted_strip_and_reuses_it() {
             }
         }
     }
+}
+
+#[test]
+fn a_departing_path_is_checked_at_the_new_scale() {
+    let mut core = Core::new();
+    core.set_time(0.);
+    frame(&mut core, |ui| {
+        ui.with(NodeSpec::column().fill(), |ui| {
+            ui.path_keyed(
+                "bar",
+                &Path::parse("M0 0 H1100 V10 H0 Z").unwrap().rotated(0.25),
+                NodeSpec::column()
+                    .bg(Color::WHITE)
+                    .transition(400.)
+                    .exit(Enter::default().opacity(0.)),
+            );
+        });
+    });
+    assert_eq!(masks(&mut core).len(), 1);
+    core.set_time(0.1);
+    frame_at(&mut core, 8., |ui| {
+        ui.with(NodeSpec::column().fill(), |_| {});
+    });
+    assert!(core.output().0.texture_pixels.is_empty());
 }
