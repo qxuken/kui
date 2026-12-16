@@ -7,8 +7,8 @@
 //! checks the round trip its docs promise.
 
 use kui_core::{
-    Accel, AccessAction, Buttons, CursorShape, EditKey, FontFeatures, KeyCode, KeyMods, Role, Side,
-    calc,
+    Accel, AccessAction, Buttons, CursorShape, EditKey, FontFeatures, KeyCode, KeyMods, Platform,
+    Role, Side, calc,
 };
 
 pub fn run(data: &[u8]) {
@@ -61,23 +61,28 @@ fn size(s: &str) {
 /// portable spelling and from its display (`declare_menu_bar` normalizes
 /// a declaration into the display, and the platform bar parses that).
 fn accel(s: &str) {
-    let _ = Accel::label(s);
-    let Some(a) = Accel::parse(s) else {
-        return;
-    };
-    let spelled = a.spelling();
-    assert_eq!(
-        Accel::parse(&spelled),
-        Some(a),
-        "{s:?} spells as {spelled:?}"
-    );
-    // Play/Pause's pause key is written as Pause's, and reads back as
-    // Pause: menu.rs's own round-trip test skips it for that reason.
-    if a.code == KeyCode::MediaPause {
-        return;
+    for platform in Platform::ALL {
+        let Some(a) = Accel::parse_on(s, platform) else {
+            assert_eq!(Accel::label_on(s, platform), s);
+            continue;
+        };
+        let spelled = a.spelling();
+        assert_eq!(
+            Accel::parse_on(&spelled, platform),
+            Some(a),
+            "{s:?} spells as {spelled:?}"
+        );
+        // MediaPause and Pause share a display label.
+        let shown = a.display_on(platform);
+        assert_eq!(Accel::label_on(s, platform), shown);
+        if a.code != KeyCode::MediaPause {
+            assert_eq!(
+                Accel::parse_on(&shown, platform),
+                Some(a),
+                "{s:?} displays as {shown:?} on {platform:?}"
+            );
+        }
     }
-    let shown = a.display();
-    assert_eq!(Accel::parse(&shown), Some(a), "{s:?} displays as {shown:?}");
 }
 
 /// The name parsers. A name that parses is the name its value writes.

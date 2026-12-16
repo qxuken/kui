@@ -55,7 +55,7 @@ permissions:
 jobs:
   fuzz:
     runs-on: ubuntu-24.04
-    # Eleven targets take about two hours at the default ten minutes each,
+    # The full set runs sequentially at ten minutes per target by default,
     # plus build time. The cap also allows for longer manual runs.
     timeout-minutes: 360
     steps:

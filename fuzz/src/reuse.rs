@@ -138,3 +138,10 @@ pub(crate) fn opens(commands: &[WindowCommand]) -> bool {
         .iter()
         .any(|c| matches!(c, WindowCommand::Open { .. }))
 }
+
+/// Compare the geometry and paint, ignoring the insertion order of glyphs
+/// in each window's atlas.
+pub(crate) fn paint(core: &mut Core) -> u64 {
+    let (list, _) = core.output();
+    kui_core::conformance::quad_digest(&list.quads, &list.clips)
+}

@@ -1,6 +1,6 @@
 //! A kept session runs an input as a new one does (`kui_fuzz::reuse`).
 //!
-//! The `events` and `scenes` targets build every input's core in a
+//! Targets that draw a view build every input's core in a
 //! session kept from the inputs before it. Here every kept input of
 //! theirs, and inputs made from a fixed seed, run first each on a new
 //! session and then twice over on kept ones, the second time in the
@@ -195,4 +195,19 @@ fn events_runs_the_same_on_a_kept_session() {
 #[test]
 fn scenes_runs_the_same_on_a_kept_session() {
     same_on_kept_sessions("scenes", kui_fuzz::scenes::trace);
+}
+
+#[test]
+fn frames_runs_the_same_on_a_kept_session() {
+    same_on_kept_sessions("frames", kui_fuzz::frames::trace);
+}
+
+#[test]
+fn text_edits_runs_the_same_on_a_kept_session() {
+    same_on_kept_sessions("text_edits", kui_fuzz::text_edits::trace);
+}
+
+#[test]
+fn cells_runs_the_same_on_a_kept_session() {
+    same_on_kept_sessions("cells", kui_fuzz::cells::trace);
 }

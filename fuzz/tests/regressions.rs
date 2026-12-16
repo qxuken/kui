@@ -62,3 +62,18 @@ fn trace_seed_exercises_every_query_control() {
         kui_fuzz::trace::run(&data);
     }
 }
+
+#[test]
+fn every_driver_has_a_stable_replay() {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("fuzz_targets");
+    let mut drivers: Vec<_> = std::fs::read_dir(dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .filter(|path| path.extension().is_some_and(|ext| ext == "rs"))
+        .map(|path| path.file_stem().unwrap().to_str().unwrap().to_owned())
+        .collect();
+    let mut names: Vec<_> = kui_fuzz::TARGETS.iter().map(|&(name, _)| name).collect();
+    drivers.sort();
+    names.sort_unstable();
+    assert_eq!(drivers, names);
+}
