@@ -21,7 +21,7 @@ listed under both (backlog F61, from the alpha.12 field reports: the list
 is what the release knows it broke, and a fix it did not think of as one
 was the first bare bump to break an app in five releases).
 
-## Unreleased
+## 0.1.0-alpha.91 (unreleased)
 
 **What breaks.**
 
@@ -36,6 +36,10 @@ was the first bare bump to break an app in five releases).
   now take `impl Into<std::borrow::Cow<'a, str>>`. Passing a string slice
   lets Kui reuse a discarded buffer. To keep an existing `Into<String>`
   wrapper, convert its argument to a `String` inside the wrapper.
+- A caret inside a ligature now follows the painted grapheme boundary.
+  For example, the caret between `f` and `i` may move right from the
+  start of the glyph. A faded, rotated path can now draw beyond its
+  unrotated bounds.
 
 **What you can delete.**
 
@@ -48,8 +52,16 @@ was the first bare bump to break an app in five releases).
 
 - The workspace uses stable Rust 1.100.1. Text layouts, memo recordings,
   hit regions and frame declarations reuse storage across edits.
-  See the [performance notes](docs/performance.md) for the tradeoffs and
-  regression tests.
+  See the [performance notes](https://github.com/qxuken/kui/blob/v0.1.0-alpha.91/docs/performance.md)
+  for the tradeoffs and regression tests.
+- Caret queries agree with the painter inside ligatures. Opacity groups
+  include the rotated bounds of paths, and changing display scale during
+  a path's exit animation no longer causes a panic.
+- Large rotating paths shed transparent texture margins without moving
+  the pivot. Animated WebP decoding checks the frame budget up front and
+  frees the compositing canvas before converting the last frame.
+  On two saved inputs on an Apple M3 Pro, peak process memory fell from
+  492 to 113 MiB for the path and from 943 to 694 MiB for the animation.
 
 ## 0.1.0-alpha.90 (2026-12-15)
 
