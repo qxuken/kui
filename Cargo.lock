@@ -2084,6 +2084,7 @@ name = "kui-book-web"
 version = "0.1.0-alpha.90"
 dependencies = [
  "image",
+ "image-webp",
  "js-sys",
  "kui-core",
  "kui-lua",

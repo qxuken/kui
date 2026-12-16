@@ -41,9 +41,9 @@ rfd = { version = "0.17", default-features = false, features = ["xdg-portal"], o
 # The wallpaper a `Tinted` backdrop draws where the OS has no material
 # (`mod ground`, backlog F126): decoded once, off the frame. The version
 # arboard already builds, with the formats wallpapers come in.
-image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "gif"], optional = true }
+image = { workspace = true, optional = true }
 # Drop image's WebP decoder before converting the last frame to RGBA.
-image-webp = { version = "0.2.4", optional = true }
+image-webp = { workspace = true, optional = true }
 # The encoder's animated halves (`mod encode`, ADR 0054): APNG and GIF a
 # frame at a time, each frame placed at an offset, which `image`'s own
 # encoders do not offer. The versions `image` already builds.
