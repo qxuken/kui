@@ -89,7 +89,12 @@ jobs:
       - name: Exercise the macOS personal dictionary
         if: ${{ !cancelled() }}
         timeout-minutes: 15
-        run: cargo test --locked -p kui-native --no-default-features --lib appkit_suggestions_and_learning -- --ignored
+        # The simulator leaves little memory for a second, host-only
+        # build. The dictionary test spends seconds using these crates.
+        run: |
+          if [[ -n "${UDID:-}" ]]; then xcrun simctl shutdown "$UDID" || true; fi
+          cargo --config 'profile.dev.package."*".opt-level=0' test --locked \
+            -p kui-native --no-default-features --lib appkit_suggestions_and_learning -- --ignored
       - uses: actions/upload-artifact@v7
         if: failure()
         with:
