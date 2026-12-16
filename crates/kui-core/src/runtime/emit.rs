@@ -4053,12 +4053,17 @@ impl Painter<'_> {
         animating: bool,
     ) {
         let MaskAt {
-            at,
+            mut at,
             bin,
             off,
             angle,
         } = mask;
         let (w, h) = (at.w as u32, at.h as u32);
+        // A departing path was sized at its last live scale. A change
+        // of display can put the ghost over the texture limit.
+        if w.max(h) > crate::path::MAX_MASK_SIDE {
+            return;
+        }
         let key = crate::path::mask_key(hash, scale, bin, paint);
         let texels = u64::from(w) * u64::from(h);
         let slot = if animating || texels >= crate::path::MAX_ATLAS_MASK_TEXELS {
@@ -4071,11 +4076,19 @@ impl Painter<'_> {
         let (kind, uv) = match slot {
             Some(slot) => (QuadKind::GlyphMask, [slot.x, slot.y, slot.w, slot.h]),
             None => {
-                let tex =
-                    self.path_tex
-                        .get_or_make(key, w, h, self.frame_no, self.session.id(), || {
-                            crate::path::rasterize_at(ops, scale, off, w, h, paint)
-                        });
+                let tex = self.path_tex.get_or_make(
+                    key,
+                    (w, h),
+                    bin == crate::path::TURNED_BIN,
+                    self.frame_no,
+                    self.session.id(),
+                    || crate::path::rasterize_at(ops, scale, off, w, h, paint),
+                );
+                let (w, h) = (tex.w, tex.h);
+                at.x += tex.inset.0 as f32;
+                at.y += tex.inset.1 as f32;
+                at.w = w as f32;
+                at.h = h as f32;
                 let index = self.display.textures.len() as u32;
                 self.display.textures.push(crate::display::TextureDraw {
                     id: tex.id,

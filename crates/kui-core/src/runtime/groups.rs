@@ -23,7 +23,7 @@
 use super::Core;
 use crate::Color;
 use crate::display::{DisplayList, Quad, QuadKind};
-use crate::geom::Rect;
+use crate::geom::{Rect, Transform};
 
 /// A group the walk is inside.
 #[derive(Clone, Copy, Debug)]
@@ -161,12 +161,15 @@ fn marker(kind: QuadKind, opacity: f32) -> Quad {
 /// clip.
 fn on_screen(dl: &DisplayList, q: &Quad) -> Rect {
     let mut r = q.rect;
-    if q.blur != 0.0 && matches!(q.kind, QuadKind::GlyphMask | QuadKind::Image) {
-        // A path's mask turns about its centre by `blur` radians (ADR
-        // 0041): the circle through its corners holds it at any angle.
-        let half = 0.5 * (r.w * r.w + r.h * r.h).sqrt();
-        let (cx, cy) = (r.x + r.w * 0.5, r.y + r.h * 0.5);
-        r = Rect::new(cx - half, cy - half, half * 2.0, half * 2.0);
+    if q.blur != 0.0
+        && matches!(
+            q.kind,
+            QuadKind::GlyphMask | QuadKind::Image | QuadKind::Texture
+        )
+    {
+        // The mask turns about its centre. A trimmed texture may be a
+        // narrow strip, so use the bounds at this angle (ADR 0041).
+        r = Transform::about(r.center(), q.blur / std::f32::consts::TAU, 1.).bounds(r);
     }
     let clip = dl.clip_of(q);
     if !clip.transform.is_identity() {

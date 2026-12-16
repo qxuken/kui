@@ -1452,6 +1452,7 @@ pub struct PathTexture {
     pub w: u32,
     pub h: u32,
     pub rgba: std::sync::Arc<Vec<u8>>,
+    pub(crate) inset: (u32, u32),
     last_used: u64,
 }
 
@@ -1483,6 +1484,35 @@ impl Drop for PathTextures {
     }
 }
 
+/// Remove only matching transparent margins. The quad still turns about
+/// the same centre and has a transparent texel for linear filtering.
+/// The raster includes the actual extent of curves, caps and joins.
+fn mask_inset(mask: &[u8], w: usize, h: usize) -> (usize, usize) {
+    let rows = mask.chunks_exact(w);
+    static ZERO: [u8; MAX_MASK_SIDE as usize] = [0; MAX_MASK_SIDE as usize];
+    let blank = &ZERO[..w];
+    let y = rows
+        .clone()
+        .zip(rows.rev())
+        .take(h / 2)
+        .take_while(|&(top, bottom)| top == blank && bottom == blank)
+        .count()
+        .saturating_sub(1);
+    let mut x = w / 2;
+    for row in mask[y * w..(h - y) * w].chunks_exact(w) {
+        if x <= 1 {
+            break;
+        }
+        if let Some(left) = row[..x].iter().position(|&a| a != 0) {
+            x = left;
+        }
+        if let Some(right) = row[w - x..].iter().rev().position(|&a| a != 0) {
+            x = right;
+        }
+    }
+    (x.saturating_sub(1), y)
+}
+
 impl PathTextures {
     pub(crate) fn new(session: crate::session::Session) -> Self {
         Self {
@@ -1508,29 +1538,41 @@ impl PathTextures {
     pub(crate) fn get_or_make(
         &mut self,
         key: u64,
-        w: u32,
-        h: u32,
+        size: (u32, u32),
+        turned: bool,
         frame: u64,
         session: crate::resources::SessionId,
         coverage: impl FnOnce() -> Vec<u8>,
     ) -> &PathTexture {
-        if let Some(tex) = self.by_key.get(&key) {
-            debug_assert!(tex.w == w && tex.h == h, "a mask key names one size");
-        }
         let tex = self.by_key.entry(key).or_insert_with(|| {
             let mask = coverage();
-            let mut rgba = Vec::with_capacity(mask.len() * 4);
-            for &a in &mask {
-                rgba.extend_from_slice(&[255, 255, 255, a]);
+            let (w, h) = (size.0 as usize, size.1 as usize);
+            let (x, y) = if turned && mask.len() as u64 >= MAX_ATLAS_MASK_TEXELS {
+                mask_inset(&mask, w, h)
+            } else {
+                (0, 0)
+            };
+            let (width, height) = (w - 2 * x, h - 2 * y);
+            let mut rgba = Vec::with_capacity(width * height * 4);
+            for row in mask[y * w..(h - y) * w].chunks_exact(w) {
+                for &a in &row[x..w - x] {
+                    rgba.extend_from_slice(&[255, 255, 255, a]);
+                }
             }
             PathTexture {
                 id: crate::resources::mint_image(session),
-                w,
-                h,
+                w: width as u32,
+                h: height as u32,
+                inset: (x as u32, y as u32),
                 rgba: std::sync::Arc::new(rgba),
                 last_used: frame,
             }
         });
+        debug_assert_eq!(
+            (tex.w + 2 * tex.inset.0, tex.h + 2 * tex.inset.1),
+            size,
+            "a mask key names one size"
+        );
         tex.last_used = frame;
         tex
     }
@@ -1756,6 +1798,19 @@ impl PathStore {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn trim_keeps_the_pivot_and_a_filtering_border() {
+        // The margins on either side need not match. The smaller one
+        // limits how far both sides can move.
+        let mut mask = [0u8; 14 * 10];
+        mask[3 * 14 + 4] = 1;
+        mask[7 * 14 + 8] = 255;
+        assert_eq!(mask_inset(&mask, 14, 10), (3, 1));
+        mask[13] = 1;
+        assert_eq!(mask_inset(&mask, 14, 10), (0, 0));
+        assert_eq!(mask_inset(&[0; 8 * 6], 8, 6), (3, 2));
+    }
 
     fn pts(ops: &[PathOp]) -> Vec<Vec2> {
         let mut out = Vec::new();

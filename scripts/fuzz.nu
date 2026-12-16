@@ -30,8 +30,6 @@
 # Exit codes: 0 no target crashed, 1 one did (its artifact is printed),
 # 2 a build or a tool failed.
 
-const TARGETS = [parsers values path scenes decode events encode dtcg svg channel trace]
-
 # libFuzzer's flags for every run. RSS: a decoder may allocate what an
 # image's header asks for, and the image crate's own cap is 512 MB, so the
 # limit sits above it.
@@ -50,12 +48,22 @@ def len-flags [target: string] {
     match $target {
         "scenes" => [-max_len=512 -len_control=0 -timeout=10]
         "events" => [-max_len=2048 -len_control=0 -timeout=10]
+        "cells" => [-max_len=151 -len_control=0 -timeout=10]
+        "rows" => [-max_len=194 -len_control=0 -timeout=10]
+        "sliders" => [-max_len=67 -len_control=0 -timeout=10]
+        "frames" => [-max_len=36 -len_control=0 -timeout=10]
+        "text_edits" => [-max_len=273 -len_control=0 -timeout=10]
         "decode" => [-max_len=65536 -timeout=60]
         _ => [-max_len=65536 -timeout=10]
     }
 }
 
 def fuzz-dir [] { $env.FILE_PWD | path dirname | path join fuzz }
+
+# Use the manifest so a newly registered target also runs in CI.
+def targets [] {
+    open ((fuzz-dir) | path join Cargo.toml) | get bin | get name
+}
 
 # The nightly cargo-fuzz builds with: the conventional file in fuzz/,
 # with KUI_FUZZ_TOOLCHAIN available for an explicit local experiment.
@@ -71,8 +79,9 @@ def check-tools [] {
 }
 
 def check-target [target: string] {
-    if $target not-in $TARGETS {
-        print -e $"no target ($target); there are: ($TARGETS | str join ', ')"
+    let names = targets
+    if $target not-in $names {
+        print -e $"no target ($target); there are: ($names | str join ', ')"
         exit 2
     }
 }
@@ -119,7 +128,7 @@ def run-one [target: string, time: int, jobs: int]: nothing -> bool {
 
 # Lists the targets.
 def "main list" [] {
-    $TARGETS | each {|t| print $t } | ignore
+    targets | each {|t| print $t } | ignore
 }
 
 # Runs one target: until it crashes, or for --time seconds.
@@ -139,7 +148,7 @@ def "main all" [
     --jobs (-j): int = 1
 ] {
     check-tools
-    let crashed = ($TARGETS | where {|t| not (run-one $t $time $jobs) })
+    let crashed = (targets | where {|t| not (run-one $t $time $jobs) })
     if ($crashed | is-not-empty) {
         print -e $"crashed: ($crashed | str join ', ')"
         exit 1

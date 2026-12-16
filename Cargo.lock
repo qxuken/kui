@@ -2084,6 +2084,7 @@ name = "kui-book-web"
 version = "0.1.0-alpha.90"
 dependencies = [
  "image",
+ "image-webp",
  "js-sys",
  "kui-core",
  "kui-lua",
@@ -2237,10 +2238,12 @@ name = "kui-fuzz"
 version = "0.1.0-alpha.90"
 dependencies = [
  "arbitrary",
+ "image",
  "kui-core",
  "kui-native",
  "kui-trace",
  "libfuzzer-sys",
+ "toml",
 ]
 
 [[package]]
@@ -2293,6 +2296,7 @@ dependencies = [
  "fontdb",
  "gif",
  "image",
+ "image-webp",
  "jni 0.22.4",
  "kira",
  "kui-access",

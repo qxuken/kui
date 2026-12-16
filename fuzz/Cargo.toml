@@ -19,13 +19,18 @@ cargo-fuzz = true
 # scripts/fuzz.nu turns on, so a workspace build never compiles libFuzzer's
 # C++ or links a binary without a `main`.
 [dependencies]
-kui-core = { workspace = true, features = ["conformance"] }
+kui-core = { workspace = true, features = ["conformance", "derive"] }
 # The image decoder and encoder (`kui_native::decode_image`, `encode_image`).
 kui-native = { workspace = true, features = ["image-codecs"] }
 # The recording's reader, its analyses and adapters (the `trace` target).
 kui-trace.workspace = true
 arbitrary = { version = "1", features = ["derive"] }
 libfuzzer-sys = { version = "0.4", optional = true }
+
+[dev-dependencies]
+# Compare the fixture to the image adapter and check the CI target list.
+image = { version = "0.25", default-features = false, features = ["webp"] }
+toml = "0.9"
 
 [features]
 libfuzzer = ["dep:libfuzzer-sys"]
@@ -117,6 +122,46 @@ required-features = ["libfuzzer"]
 [[bin]]
 name = "trace"
 path = "fuzz_targets/trace.rs"
+test = false
+doc = false
+bench = false
+required-features = ["libfuzzer"]
+
+[[bin]]
+name = "frames"
+path = "fuzz_targets/frames.rs"
+test = false
+doc = false
+bench = false
+required-features = ["libfuzzer"]
+
+[[bin]]
+name = "text_edits"
+path = "fuzz_targets/text_edits.rs"
+test = false
+doc = false
+bench = false
+required-features = ["libfuzzer"]
+
+[[bin]]
+name = "cells"
+path = "fuzz_targets/cells.rs"
+test = false
+doc = false
+bench = false
+required-features = ["libfuzzer"]
+
+[[bin]]
+name = "rows"
+path = "fuzz_targets/rows.rs"
+test = false
+doc = false
+bench = false
+required-features = ["libfuzzer"]
+
+[[bin]]
+name = "sliders"
+path = "fuzz_targets/sliders.rs"
 test = false
 doc = false
 bench = false

@@ -133,19 +133,7 @@ pub fn decode_animation(bytes: &[u8]) -> Result<Animation, String> {
             let loops = loops_of(a.loop_count());
             (w, h, loops, a.into_frames())
         }
-        ImageFormat::WebP => {
-            let d = image::codecs::webp::WebPDecoder::new(Cursor::new(bytes)).map_err(err)?;
-            if !d.has_animation() {
-                return still(bytes);
-            }
-            let (w, h) = d.dimensions();
-            // The WebP decoder takes no limits: its canvas is held here.
-            if frame_bytes(w, h) > MAX_FRAME_BYTES {
-                return Err(too_big(format, w, h));
-            }
-            let loops = loops_of(d.loop_count());
-            (w, h, loops, d.into_frames())
-        }
+        ImageFormat::WebP => return webp_animation(bytes),
         _ => return still(bytes),
     };
     if frame_bytes(width, height) > MAX_FRAME_BYTES {
@@ -155,12 +143,7 @@ pub fn decode_animation(bytes: &[u8]) -> Result<Animation, String> {
     let mut out: Vec<AnimationFrame> = Vec::new();
     for f in frames {
         let f = f.map_err(err)?;
-        if (out.len() as u64 + 1) * frame_bytes(width, height) > MAX_ANIMATION_BYTES {
-            return Err(format!(
-                "a {format:?} of {width}x{height} with more frames than {} MiB holds",
-                MAX_ANIMATION_BYTES >> 20
-            ));
-        }
+        check_frame_count(format, width, height, out.len() as u64 + 1)?;
         let (num, den) = f.delay().numer_denom_ms();
         let mut delay = f64::from(num) / f64::from(den.max(1)) / 1000.0;
         if gif && delay < GIF_FLOOR {
@@ -193,6 +176,66 @@ pub fn decode_animation(bytes: &[u8]) -> Result<Animation, String> {
     })
 }
 
+/// Release WebP's compositing canvas before expanding the last RGB frame.
+/// Otherwise it stays live alongside every returned RGBA frame and the
+/// final RGB buffer, just when memory consumption peaks.
+fn webp_animation(bytes: &[u8]) -> Result<Animation, String> {
+    use image_webp::{LoopCount, WebPDecoder};
+    let err = |e| format!("decoding a WebP: {e}");
+    let mut decoder = WebPDecoder::new(Cursor::new(bytes)).map_err(err)?;
+    if !decoder.is_animated() {
+        return still(bytes);
+    }
+    let (width, height) = decoder.dimensions();
+    let size = frame_bytes(width, height);
+    if size > MAX_FRAME_BYTES {
+        return Err(too_big(ImageFormat::WebP, width, height));
+    }
+    let count = decoder.num_frames();
+    if count == 0 {
+        return Err("a WebP with no frames".into());
+    }
+    check_frame_count(ImageFormat::WebP, width, height, u64::from(count))?;
+    let loops = match decoder.loop_count() {
+        LoopCount::Forever => None,
+        LoopCount::Times(n) => Some(u32::from(n.get())),
+    };
+    let opaque = !decoder.has_alpha();
+    let len = decoder
+        .output_buffer_size()
+        .ok_or_else(|| too_big(ImageFormat::WebP, width, height))?;
+    let mut frames = Vec::new();
+    let mut push = |pixels, ms| {
+        let rgba = if opaque {
+            let rgb = image::RgbImage::from_raw(width, height, pixels)
+                .expect("decoded a complete RGB canvas");
+            image::DynamicImage::ImageRgb8(rgb).into_rgba8().into_raw()
+        } else {
+            pixels
+        };
+        frames.push(AnimationFrame {
+            rgba,
+            delay: f64::from(ms) / 1000.,
+        });
+    };
+    for i in 1..=count {
+        let mut pixels = vec![0; len];
+        let ms = decoder.read_frame(&mut pixels).map_err(err)?;
+        if i == count {
+            drop(decoder);
+            push(pixels, ms);
+            break;
+        }
+        push(pixels, ms);
+    }
+    Ok(Animation {
+        width,
+        height,
+        frames,
+        loops,
+    })
+}
+
 /// The most every frame of one [`decode_animation`] may hold together:
 /// 1 GiB, some 125 frames at 1080p, or a minute of a 640x480 GIF at 15
 /// fps.
@@ -204,6 +247,22 @@ pub(crate) const MAX_FRAME_BYTES: u64 = 512 << 20;
 
 pub(crate) fn frame_bytes(w: u32, h: u32) -> u64 {
     u64::from(w) * u64::from(h) * 4
+}
+
+// WebP knows the total up front. GIF and APNG check each frame as it arrives.
+fn check_frame_count(
+    format: ImageFormat,
+    width: u32,
+    height: u32,
+    count: u64,
+) -> Result<(), String> {
+    if frame_bytes(width, height).saturating_mul(count) > MAX_ANIMATION_BYTES {
+        return Err(format!(
+            "a {format:?} of {width}x{height} with more frames than {} MiB holds",
+            MAX_ANIMATION_BYTES >> 20
+        ));
+    }
+    Ok(())
 }
 
 fn too_big(format: ImageFormat, w: u32, h: u32) -> String {
@@ -349,6 +408,15 @@ mod tests {
         assert_eq!((p.width, p.height), (3, 2));
         assert_eq!(p.rgba.len(), 3 * 2 * 4);
         assert_eq!(&p.rgba[4..8], &[80, 0, 7, 200], "not premultiplied");
+    }
+
+    #[test]
+    fn the_animation_limit_counts_full_rgba_frames() {
+        // Each 8192-square canvas takes 256 MiB.
+        for format in [ImageFormat::Gif, ImageFormat::Png, ImageFormat::WebP] {
+            assert!(check_frame_count(format, 8192, 8192, 4).is_ok());
+            assert!(check_frame_count(format, 8192, 8192, 5).is_err());
+        }
     }
 
     #[test]

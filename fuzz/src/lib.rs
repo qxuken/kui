@@ -7,16 +7,21 @@
 //! finding: a panic in the code under test, or an `assert!` here on a
 //! property the code promises in its docs.
 
+pub mod cells;
 pub mod channel;
 pub mod decode;
 pub mod dtcg;
 pub mod encode;
 pub mod events;
+pub mod frames;
 pub mod parsers;
 pub mod path;
 pub mod reuse;
+pub mod rows;
 pub mod scenes;
+pub mod sliders;
 pub mod svg;
+pub mod text_edits;
 pub mod trace;
 pub mod values;
 
@@ -37,4 +42,9 @@ pub const TARGETS: &[(&str, Run)] = &[
     ("decode", decode::run),
     ("events", events::run),
     ("encode", encode::run),
+    ("cells", cells::run),
+    ("rows", rows::run),
+    ("sliders", sliders::run),
+    ("frames", frames::run),
+    ("text_edits", text_edits::run),
 ];

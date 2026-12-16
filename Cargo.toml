@@ -94,6 +94,9 @@ sys-locale = "0.3"
 unicode-bidi = { version = "0.3", default-features = false, features = ["std", "hardcoded-data"] }
 # Same major cosmic-text builds on: `Font::as_swash()` hands us its FontRef.
 swash = "0.2"
+# kui-native and the book's Wasm host both compile the same decoder.
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "gif"] }
+image-webp = "0.2.4"
 wgpu = "30"
 # WGSL validation for `fragment` sources at registration (ADR 0015); the
 # same naga wgpu pins, so a windowed app links one copy.

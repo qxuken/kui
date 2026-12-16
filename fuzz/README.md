@@ -7,10 +7,15 @@ published.
 
 | Target    | What it feeds                                                                                                    | What it checks besides "no panic"                                                                   |
 | --------- | ---------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------- |
-| `parsers` | the string parsers every binding hands a prop to: size expressions, accelerators, the name lists, font features   | an accepted size resolves and respells; an accelerator's spelling and display read back to it       |
+| `parsers` | the string parsers every binding hands a prop to: size expressions, accelerators, the name lists, font features   | an accepted size resolves and respells; accelerator spellings and displays round-trip on each platform       |
 | `values`  | the parsers that read a prop as data (`Value`): gradients, keyframes, entrances, windows, menus, file dialogs, sizes | what reads as a size reduces to a sizing                                                            |
 | `path`    | SVG `d` and the wire's floats, flattened, rasterized, and drawn as a node                                          | the wire form of parsed ops reads back to them                                                       |
 | `dtcg`    | DTCG token documents (ADR 0062): JSON, then a token file or an inline-only resolver, the table added to a core and read under both appearances | no panic; a `$ref` with no folder is refused, never read |
+| `cells` | terminal cell selections, both drag directions, before and after scrolling | copied text matches the visible characters, including blank lines and rectangular selections |
+| `rows` | virtual list measurements, resizes and scrolling | cached offsets, total height and row lookup agree with a linear scan |
+| `sliders` | slider keys and pointer positions on both axes | values agree with integer ticks for decimal steps |
+| `frames` | keyed rows reordered, resized or removed with changing labels and typed handlers | memo and animation replay agree with forced refill on layout events, accessibility, paint and drops, including an independent check of the recipient |
+| `text_edits` | a paragraph edited, undone, wrapped and restyled across frames | warm and fresh windows agree on metrics, caret positions and painted geometry |
 | `scenes`  | a corpus scene, or an editor — its text now and then repeated past `LONG_LINE_BYTES`, shaped in chunks — driven by every input a driver sends: pointer, wheel pixels and notches, keys, text, IME, files, access requests, resizes, the clock — a faded subtree drawn as one group or faded per quad | every quad is finite while every input was; the editor keeps its text                               |
 | `decode`  | bytes to `kui_native::decode_image` and `decode_animation`                                                        | every frame is `width * height * 4` bytes; `Animation::at` names a frame                            |
 | `encode`  | pixels and frame times to `kui_native::encode_image` in four formats and `AnimationEncoder` as APNG and GIF, read back by the decoder | a PNG and a WebP read back exactly, a GIF exactly at 256 colours or fewer and opaque or clear as written; an APNG's frames are the frames added, in order, the last shown, the time kept to the millisecond a frame |
@@ -61,7 +66,8 @@ fuzz target calls, under `cargo test --workspace` on stable, so a fixed
 crash stays fixed without a fuzzer. `corpus/` and `artifacts/` are a
 run's working state and are not checked in.
 
-`events` and `scenes` build each input's `Core` in a session kept from
+`events`, `scenes`, `cells`, `frames` and `text_edits` build each input's
+`Core` in a session kept from
 the inputs before it, because a new session's font caches were nine
 tenths of an input's time (`src/reuse.rs` says what a kept session
 holds and when it is dropped). `tests/reuse.rs` checks that an input runs
