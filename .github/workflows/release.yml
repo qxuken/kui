@@ -146,6 +146,9 @@ jobs:
           if-no-files-found: ignore
 
   check:
+    permissions:
+      actions: read
+      contents: read
     if: ${{ !inputs.signing_check_only && !inputs.desktop_check_only }}
     uses: ./.github/workflows/ci.yml
     with:
@@ -165,7 +168,7 @@ jobs:
     # after it 18 more in 25 s. pack-ffi.nu's stripped debug info costs
     # nothing there, since cargo applies `strip` when it links.
     strategy:
-      fail-fast: true
+      fail-fast: false
       matrix:
         include:
           - os: ubuntu-24.04
@@ -202,21 +205,8 @@ jobs:
           sudo apt-get install -y --no-install-recommends pkg-config libasound2-dev libhunspell-dev \
             desktop-file-utils shared-mime-info libglib2.0-bin
 
-      # Not target/pack: its archives are each run's own to make. Cached,
-      # alpha.68's and alpha.70's runner archives rode into alpha.71's
-      # release beside its own (see "Clear old packs" below).
-      - name: Cache cargo
-        uses: actions/cache@v6
-        with:
-          path: |
-            ~/.cargo/registry/index
-            ~/.cargo/registry/cache
-            ~/.cargo/git/db
-            target
-            !target/pack
-          key: prebuild-${{ matrix.target }}-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}
-          restore-keys: prebuild-${{ matrix.target }}-
-
+      # Tag-only target caches cannot seed the next tag. Leave space for
+      # main's Linux and Windows dependency caches instead.
       - name: Build kui-node (Linux, glibc 2.28 floor)
         if: runner.os == 'Linux'
         run: cargo zigbuild -p kui-node --release --target "${{ matrix.target }}.2.28"
@@ -681,20 +671,6 @@ jobs:
           echo "XDG_RUNTIME_DIR=$RUNNER_TEMP/xdg" >> "$GITHUB_ENV"
           node --version
           npm --version
-
-      # `cargo publish` verifies each crate by building the packaged tarball
-      # under target/package against the registry copies of its dependencies;
-      # keeping that dir and the registry cache makes later releases quick.
-      - name: Cache cargo
-        uses: actions/cache@v6
-        with:
-          path: |
-            ~/.cargo/registry/index
-            ~/.cargo/registry/cache
-            ~/.cargo/git/db
-            target/package
-          key: publish-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}
-          restore-keys: publish-
 
       - name: Tag matches the manifests
         run: nu scripts/check-version.nu "${GITHUB_REF_NAME#v}"

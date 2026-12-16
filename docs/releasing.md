@@ -99,9 +99,8 @@ requirements, package.json and the changelog's open `(unreleased)`
 heading move together — registries refuse a version that already
 exists), which it requires to read `## <version> (unreleased)` first,
 and prints what is left. GitHub's [ci.yml](../.github/workflows/ci.yml)
-checks every push to main (and every pull request), and the tag runs it
-again as the release's first job, with smoke.yml beside it, so the last
-runs of both on main are the first things to read; the round on the release machines — the windowed smoke
+checks pull requests and main. The tag runs the full check again with
+smoke.yml beside it. Read both results on main first. The round on the release machines — the windowed smoke
 round with a display, the accessibility audit, below — is what CI cannot
 do. Then
 commit, `git tag v0.1.0-alpha.2`, then push the branch and the tag:
@@ -166,6 +165,20 @@ release pipeline:
   the Apple secrets below; crates.io and npmjs both take the run through
   trusted publishing. The runner is not on crates.io: `kui-cli` stays `publish =
   false` (ADR 0068).
+
+## Checks on main and runner retries
+
+CI and mobile can reuse the last successful check of a pull request from
+this repository for 24 hours. The temporary merge must have the same Git
+tree and parents as the actual merge. The check summary links the original
+run. A dependency update still builds on main to refresh the CI cache.
+Direct pushes, missing evidence, manual runs and releases run in full.
+
+Mobile runs the personal dictionary test on the iPhone simulator host.
+If GitHub reports a Mac job received no runner, retry-mac.yml can retry
+that job and its dependents once after the workflow ends. A build, test or
+notarization failure needs investigation. Windows smoke caches compiled
+dependencies, and tag builds leave the cache budget for main.
 
 ## macOS signing and notarization
 

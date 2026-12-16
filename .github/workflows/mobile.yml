@@ -1,4 +1,6 @@
 name: mobile
+# Record the SHA actually checked out, including GitHub's synthetic PR merge.
+run-name: "${{ github.event_name == 'pull_request' && format('PR #{0} @ {1}', github.event.number, github.sha) || '' }}"
 on:
   push:
     branches: [main]
@@ -11,6 +13,7 @@ on:
       - 'examples/rust/apps/mobile/**'
       - 'third_party/winit/**'
       - '.github/workflows/mobile.yml'
+      - 'scripts/ci-tested-tree.sh'
       - 'Cargo.toml'
       - 'Cargo.lock'
   pull_request:
@@ -24,6 +27,7 @@ on:
       - 'examples/rust/apps/mobile/**'
       - 'third_party/winit/**'
       - '.github/workflows/mobile.yml'
+      - 'scripts/ci-tested-tree.sh'
       - 'Cargo.toml'
       - 'Cargo.lock'
   workflow_dispatch:
@@ -36,7 +40,27 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  previous:
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main' && github.run_attempt == 1
+    runs-on: ubuntu-24.04
+    permissions:
+      actions: read
+      contents: read
+    outputs:
+      tested: ${{ steps.compare.outputs.tested }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - id: compare
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: bash scripts/ci-tested-tree.sh mobile.yml
+
   iphone:
+    needs: previous
+    if: ${{ !cancelled() && needs.previous.outputs.tested != 'true' }}
     runs-on: macos-15
     timeout-minutes: 45
     steps:
@@ -73,6 +97,8 @@ jobs:
           path: ${{ runner.temp }}/mobile.xcresult
 
   android:
+    needs: previous
+    if: ${{ !cancelled() && needs.previous.outputs.tested != 'true' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 25
     strategy:
