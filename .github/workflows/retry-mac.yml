@@ -1,0 +1,39 @@
+# A hosted Mac can time out before a runner receives the job. GitHub
+# reports a failed run and a cancelled job. Retry only that job and its
+# dependents, once. Never execute code from the triggering workflow.
+name: Retry an unassigned Mac
+on:
+  workflow_run:
+    workflows: [mobile, smoke, release]
+    types: [completed]
+
+permissions:
+  actions: write
+  checks: read
+
+jobs:
+  retry:
+    if: >-
+      github.event.workflow_run.conclusion == 'failure' &&
+      github.event.workflow_run.run_attempt == 1 &&
+      github.event.workflow_run.head_repository.full_name == github.repository
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Check GitHub's runner annotation
+        env:
+          RUN_ID: ${{ github.event.workflow_run.id }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          repo="repos/$GITHUB_REPOSITORY"
+          jobs=$(gh api "$repo/actions/runs/$RUN_ID/attempts/1/jobs?per_page=100")
+          # Leave actual failures and ambiguous cancellations for review.
+          id=$(jq -r '
+            [.jobs[] | select(.conclusion != "success" and .conclusion != "skipped")]
+            | select(length == 1) | .[0]
+            | select(.conclusion=="cancelled" and .runner_id==0 and (.steps|length)==0)
+            | select(any(.labels[]; startswith("macos-"))) | .id' <<<"$jobs")
+          [[ -n "$id" ]] || exit 0
+          annotations=$(gh api "$repo/check-runs/$id/annotations")
+          jq -e 'any(.[]; .message | contains("job was not acquired by Runner of type hosted"))' <<<"$annotations" >/dev/null || exit 0
+          gh api -X POST "$repo/actions/jobs/$id/rerun"

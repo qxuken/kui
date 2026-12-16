@@ -1,4 +1,5 @@
-# The check: every push to main, every pull request, by hand, and every
+# Check every pull request, reuse an identical tested merge on main,
+# and run the whole check by hand and on every
 # release tag (release.yml calls this workflow as its `check`, so nothing
 # reaches crates.io or npmjs from a commit that fails any of it).
 #
@@ -40,6 +41,8 @@
 # acceptance of it. Behavioural coverage of the macOS access tree is
 # scripts/ax-audit.swift, a manual pre-release step (docs/releasing.md).
 name: ci
+# Record the SHA actually checked out, including GitHub's synthetic PR merge.
+run-name: "${{ github.event_name == 'pull_request' && format('PR #{0} @ {1}', github.event.number, github.sha) || '' }}"
 
 on:
   push:
@@ -68,7 +71,27 @@ env:
   CARGO_PROFILE_DEV_DEBUG: line-tables-only
 
 jobs:
+  previous:
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main' && github.run_attempt == 1
+    runs-on: ubuntu-24.04
+    permissions:
+      actions: read
+      contents: read
+    outputs:
+      tested: ${{ steps.compare.outputs.tested }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - id: compare
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: bash scripts/ci-tested-tree.sh ci.yml Cargo.lock rust-toolchain.toml .github/workflows/ci.yml
+
   check:
+    needs: previous
+    if: ${{ !cancelled() && needs.previous.outputs.tested != 'true' }}
     runs-on: ubuntu-24.04
     # The runner has no GPU, so every test that draws (the captures of
     # ADR 0054, the backdrop blur, the C and Odin counters' last frame)
