@@ -133,19 +133,7 @@ pub fn decode_animation(bytes: &[u8]) -> Result<Animation, String> {
             let loops = loops_of(a.loop_count());
             (w, h, loops, a.into_frames())
         }
-        ImageFormat::WebP => {
-            let d = image::codecs::webp::WebPDecoder::new(Cursor::new(bytes)).map_err(err)?;
-            if !d.has_animation() {
-                return still(bytes);
-            }
-            let (w, h) = d.dimensions();
-            // The WebP decoder takes no limits: its canvas is held here.
-            if frame_bytes(w, h) > MAX_FRAME_BYTES {
-                return Err(too_big(format, w, h));
-            }
-            let loops = loops_of(d.loop_count());
-            (w, h, loops, d.into_frames())
-        }
+        ImageFormat::WebP => return webp_animation(bytes),
         _ => return still(bytes),
     };
     if frame_bytes(width, height) > MAX_FRAME_BYTES {
@@ -189,6 +177,71 @@ pub fn decode_animation(bytes: &[u8]) -> Result<Animation, String> {
         width,
         height,
         frames: out,
+        loops,
+    })
+}
+
+/// Release WebP's compositing canvas before expanding the last RGB frame.
+/// Otherwise it stays live alongside every returned RGBA frame and the
+/// final RGB buffer, just when memory consumption peaks.
+fn webp_animation(bytes: &[u8]) -> Result<Animation, String> {
+    use image_webp::{LoopCount, WebPDecoder};
+    let err = |e| format!("decoding a WebP: {e}");
+    let mut decoder = WebPDecoder::new(Cursor::new(bytes)).map_err(err)?;
+    if !decoder.is_animated() {
+        return still(bytes);
+    }
+    let (width, height) = decoder.dimensions();
+    let size = frame_bytes(width, height);
+    if size > MAX_FRAME_BYTES {
+        return Err(too_big(ImageFormat::WebP, width, height));
+    }
+    let count = decoder.num_frames();
+    if count == 0 {
+        return Err("a WebP with no frames".into());
+    }
+    if size * u64::from(count) > MAX_ANIMATION_BYTES {
+        return Err(format!(
+            "a WebP of {width}x{height} with more frames than {} MiB holds",
+            MAX_ANIMATION_BYTES >> 20
+        ));
+    }
+    let loops = match decoder.loop_count() {
+        LoopCount::Forever => None,
+        LoopCount::Times(n) => Some(u32::from(n.get())),
+    };
+    let opaque = !decoder.has_alpha();
+    let len = decoder
+        .output_buffer_size()
+        .ok_or_else(|| too_big(ImageFormat::WebP, width, height))?;
+    let mut frames = Vec::new();
+    let mut push = |pixels, ms| {
+        let rgba = if opaque {
+            let rgb = image::RgbImage::from_raw(width, height, pixels)
+                .expect("decoded a complete RGB canvas");
+            image::DynamicImage::ImageRgb8(rgb).into_rgba8().into_raw()
+        } else {
+            pixels
+        };
+        frames.push(AnimationFrame {
+            rgba,
+            delay: f64::from(ms) / 1000.,
+        });
+    };
+    for i in 1..=count {
+        let mut pixels = vec![0; len];
+        let ms = decoder.read_frame(&mut pixels).map_err(err)?;
+        if i == count {
+            drop(decoder);
+            push(pixels, ms);
+            break;
+        }
+        push(pixels, ms);
+    }
+    Ok(Animation {
+        width,
+        height,
+        frames,
         loops,
     })
 }
@@ -349,6 +402,23 @@ mod tests {
         assert_eq!((p.width, p.height), (3, 2));
         assert_eq!(p.rgba.len(), 3 * 2 * 4);
         assert_eq!(&p.rgba[4..8], &[80, 0, 7, 200], "not premultiplied");
+    }
+
+    #[test]
+    fn webp_matches_the_image_adapter_including_the_last_frame() {
+        let bytes = include_bytes!("../../../fuzz/seeds/decode/anim.webp");
+        let a = decode_animation(bytes).unwrap();
+        let decoder = image::codecs::webp::WebPDecoder::new(Cursor::new(bytes)).unwrap();
+        assert_eq!((a.width, a.height), decoder.dimensions());
+        assert_eq!(a.loops, loops_of(decoder.loop_count()));
+        let expected = decoder.into_frames().collect_frames().unwrap();
+        assert!(expected.len() > 1);
+        assert_eq!(a.frames.len(), expected.len());
+        for (frame, original) in a.frames.iter().zip(expected) {
+            let (num, den) = original.delay().numer_denom_ms();
+            assert_eq!(frame.delay, f64::from(num) / f64::from(den) / 1000.);
+            assert_eq!(frame.rgba, original.into_buffer().into_raw());
+        }
     }
 
     #[test]

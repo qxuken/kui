@@ -2293,6 +2293,7 @@ dependencies = [
  "fontdb",
  "gif",
  "image",
+ "image-webp",
  "jni 0.22.4",
  "kira",
  "kui-access",

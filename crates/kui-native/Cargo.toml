@@ -42,6 +42,8 @@ rfd = { version = "0.17", default-features = false, features = ["xdg-portal"], o
 # (`mod ground`, backlog F126): decoded once, off the frame. The version
 # arboard already builds, with the formats wallpapers come in.
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "gif"], optional = true }
+# Drop image's WebP decoder before converting the last frame to RGBA.
+image-webp = { version = "0.2.4", optional = true }
 # The encoder's animated halves (`mod encode`, ADR 0054): APNG and GIF a
 # frame at a time, each frame placed at an offset, which `image`'s own
 # encoders do not offer. The versions `image` already builds.
@@ -72,7 +74,7 @@ gui = [
 ]
 # Touch runner, independent of desktop clipboard and window services.
 mobile = ["dep:kui-access", "dep:accesskit_android", "dep:accesskit_ios", "dep:jni", "dep:objc2", "dep:objc2-ui-kit", "dep:roxmltree", "dep:mobile-winit", "mobile-winit/android-native-activity", "dep:kui-wgpu", "dep:pollster"]
-image-codecs = ["dep:image", "dep:png", "dep:gif"]
+image-codecs = ["dep:image", "dep:image-webp", "dep:png", "dep:gif"]
 tracing = ["dep:tracing", "kui-core/tracing"]
 # Reference scenes for checking the other bindings against the native host.
 conformance = ["kui-core/conformance"]
