@@ -911,6 +911,7 @@ fn asserts() -> (String, Vec<&'static str>) {
         scale_x: f32 => "float",
         scale_y: f32 => "float",
         host_hit: u32 => "uint32_t",
+        track_layout: u32 => "uint32_t",
     });
 
     abi_struct!(o, KuiAccessNode {
@@ -1680,7 +1681,8 @@ fn an_in_struct_s_size_is_the_abi_s() {
         // `scale_x` and `scale_y` (backlog C149) on `enter` and `exit`,
         // eight bytes each, and past the end, 904 + 8. ABI 42: `host_hit`
         // (backlog F233) past the end, so 912 + 4 rounds up to 920.
-        ("KuiSpec", 920, 42),
+        // ABI 43 fills the last four bytes with track_layout.
+        ("KuiSpec", 920, 43),
         ("KuiGradientStop", 8, 24),
         ("KuiGradient", 32, 24),
         ("KuiSizing", 8, 16),

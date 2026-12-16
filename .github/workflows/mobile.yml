@@ -114,7 +114,13 @@ jobs:
         run: |
           rustup target add x86_64-linux-android
           cargo install --locked cargo-apk --version 0.10.0
-          sdkmanager 'platform-tools' 'emulator' 'build-tools;35.0.0' 'platforms;android-35' "$ANDROID_IMAGE" < <(yes)
+          # A partial system image download can fail during extraction.
+          packages=('platform-tools' 'emulator' 'build-tools;35.0.0' 'platforms;android-35' "$ANDROID_IMAGE")
+          if ! sdkmanager "${packages[@]}" < <(yes); then
+            echo "::warning::Android SDK installation failed. Retrying once in 10 seconds."
+            sleep 10
+            sdkmanager "${packages[@]}" < <(yes)
+          fi
           export ANDROID_AVD_HOME="$RUNNER_TEMP/avd"
           mkdir -p "$ANDROID_AVD_HOME"
           avdmanager create avd -n kui -k "$ANDROID_IMAGE" --device pixel_2 --path "$ANDROID_AVD_HOME/kui.avd"

@@ -1030,6 +1030,9 @@ pub struct KuiSpec {
     /// (`hostHit`, backlog F233): `KUI_HOST_HIT_*`, 0 for auto. ABI 42,
     /// appended.
     pub host_hit: u32,
+    /// Non-zero retains the rect for `kui_layout_of` without requiring
+    /// an event handler (`trackLayout`). ABI 43.
+    pub track_layout: u32,
 }
 
 /// `KuiSpec.pivot_set` bits: which of `pivot_x` / `pivot_y` hold.

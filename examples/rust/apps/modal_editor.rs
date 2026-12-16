@@ -1027,9 +1027,7 @@ fn sel_lines(doc: &Doc, view: &View) -> Vec<String> {
             let mut out = Vec::new();
             let first: Vec<char> = doc.lines[s.line].chars().collect();
             out.push(first[s.col.min(first.len())..].iter().collect());
-            for l in s.line + 1..e.line {
-                out.push(doc.lines[l].clone());
-            }
+            out.extend_from_slice(&doc.lines[s.line + 1..e.line]);
             let last: Vec<char> = doc.lines[e.line].chars().collect();
             out.push(last[..(e.col + 1).min(last.len())].iter().collect());
             out

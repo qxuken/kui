@@ -261,7 +261,9 @@
 ///   with `KUI_ROLE_PROGRESS` and `KUI_ROLE_METER`, new constants appended
 ///   to the roles, and `kui_progress`, a new function (backlog F267): no
 ///   struct moved.
-pub const KUI_ABI_VERSION: u32 = 42;
+/// - ABI 43 adds `KuiSpec.track_layout` in the 64-bit tail padding.
+///   Recompile and zero-initialize the field to keep the default.
+pub const KUI_ABI_VERSION: u32 = 43;
 
 /// The ABI version this library implements ([`KUI_ABI_VERSION`]), for a
 /// host to compare for equality with the `KUI_ABI_VERSION` of the header

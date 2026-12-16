@@ -59,7 +59,66 @@ macro_rules! painter {
     };
 }
 
+/// Overwrite the previous frame in paint order. Only the prefix up to
+/// `written` belongs to this frame (including for scrollbar and blocker
+/// ordering). A slot can now describe an entirely different node. Its
+/// old messages supply storage only, never the owner or message contents.
+struct HitWriter {
+    regions: Vec<HitRegion>,
+    written: usize,
+}
+
+impl HitWriter {
+    fn previous(&mut self) -> Option<&mut HitRegion> {
+        self.regions.get_mut(self.written)
+    }
+
+    fn clone_message(
+        &mut self,
+        message: &Value,
+        take: impl FnOnce(&mut HitRegion) -> Option<Value>,
+    ) -> Value {
+        if message.owns_buffers()
+            && let Some(mut old) = self.previous().and_then(take)
+        {
+            old.clone_from(message);
+            old
+        } else {
+            message.clone()
+        }
+    }
+
+    fn push(&mut self, region: HitRegion) {
+        if let Some(slot) = self.previous() {
+            *slot = region;
+        } else {
+            self.regions.push(region);
+        }
+        self.written += 1;
+    }
+
+    fn finish(mut self) -> Vec<HitRegion> {
+        self.regions.truncate(self.written);
+        self.regions
+    }
+}
+
 impl Core {
+    // Only emitted regions need an inherited drop zone. Even a whole
+    // window declaring one costs nothing on its non-interactive leaves.
+    fn hit_drop(&self, i: usize, hits: &mut HitWriter) -> Option<crate::input::DropOwner> {
+        if !self.tree.any_drop {
+            return None;
+        }
+        let j = self.enclosing_drop(i)?;
+        let tag = self.tree.specs[j].events().on_drop()?;
+        Some(crate::input::DropOwner {
+            key: self.tree.keys[j],
+            origin: self.tree.origins[j],
+            tag: hits.clone_message(tag, |h| h.drop.take().map(|d| d.tag)),
+        })
+    }
+
     /// The scrollbar thumb's colour at rest and while hovered or dragged:
     /// the node's own where it declared one, else the theme's. A wash over
     /// whatever it sits on rather than a fill, which is why the theme's
@@ -84,8 +143,7 @@ impl Core {
         rect: Rect,
         clip: Rect,
         turn: Option<crate::input::HitTurn>,
-        drop: Option<crate::input::DropOwner>,
-        hits: &mut Vec<HitRegion>,
+        hits: &mut HitWriter,
     ) {
         let spec = &self.tree.specs[i];
         let parent = self.tree.parent[i];
@@ -104,11 +162,13 @@ impl Core {
             self.enclosing_menu(i).map(|j| crate::input::MenuOwner {
                 key: self.tree.keys[j],
                 origin: self.tree.origins[j],
-                tag: self.tree.specs[j]
-                    .events()
-                    .on_context_menu()
-                    .cloned()
-                    .expect("enclosing_menu returns a node that offers one"),
+                tag: hits.clone_message(
+                    self.tree.specs[j]
+                        .events()
+                        .on_context_menu()
+                        .expect("enclosing_menu returns a node that offers one"),
+                    |h| h.context_menu.take().map(|m| m.tag),
+                ),
             })
         } else {
             None
@@ -119,13 +179,25 @@ impl Core {
         let slider = match spec.events().on_change() {
             Some(tag) if live && spec.access().role == Some(crate::access::Role::Slider) => {
                 crate::slider::SliderRange::of(spec.access()).map(|range| {
-                    Box::new(crate::slider::SliderTrack::new(
+                    let mut old = hits.previous().and_then(|h| h.slider.take());
+                    let mut message = old
+                        .as_mut()
+                        .map(|t| std::mem::take(&mut t.tag))
+                        .unwrap_or_default();
+                    message.clone_from(tag);
+                    let track = crate::slider::SliderTrack::new(
                         rect,
                         spec.layout.padding,
                         spec.layout.dir == crate::spec::Dir::Column,
                         range,
-                        tag.clone(),
-                    ))
+                        message,
+                    );
+                    if let Some(mut slot) = old {
+                        *slot = track;
+                        slot
+                    } else {
+                        Box::new(track)
+                    }
                 })
             }
             _ => None,
@@ -200,17 +272,23 @@ impl Core {
             .then(|| self.enclosing_press(i))
             .flatten()
             .map(|j| self.tree.keys[j]);
-        // Over one of last frame's messages, whose strings it reuses.
-        let payload = spec.events().on_click().filter(|_| live).map(|v| {
-            if v.owns_buffers()
-                && let Some(mut old) = self.hit_payloads.pop()
-            {
-                old.clone_from(v);
-                old
-            } else {
-                v.clone()
-            }
-        });
+        let events = spec.events();
+        let payload = events
+            .on_click()
+            .filter(|_| live)
+            .map(|v| hits.clone_message(v, |h| h.payload.take()));
+        let drag = events
+            .on_drag()
+            .filter(|_| live)
+            .map(|v| hits.clone_message(v, |h| h.drag.take()));
+        let key_sink = events
+            .on_key()
+            .filter(|_| live)
+            .map(|v| hits.clone_message(v, |h| h.key_sink.take()));
+        let hover = events
+            .on_hover()
+            .map(|v| hits.clone_message(v, |h| h.hover.take()));
+        let drop = self.hit_drop(i, hits);
         hits.push(HitRegion {
             press_to,
             key: self.tree.keys[i],
@@ -220,9 +298,9 @@ impl Core {
             turn: turn.map(Box::new),
             shape,
             payload,
-            drag: spec.events().on_drag().cloned().filter(|_| live),
+            drag,
             parent_rect,
-            key_sink: spec.events().on_key().cloned().filter(|_| live),
+            key_sink,
             key_up: spec.events().key_up,
             context_menu,
             drop,
@@ -230,7 +308,7 @@ impl Core {
             edit_origin: None,
             select_scope: self.scope_of(i).filter(|_| live),
             window: spec.window,
-            hover: spec.events().on_hover().cloned(),
+            hover,
             group: spec.interact().hover_group,
             click_sound: spec.interact().click_sound.filter(|_| live),
             hover_sound: spec.interact().hover_sound,
@@ -252,8 +330,7 @@ impl Core {
         clip: Rect,
         turn: Option<crate::input::HitTurn>,
         scale: f32,
-        drop: Option<crate::input::DropOwner>,
-        hits: &mut Vec<HitRegion>,
+        hits: &mut HitWriter,
     ) {
         let spec = &self.tree.specs[i];
         let pad = spec.layout.padding;
@@ -267,6 +344,7 @@ impl Core {
             let sess = &mut *self.session.state();
             self.edit.line_offset(key, inner_w * scale, &mut sess.fonts)
         };
+        let drop = self.hit_drop(i, hits);
         hits.push(HitRegion {
             key,
             origin: self.tree.origins[i],
@@ -364,7 +442,7 @@ impl Core {
         i: usize,
         rect: Rect,
         paint: Paint,
-        hits: &mut Vec<HitRegion>,
+        hits: &mut HitWriter,
         scroll_regions: &mut Vec<ScrollRegion>,
     ) {
         let Paint {
@@ -382,27 +460,11 @@ impl Core {
         let interactive = self.interactive(i);
         let spec = &self.tree.specs[i];
         let style = spec.style;
-        // The zone this node's regions belong to — its own `on_drop` or
-        // an ancestor's — by the context menu's walk (ADR 0031, decision
-        // 2); skipped wholesale on a frame with no zone.
-        let drop = if self.tree.any_drop && interactive {
-            self.enclosing_drop(i).map(|j| crate::input::DropOwner {
-                key: self.tree.keys[j],
-                origin: self.tree.origins[j],
-                tag: self.tree.specs[j]
-                    .events()
-                    .on_drop()
-                    .cloned()
-                    .expect("enclosing_drop returns a node that declares one"),
-            })
-        } else {
-            None
-        };
         // A stroke emits no hit region: it takes no input (ADR 0010,
         // decision 7).
         let tracked = spec.hover_tracked() && interactive;
         if tracked {
-            self.push_hit(i, rect, clip_rect, turn, drop.clone(), hits);
+            self.push_hit(i, rect, clip_rect, turn, hits);
         } else if self.record_blockers
             && !(interactive && matches!(self.tree.content[i], NodeContent::Edit(_)))
         {
@@ -426,7 +488,7 @@ impl Core {
                 }
             };
             if blocks {
-                self.push_blocker(i, rect, clip_rect, turn, hits.len());
+                self.push_blocker(i, rect, clip_rect, turn, hits.written);
             }
         }
         let spec = &self.tree.specs[i];
@@ -466,7 +528,7 @@ impl Core {
         if let NodeContent::Edit(key) = self.tree.content[i]
             && interactive
         {
-            self.push_edit_hit(i, key, rect, clip_rect, turn, scale, drop, hits);
+            self.push_edit_hit(i, key, rect, clip_rect, turn, scale, hits);
         }
         // The content, resolved to what the painter needs — a text node's
         // selection and its place, an editor's focus — then painted by the
@@ -621,17 +683,17 @@ impl Core {
         let tree = &self.tree;
         let at = |j: u32| Rect::from_pos_size(tree.pos[j as usize], tree.size[j as usize]);
         let in_flow = |j: &u32| tree.specs[*j as usize].layout.float.is_none();
-        let children: Vec<RuledChild> = tree
-            .children(i as u32)
-            .filter(in_flow)
-            .map(|c| RuledChild {
-                rect: at(c),
-                cells: crate::layout::is_table_row(tree, c)
-                    .then(|| tree.children(c).filter(in_flow).map(at).collect()),
-            })
-            .collect();
+        let rules = &mut self.rule_scratch;
+        rules.clear();
+        for c in tree.children(i as u32).filter(in_flow) {
+            let row = crate::layout::is_table_row(tree, c);
+            rules.child(at(c), row);
+            if row {
+                rules.cells.extend(tree.children(c).filter(in_flow).map(at));
+            }
+        }
         let spec = &tree.specs[i];
-        let lines = rule_lines(rect, spec.layout.padding, spec.interact().rule_w, &children);
+        let lines = rule_lines(rect, spec.layout.padding, spec.interact().rule_w, rules);
         // The clip the table's children get: its own box when it clips or
         // scrolls, since the rows' places carry its scroll offset and the
         // rules drawn from them go wherever the rows do.
@@ -649,7 +711,7 @@ impl Core {
         } else {
             paint.clip_id
         };
-        push_rules(&mut self.display, &lines, color, paint, clip_id);
+        push_rules(&mut self.display, lines, color, paint, clip_id);
     }
 
     /// [`Core::emit_rules`] for a departing table's ghost, node `i` of
@@ -680,7 +742,8 @@ impl Core {
         // was gone, is a `Container` here — a `row` one straight under a
         // table would read as a row of no cells, where layout read it as
         // no row.
-        let mut children: Vec<RuledChild> = Vec::new();
+        let rules = &mut self.rule_scratch;
+        rules.clear();
         let mut last = NIL;
         for (j, node) in g.nodes.iter().enumerate().skip(i + 1) {
             // Past the table's subtree: a node whose parent precedes it.
@@ -695,19 +758,14 @@ impl Core {
                     &node.spec.layout,
                     matches!(node.content, GhostContent::Container),
                 );
-                children.push(RuledChild {
-                    rect: at(node),
-                    cells: row.then(Vec::new),
-                });
-                last = j as u32;
-            } else if node.parent == last
-                && let Some(cells) = children.last_mut().and_then(|c| c.cells.as_mut())
-            {
-                cells.push(at(node));
+                rules.child(at(node), row);
+                last = if row { j as u32 } else { NIL };
+            } else if node.parent == last {
+                rules.cells.push(at(node));
             }
         }
         let spec = &g.nodes[i].spec;
-        let lines = rule_lines(rect, spec.layout.padding, spec.interact().rule_w, &children);
+        let lines = rule_lines(rect, spec.layout.padding, spec.interact().rule_w, rules);
         let clip_id = if spec.layout.clips() {
             let inherited = self.ghost_clip.get(i).copied().unwrap_or(Clip::NONE);
             let clip = inherited.intersect(rect, spec.style.radius);
@@ -715,7 +773,7 @@ impl Core {
         } else {
             paint.clip_id
         };
-        push_rules(&mut self.display, &lines, color, paint, clip_id);
+        push_rules(&mut self.display, lines, color, paint, clip_id);
     }
 
     /// Runs layout and emission into `output()`, and installs this frame's
@@ -747,6 +805,7 @@ impl Core {
         if self.no_system_fonts {
             self.diag.raise(crate::diag::no_system_fonts());
         }
+        crate::spec::storage::finish();
         self.building = false;
         // This frame's departures are ghosts now: the rooms the next build
         // keeps for them, and for whatever may depart next (backlog C110).
@@ -1241,9 +1300,10 @@ impl Core {
     fn emit_frame(&mut self, source: FrameSource) {
         self.paint_cache_on = self.layout_reuse.begin_paint();
         let scale = self.scale;
-        let mut hits: Vec<HitRegion> = self
-            .interaction
-            .take_hit_buffer_and_payloads(&mut self.hit_payloads);
+        let mut hits = HitWriter {
+            regions: std::mem::take(&mut self.interaction.hits),
+            written: 0,
+        };
         self.hit_shapes = self.interaction.take_shape_buffer();
         self.blockers = self.interaction.take_blocker_buffer();
         self.record_blockers = self.host_asked.load(std::sync::atomic::Ordering::Relaxed);
@@ -1670,7 +1730,7 @@ impl Core {
             NIL,
             &scroll_regions[chrome_from..],
             &mut scrollbars,
-            hits.len(),
+            hits.written,
             scale,
         );
         chrome_from = scroll_regions.len();
@@ -1769,7 +1829,7 @@ impl Core {
                         r,
                         &scroll_regions[chrome_from..],
                         &mut scrollbars,
-                        hits.len(),
+                        hits.written,
                         scale,
                     );
                     chrome_from = scroll_regions.len();
@@ -1812,11 +1872,9 @@ impl Core {
             self.audit_frame();
         }
 
-        // What no region took this frame; the buffer stays.
-        self.hit_payloads.clear();
         let shapes = std::mem::take(&mut self.hit_shapes);
         self.hit_viewport = self.viewport;
-        self.interaction.set_hits_shaped(hits, shapes);
+        self.interaction.set_hits_shaped(hits.finish(), shapes);
         self.interaction
             .set_blockers(std::mem::take(&mut self.blockers));
         self.blockers_live |= self.record_blockers;
@@ -2613,7 +2671,9 @@ impl Core {
         }
     }
 
-    /// After layout: every `on_layout` node whose rect differs from the one
+    /// Save final rects for layout queries. A change to a query-only node
+    /// wakes the next build once for the whole frame.
+    /// Every `on_layout` node whose rect differs from the one
     /// last reported for its key — or that was not seen last frame — posts
     /// its message with `layout: {x, y, w, h, parent, scale}` in it,
     /// pending like a `resize`.
@@ -2621,21 +2681,33 @@ impl Core {
     /// that stores the rect in its model and redraws does not loop.
     fn emit_layout_events(&mut self) {
         let frame_no = self.frame_no;
+        let mut tracked_change = false;
         for i in 0..self.tree.len() {
-            let Some(tag) = &self.tree.specs[i].events().on_layout() else {
-                continue;
-            };
-            let key = self.tree.keys[i];
-            let rect = Rect::from_pos_size(self.tree.pos[i], self.tree.size[i]);
-            // As for ranges: a frame built again keeps its build's number.
-            let changed = match self.layouts.get(&key) {
-                Some((last, seen)) if frame_no - *seen <= 1 => *last != rect,
-                _ => true,
-            };
-            self.layouts.insert(key, (rect, frame_no));
-            if !changed {
+            let spec = &self.tree.specs[i];
+            let tag = spec.events().on_layout();
+            if tag.is_none() && !spec.track_layout {
                 continue;
             }
+            let key = self.tree.keys[i];
+            let rect = Rect::from_pos_size(self.tree.pos[i], self.tree.size[i]);
+            let previous = self.layouts.insert(
+                key,
+                super::LayoutRecord {
+                    rect,
+                    seen: frame_no,
+                    reported: tag.is_some(),
+                },
+            );
+            // A frame built again keeps its build number.
+            if previous.is_some_and(|last| {
+                frame_no - last.seen <= 1 && last.rect == rect && (tag.is_none() || last.reported)
+            }) {
+                continue;
+            }
+            let Some(tag) = tag else {
+                tracked_change = true;
+                continue;
+            };
             let parent = self.tree.parent[i];
             let parent_rect = if parent == NIL {
                 Rect::new(0.0, 0.0, self.viewport.w, self.viewport.h)
@@ -2670,6 +2742,9 @@ impl Core {
                 Some(tag),
                 data,
             ));
+        }
+        if tracked_change {
+            self.owe_frame("tracked layout changed");
         }
     }
 
@@ -3239,9 +3314,8 @@ impl Core {
         // subtree not descended into — and the *last* one declaring a
         // caret is the caret, as `custom_editor` reads it.
         let l = crate::access::lines_under(&self.tree, i)
-            .into_iter()
-            .rev()
-            .find(|&l| self.tree.specs[l].access().caret.is_some())?;
+            .filter(|&l| self.tree.specs[l].access().caret.is_some())
+            .last()?;
         let access = self.tree.specs[l].access();
         Some((l, access.caret?, access.caret_solid))
     }
@@ -4056,7 +4130,7 @@ struct Deferred {
 
 /// What a late paint writes into, borrowed from `emit_frame`'s locals.
 struct Walk<'a> {
-    hits: &'a mut Vec<HitRegion>,
+    hits: &'a mut HitWriter,
     scroll_regions: &'a mut Vec<ScrollRegion>,
     replay: &'a mut Replay,
     any_ghost: bool,
@@ -4466,7 +4540,30 @@ fn thumb_along(
 /// row (`layout::is_table_row`) its in-flow cells' boxes.
 struct RuledChild {
     rect: Rect,
-    cells: Option<Vec<Rect>>,
+    // Offset in the common cell buffer, absent on a spanning heading.
+    start: Option<usize>,
+}
+
+#[derive(Default)]
+pub(super) struct RuleScratch {
+    children: Vec<RuledChild>,
+    cells: Vec<Rect>,
+    lines: Vec<Rect>,
+}
+
+impl RuleScratch {
+    fn clear(&mut self) {
+        self.children.clear();
+        self.cells.clear();
+        self.lines.clear();
+    }
+
+    fn child(&mut self, rect: Rect, row: bool) {
+        self.children.push(RuledChild {
+            rect,
+            start: row.then_some(self.cells.len()),
+        });
+    }
 }
 
 /// The rules of a table at `rect` over its in-flow `children`, `rule_w` thick
@@ -4488,17 +4585,26 @@ fn rule_lines(
     rect: Rect,
     pad: crate::geom::Edges,
     rule_w: f32,
-    children: &[RuledChild],
-) -> Vec<Rect> {
+    rules: &mut RuleScratch,
+) -> &[Rect] {
     let w = if rule_w > 0.0 { rule_w } else { 1.0 };
-    let Some(widest) = children
-        .iter()
-        .filter_map(|c| c.cells.as_ref())
-        .max_by_key(|cells| cells.len())
-    else {
-        return Vec::new();
-    };
-    let mut lines: Vec<Rect> = Vec::new();
+    let RuleScratch {
+        children,
+        cells,
+        lines,
+    } = rules;
+    // Each row ends at the next row's start. Walking backwards keeps
+    // the last widest row on ties, including across spanning headings.
+    let mut end = cells.len();
+    let mut widest: Option<&[Rect]> = None;
+    for start in children.iter().rev().filter_map(|child| child.start) {
+        let row = &cells[start..end];
+        if widest.is_none_or(|old| row.len() > old.len()) {
+            widest = Some(row);
+        }
+        end = start;
+    }
+    let Some(widest) = widest else { return lines };
     for pair in children.windows(2) {
         let (a, b) = (pair[0].rect, pair[1].rect);
         let y = (a.y + a.h + b.y) / 2.0;
@@ -4507,12 +4613,12 @@ fn rule_lines(
     }
     let mut run = 0usize;
     while run < children.len() {
-        if children[run].cells.is_none() {
+        if children[run].start.is_none() {
             run += 1;
             continue;
         }
         let mut end = run;
-        while end + 1 < children.len() && children[end + 1].cells.is_some() {
+        while end + 1 < children.len() && children[end + 1].start.is_some() {
             end += 1;
         }
         let (top, last) = (children[run].rect.y, children[end].rect);

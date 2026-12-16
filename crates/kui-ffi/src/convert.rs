@@ -447,6 +447,9 @@ pub(crate) fn spec_of(
     if s.hover_sound != 0 {
         spec = spec.hover_sound(kui_core::SoundId::from_ffi(s.hover_sound));
     }
+    if s.track_layout != 0 {
+        spec = spec.track_layout();
+    }
     if let Some(tag) = unsafe { s.on_layout.as_ref() } {
         // Borrowed, unlike the message arguments: the spec is const.
         spec = spec.on_layout(tag.0.clone());

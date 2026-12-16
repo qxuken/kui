@@ -38,14 +38,15 @@ use crate::resources::{ImageId, ImageOpts};
 use crate::schema::EnvFacts;
 use crate::scroll::ScrollGeometry;
 use crate::slot::Instance;
+use crate::spec::SpecStorage;
 use crate::text::Span;
 
-/// A box's untouched declaration and event storage borrowed back from
+/// A box's untouched declaration and storage borrowed back from
 /// its last replayed tree node (F283). The box was already allocated for
 /// the declaration; no per-node allocation is added to ordinary builds.
 pub(crate) struct KeptSpec {
     declared: NodeSpec,
-    events: Option<Box<crate::spec::EventSpec>>,
+    spare: SpecStorage,
     /// The last replay's node, valid only until the next tree discard.
     at: Option<usize>,
 }
@@ -54,7 +55,7 @@ impl KeptSpec {
     pub(crate) fn new(spec: &NodeSpec) -> Self {
         Self {
             declared: spec.clone(),
-            events: None,
+            spare: SpecStorage::default(),
             at: None,
         }
     }
@@ -134,7 +135,7 @@ pub(crate) enum Op {
     Close,
     Text {
         key: Key,
-        content: Box<str>,
+        content: String,
         style: TextStyle,
     },
     Rich {
@@ -142,7 +143,7 @@ pub(crate) enum Op {
         /// Each span's text beside the span with its text left empty: a
         /// `Span` is `Copy` but for the borrow, and this keeps every
         /// other field it has or gains.
-        spans: Vec<(Box<str>, Span<'static>)>,
+        spans: Vec<(String, Span<'static>)>,
         base: TextStyle,
     },
     Image {
@@ -297,12 +298,37 @@ pub(crate) const ONCE_METRICS: u8 = 2;
 pub(crate) const ONCE_ACCENT: u8 = 4;
 pub(crate) const ONCE_TOKENS: u8 = 8;
 
+/// Storage passed directly from an invalidated fill to its replacement.
+/// Nothing is pooled across keys or held past an abandoned fill.
+#[derive(Default)]
+pub(crate) struct Buffers {
+    params: Value,
+    ops: Vec<Op>,
+    reads: Vec<Read>,
+}
+
+impl Buffers {
+    fn from_kept(kept: Kept) -> Self {
+        let Kept {
+            params,
+            ops,
+            mut reads,
+            ..
+        } = kept;
+        reads.clear();
+        Self { params, ops, reads }
+    }
+}
+
 /// The fill being kept, while it runs.
 pub(crate) struct Recording {
     slot_key: Key,
     origin: OriginId,
     params: Value,
     ops: Vec<Op>,
+    /// Only this prefix has been written by the current fill. The rest
+    /// supplies owned storage until overwritten or discarded at finish.
+    written: usize,
     /// Through `&self` doors (`is_hovered`), so a cell.
     reads: RefCell<Vec<Read>>,
     /// The reads noted once a fill, as [`ONCE_THEME`] bits: the palette
@@ -318,6 +344,54 @@ pub(crate) struct Recording {
     foreign: u32,
     paused: u32,
     pause_from: u32,
+}
+
+impl Recording {
+    fn new(slot_key: Key, origin: OriginId, buffers: Buffers, first: usize) -> Self {
+        Self {
+            slot_key,
+            origin,
+            params: buffers.params,
+            ops: buffers.ops,
+            written: 0,
+            reads: RefCell::new(buffers.reads),
+            once: std::cell::Cell::new(0),
+            taint: None,
+            first: first as u32,
+            nodes: 0,
+            foreign: 0,
+            paused: 0,
+            pause_from: 0,
+        }
+    }
+
+    fn finish(mut self, end: usize, frame: u64) -> Kept {
+        let pushed = (end as u32).saturating_sub(self.first);
+        if self.paused > 0 {
+            self.taint = Some("a pause left open");
+        } else if pushed.saturating_sub(self.foreign) != self.nodes {
+            self.taint = Some("a node pushed through a door the journal does not know");
+        }
+        // A large branch replaced by a small one may now replay forever.
+        // Keep ordinary growth slack, but release a disproportionate buffer.
+        fn trim<T>(v: &mut Vec<T>) {
+            if v.capacity() > 64 && v.capacity() / 4 > v.len() {
+                v.shrink_to(v.len() * 2);
+            }
+        }
+        self.ops.truncate(self.written);
+        trim(&mut self.ops);
+        trim(self.reads.get_mut());
+        Kept {
+            slot_key: self.slot_key,
+            origin: self.origin,
+            params: self.params,
+            ops: self.ops,
+            reads: self.reads.into_inner(),
+            taint: self.taint,
+            frame,
+        }
+    }
 }
 
 /// What [`Core::memo_enter`] saved for [`Core::memo_leave`].
@@ -356,23 +430,31 @@ impl Kept {
 
     /// How many nodes a replay pushes, for a reader.
     pub(crate) fn nodes(&self) -> usize {
-        self.ops
-            .iter()
-            .filter(|op| {
-                matches!(
-                    op,
-                    Op::Open { .. }
-                        | Op::Text { .. }
-                        | Op::Rich { .. }
-                        | Op::Image { .. }
-                        | Op::Fragment { .. }
-                        | Op::Line { .. }
-                        | Op::Polygon { .. }
-                        | Op::Path { .. }
-                        | Op::Edit { .. }
-                )
-            })
-            .count()
+        self.ops.iter().filter(|op| op.is_node()).count()
+    }
+}
+
+impl Op {
+    fn is_node(&self) -> bool {
+        matches!(
+            self,
+            Self::Open { .. }
+                | Self::Text { .. }
+                | Self::Rich { .. }
+                | Self::Image { .. }
+                | Self::Fragment { .. }
+                | Self::Line { .. }
+                | Self::Polygon { .. }
+                | Self::Path { .. }
+                | Self::Edit { .. }
+        )
+    }
+}
+
+fn refill_text(buf: &mut String, content: &str) {
+    content.clone_into(buf);
+    if buf.capacity() > 4096 && buf.capacity() / 4 > buf.len() {
+        buf.shrink_to(buf.len() * 2);
     }
 }
 
@@ -417,27 +499,97 @@ impl Core {
     #[cold]
     #[inline(never)]
     pub(crate) fn keep_op(&mut self, op: Op) {
-        let Some(r) = self.recording.as_mut() else {
+        self.write_op(|slot| *slot = op);
+    }
+
+    // Reusing by position saves allocation even when keys move. Only the
+    // new op is counted, and the old suffix is never exposed to replay.
+    fn write_op(&mut self, write: impl FnOnce(&mut Op)) {
+        let Some(r) = self.recording.as_mut().filter(|r| r.paused == 0) else {
             return;
         };
-        if r.paused > 0 {
-            return;
+        if r.written == r.ops.len() {
+            r.ops.push(Op::Close);
         }
-        if matches!(
-            op,
-            Op::Open { .. }
-                | Op::Text { .. }
-                | Op::Rich { .. }
-                | Op::Image { .. }
-                | Op::Fragment { .. }
-                | Op::Line { .. }
-                | Op::Polygon { .. }
-                | Op::Path { .. }
-                | Op::Edit { .. }
-        ) {
-            r.nodes += 1;
-        }
-        r.ops.push(op);
+        let slot = &mut r.ops[r.written];
+        write(slot);
+        r.nodes += u32::from(slot.is_node());
+        r.written += 1;
+    }
+
+    #[cold]
+    pub(super) fn keep_open(&mut self, key: Key, spec: &NodeSpec) {
+        self.write_op(|slot| {
+            if let Op::Open {
+                key: old,
+                spec: kept,
+            } = slot
+            {
+                *old = key;
+                let storage = SpecStorage::take(&mut kept.declared);
+                kept.declared = spec.clone_reusing(storage);
+                kept.spare = SpecStorage::default();
+                kept.at = None;
+            } else {
+                *slot = Op::Open {
+                    key,
+                    spec: Box::new(KeptSpec::new(spec)),
+                };
+            }
+        });
+    }
+
+    #[cold]
+    pub(super) fn keep_text(&mut self, key: Key, content: &str, style: TextStyle) {
+        self.write_op(|slot| {
+            if let Op::Text {
+                key: old,
+                content: buf,
+                style: prev,
+            } = slot
+            {
+                *old = key;
+                *prev = style;
+                refill_text(buf, content);
+            } else {
+                *slot = Op::Text {
+                    key,
+                    content: content.into(),
+                    style,
+                };
+            }
+        });
+    }
+
+    #[cold]
+    pub(super) fn keep_rich(&mut self, key: Key, spans: &[Span<'_>], base: TextStyle) {
+        self.write_op(|slot| {
+            let mut saved = match slot {
+                Op::Rich { spans, .. } => std::mem::take(spans),
+                // Most cell paragraphs have one span. Start at their
+                // actual size instead of reserving several spans per cell.
+                _ => Vec::with_capacity(spans.len()),
+            };
+            saved.truncate(spans.len());
+            if saved.capacity() > 64 && saved.capacity() / 4 > spans.len() {
+                saved.shrink_to(spans.len() * 2);
+            }
+            saved.reserve(spans.len() - saved.len());
+            for (i, span) in spans.iter().enumerate() {
+                let attrs = Span { text: "", ..*span };
+                if let Some((text, style)) = saved.get_mut(i) {
+                    refill_text(text, span.text);
+                    *style = attrs;
+                } else {
+                    saved.push((span.text.into(), attrs));
+                }
+            }
+            *slot = Op::Rich {
+                key,
+                spans: saved,
+                base,
+            };
+        });
     }
 
     /// Notes a fact of the frame the fill being kept read — and, while
@@ -528,11 +680,11 @@ impl Core {
     /// `fill_instance` begins the recording when it reaches that key.
     /// Nothing happens while a fill is already being kept — a kept fill's
     /// nested instances are filled plainly.
-    pub(crate) fn keep_next_instance(&mut self, key: Key, props: &Value) {
+    pub(crate) fn keep_next_instance(&mut self, key: Key, buffers: Buffers) {
         if self.recording.is_some() {
             return;
         }
-        self.keep_next = Some((key, props.clone()));
+        self.keep_next = Some((key, buffers));
     }
 
     /// Nothing filled the instance asked for: the ask lapses.
@@ -543,24 +695,11 @@ impl Core {
     /// `fill_within`'s first act: the recording begins if this is the
     /// fill asked for.
     pub(crate) fn begin_keeping(&mut self, slot: &Instance<'_>, origin: OriginId) {
-        let Some((key, params)) = self.keep_next.take_if(|(k, _)| *k == slot.key) else {
+        let Some((key, buffers)) = self.keep_next.take_if(|(k, _)| *k == slot.key) else {
             return;
         };
         self.layout_reuse.refilled = true;
-        self.recording = Some(Recording {
-            slot_key: key,
-            origin,
-            params,
-            ops: Vec::new(),
-            reads: RefCell::new(Vec::new()),
-            once: std::cell::Cell::new(0),
-            taint: None,
-            first: self.tree.len() as u32,
-            nodes: 0,
-            foreign: 0,
-            paused: 0,
-            pause_from: 0,
-        });
+        self.recording = Some(Recording::new(key, origin, buffers, self.tree.len()));
     }
 
     /// `fill_within`'s last act for the fill being kept: the journal is
@@ -572,24 +711,11 @@ impl Core {
         if r.slot_key != slot.key {
             return;
         }
-        let mut r = self.recording.take().expect("checked");
-        let pushed = (self.tree.len() as u32).saturating_sub(r.first);
-        if r.paused > 0 {
-            // A pause left open is a door that did not balance: not
-            // this module's to repair, and not a fill to replay.
-            r.taint = Some("a pause left open");
-        } else if pushed.saturating_sub(r.foreign) != r.nodes {
-            r.taint = Some("a node pushed through a door the journal does not know");
-        }
-        let kept = Kept {
-            slot_key: r.slot_key,
-            origin: r.origin,
-            params: r.params,
-            ops: r.ops,
-            reads: r.reads.into_inner(),
-            taint: r.taint,
-            frame: self.frame_no,
-        };
+        let kept = self
+            .recording
+            .take()
+            .expect("checked")
+            .finish(self.tree.len(), self.frame_no);
         self.kept_instances.insert(kept.slot_key, kept);
     }
 
@@ -699,28 +825,40 @@ impl Core {
             .wrapping_add(self.weights_rev)
     }
 
-    /// Whether the instance at `key`, placed with `props`, can be
-    /// replayed: the kept fill comes out when it can, the reason stays
-    /// when it cannot (and the kept fill is dropped, since the fresh fill
-    /// that follows replaces it).
+    /// A replay takes the journal intact. A fresh fill gets only the
+    /// storage with its props updated. An event always forces a fresh fill.
     pub(crate) fn take_replayable_instance(
         &mut self,
         key: Key,
         props: &Value,
-    ) -> Result<Kept, (FillAnswer, Option<String>)> {
+        heard: bool,
+    ) -> Result<Kept, (FillAnswer, Option<String>, Buffers)> {
         let Some(kept) = self.kept_instances.remove(&key) else {
-            return Err((FillAnswer::NotKept, None));
+            let answer = if heard {
+                FillAnswer::Heard
+            } else {
+                FillAnswer::NotKept
+            };
+            let buffers = Buffers {
+                params: props.clone(),
+                ..Default::default()
+            };
+            return Err((answer, None, buffers));
         };
-        if let Some(why) = kept.taint {
-            return Err((FillAnswer::NotReplayable, Some(why.to_owned())));
-        }
-        if kept.params != *props {
-            return Err((FillAnswer::Params, None));
-        }
-        if let Some(moved) = self.first_moved(&kept.reads) {
-            return Err((FillAnswer::Reads, Some(moved)));
-        }
-        Ok(kept)
+        let (answer, why) = if heard {
+            (FillAnswer::Heard, None)
+        } else if let Some(why) = kept.taint {
+            (FillAnswer::NotReplayable, Some(why.to_owned()))
+        } else if kept.params != *props {
+            (FillAnswer::Params, None)
+        } else if let Some(moved) = self.first_moved(&kept.reads) {
+            (FillAnswer::Reads, Some(moved))
+        } else {
+            return Ok(kept);
+        };
+        let mut buffers = Buffers::from_kept(kept);
+        buffers.params.clone_from(props);
+        Err((answer, why, buffers))
     }
 
     /// Pushes the kept fill's nodes again as the fill of `slot`, under
@@ -764,7 +902,7 @@ impl Core {
     /// ordinary cloning. Clearing every index even then prevents a later
     /// frame from treating a previous tree's position as a live node.
     #[inline(never)]
-    pub(super) fn recycle_replayed_events(&mut self, preserve_tree: bool) {
+    pub(super) fn recycle_replayed_storage(&mut self, preserve_tree: bool) {
         for kept in self.kept_instances.values_mut() {
             for op in &mut kept.ops {
                 if let Op::Open { key, spec } = op
@@ -772,7 +910,7 @@ impl Core {
                     && !preserve_tree
                     && self.tree.keys.get(at) == Some(key)
                 {
-                    spec.events = self.tree.specs[at].events.take();
+                    spec.spare = SpecStorage::take(&mut self.tree.specs[at]);
                 }
             }
         }
@@ -787,12 +925,12 @@ impl Core {
 
     /// A memo's way in (backlog F285): the scope its nodes are built in -
     /// keyed under `key` as a fill's are, its sibling count left where it
-    /// was - and, unless `replaying`, its recording begun. Nested in a
+    /// was - and, given buffers, its recording begun. Nested in a
     /// fill being kept, the memo is one op of it, and the fill is set
     /// aside until [`Self::memo_leave`]; inside a fill that cannot keep it
     /// (a component placed in a kept fill), it is built and not kept.
-    pub(crate) fn memo_enter(&mut self, key: Key, deps: &Value, replaying: bool) -> MemoScope {
-        self.layout_reuse.refilled |= !replaying;
+    pub(crate) fn memo_enter(&mut self, key: Key, buffers: Option<Buffers>) -> MemoScope {
+        self.layout_reuse.refilled |= buffers.is_some();
         let nested = self.keeping();
         if nested {
             self.keep_op(Op::Memo(key));
@@ -801,7 +939,7 @@ impl Core {
             self.suspended.push(outer);
         }
         let depth = self.stack.len();
-        let scope = MemoScope {
+        let mut scope = MemoScope {
             key,
             depth,
             counter: self.counters.last().copied().unwrap_or(0),
@@ -816,24 +954,13 @@ impl Core {
         if let Some(c) = self.counters.last_mut() {
             *c = 0;
         }
-        let kept = !replaying && self.recording.is_none();
-        if kept {
-            self.recording = Some(Recording {
-                slot_key: key,
-                origin: self.origin,
-                params: deps.clone(),
-                ops: Vec::new(),
-                reads: RefCell::new(Vec::new()),
-                once: std::cell::Cell::new(0),
-                taint: None,
-                first: self.tree.len() as u32,
-                nodes: 0,
-                foreign: 0,
-                paused: 0,
-                pause_from: 0,
-            });
+        if let Some(buffers) = buffers
+            && self.recording.is_none()
+        {
+            self.recording = Some(Recording::new(key, self.origin, buffers, self.tree.len()));
+            scope.kept = true;
         }
-        MemoScope { kept, ..scope }
+        scope
     }
 
     /// A memo's way out: what it left open closed (and said), its
@@ -848,30 +975,13 @@ impl Core {
             self.stack.truncate(scope.depth);
             self.counters.truncate(scope.depth);
         }
-        if scope.kept && failed {
-            self.recording = None;
-        }
+        // Take even on failure, so a partial journal cannot escape.
         if scope.kept
-            && let Some(mut r) = self.recording.take()
+            && let Some(r) = self.recording.take()
+            && !failed
         {
-            let pushed = (self.tree.len() as u32).saturating_sub(r.first);
-            if r.paused > 0 {
-                r.taint = Some("a pause left open");
-            } else if pushed.saturating_sub(r.foreign) != r.nodes {
-                r.taint = Some("a node pushed through a door the journal does not know");
-            }
-            self.kept_instances.insert(
-                r.slot_key,
-                Kept {
-                    slot_key: r.slot_key,
-                    origin: r.origin,
-                    params: r.params,
-                    ops: r.ops,
-                    reads: r.reads.into_inner(),
-                    taint: r.taint,
-                    frame: self.frame_no,
-                },
-            );
+            let kept = r.finish(self.tree.len(), self.frame_no);
+            self.kept_instances.insert(kept.slot_key, kept);
         }
         if let Some(c) = self.counters.last_mut() {
             *c = scope.counter;
@@ -881,14 +991,13 @@ impl Core {
         if scope.nested {
             self.recording = self.suspended.pop();
             self.resume_keeping();
-            let (reads, taint) = match self.kept_instances.get(&scope.key) {
-                Some(k) => (k.reads.clone(), k.taint),
-                None => (Vec::new(), Some("a memo inside it was not kept")),
-            };
             if let Some(r) = self.recording.as_mut() {
-                r.reads.get_mut().extend(reads);
-                if r.taint.is_none() {
-                    r.taint = taint.map(|_| "a memo inside it cannot be replayed");
+                let child = self.kept_instances.get(&scope.key);
+                if let Some(k) = child {
+                    r.reads.get_mut().extend_from_slice(&k.reads);
+                }
+                if r.taint.is_none() && child.is_none_or(|k| k.taint.is_some()) {
+                    r.taint = Some("a memo inside it cannot be replayed");
                 }
             }
         }
@@ -919,21 +1028,22 @@ pub(crate) fn replay_op(ui: &mut Ui<'_>, op: &mut Op) {
     let core = ui.core();
     match op {
         Op::Open { key, spec } => {
-            // Eventless boxes have nothing to recycle: keep their old
-            // clone path, including its bulk-copy optimization.
-            if spec.declared.events.is_none() {
+            if !spec.declared.has_storage() {
                 core.open_with_key(*key, spec.declared.clone());
                 return;
             }
             let before = core.tree.len();
-            core.open_with_key(*key, spec.declared.clone_reusing_events(spec.events.take()));
+            core.open_with_key(
+                *key,
+                spec.declared.clone_reusing(std::mem::take(&mut spec.spare)),
+            );
             // Kept rooms can insert nodes before this one. Find only in
             // the newly appended range; never steal a sibling's storage.
             spec.at = core.tree.keys[before..]
                 .iter()
                 .position(|k| *k == *key)
                 .map(|i| before + i);
-            core.replay_events_pending |= spec.at.is_some();
+            core.replay_storage_pending |= spec.at.is_some();
         }
         Op::Close => core.close(),
         Op::Text {
@@ -942,8 +1052,9 @@ pub(crate) fn replay_op(ui: &mut Ui<'_>, op: &mut Op) {
             style,
         } => core.text_with_key(*key, content, *style),
         Op::Rich { key, spans, base } => {
-            let spans: Vec<Span<'_>> = spans.iter().map(|(text, s)| Span { text, ..*s }).collect();
-            core.rich_text_with_key(*key, &spans, *base);
+            let mut borrowed = smallvec::SmallVec::<[Span<'_>; 4]>::with_capacity(spans.len());
+            borrowed.extend(spans.iter().map(|(text, s)| Span { text, ..*s }));
+            core.rich_text_with_key(*key, &borrowed, *base);
         }
         Op::Image {
             key,

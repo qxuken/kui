@@ -154,7 +154,7 @@ jobs:
       # ref and only crowd main's out of the repository's 10 GB), and so
       # the prune below runs between the checks and the write. The cache is
       # restored through `restore-keys` when Cargo.lock moved, so a run
-      # starts from the newest entry main left.
+      # starts from the newest entry main left for this Rust toolchain.
       - name: Restore cargo cache
         id: cargo-cache
         uses: actions/cache/restore@v6
@@ -164,8 +164,8 @@ jobs:
             ~/.cargo/registry/cache
             ~/.cargo/git/db
             target
-          key: check-${{ runner.os }}-v1-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}
-          restore-keys: check-${{ runner.os }}-v1-
+          key: check-${{ runner.os }}-${{ hashFiles('rust-toolchain.toml') }}-${{ hashFiles('Cargo.lock') }}
+          restore-keys: check-${{ runner.os }}-${{ hashFiles('rust-toolchain.toml') }}-
 
       - name: Workflow syntax
         run: actionlint -shellcheck= -pyflakes=

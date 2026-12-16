@@ -247,7 +247,7 @@ impl<'b> Iterator for LayoutRunIter<'b> {
 
     fn next(&mut self) -> Option<Self::Item> {
         while let Some(line) = self.lines.get(self.line_i) {
-            let shape = line.shape_opt()?;
+            let rtl = line.rtl()?;
             let layout = line.layout_opt()?;
             while let Some(layout_line) = layout.get(self.layout_i) {
                 self.layout_i += 1;
@@ -272,7 +272,7 @@ impl<'b> Iterator for LayoutRunIter<'b> {
                 return Some(LayoutRun {
                     line_i: self.line_i,
                     text: line.text(),
-                    rtl: shape.rtl,
+                    rtl,
                     glyphs: &layout_line.glyphs,
                     decorations: &layout_line.decorations,
                     line_y,
@@ -440,14 +440,14 @@ impl Buffer {
         } else {
             if dirty.contains(DirtyFlags::TAB_SHAPE) {
                 for line in &mut self.lines {
-                    if line.shape_opt().is_some() && line.text().contains('\t') {
+                    if line.rtl().is_some() && line.text().contains('\t') {
                         line.reset_shaping();
                     }
                 }
             }
             if dirty.contains(DirtyFlags::RELAYOUT) {
                 for line in &mut self.lines {
-                    if line.shape_opt().is_some() {
+                    if line.layout_opt().is_some() {
                         line.reset_layout();
                     }
                 }
@@ -686,6 +686,40 @@ impl Buffer {
         // Fall back to start of line
         //TODO: should this be the end of the line?
         Some(LayoutCursor::new(cursor.line, 0, 0))
+    }
+
+    /// Lay out a fresh Kui display buffer. A single left-aligned LTR
+    /// paragraph without wrapping or ellipsis only needs clipping when
+    /// its box changes width. Return whether its layout is width-independent.
+    pub(crate) fn layout_for_display(&mut self, fs: &mut FontSystem) -> bool {
+        if self.wrap != Wrap::None
+            || self.ellipsize != Ellipsize::None
+            || self.lines.len() != 1
+            || self.lines[0].align().is_some()
+        {
+            self.shape_until_scroll(fs, false);
+            return false;
+        }
+        // Separate labels from longer rows so a status counter between
+        // edits does not displace the row's word and glyph buffers.
+        let line = &mut self.lines[0];
+        let bucket = usize::from(line.text().len() >= 64);
+        // Avoid lending a large allocation to a right-aligned paragraph
+        // that will keep its shape for relayout. The actual resolved level
+        // below decides whether the layout may be shared across widths.
+        if line.text().is_ascii()
+            || unicode_bidi::get_base_direction(line.text()) != unicode_bidi::Direction::Rtl
+        {
+            line.prepare_shape(&mut fs.shape_buffer.display[bucket]);
+        }
+        self.shape_until_scroll(fs, false);
+        if self.is_rtl(0) != Some(false) {
+            return false;
+        }
+        if let Some(shape) = self.lines[0].release_shape() {
+            fs.shape_buffer.display[bucket] = shape.into_scratch();
+        }
+        true
     }
 
     /// Shape the provided line index and return the result
@@ -944,35 +978,23 @@ impl Buffer {
         self.redraw = true;
     }
 
-    /// Internal: set rich text of buffer, reusing existing line allocations.
-    ///
-    /// Does NOT call `shape_until_scroll` — the caller is responsible for that.
-    fn set_rich_text_impl<'r, 's, I>(
+    /// Kui already owns the concatenated text. Stream its attribute
+    /// ranges into the same paragraph splitter as `set_rich_text`, without
+    /// staging another string and a vector of attributes.
+    pub(crate) fn set_rich_text_ranges<'r>(
         &mut self,
-        spans: I,
+        string: &str,
+        spans_data: impl IntoIterator<Item = (Attrs<'r>, core::ops::Range<usize>)>,
         default_attrs: &Attrs,
         shaping: Shaping,
         alignment: Option<Align>,
-    ) where
-        I: IntoIterator<Item = (&'s str, Attrs<'r>)>,
-    {
-        let mut end = 0;
-        // TODO: find a way to cache this string and vec for reuse
-        let (string, spans_data): (String, Vec<_>) = spans
-            .into_iter()
-            .map(|(s, attrs)| {
-                let start = end;
-                end += s.len();
-                (s, (attrs, start..end))
-            })
-            .unzip();
-
+    ) {
         let mut spans_iter = spans_data.into_iter();
         let mut maybe_span = spans_iter.next();
 
         // split the string into lines, as ranges
         let string_start = string.as_ptr() as usize;
-        let mut lines_iter = BidiParagraphs::new(&string).map(|line: &str| {
+        let mut lines_iter = BidiParagraphs::new(string).map(|line: &str| {
             let start = line.as_ptr() as usize - string_start;
             let end = start + line.len();
             start..end
@@ -1013,6 +1035,12 @@ impl Buffer {
             let start = line_range.start.max(span_range.start);
             let end = line_range.end.min(span_range.end);
             if start < end {
+                if line_string.capacity() == 0 {
+                    line_string.reserve_exact(line_range.len());
+                } else if line_string.is_empty() {
+                    // Reused rows need room for the next few insertions.
+                    line_string.reserve(line_range.len());
+                }
                 let text = &string[start..end];
                 let text_start = line_string.len();
                 line_string.push_str(text);
@@ -1081,6 +1109,8 @@ impl Buffer {
         });
 
         self.scroll = Scroll::default();
+        self.dirty |= DirtyFlags::TEXT_SET;
+        self.redraw = true;
     }
 
     /// Set text of buffer, using an iterator of styled spans (pairs of text and attributes).
@@ -1109,9 +1139,18 @@ impl Buffer {
     ) where
         I: IntoIterator<Item = (&'s str, Attrs<'r>)>,
     {
-        self.set_rich_text_impl(spans, default_attrs, shaping, alignment);
-        self.dirty |= DirtyFlags::TEXT_SET;
-        self.redraw = true;
+        let mut end = 0;
+        // TODO: find a way to cache this string and vec for reuse
+        let (string, spans_data): (String, Vec<_>) = spans
+            .into_iter()
+            .map(|(s, attrs)| {
+                let start = end;
+                end += s.len();
+                (s, (attrs, start..end))
+            })
+            .unzip();
+
+        self.set_rich_text_ranges(&string, spans_data, default_attrs, shaping, alignment);
     }
 
     /// True if a redraw is needed
@@ -1254,7 +1293,7 @@ impl Buffer {
     /// Returns if the text direction for a given line is RTL
     /// Returns `None` if the line doesn't exist or hasn't been shaped yet.
     pub fn is_rtl(&self, line: usize) -> Option<bool> {
-        self.lines.get(line)?.shape_opt().map(|shape| shape.rtl)
+        self.lines.get(line)?.rtl()
     }
 
     /// Apply a [`Motion`] to a [`Cursor`]

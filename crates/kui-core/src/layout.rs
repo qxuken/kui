@@ -275,7 +275,7 @@ fn is_table_cell(tree: &Tree, i: u32) -> bool {
 
 /// One column of a table, as its cells declared it.
 #[derive(Clone, Copy, Debug, Default)]
-struct Col {
+pub(crate) struct Col {
     /// The widest cell's fitted width: a `Fixed` cell's px, a `Fit`
     /// cell's content, a `Grow` or `Percent` cell's floor.
     fit: f32,
@@ -295,6 +295,7 @@ struct Col {
     calc: Option<f32>,
     /// Whether any cell is `Fixed`: a fixed column is never shrunk.
     fixed: bool,
+    frozen: bool,
     /// The strictest clamps its cells declared: the largest floor and
     /// the smallest ceiling.
     min: f32,
@@ -314,8 +315,9 @@ impl Col {
 /// n, and a row with fewer cells fills the first columns. A text cell
 /// has no spec sizing and reads as `Fit`. `room` is what a calc cell
 /// resolves against — `None` in the fit pass, which reads no calc.
-fn table_columns(tree: &Tree, i: u32, room: Option<f32>) -> Vec<Col> {
-    let mut cols: Vec<Col> = Vec::new();
+fn table_columns(tree: &mut Tree, i: u32, room: Option<f32>) -> Vec<Col> {
+    let mut cols = std::mem::take(&mut tree.table_scratch);
+    cols.clear();
     for row in tree.children(i) {
         if !is_table_row(tree, row) {
             continue;
@@ -436,6 +438,7 @@ fn table_fit(tree: &mut Tree, i: u32) {
         col.w = col.clamp(col.fit);
     }
     table_apply(tree, i, &cols, true);
+    tree.table_scratch = cols;
 }
 
 /// Pass 2's table step, at the table node, before its rows: the columns
@@ -482,15 +485,18 @@ fn table_resolve(tree: &mut Tree, i: u32) {
     // rows are wide by now, and the columns read the clamps next. A float
     // in a row is no cell: its clamps are its anchor's, in `distribute_axis`.
     if tree.any_calc_bound {
-        for row in tree.children(i).collect::<Vec<_>>() {
-            if !is_table_row(tree, row) {
-                continue;
-            }
-            for cell in tree.children(row).collect::<Vec<_>>() {
-                if !is_float(tree, cell) {
-                    resolve_bounds(tree, cell, AxisSel::Width, avail);
+        let mut row = tree.first_child[i as usize];
+        while row != NIL {
+            if is_table_row(tree, row) {
+                let mut cell = tree.first_child[row as usize];
+                while cell != NIL {
+                    if !is_float(tree, cell) {
+                        resolve_bounds(tree, cell, AxisSel::Width, avail);
+                    }
+                    cell = tree.next_sibling[cell as usize];
                 }
             }
+            row = tree.next_sibling[row as usize];
         }
     }
     let mut cols = table_columns(tree, i, Some(avail));
@@ -511,18 +517,17 @@ fn table_resolve(tree: &mut Tree, i: u32) {
         }
     }
     if grow_total > 0.0 {
-        let mut frozen = vec![false; cols.len()];
         loop {
             let remain = (avail - used).max(0.0);
             let mut froze = false;
-            for (j, col) in cols.iter_mut().enumerate() {
-                if col.grow <= 0.0 || frozen[j] {
+            for col in &mut cols {
+                if col.grow <= 0.0 || col.frozen {
                     continue;
                 }
                 let share = remain * col.grow / grow_total;
                 col.w = col.clamp(share);
                 if (col.w - share).abs() > 0.01 {
-                    frozen[j] = true;
+                    col.frozen = true;
                     used += col.w;
                     grow_total -= col.grow;
                     froze = true;
@@ -581,6 +586,7 @@ fn table_resolve(tree: &mut Tree, i: u32) {
         }
     }
     table_apply(tree, i, &cols, false);
+    tree.table_scratch = cols;
 }
 
 /// The first in-flow child of `i` (`NIL` when it has none).
@@ -894,8 +900,8 @@ type Declared = (usize, Min, f32, Min, f32);
 fn declared_clamps(tree: &Tree) -> Vec<Declared> {
     let mut out = Vec::new();
     for (c, end, _) in node_floats(tree) {
-        for i in c..end {
-            let l = &tree.specs[i].layout;
+        for (i, spec) in tree.specs.iter().enumerate().take(end).skip(c) {
+            let l = &spec.layout;
             if l.min_w.deferred() || l.min_h.deferred() || l.max_w < 0.0 || l.max_h < 0.0 {
                 out.push((i, l.min_w, l.max_w, l.min_h, l.max_h));
             }

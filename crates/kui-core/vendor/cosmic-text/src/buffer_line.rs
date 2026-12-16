@@ -19,6 +19,8 @@ pub struct BufferLine {
     align: Option<Align>,
     shape_opt: Cached<ShapeLine>,
     layout_opt: Cached<Vec<LayoutLine>>,
+    // A completed layout can outlive its intermediate ShapeLine.
+    layout_rtl: bool,
     shaping: Shaping,
     metadata: Option<usize>,
 }
@@ -40,6 +42,7 @@ impl BufferLine {
             align: None,
             shape_opt: Cached::Empty,
             layout_opt: Cached::Empty,
+            layout_rtl: false,
             shaping,
             metadata: None,
         }
@@ -232,6 +235,28 @@ impl BufferLine {
         self.shape_opt.get().expect("shape not found")
     }
 
+    pub(super) fn rtl(&self) -> Option<bool> {
+        self.shape_opt()
+            .map(|s| s.rtl)
+            .or_else(|| self.layout_opt().map(|_| self.layout_rtl))
+    }
+
+    /// Loan a scratch line to a fresh buffer. The unused state forces
+    /// `shape()` to rebuild every word with the current text and attributes.
+    pub(super) fn prepare_shape(&mut self, scratch: &mut Option<ShapeLine>) {
+        if matches!(self.shape_opt, Cached::Empty)
+            && self.layout_opt().is_none()
+            && let Some(shape) = scratch.take()
+        {
+            self.shape_opt = Cached::Unused(shape);
+        }
+    }
+
+    pub(super) fn release_shape(&mut self) -> Option<ShapeLine> {
+        self.layout_opt()?;
+        self.shape_opt.take_used()
+    }
+
     /// Get line shaping cache
     pub const fn shape_opt(&self) -> Option<&ShapeLine> {
         self.shape_opt.get()
@@ -272,6 +297,7 @@ impl BufferLine {
                 match_mono_width,
                 hinting,
             );
+            self.layout_rtl = shape.rtl;
             self.layout_opt.set_used(layout);
         }
         self.layout_opt.get().expect("layout not found")
@@ -309,6 +335,7 @@ impl BufferLine {
             align: None,
             shape_opt: Cached::Empty,
             layout_opt: Cached::Empty,
+            layout_rtl: false,
             shaping: Shaping::Advanced,
             metadata: None,
         }

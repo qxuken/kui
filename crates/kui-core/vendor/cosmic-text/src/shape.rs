@@ -85,6 +85,9 @@ const NUM_SHAPE_PLANS: usize = 6;
 /// A set of buffers containing allocations for shaped text.
 #[derive(Default)]
 pub struct ShapeBuffer {
+    /// Intermediate word storage for Kui's width-independent layouts.
+    pub(super) display: [Option<ShapeLine>; 2],
+
     /// Cache for harfrust shape plans. Stores up to [`NUM_SHAPE_PLANS`] plans at once. Inserting a new one past that
     /// will remove the one that was least recently added (not least recently used).
     shape_plan_cache: VecDeque<(fontdb::ID, harfrust::ShapePlan)>,
@@ -428,7 +431,9 @@ fn shape_run_cached(
 
     let run_range = start_run..end_run;
     let mut key = ShapeRunKey {
-        text: line[run_range.clone()].to_string(),
+        text: font_system
+            .shape_run_cache
+            .lookup_text(&line[run_range.clone()]),
         default_attrs: AttrsOwned::new(&attrs_list.defaults()),
         attrs_spans: Vec::new(),
         rtl: span_rtl,
@@ -442,21 +447,26 @@ fn shape_run_cached(
         let end = min(attrs_range.end, end_run).saturating_sub(start_run);
         if end > start {
             let range = start..end;
+            if key.attrs_spans.is_empty() {
+                key.attrs_spans = font_system.shape_run_cache.lookup_spans();
+            }
             key.attrs_spans.push((range, attrs.clone()));
         }
     }
     if let Some(cache_glyphs) = font_system.shape_run_cache.get(&key) {
+        glyphs.reserve(cache_glyphs.len());
         for mut glyph in cache_glyphs.iter().cloned() {
             // Adjust glyph start and end to match run position
             glyph.start += start_run;
             glyph.end += start_run;
             glyphs.push(glyph);
         }
+        font_system.shape_run_cache.recycle_key(key);
         return;
     }
 
     // Fill in cache if not already set
-    let mut cache_glyphs = Vec::new();
+    let mut cache_glyphs = font_system.shape_run_cache.take_buffer(&key);
     shape_run(
         &mut cache_glyphs,
         font_system,
@@ -1287,6 +1297,22 @@ impl VisualLine {
 }
 
 impl ShapeLine {
+    // Bound retained capacity, even when successive edits move a large
+    // word through many positions in the same paragraph.
+    pub(super) fn into_scratch(mut self) -> Option<Self> {
+        self.ellipsis_span = None;
+        let mut bytes = self.spans.capacity() * size_of::<ShapeSpan>();
+        for span in &self.spans {
+            bytes += span.words.capacity() * size_of::<ShapeWord>()
+                + span.decoration_spans.capacity()
+                    * size_of::<(Range<usize>, GlyphDecorationData)>();
+            for word in &span.words {
+                bytes += word.glyphs.capacity() * size_of::<ShapeGlyph>();
+            }
+        }
+        (bytes <= 512 * 1024).then_some(self)
+    }
+
     /// Creates an empty line.
     ///
     /// The returned line is in an invalid state until [`Self::build_in_buffer`] is called.
@@ -1364,7 +1390,11 @@ impl ShapeLine {
             // Each span is a set of characters with equal levels.
             let mut start = line_range.start;
             let mut run_level = levels[start];
-            spans.reserve(line_range.end - start + 1);
+            // Most paragraphs have one level run. Grow on level changes
+            // instead of retaining a ShapeSpan for every UTF-8 byte.
+            if spans.capacity() == 0 {
+                spans.reserve_exact(1);
+            }
 
             for (i, &new_level) in levels
                 .iter()
@@ -1628,13 +1658,13 @@ impl ShapeLine {
 
         if forward {
             let mut glyph_end = start_glyph_pos;
-            for glyph_idx in start_glyph_pos..end_glyph_pos {
-                let g_w = word.glyphs[glyph_idx].width(font_size);
+            for glyph in &word.glyphs[start_glyph_pos..end_glyph_pos] {
+                let g_w = glyph.width(font_size);
                 if currently_used_width + glyphs_w + g_w > total_available_width {
                     break;
                 }
                 glyphs_w += g_w;
-                glyph_end = glyph_idx + 1;
+                glyph_end += 1;
             }
             (glyph_end, glyphs_w)
         } else {
@@ -1807,8 +1837,8 @@ impl ShapeLine {
                         word, start, span_index, word_idx, direction, congruent,
                     );
                     let mut w = 0.;
-                    for glyph_idx in start_glyph_pos..end_glyph_pos {
-                        w += word.glyphs[glyph_idx].width(font_size);
+                    for glyph in &word.glyphs[start_glyph_pos..end_glyph_pos] {
+                        w += glyph.width(font_size);
                     }
                     w
                 } else {
@@ -2090,19 +2120,30 @@ impl ShapeLine {
         }
     }
 
+    /// The slices a visual range emits, including partial words at either
+    /// edge. Count and lay out the same slices even for a split RTL word
+    /// or a synthetic ellipsis.
+    fn glyph_slices(&self, r: VlRange) -> impl Iterator<Item = (bool, &[ShapeGlyph])> {
+        let end = r.end.word + usize::from(r.end.glyph != 0);
+        self.get_span_words(r.span)[r.start.word..end]
+            .iter()
+            .enumerate()
+            .map(move |(offset, word)| {
+                let start = if offset == 0 { r.start.glyph } else { 0 };
+                let end = if r.start.word + offset == r.end.word {
+                    r.end.glyph
+                } else {
+                    word.glyphs.len()
+                };
+                (word.blank, &word.glyphs[start..end])
+            })
+    }
+
     fn byte_range_of_vlrange(&self, r: &VlRange) -> Option<(usize, usize)> {
         debug_assert_ne!(r.span, ELLIPSIS_SPAN);
-        let words = self.get_span_words(r.span);
         let mut min_byte = usize::MAX;
         let mut max_byte = 0usize;
-        let end_word = r.end.word + usize::from(r.end.glyph != 0);
-        for (i, word) in words.iter().enumerate().take(end_word).skip(r.start.word) {
-            let included_glyphs = match (i == r.start.word, i == r.end.word) {
-                (false, false) => &word.glyphs[..],
-                (true, false) => &word.glyphs[r.start.glyph..],
-                (false, true) => &word.glyphs[..r.end.glyph],
-                (true, true) => &word.glyphs[r.start.glyph..r.end.glyph],
-            };
+        for (_, included_glyphs) in self.glyph_slices(*r) {
             for glyph in included_glyphs {
                 min_byte = min_byte.min(glyph.start);
                 max_byte = max_byte.max(glyph.end);
@@ -2780,9 +2821,18 @@ impl ShapeLine {
 
             let new_order = self.reorder(&visual_line.ranges);
 
-            let mut glyphs = cached_glyph_sets
-                .pop()
-                .unwrap_or_else(|| Vec::with_capacity(1));
+            let mut glyphs = cached_glyph_sets.pop().unwrap_or_default();
+            // A fresh layout has no previous line to reuse. Size it from
+            // shaped glyphs, since neither bytes nor characters predict them.
+            if glyphs.capacity() == 0 {
+                let count = visual_line
+                    .ranges
+                    .iter()
+                    .flat_map(|&r| self.glyph_slices(r))
+                    .map(|(_, glyphs)| glyphs.len())
+                    .sum();
+                glyphs.reserve_exact(count);
+            }
             let mut x = start_x;
             let mut y = 0.;
             let mut max_ascent: f32 = 0.;
@@ -2849,7 +2899,6 @@ impl ShapeLine {
                                  max_descent: &mut f32| {
                 for r in visual_line.ranges[range.clone()].iter() {
                     let is_ellipsis = r.span == ELLIPSIS_SPAN;
-                    let span_words = self.get_span_words(r.span);
                     let deco_spans: &[(Range<usize>, GlyphDecorationData)] = if is_ellipsis {
                         &[]
                     } else {
@@ -2858,17 +2907,7 @@ impl ShapeLine {
                     // Cursor into deco_spans — advances forward as glyphs are
                     // emitted in byte order, giving amortized O(1) lookup.
                     let mut deco_cursor: usize = 0;
-                    // If ending_glyph is not 0 we need to include glyphs from the ending_word
-                    let word_range = r.start.word..r.end.word + usize::from(r.end.glyph != 0);
-                    for (offset, word) in span_words[word_range].iter().enumerate() {
-                        let i = r.start.word + offset;
-                        let included_glyphs = match (i == r.start.word, i == r.end.word) {
-                            (false, false) => &word.glyphs[..],
-                            (true, false) => &word.glyphs[r.start.glyph..],
-                            (false, true) => &word.glyphs[..r.end.glyph],
-                            (true, true) => &word.glyphs[r.start.glyph..r.end.glyph],
-                        };
-
+                    for (blank, included_glyphs) in self.glyph_slices(*r) {
                         for glyph in included_glyphs {
                             // Use overridden font size
                             let font_size = glyph.metrics_opt.map_or(font_size, |x| x.font_size);
@@ -2897,11 +2936,7 @@ impl ShapeLine {
 
                             let mut x_advance = glyph_font_size.mul_add(
                                 glyph.x_advance,
-                                if word.blank {
-                                    justification_expansion
-                                } else {
-                                    0.0
-                                },
+                                if blank { justification_expansion } else { 0.0 },
                             );
                             if let Some(match_em_width) = match_mono_em_width {
                                 // Round to nearest monospace width

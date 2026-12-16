@@ -326,6 +326,7 @@ fn every_schema_prop_has_a_c_counterpart() {
             "keyUp" => s.key_up = 1,
             "modifierKeys" => s.modifier_keys = 1,
             "onHover" => hover = msg(Value::Int(7)),
+            "trackLayout" => s.track_layout = 1,
             "onLayout" => s.on_layout = &layout_tag,
             "modal" => s.modal = &layout_tag,
             "onContextMenu" => s.on_context_menu = &layout_tag,
@@ -616,6 +617,7 @@ fn fully_populated_spec_matches_the_rust_builder() {
         scale_x: 0.5,
         scale_y: 2.0,
         host_hit: KUI_HOST_HIT_PASS,
+        track_layout: 1,
         tooltip: KuiStr {
             ptr: "hint".as_ptr(),
             len: 4,
@@ -717,6 +719,7 @@ fn fully_populated_spec_matches_the_rust_builder() {
         .scale_x(0.5)
         .scale_y(2.0)
         .host_hit(kui_core::HostHit::Pass)
+        .track_layout()
         .pivot(0.25, 0.75)
         .iterations(2.0)
         .over_siblings()

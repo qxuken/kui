@@ -456,16 +456,16 @@ impl Core {
     }
 
     /// Raises `layout-of-without-handler` for each key `layout_of` found
-    /// nothing for that this frame declares with no `on_layout` (backlog
-    /// F231): a node that declared one and was not laid out yet — its
-    /// first frame — is the documented `None`, and says nothing.
+    /// nothing for and this frame declares without tracking. The first
+    /// read of a tracked node is the documented `None` and stays silent.
     pub(crate) fn check_layout_misses(&mut self) {
         let misses = std::mem::take(self.layout_misses.get_mut());
         for key in misses {
             let Some(i) = self.tree.keys.iter().position(|k| *k == key) else {
                 continue;
             };
-            if self.tree.specs[i].events().on_layout().is_none() {
+            let spec = &self.tree.specs[i];
+            if !spec.track_layout && spec.events().on_layout().is_none() {
                 self.diag.raise(crate::diag::layout_of_without_handler(key));
             }
         }
@@ -810,7 +810,7 @@ impl Core {
                     || self
                         .layouts
                         .get(&key)
-                        .is_some_and(|(_, seen)| *seen == frame_no)
+                        .is_some_and(|record| record.seen == frame_no)
             })
         })
     }
@@ -886,10 +886,7 @@ impl Core {
         // The spec as declared, before hover, accent and easing touch
         // it (ADR 0045): a replay resolves those for its own frame.
         if self.keeping() {
-            self.keep_op(replay::Op::Open {
-                key,
-                spec: Box::new(replay::KeptSpec::new(&spec)),
-            });
+            self.keep_open(key, &spec);
         }
         self.open_content(key, spec, NodeContent::Container);
     }
@@ -1524,11 +1521,7 @@ impl Core {
         }
         let key = self.auto_key();
         if self.keeping() {
-            self.keep_op(replay::Op::Text {
-                key,
-                content: content.into(),
-                style,
-            });
+            self.keep_text(key, content, style);
         }
         self.text_with_key(key, content, style);
     }
@@ -2420,14 +2413,7 @@ impl Core {
         }
         let key = self.auto_key();
         if self.keeping() {
-            self.keep_op(replay::Op::Rich {
-                key,
-                spans: spans
-                    .iter()
-                    .map(|s| (s.text.into(), Span { text: "", ..*s }))
-                    .collect(),
-                base,
-            });
+            self.keep_rich(key, spans, base);
         }
         self.rich_text_with_key(key, spans, base);
     }

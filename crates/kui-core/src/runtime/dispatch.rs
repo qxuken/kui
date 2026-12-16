@@ -283,8 +283,7 @@ impl Core {
             };
             let mut next_line = 0;
             let Some((line, l)) = lines
-                .iter()
-                .filter_map(|&l| {
+                .filter_map(|l| {
                     let ordinal = next_line;
                     if let Some(lines) = &self.tree.specs[l].access().virtual_lines {
                         next_line += lines.len();

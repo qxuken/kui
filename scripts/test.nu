@@ -203,7 +203,6 @@ def main [
         ($sysroot | path join lib rustlib $host lib)
         ($sysroot | path join lib)
         ($sysroot | path join bin)
-        ($profile_dir | path join deps)
         $profile_dir
     ])
 

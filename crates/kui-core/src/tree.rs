@@ -232,6 +232,8 @@ pub struct Tree {
     /// entry per child of the run giving, made once and reused
     /// by every overflowing run of every frame, as `grow_scratch` is.
     pub(crate) shrink_scratch: Vec<crate::layout::Give>,
+    /// Reused by both width passes, one table at a time.
+    pub(crate) table_scratch: Vec<crate::layout::Col>,
     /// Whether any node clips (`clip`, or an overflow that scrolls).
     pub any_clip: bool,
     /// Whether any node clips *and* has a radius, so the clip its
@@ -260,8 +262,7 @@ pub struct Tree {
     /// Whether any node declares `floats_in_order`, so the float stack
     /// looks for the groups it orders only on a frame that has one.
     pub any_floats_in_order: bool,
-    /// Whether any node declares `on_layout`, so the rect report can skip
-    /// the walk.
+    /// Whether any node declares `track_layout` or `on_layout`.
     pub any_layout: bool,
     /// Whether any node declares `on_range` (ADR 0065).
     pub any_range: bool,
@@ -524,6 +525,7 @@ impl Tree {
         }
         self.any_over_siblings |= spec.over_siblings;
         self.any_floats_in_order |= spec.floats_in_order;
+        self.any_layout |= spec.track_layout;
         if let Some(events) = spec.events.as_deref() {
             self.any_modal |= events.modal().is_some();
             self.any_layout |= events.on_layout().is_some();

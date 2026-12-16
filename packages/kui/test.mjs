@@ -2876,6 +2876,17 @@ test('textHit and caretRect answer across the runs of a keyed line', () => {
   assert.equal(ctx.caretRect('plain', 0), null, 'a node that drew no text');
 });
 
+test('trackLayout updates the query without posting a layout event', () => {
+  const tree = (width) => box({ dir: 'row', width: 'grow', height: 'grow' }, [
+    box({ width, height: 20, trackLayout: true }, [], 'panel'),
+  ]);
+  const { ctx } = run(() => tree(100));
+  assert.equal(ctx.layoutOf('panel').w, 100);
+  ctx.frame(320, 240, 1, tree(120));
+  assert.equal(ctx.layoutOf('panel').w, 120);
+  assert.equal(ctx.pollEvents().filter((e) => e.event === 'layout').length, 0);
+});
+
 // Layout is data: an onLayout node reports its rect on first sight and
 // again when it changes.
 test('onLayout reports the rect once and again when it changes', () => {
@@ -2904,7 +2915,7 @@ test('onLayout reports the rect once and again when it changes', () => {
   assert.equal(again[0].payload.layout.w, 150);
   // The query shape of the same numbers (backlog C26 step 2): the rect
   // the last frame laid the node out at, with no event; null for a node
-  // that declared no onLayout.
+  // that declared neither trackLayout nor onLayout.
   assert.deepEqual(ctx.layoutOf('panel'), { x: 0, y: 0, w: 150, h: 240 });
   assert.equal(ctx.layoutOf('nowhere'), null);
   // Where the pointer is over it (backlog C119): its place from the
@@ -6203,6 +6214,7 @@ SCENE_TREES.sampler = (fx) =>
           expanded: 'expanded',
           onClick: { kind: 'card' },
           onHover: { kind: 'hov' },
+          trackLayout: true,
           onLayout: { kind: 'lay' },
           onTypeahead: { kind: 'ta' },
           onItemKey: { kind: 'ik' },

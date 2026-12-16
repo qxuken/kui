@@ -33,6 +33,9 @@
 
 use crate::Value;
 
+#[doc(hidden)]
+pub mod storage;
+
 /// A type a message field can hold: to a [`Value`] and back. Implemented
 /// for the numbers, `bool`, `String`, `Value` itself, `Option` (absent or
 /// null is `None`) and `Vec`; `#[derive(Message)]` implements it for the

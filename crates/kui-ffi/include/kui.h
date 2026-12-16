@@ -506,8 +506,11 @@ extern "C" {
  * that reserved the old size is filled to it. Still 42 with
  * KUI_ROLE_PROGRESS and KUI_ROLE_METER, new constants appended to the
  * roles, and kui_progress, a new function (backlog F267): no struct moved.
+ *
+ * ABI 43 adds KuiSpec.track_layout in the 64-bit tail padding. Recompile
+ * and zero-initialize the field to keep the default.
  */
-#define KUI_ABI_VERSION 42u
+#define KUI_ABI_VERSION 43u
 uint32_t kui_abi_version(void);
 
 /* -- Who writes what ------------------------------------------------------
@@ -1644,6 +1647,9 @@ typedef struct KuiSpec {
      * the pointer on blocks whatever this says. kui's own hit testing is
      * unchanged. ABI 42, appended (920 bytes on 64-bit). */
     uint32_t host_hit;
+    /* Non-zero retains the rect for kui_layout_of without requiring
+     * an event handler (trackLayout). ABI 43. */
+    uint32_t track_layout;
 } KuiSpec;
 
 /* KuiSpec.pivot_set bits: which of pivot_x / pivot_y hold. ABI 27. */
@@ -4123,10 +4129,10 @@ typedef struct KuiLayoutRect {
 } KuiLayoutRect;
 #define KUI_LAYOUT_RECT_INIT ((KuiLayoutRect){ .size = sizeof(KuiLayoutRect) })
 /* The rect the last frame laid `key` out at, for a node that declared
- * on_layout - the same numbers its `layout` event carries, read back during
+ * track_layout or on_layout. Read the retained rect during
  * the next build with no event. False for any other key, a bad context, a
  * NULL out or a short reservation; with diagnostics on, a key whose node
- * declares no on_layout raises `layout-of-without-handler` (kui_nodes after
+ * declares neither raises `layout-of-without-handler` (kui_nodes after
  * kui_set_inspect has every node's rect). Read during a build it describes
  * the previous frame, like kui_scroll_geometry. */
 bool kui_layout_of(KuiCtx *ctx, uint64_t key, KuiLayoutRect *out);
@@ -4135,7 +4141,7 @@ bool kui_layout_of(KuiCtx *ctx, uint64_t key, KuiLayoutRect *out);
  * under), w, h the node's size - over it while 0 <= x < w and 0 <= y < h.
  * False while the pointer is outside the window, for a node the last frame
  * gave neither a hit region (hoverable, on_hover, anything that takes the
- * pointer) nor an on_layout rect, a bad context, a NULL out or a short
+ * pointer) nor a retained rect, a bad context, a NULL out or a short
  * reservation. A pointer move is a frame, so a view that follows the
  * pointer (a chart's crosshair) reads it each frame it is drawn. */
 bool kui_pointer_in(KuiCtx *ctx, uint64_t key, KuiLayoutRect *out);

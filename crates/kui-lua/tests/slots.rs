@@ -501,13 +501,15 @@ fn a_script_loads_a_c_plugin_and_places_it() {
     // kui-lua opens C plugins through the loader kui-ffi hands it (ADR 0059).
     kui_ffi::register_native_loader();
 
-    // `target/<profile>/`, where cbuild leaves it — read off this test
-    // binary, which cargo puts one level below in `deps/`, so a release
-    // test looks for a release plugin rather than a stale debug one.
-    let plugin = std::env::current_exe()
-        .ok()
-        .and_then(|exe| Some(exe.parent()?.parent()?.join("panel.dll")))
-        .expect("a test binary has a directory");
+    // Cargo 1.100 puts test binaries under <profile>/build/<package>/<hash>/out.
+    // Find cbuild's plugin in the matching debug or release directory.
+    let exe = std::env::current_exe().unwrap();
+    let plugin = exe
+        .ancestors()
+        .find(|dir| dir.ends_with("build"))
+        .and_then(std::path::Path::parent)
+        .expect("Cargo test binary under the profile's build directory")
+        .join("panel.dll");
     if !plugin.exists() {
         eprintln!(
             "skipped: build examples/c first ({} is not there)",

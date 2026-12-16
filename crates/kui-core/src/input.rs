@@ -773,19 +773,26 @@ impl KeyCode {
     /// that takes keys as strings parses them here, so they cannot drift
     /// apart.
     pub fn from_name(s: &str) -> Option<KeyCode> {
+        Self::parse_name(s, false)
+    }
+
+    // Shortcut names ignore ASCII case. Wire names remain case-sensitive.
+    pub(crate) fn parse_name(s: &str, ignore_case: bool) -> Option<KeyCode> {
         let mut chars = s.chars();
-        if let (Some(c), None) = (chars.next(), chars.next()) {
-            return Some(KeyCode::Char(c));
+        let first = chars.next()?;
+        if chars.as_str().is_empty() {
+            return Some(KeyCode::Char(first));
         }
-        if let Some(n) = s.strip_prefix('f').and_then(|n| n.parse::<u8>().ok())
-            && (1..=35).contains(&n)
+        if (first == 'f' || (ignore_case && first == 'F'))
+            && let Ok(n @ 1..=35) = chars.as_str().parse::<u8>()
         {
             return Some(KeyCode::F(n));
         }
-        if s == "unknown" {
+        let matches = |name: &str| s == name || (ignore_case && s.eq_ignore_ascii_case(name));
+        if matches("unknown") {
             return Some(KeyCode::Unknown);
         }
-        NAMED_KEYS.iter().find(|(_, n)| *n == s).map(|(k, _)| *k)
+        NAMED_KEYS.iter().find(|(_, n)| matches(n)).map(|(k, _)| *k)
     }
 
     /// What a press of this key types, for a door whose host did not say:
@@ -2642,23 +2649,6 @@ impl Interaction {
     /// refill it without reallocating.
     pub fn take_hit_buffer(&mut self) -> Vec<HitRegion> {
         let mut hits = std::mem::take(&mut self.hits);
-        hits.clear();
-        hits
-    }
-
-    /// [`Self::take_hit_buffer`], the click messages of the regions it
-    /// held moved into `payloads` rather than dropped, for emission to
-    /// write the new ones over.
-    pub(crate) fn take_hit_buffer_and_payloads(
-        &mut self,
-        payloads: &mut Vec<Value>,
-    ) -> Vec<HitRegion> {
-        let mut hits = std::mem::take(&mut self.hits);
-        // Only a message with buffers to reuse: a number is a copy either way.
-        payloads.extend(
-            hits.iter_mut()
-                .filter_map(|h| h.payload.take_if(|p| p.owns_buffers())),
-        );
         hits.clear();
         hits
     }

@@ -21,6 +21,33 @@ use crate::menu::{MenuBar, MenuItem};
 use crate::runtime::Core;
 use crate::tree::OriginId;
 
+// Both an unchanged redeclaration and a replaced bar release IDs and text.
+// Return buffers in reverse construction order (children before their
+// parent at build time) so most have sufficient capacity on the next pass.
+fn recycle_bar(mut bar: MenuBar) {
+    fn recycle_items(items: &mut [MenuItem]) {
+        for item in items.iter_mut().rev() {
+            if let Some(accel) = item.accel.take() {
+                crate::menu::recycle_text(accel);
+            }
+            crate::menu::recycle_text(std::mem::take(&mut item.label));
+            if let Some(id) = &mut item.id {
+                crate::message::storage::recycle(id);
+            }
+            if !item.submenu.is_empty() {
+                recycle_items(&mut item.submenu);
+            }
+        }
+    }
+    if let Some(msg) = &mut bar.on_menu {
+        crate::message::storage::recycle(msg);
+    }
+    for menu in bar.menus.iter_mut().rev() {
+        crate::menu::recycle_text(std::mem::take(&mut menu.label));
+        recycle_items(&mut menu.items);
+    }
+}
+
 impl Core {
     /// Declares the application menu for this frame.
     ///
@@ -40,6 +67,7 @@ impl Core {
     pub fn declare_menu_bar(&mut self, bar: MenuBar) {
         let bar = normalize(bar, self.platform);
         if self.menu_bar.as_ref() == Some(&bar) {
+            recycle_bar(bar);
             return;
         }
         // An open menu describes a bar that may no longer exist. Identity
@@ -59,7 +87,9 @@ impl Core {
             self.menu_bar_open = None;
             self.menu_bar_sub = super::menu_api::Submenus::default();
         }
-        self.menu_bar = Some(bar);
+        if let Some(old) = self.menu_bar.replace(bar) {
+            recycle_bar(old);
+        }
         self.menu_bar_origin = self.origin();
         self.menu_bar_rev += 1;
     }

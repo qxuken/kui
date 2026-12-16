@@ -412,11 +412,12 @@ impl<'a> Ui<'a> {
         // not kept, nothing inside is kept either.
         let can_keep = self.core.keeping() || !self.core.recording_busy();
         let found = if can_keep {
-            self.core.take_replayable_instance(key, deps)
+            self.core.take_replayable_instance(key, deps, false)
         } else {
             Err((
                 FillAnswer::NotKept,
                 Some("inside a fill drawn fresh".into()),
+                Default::default(),
             ))
         };
         let (answer, why) = match found {
@@ -424,8 +425,8 @@ impl<'a> Ui<'a> {
                 self.memo_push(key, kept);
                 (FillAnswer::Replayed, None)
             }
-            Err((answer, why)) => {
-                let scope = self.core.memo_enter(key, deps, false);
+            Err((answer, why, buffers)) => {
+                let scope = self.core.memo_enter(key, Some(buffers));
                 let built = f(self);
                 self.core.memo_leave(scope, built.is_err());
                 built?;
@@ -448,7 +449,7 @@ impl<'a> Ui<'a> {
 
     fn memo_push(&mut self, key: Key, mut kept: crate::runtime::replay::Kept) {
         self.core.note_layout_replay();
-        let scope = self.core.memo_enter(key, &Value::Null, true);
+        let scope = self.core.memo_enter(key, None);
         let mut ops = kept.take_ops();
         for op in &mut ops {
             crate::runtime::replay::replay_op(self, op);
@@ -682,22 +683,16 @@ impl<'a> Ui<'a> {
                 .as_deref_mut()
                 .is_some_and(|f| f.placed(name, key, props, placer, slot_now));
             let replayed = if !fresh && !keeping {
-                match self.core.take_replayable_instance(key, props) {
-                    Ok(kept) if !heard => {
+                match self.core.take_replayable_instance(key, props, heard) {
+                    Ok(kept) => {
                         let filler = self.filler.as_deref_mut().map(shorter_fill);
                         self.core.replay_instance(&slot, kept, filler, &mut placed);
                         Some(FillAnswer::Replayed)
                     }
-                    Ok(_) => {
-                        self.core.keep_next_instance(key, props);
-                        Some(FillAnswer::Heard)
-                    }
-                    Err((fill, why)) => {
-                        self.core.keep_next_instance(key, props);
-                        if !heard {
-                            why_fresh = why.map(Into::into);
-                        }
-                        Some(if heard { FillAnswer::Heard } else { fill })
+                    Err((fill, why, buffers)) => {
+                        self.core.keep_next_instance(key, buffers);
+                        why_fresh = why.map(Into::into);
+                        Some(fill)
                     }
                 }
             } else {
@@ -716,21 +711,15 @@ impl<'a> Ui<'a> {
         } else if let Some(filler) = self.filler.as_deref_mut() {
             let heard = filler.placed(name, key, props, placer, slot_now);
             if !fresh && !keeping {
-                match self.core.take_replayable_instance(key, props) {
-                    Ok(kept) if !heard => {
+                match self.core.take_replayable_instance(key, props, heard) {
+                    Ok(kept) => {
                         self.core
                             .replay_instance(&slot, kept, Some(filler), &mut placed);
                         answer = Some(FillAnswer::Replayed);
                     }
-                    kept => {
-                        let fill = match kept {
-                            Err((fill, why)) if !heard => {
-                                why_fresh = why.map(Into::into);
-                                fill
-                            }
-                            _ => FillAnswer::Heard,
-                        };
-                        self.core.keep_next_instance(key, props);
+                    Err((fill, why, buffers)) => {
+                        why_fresh = why.map(Into::into);
+                        self.core.keep_next_instance(key, buffers);
                         let filled = filler.component(
                             name,
                             key,
@@ -2084,7 +2073,7 @@ impl<'a> Ui<'a> {
         self.core.scroll_geometry(key)
     }
 
-    /// The rect the last frame laid an `on_layout` node out at; see
+    /// The last frame's rect for a `track_layout` or `on_layout` node. See
     /// `Core::layout_of`.
     pub fn layout_of(&self, key: Key) -> Option<Rect> {
         self.core.layout_of(key)

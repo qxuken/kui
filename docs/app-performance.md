@@ -87,7 +87,7 @@ The control kept the same line count and keystrokes. It replaced the first six f
 
 ## Core and input
 
-Run `sh scripts/audit-cost.sh` from the checkout root. Copy the same [probe](../scripts/audit-cost.rs) and shell script into an older compatible checkout to compare. Give each checkout a separate target directory so Cargo rebuilds the intended sources. Eight warmup iterations precede 101 samples in each process. The allocator counts driving-thread allocation and reallocation requests including the full requested size of a reallocation. Live memory and bytes requested measure different things.
+Run `sh scripts/audit-cost.sh` from the checkout root. Copy the same [probe](../scripts/audit-cost.rs), shell script and [rustc-deps.nu](../scripts/rustc-deps.nu) into an older compatible checkout to compare. Give each checkout a separate target directory so Cargo rebuilds the intended sources. Eight warmup iterations precede 101 samples in each process. The allocator counts driving-thread allocation and reallocation requests including the full requested size of a reallocation. Live memory and bytes requested measure different things.
 
 The initial comparison below gives the median of five process-level p50 / p95 / p99 values in µs. The two builds ran in alternating blocks. The last two columns show allocation requests and requested bytes. A single value was unchanged.
 

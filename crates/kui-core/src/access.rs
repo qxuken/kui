@@ -1778,24 +1778,23 @@ fn table_positions(tree: &Tree, out: &mut AccessTree) {
 /// inside a key sink carries, so the two agree. Subtrees
 /// under `role="none"` (a gutter) do not count, and a line's own subtree
 /// is not searched for lines.
-pub(crate) fn lines_under(tree: &Tree, i: usize) -> Vec<usize> {
+pub(crate) fn lines_under(tree: &Tree, i: usize) -> impl Iterator<Item = usize> + '_ {
     let end = tree.subtree_end(i);
-    let mut lines: Vec<usize> = Vec::new();
     let mut j = i + 1;
-    while j < end {
-        let spec = &tree.specs[j];
-        if spec.access().role == Some(Role::None) {
-            j = tree.subtree_end(j);
-            continue;
+    std::iter::from_fn(move || {
+        while j < end {
+            let at = j;
+            match tree.specs[at].access().role {
+                Some(Role::None) => j = tree.subtree_end(at),
+                Some(Role::Line) => {
+                    j = tree.subtree_end(at);
+                    return Some(at);
+                }
+                _ => j += 1,
+            }
         }
-        if spec.access().role == Some(Role::Line) {
-            lines.push(j);
-            j = tree.subtree_end(j);
-            continue;
-        }
-        j += 1;
-    }
-    lines
+        None
+    })
 }
 
 /// Inputs to one shaped text or batch of undrawn lines in a custom editor.
@@ -1906,7 +1905,7 @@ fn custom_editor(
     node: &mut AccessNode,
     reuse: &mut EditorReuse<'_>,
 ) {
-    let lines = lines_under(tree, i);
+    let mut lines = lines_under(tree, i).peekable();
     let mut value = String::new();
     node.runs.reserve(reuse.runs.len());
     reuse.current.reserve(reuse.previous.len());
@@ -1915,8 +1914,8 @@ fn custom_editor(
     let mut anchor = None;
     let mut next_line = 0;
     let editor_lines = node.key.str("\u{1}line");
-    for (index, &l) in lines.iter().enumerate() {
-        let last = index + 1 == lines.len();
+    while let Some(l) = lines.next() {
+        let last = lines.peek().is_none();
         let ln = next_line;
         if let Some(lines) = &tree.specs[l].access().virtual_lines {
             next_line += lines.len();
