@@ -27,6 +27,11 @@ kui-trace.workspace = true
 arbitrary = { version = "1", features = ["derive"] }
 libfuzzer-sys = { version = "0.4", optional = true }
 
+[dev-dependencies]
+# Compare the fixture to the image adapter and check the CI target list.
+image = { version = "0.25", default-features = false, features = ["webp"] }
+toml = "0.9"
+
 [features]
 libfuzzer = ["dep:libfuzzer-sys"]
 

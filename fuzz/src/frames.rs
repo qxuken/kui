@@ -49,9 +49,12 @@ fn drive(data: &[u8], mut trace: Option<&mut Vec<String>>) {
     KEPT.with(|kept| {
         let (mut replay, ()) = kept.core(|_| ());
         let mut refill = Core::new_in(replay.session());
-        let mut steps = data.as_chunks::<3>().0.iter().take(12);
-        let mut previous = None;
-        for (step, bytes) in steps.clone().chain(steps.next_back()).enumerate() {
+        let steps = data[..data.len().min(36)].as_chunks::<3>().0;
+        let mut frames = steps.iter().chain(steps.last()).enumerate().peekable();
+        // The first call opts into recording. Further calls are only
+        // valid when the view, including row order, is unchanged.
+        let mut may_reframe = true;
+        while let Some((step, bytes)) = frames.next() {
             let [mask, revision, width] = *bytes;
             let size = Size::new(80. + width as f32, 128.);
             let mut rows = (0..4u64)
@@ -112,12 +115,10 @@ fn drive(data: &[u8], mut trace: Option<&mut Vec<String>>) {
             let now = step as f64 / 60.;
             replay.set_time(now);
             refill.set_time(now);
-            // The first call opts into recording. Only reuse the entire
-            // tree when the view inputs, including row order, are unchanged.
-            if (step != 0 && previous != Some(bytes)) || !replay.reframe(size, 1.) {
+            let reframed = may_reframe && replay.reframe(size, 1.);
+            if !reframed {
                 build(&mut replay, Value::Int(revision.into()));
             }
-            previous = Some(bytes);
             build(&mut refill, Value::Int(step as i64));
             let events = replay.take_pending_events();
             let access = replay.access_tree().hash;
@@ -126,7 +127,13 @@ fn drive(data: &[u8], mut trace: Option<&mut Vec<String>>) {
             assert_eq!(access, refill.access_tree().hash);
             assert_eq!(paint, crate::reuse::paint(&mut refill));
             if let Some(lines) = trace.as_deref_mut() {
-                lines.push(format!("{events:?} {access} {paint}"));
+                lines.push(format!("reframed={reframed} {events:?} {access} {paint}"));
+            }
+            // Input itself rules out an animation-only frame. Probe the
+            // handlers at the end of each run of identical declarations.
+            may_reframe = frames.peek().is_some_and(|(_, next)| *next == bytes);
+            if may_reframe {
+                continue;
             }
             // Also check both implementations against the logical row, so
             // reusing a stale handler in both trees cannot pass unnoticed.

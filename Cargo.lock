@@ -2237,10 +2237,12 @@ name = "kui-fuzz"
 version = "0.1.0-alpha.90"
 dependencies = [
  "arbitrary",
+ "image",
  "kui-core",
  "kui-native",
  "kui-trace",
  "libfuzzer-sys",
+ "toml",
 ]
 
 [[package]]
