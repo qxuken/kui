@@ -36,20 +36,9 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  mac-spelling:
-    runs-on: macos-15
-    timeout-minutes: 20
-    steps:
-      - uses: actions/checkout@v7
-      - uses: ./.github/actions/setup-tools
-        with:
-          tools: rust
-      - name: Exercise the macOS personal dictionary
-        run: cargo test --locked -p kui-native --no-default-features --lib appkit_suggestions_and_learning -- --ignored
-
   iphone:
     runs-on: macos-15
-    timeout-minutes: 30
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v7
       - uses: ./.github/actions/setup-tools
@@ -71,6 +60,12 @@ jobs:
           xcodebuild test -project examples/rust/apps/mobile/regression/ios/MobileChecks.xcodeproj \
             -scheme MobileChecks -destination "platform=iOS Simulator,id=$UDID" \
             -resultBundlePath "$RUNNER_TEMP/mobile.xcresult" -parallel-testing-enabled NO
+      # Same path filters, host and toolchain. Still exercise the host
+      # dictionary if the simulator failed, and report either failure.
+      - name: Exercise the macOS personal dictionary
+        if: ${{ !cancelled() }}
+        timeout-minutes: 15
+        run: cargo test --locked -p kui-native --no-default-features --lib appkit_suggestions_and_learning -- --ignored
       - uses: actions/upload-artifact@v7
         if: failure()
         with:

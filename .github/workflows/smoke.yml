@@ -34,9 +34,9 @@
 # here, and alpha.69's own pre-tag run found a capture panic on macOS
 # (backlog F241) that only this workflow could see.
 #
-# The cargo cache holds the registry and nothing else: the repository's
-# caches share 10 GB, and two more target dirs would push ci.yml's and
-# release.yml's out. A cold build on a hosted runner is the price.
+# Cache compiled third-party crates on Windows, where the workspace test
+# build takes longest. Keep the Mac registry small. Tags can read main's
+# cache but saving on a tag cannot warm the next release.
 name: smoke
 
 on:
@@ -90,7 +90,14 @@ jobs:
         with:
           tools: rust node
 
+      - name: Cache Windows dependencies
+        if: runner.os == 'Windows'
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          save-if: ${{ github.ref_type == 'branch' && !inputs.http_only }}
+
       - name: Cache the cargo registry
+        if: runner.os == 'macOS'
         uses: actions/cache@v6
         with:
           path: |
