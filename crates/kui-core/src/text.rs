@@ -336,7 +336,34 @@ impl CaretRows {
     }
 }
 
-/// Only the backing stores survive an edit. Layout validity, access data,
+/// Successive values in one display slot suggest a changing label. Keep
+/// a short history of layouts, then recycle their storage. The slot is
+/// only a hint for eviction. Lookups still use the complete text key.
+#[derive(Default)]
+struct LabelMisses {
+    last: u64,
+    // Keep the current frame and the preceding one, which the host can
+    // still query. Repeated values graduate to the ordinary cache.
+    keys: [u64; 2],
+    count: usize,
+}
+
+impl LabelMisses {
+    fn push(&mut self, frame: u64, key: u64) -> Option<(u64, u64)> {
+        let replaced_at = self.last;
+        if frame <= replaced_at {
+            self.count = 0;
+        }
+        self.last = frame;
+        let oldest = self.keys[0];
+        self.keys.rotate_left(1);
+        self.keys[self.keys.len() - 1] = key;
+        self.count = (self.count + 1).min(self.keys.len() + 1);
+        (self.count > self.keys.len()).then_some((oldest, replaced_at))
+    }
+}
+
+/// A recycled label can also retain unchanged shaped words. Layout validity, access data,
 /// frame claims and atlas stamps are initialized afresh in `CachedText::new`.
 struct RunStorage {
     buffer: Buffer,
@@ -1432,6 +1459,9 @@ pub struct TextSystem {
     /// is salted (`LONG_SALT`) and its chunks are runs beside it.
     entries: FxHashMap<u64, Entry>,
     caret_rows: CaretRows,
+    label_misses: Vec<LabelMisses>,
+    recycled_labels: Vec<u64>,
+    recycled_bytes: usize,
     /// The sum of the entries' `bytes`, kept exact against inserts and
     /// removals so a frame inside its budget costs one comparison.
     bytes: usize,
@@ -1489,7 +1519,7 @@ fn first_installed<'a>(db: &cosmic_text::fontdb::Database, list: &[&'a str]) -> 
 /// over the same database: the ids stay.
 pub(crate) fn font_system_over(
     locale: String,
-    db: cosmic_text::fontdb::Database,
+    db: std::sync::Arc<cosmic_text::fontdb::Database>,
     first: &[String],
     fallback: Option<std::sync::Arc<dyn FontFallback>>,
 ) -> FontSystem {
@@ -1584,6 +1614,13 @@ impl cosmic_text::Fallback for AppFallback {
 }
 
 type SharedFontBytes = std::sync::Arc<dyn AsRef<[u8]> + Send + Sync>;
+#[derive(PartialEq, Eq, Hash)]
+enum FontSourceKey {
+    File(std::path::PathBuf),
+    // The value in SharedFaces retains the allocation for this key's lifetime.
+    Backing(usize),
+}
+type SharedFaces = FxHashMap<(FontSourceKey, u32), SharedFontBytes>;
 
 /// Host-supplied family lists for fallback selection.
 pub trait FontFallback: Send + Sync {
@@ -1617,8 +1654,9 @@ impl FontFallback for cosmic_text::PlatformFallback {
 /// shaping state.
 pub struct FontCatalog {
     pub(crate) locale: String,
-    pub(crate) db: cosmic_text::fontdb::Database,
-    faces: rustc_hash::FxHashMap<(std::path::PathBuf, u32), SharedFontBytes>,
+    pub(crate) db: std::sync::Arc<cosmic_text::fontdb::Database>,
+    faces: std::sync::OnceLock<SharedFaces>,
+    reload_binary: bool,
     pub(crate) last_resort: bool,
     pub(crate) preferences: [&'static [&'static str]; 3],
     pub(crate) fallback: Option<std::sync::Arc<dyn FontFallback>>,
@@ -1674,18 +1712,15 @@ impl FontCatalog {
             db.remove_face(id);
         }
         pin_default_families(&mut db, preferences);
-        let faces = db
-            .faces()
-            .filter_map(|face| shared_face(face).map(|(key, bytes)| (key, bytes.clone())))
-            .collect();
         let last_resort = db.faces().next().is_none();
         if last_resort {
             insert_last_resort(&mut db);
         }
         Self {
             locale,
-            db,
-            faces,
+            db: std::sync::Arc::new(db),
+            faces: std::sync::OnceLock::new(),
+            reload_binary: false,
             last_resort,
             preferences,
             fallback,
@@ -1707,19 +1742,65 @@ impl FontCatalog {
         )
     }
 
+    /// Like [`Self::from_platform_database`], with reloadable `Binary`
+    /// sources. The host owns their paths and must reuse the same Arc
+    /// only for an unchanged source. A collection shares one Arc across
+    /// face indices. A fallback generated for an empty scan stays local.
+    pub fn from_platform_sources(
+        locale: String,
+        db: fontdb::Database,
+        preferences: [&'static [&'static str]; 3],
+    ) -> Self {
+        let mut catalog = Self::from_platform_database(locale, db, preferences);
+        catalog.reload_binary = !catalog.last_resort;
+        catalog
+    }
+
+    pub(crate) fn tracks_source(&self, source: &fontdb::Source) -> bool {
+        matches!(source, fontdb::Source::SharedFile(..))
+            || (self.reload_binary && matches!(source, fontdb::Source::Binary(_)))
+    }
+
+    fn face_key<'a>(
+        &self,
+        face: &'a fontdb::FaceInfo,
+    ) -> Option<((FontSourceKey, u32), &'a SharedFontBytes)> {
+        if self.reload_binary
+            && let fontdb::Source::Binary(bytes) = &face.source
+        {
+            let addr = std::sync::Arc::as_ptr(bytes).addr();
+            return Some(((FontSourceKey::Backing(addr), face.index), bytes));
+        }
+        shared_face(face).map(|((path, index), bytes)| ((FontSourceKey::File(path), index), bytes))
+    }
+
+    // Only a system font reload needs a second index of all paths and revisions.
+    fn face_lookup(&self) -> &SharedFaces {
+        self.faces.get_or_init(|| {
+            self.db
+                .faces()
+                .filter_map(|face| self.face_key(face).map(|(key, bytes)| (key, bytes.clone())))
+                .collect()
+        })
+    }
+
     pub(crate) fn contains_face(&self, face: &cosmic_text::fontdb::FaceInfo) -> bool {
-        shared_face(face).is_some_and(|(key, bytes)| {
-            self.faces
+        self.face_key(face).is_some_and(|(key, bytes)| {
+            self.face_lookup()
                 .get(&key)
                 .is_some_and(|other| std::sync::Arc::ptr_eq(bytes, other))
         })
     }
 
     pub(crate) fn same_faces(&self, other: &Self) -> bool {
-        self.faces.len() == other.faces.len()
-            && self.faces.iter().all(|(key, bytes)| {
+        if std::ptr::eq(self, other) {
+            return true;
+        }
+        let faces = self.face_lookup();
+        let other = other.face_lookup();
+        faces.len() == other.len()
+            && faces.iter().all(|(key, bytes)| {
                 other
-                    .faces
                     .get(key)
                     .is_some_and(|other| std::sync::Arc::ptr_eq(bytes, other))
             })
@@ -1792,7 +1873,7 @@ pub(crate) fn pin_default_families(
 #[cfg(test)]
 fn font_system_with(locale: String, db: cosmic_text::fontdb::Database) -> FontSystem {
     let system = FontCatalog::from_db(locale, db);
-    FontSystem::new_with_locale_and_db(system.locale, system.db)
+    FontSystem::new_with_locale_and_db(system.locale, std::sync::Arc::unwrap_or_clone(system.db))
 }
 
 /// Whether the shaper can say how wide a face's glyphs are:
@@ -1856,6 +1937,9 @@ impl TextSystem {
             joins: Vec::new(),
             entries: FxHashMap::default(),
             caret_rows: CaretRows::default(),
+            label_misses: Vec::new(),
+            recycled_labels: Vec::new(),
+            recycled_bytes: 0,
             bytes: 0,
             budget: DEFAULT_TEXT_CACHE_BYTES,
             frame: Kept::default(),
@@ -1947,6 +2031,12 @@ impl TextSystem {
     /// entries whatever order the map iterated.
     fn evict_to_budget(&mut self, fs: &mut FontSystem) {
         if self.bytes <= self.budget {
+            // Reusing layouts can prevent budget evictions indefinitely.
+            // Age the word cache at the same rate an evicting stream would.
+            if self.recycled_bytes > self.budget / EVICT_TO_DENOMINATOR {
+                fs.shape_run_cache.trim(0);
+                self.recycled_bytes = 0;
+            }
             return;
         }
         let floor = self.budget / EVICT_TO_DENOMINATOR * EVICT_TO_NUMERATOR;
@@ -1978,6 +2068,7 @@ impl TextSystem {
         // whatever happens here; only a line edited afterwards shapes its
         // words again, once.
         fs.shape_run_cache.trim(0);
+        self.recycled_bytes = 0;
     }
 
     /// Starts a frame. `keep_prev` retains the list just finished so the
@@ -2050,6 +2141,9 @@ impl TextSystem {
     pub(crate) fn forget_shaped(&mut self) {
         self.entries.clear();
         self.caret_rows = CaretRows::default();
+        self.label_misses.clear();
+        self.recycled_labels.clear();
+        self.recycled_bytes = 0;
         self.bytes = 0;
     }
 
@@ -2087,11 +2181,82 @@ impl TextSystem {
         Some(row)
     }
 
-    fn run_storage(&mut self, key: u64, content: &str, style: &TextStyle) -> RunStorage {
+    fn take_label(
+        &mut self,
+        incoming: u64,
+        content: &str,
+        style: &TextStyle,
+    ) -> Option<CachedText> {
+        let slot = self.frame.len();
+        // Bound the history independently of document length. Longer text
+        // and multiline edits have different storage and reuse patterns.
+        if slot >= 1024
+            || content.len() > 256
+            || style.initial_letter >= 2
+            || has_line_break(content)
+        {
+            return None;
+        }
+        // Remember evicted keys in a bounded, direct-mapped history. On
+        // revisiting a value (a repeating animation, or scrolling back),
+        // admit it to the ordinary cache and break the streak of misses.
+        // Leave undo/redo decisions to the caret history too.
+        const HISTORY: usize = 4096;
+        let tag = label_history_tag(incoming, slot, content);
+        if self.recycled_labels.get(tag as usize % HISTORY) == Some(&tag)
+            || self.caret_rows.recycled.contains(&incoming)
+        {
+            return None;
+        }
+        if slot >= self.label_misses.len() {
+            self.label_misses
+                .resize_with(slot + 1, LabelMisses::default);
+        }
+        let history = &mut self.label_misses[slot];
+        let (key, replaced_at) = history.push(self.frame_no, incoming)?;
+        // Short text undergoing caret queries also passes through here.
+        // Let the longer caret history control recycling for those rows.
+        if self.caret_rows.recent.contains(&Some(key)) {
+            return None;
+        }
+        let old = self.run(key)?;
+        // A counter may hold each value for several frames. Recycle only
+        // when the old value was last used just before its replacement.
+        // Since that replacement predates this frame, even the previous
+        // frame keeps its layouts. A later lookup promotes the old value.
+        if old.last_used.checked_add(1) != Some(replaced_at)
+            || !related_labels(&old.content, content)
+        {
+            return None;
+        }
+        let Entry::Run(row) = self.entries.remove(&key)? else {
+            unreachable!("checked above")
+        };
+        self.bytes -= row.bytes;
+        self.recycled_labels.resize(HISTORY, 0);
+        let tag = label_history_tag(key, slot, &row.content);
+        self.recycled_labels[tag as usize % HISTORY] = tag;
+        self.recycled_bytes += row.bytes;
+        Some(row)
+    }
+
+    fn run_storage(
+        &mut self,
+        key: u64,
+        content: &str,
+        style: &TextStyle,
+        label: bool,
+    ) -> RunStorage {
         let mut buffer = new_buffer(style, self.scale);
-        if let Some(mut old) = self.take_caret_row(key, content, style) {
-            // Both set_text and set_rich_text_ranges invalidate and refill
-            // every line. The shaper drains its old layout glyph vectors.
+        if let Some(mut old) = self.take_caret_row(key, content, style).or_else(|| {
+            if label {
+                self.take_label(key, content, style)
+            } else {
+                None
+            }
+        }) {
+            // Every layout is invalidated. A plain label can retain its
+            // unchanged words. The shaper drains old layout glyph vectors.
             buffer.lines = old.buffer.lines;
             old.glyphs.clear();
             old.deco.clear();
@@ -2190,7 +2355,7 @@ impl TextSystem {
         fs: &mut FontSystem,
     ) -> u64 {
         let key = Self::style_key(content, style, self.scale);
-        self.intern_keyed(key, content, style, res, fs)
+        self.intern_keyed(key, content, style, res, fs, false)
     }
 
     /// [`Self::intern`] under a key already computed.
@@ -2201,25 +2366,30 @@ impl TextSystem {
         style: &TextStyle,
         res: &Resources,
         fs: &mut FontSystem,
+        label: bool,
     ) -> u64 {
         let frame_no = self.frame_no;
         if !self.entries.contains_key(&key) {
             self.shaped += 1;
-            let mut storage = self.run_storage(key, content, style);
+            let mut storage = self.run_storage(key, content, style, label);
             // At the family's regular (or its bold, F150), as a span or a
             // cell is: a family with no 400 face asked at 400 falls back
             // to another family (F100).
-            storage.buffer.set_text(
-                &one_paragraph(content),
-                &res.weights_of(style.family).apply(
-                    Attrs::new()
-                        .family(res.family_of(style.family))
-                        .font_features(cosmic_features(&style.features)),
-                    style.bold,
-                ),
-                Shaping::Advanced,
-                None,
+            let attrs = res.weights_of(style.family).apply(
+                Attrs::new()
+                    .family(res.family_of(style.family))
+                    .font_features(cosmic_features(&style.features)),
+                style.bold,
             );
+            let updated = match &mut storage.buffer.lines[..] {
+                [line] if label => line.try_update_label(fs, content, &attrs),
+                _ => false,
+            };
+            if !updated {
+                storage
+                    .buffer
+                    .set_text(&one_paragraph(content), &attrs, Shaping::Advanced, None);
+            }
             storage.span_deco.reserve_exact(1);
             storage.span_deco.push(SpanDeco::of_style(style));
             let entry = CachedText::new(storage, content.to_string(), style, fs, frame_no);
@@ -2367,11 +2537,12 @@ impl TextSystem {
     ) -> TextId {
         // The one place the long/short decision is made: the entry's
         // variant carries it from here.
-        let key = self.intern_any(content, style, res, fs);
         let key = if could_be_long(content.len(), style) {
+            let key = self.intern_any(content, style, res, fs);
             self.claim_long(key)
         } else {
-            key
+            let key = Self::style_key(content, style, self.scale);
+            self.intern_keyed(key, content, style, res, fs, true)
         };
         self.frame.push(FrameText {
             cache_key: key,
@@ -2446,7 +2617,7 @@ impl TextSystem {
             return key;
         }
         if has_line_break(content) || content.len() < LONG_LINE_BYTES && has_rtl(content) {
-            self.intern_keyed(key, content, style, res, fs)
+            self.intern_keyed(key, content, style, res, fs, false)
         } else {
             self.build_long(long_key, content.to_string(), Vec::new(), style, res, fs)
         }
@@ -3072,7 +3243,7 @@ impl TextSystem {
             // with a face of its own is shaped in it, at its weights.
             // one_paragraph preserves byte offsets, including at span boundaries.
             let mut end = 0;
-            let mut storage = self.run_storage(key, &content, base);
+            let mut storage = self.run_storage(key, &content, base, false);
             storage.buffer.set_rich_text_ranges(
                 &one_paragraph(&content),
                 spans.iter().enumerate().map(|(i, s)| {
@@ -4019,18 +4190,13 @@ fn emit_entry(
         // its line — a `.` starts lower than the `0` after it — so it is
         // skipped, not stopped at (backlog RG164). Horizontally clipped
         // glyphs (an unwrapped line) are dropped too.
-        out.extend(
-            entry
-                .glyphs
-                .iter()
-                .take_while(|g| oy + g.line_y <= vis.y + vis.h)
-                .filter(|g| {
-                    oy + g.y + g.h >= vis.y
-                        && oy + g.y <= vis.y + vis.h
-                        && ox + g.x < vis.x + vis.w
-                        && ox + g.x + g.w > vis.x
-                })
-                .map(|g| Quad {
+        for g in entry
+            .glyphs
+            .iter()
+            .take_while(|g| oy + g.line_y <= vis.y + vis.h)
+        {
+            if inside(g.x, g.y, g.w, g.h) {
+                out.push(Quad {
                     rect: Rect::new(ox + g.x, oy + g.y, g.w, g.h),
                     color: g.color.unwrap_or(color),
                     border_color: Color::TRANSPARENT,
@@ -4040,8 +4206,9 @@ fn emit_entry(
                     kind: g.kind,
                     clip: clip_id,
                     uv: g.uv,
-                }),
-        );
+                });
+            }
+        }
         for d in entry
             .deco
             .iter()
@@ -4078,6 +4245,28 @@ fn could_be_long(len: usize, style: &TextStyle) -> bool {
         && style.max_lines == 0
         && !style.ellipsis
         && style.initial_letter < 2
+}
+
+/// Two counters passing the same number need not be cycling. Promote
+/// a recycled number on a revisit in the same slot. Other text can
+/// revisit a different slot when scrolling. This tag is an eviction
+/// hint only. Layout lookups always share the complete text key.
+fn label_history_tag(key: u64, slot: usize, text: &str) -> u64 {
+    if !text.is_empty() && text.bytes().all(|b| b.is_ascii_digit()) {
+        key ^ slot as u64
+    } else {
+        key
+    }
+}
+
+/// A carry can change every digit of a short numeric display. It
+/// still benefits from recycling. Keep caret and undo policy separate.
+fn related_labels(old: &str, new: &str) -> bool {
+    nearby_edit(old, new)
+        || (!old.is_empty()
+            && !new.is_empty()
+            && old != new
+            && old.bytes().chain(new.bytes()).all(|b| b.is_ascii_digit()))
 }
 
 /// A small contiguous change to a caret row is a candidate for reuse.
@@ -6406,12 +6595,47 @@ mod no_system_fonts {
     use cosmic_text::fontdb::Database;
 
     #[test]
+    fn catalogs_share_faces_until_a_session_mutates_the_database() {
+        let mut db = Database::new();
+        let bytes = std::sync::Arc::new(crate::stock_face::build(&crate::stock_face::Face::LIGA));
+        db.load_font_source(fontdb::Source::SharedFile("installed.ttf".into(), bytes));
+        let catalog = std::sync::Arc::new(FontCatalog::from_db("en-US".into(), db));
+        let session = crate::Session::with_font_catalog(catalog.clone());
+        let id = catalog.db.faces().next().unwrap().id;
+        let mut state = session.state();
+        let fonts = &mut state.fonts;
+        assert!(fonts.get_font(id, fontdb::Weight::NORMAL).is_some());
+        assert!(std::ptr::eq(fonts.db(), &*catalog.db));
+        fonts.db_mut().remove_face(id);
+        assert!(fonts.db().face(id).is_none());
+        assert!(catalog.db.face(id).is_some());
+    }
+
+    #[test]
+    fn a_catalog_defers_the_file_index_until_a_reload() {
+        let mut db = Database::new();
+        let bytes = std::sync::Arc::new(crate::stock_face::build(&crate::stock_face::Face::LIGA));
+        db.load_font_source(fontdb::Source::SharedFile("installed.ttf".into(), bytes));
+        let catalog = FontCatalog::from_db("en-US".into(), db);
+        assert!(catalog.same_faces(&catalog));
+        assert!(catalog.faces.get().is_none());
+
+        let fresh = FontCatalog::from_db("en-US".into(), (*catalog.db).clone());
+        assert!(catalog.same_faces(&fresh));
+        assert!(catalog.contains_face(fresh.db.faces().next().unwrap()));
+        assert_eq!(catalog.faces.get().unwrap().len(), 1);
+    }
+
+    #[test]
     fn an_empty_system_shapes_text_in_the_last_resort_face() {
         let system = FontCatalog::from_db("en-US".into(), Database::new());
         assert!(system.last_resort);
         let families: Vec<String> = system.db.faces().map(|f| f.families[0].0.clone()).collect();
         assert_eq!(families, [LAST_RESORT_FAMILY]);
-        let mut fs = FontSystem::new_with_locale_and_db(system.locale, system.db);
+        let mut fs = FontSystem::new_with_locale_and_db(
+            system.locale,
+            std::sync::Arc::unwrap_or_clone(system.db),
+        );
         for family in [Family::SansSerif, Family::Serif, Family::Monospace] {
             let mut buffer = Buffer::new(&mut fs, Metrics::new(14.0, 21.0));
             buffer.set_text(
@@ -6445,5 +6669,86 @@ mod no_system_fonts {
                 .faces()
                 .all(|f| f.families[0].0 != LAST_RESORT_FAMILY)
         );
+    }
+}
+
+#[cfg(test)]
+mod label_edits {
+    use super::*;
+
+    fn fonts() -> FontSystem {
+        let mut db = cosmic_text::fontdb::Database::new();
+        db.load_font_data(crate::stock_face::build(&crate::stock_face::Face::LIGA));
+        font_system_with("en-US".into(), db)
+    }
+
+    fn shape(fs: &mut FontSystem, text: &str) -> Buffer {
+        let mut b = Buffer::new_empty(Metrics::new(14., 18.));
+        b.set_text(text, &Attrs::new(), Shaping::Advanced, None);
+        b.shape_until_scroll(fs, false);
+        b
+    }
+
+    #[test]
+    fn fresh_short_words_store_only_their_glyphs_on_cache_miss_and_hit() {
+        let mut fs = fonts();
+        for _ in 0..2 {
+            let label = shape(&mut fs, "A B");
+            let spans = &label.lines[0].shape_opt().unwrap().spans;
+            assert_eq!(spans.capacity(), 1);
+            let words = &spans[0].words;
+            assert_eq!(words.len(), 3);
+            for word in words {
+                assert_eq!(word.glyphs.len(), 1);
+                assert_eq!(word.glyphs.capacity(), 1);
+            }
+        }
+    }
+
+    #[test]
+    fn changing_a_word_matches_full_shaping_even_when_a_ligature_changes() {
+        let mut fs = fonts();
+        let mut edited = shape(&mut fs, "file  090 jobs");
+        for text in [
+            "fall  090 jobs",
+            "fine  090 jobs",
+            "fine  100 jobs",
+            "fine  100 done",
+        ] {
+            assert!(edited.lines[0].try_update_label(&mut fs, text, &Attrs::new()));
+            assert!(edited.lines[0].layout_opt().is_none());
+            let mut full = shape(&mut fs, text);
+            for width in [None, Some(51.), Some(11.)] {
+                let layout = |b: &mut Buffer, fs: &mut FontSystem| {
+                    b.set_size(width, None);
+                    b.shape_until_scroll(fs, false);
+                    format!("{:?}", b.lines[0].layout_opt().unwrap())
+                };
+                assert_eq!(layout(&mut edited, &mut fs), layout(&mut full, &mut fs));
+            }
+        }
+    }
+
+    #[test]
+    fn invalid_label_edits_leave_the_original_shape_intact() {
+        let mut fs = fonts();
+        for (old, new) in [
+            ("A  2", "B  3"),
+            ("A  2", "A  B"),
+            ("A  2", "A  23"),
+            ("A  2", "A -2"),
+            ("A\t2", "A\t3"),
+            ("é 2", "é 3"),
+            ("אב 2", "אב 3"),
+        ] {
+            let mut b = shape(&mut fs, old);
+            let line = &mut b.lines[0];
+            assert!(!line.try_update_label(&mut fs, new, &Attrs::new()));
+            assert_eq!(line.text(), old);
+            assert!(line.layout_opt().is_some());
+        }
+        let mut b = shape(&mut fs, "A  2");
+        let bold = Attrs::new().weight(cosmic_text::Weight::BOLD);
+        assert!(!b.lines[0].try_update_label(&mut fs, "A  3", &bold));
     }
 }

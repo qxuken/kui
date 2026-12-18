@@ -44,7 +44,7 @@
 //! AppKit opens itself, in both; a chosen row inside reports its path.
 //! What this is still not: a Services entry.
 
-use std::cell::{Cell, RefCell};
+use std::cell::{Cell, OnceCell, RefCell};
 
 use kui_core::{MenuBar, MenuItem, MenuRole, Vec2};
 use objc2::rc::Retained;
@@ -480,8 +480,10 @@ fn responder_row(
 /// nothing, because the view cannot hand back the selected text; AutoFill
 /// greys its own rows, wanting an `NSTextField`. A row that opens a panel
 /// that cannot act is worse than no row, so those two go, with their
-/// separator when nothing is left after it. Removing them holds: AppKit
-/// appends in the scan and not on open, and does not scan a root twice.
+/// separator when nothing is left after it. On macOS 27.2, reinstalling
+/// the same root adds another copy of each hidden shortcut and a trailing
+/// separator. Preserve distinct alternates, including on systems that do
+/// not scan a root again, and never touch the declared rows.
 fn trim_edit(menu: &NSMenu, own: isize) {
     let kept = |item: &NSMenuItem| {
         item.action()
@@ -490,17 +492,28 @@ fn trim_edit(menu: &NSMenu, own: isize) {
     let mut i = own;
     while i < menu.numberOfItems() {
         let item = menu.itemAtIndex(i).expect("counted");
-        if item.isSeparatorItem() || kept(&item) {
+        let duplicate = item.isHidden()
+            && kept(&item)
+            && (own..i).any(|j| {
+                let previous = menu.itemAtIndex(j).expect("counted");
+                previous.isHidden()
+                    && previous.action() == item.action()
+                    && previous.keyEquivalentModifierMask() == item.keyEquivalentModifierMask()
+                    && previous.keyEquivalent() == item.keyEquivalent()
+            });
+        if item.isSeparatorItem() || (kept(&item) && !duplicate) {
             i += 1;
         } else {
             menu.removeItemAtIndex(i);
         }
     }
-    // The separator AppKit put before its rows, alone: nothing after it.
-    if menu.numberOfItems() == own + 1
-        && menu.itemAtIndex(own).is_some_and(|it| it.isSeparatorItem())
+    while i > own
+        && menu
+            .itemAtIndex(i - 1)
+            .is_some_and(|it| it.isSeparatorItem())
     {
-        menu.removeItemAtIndex(own);
+        i -= 1;
+        menu.removeItemAtIndex(i);
     }
 }
 
@@ -753,22 +766,19 @@ pub struct MacMenuBar {
     target: Retained<BarTarget>,
     /// `(menu, path)` per flat tag, so a pick is one index lookup.
     map: RefCell<Vec<(usize, Vec<usize>)>>,
+    /// Capture winit's application item before installing any declaration.
+    /// Its Services submenu is registered with AppKit and must move intact.
+    app_head: OnceCell<Retained<NSMenuItem>>,
     /// The standard bar, built the first time it is wanted and
     /// kept: applying it again after a declaration is one `setMainMenu:`,
     /// and its Window menu stays the one `NSApp.windowsMenu` names.
-    standard: RefCell<Option<Standard>>,
+    standard: OnceCell<Standard>,
 }
 
 /// The standard bar and the one menu of it the platform must be told
 /// about by name.
 struct Standard {
     root: Retained<NSMenu>,
-    /// The application menu's item, the one row of the bar that cannot
-    /// be built again: winit's, with its Services registration. It sits
-    /// in `root`, or at the head of a bar declared beside the standard
-    /// menus while that one is up (ADR 0052), and moves back first thing
-    /// when `root` goes up again.
-    app_head: Retained<NSMenuItem>,
     window: Retained<NSMenu>,
     /// The Edit menu and how many of its rows are kui's, for
     /// [`trim_edit`] after every `setMainMenu:`.
@@ -870,7 +880,8 @@ impl MacMenuBar {
         Some(Self {
             target: BarTarget::new(mtm),
             map: RefCell::new(Vec::new()),
-            standard: RefCell::new(None),
+            app_head: OnceCell::new(),
+            standard: OnceCell::new(),
         })
     }
 
@@ -902,21 +913,23 @@ impl MacMenuBar {
             return;
         };
         let app = NSApplication::sharedApplication(mtm);
-        // Built before anything else is applied, so that the application
-        // menu it keeps is winit's and not a declaration's first menu.
-        self.standard(mtm, &app);
+        // Save the process menu even if a declaration immediately replaces it.
+        // A declared bar (including standard_menus) builds its own tree. Do
+        // not retain a second, unused Edit and Window menu in those apps.
+        let app_head = self
+            .app_head
+            .get_or_init(|| Self::application_item(mtm, &app));
         if bar.is_empty() {
             self.map.borrow_mut().clear();
-            let standard = self.standard.borrow();
-            let standard = standard.as_ref().expect("built above");
-            home(&standard.app_head, &standard.root, 0);
+            let standard = self.standard.get_or_init(|| self.standard_bar(mtm));
+            home(app_head, &standard.root, 0);
             app.setWindowsMenu(Some(&standard.window));
             app.setMainMenu(Some(&standard.root));
             trim_edit(&standard.edit.0, standard.edit.1);
             return;
         }
         if bar.standard_menus {
-            self.apply_beside_standard(mtm, &app, bar);
+            self.apply_beside_standard(mtm, &app, app_head, bar);
             return;
         }
         let mut map = Vec::new();
@@ -953,33 +966,11 @@ impl MacMenuBar {
         }
     }
 
-    /// The standard bar, built once: the application menu
-    /// already on `NSApp` — winit's, with its Services entry still the one
-    /// the app registered — an Edit menu of [`EDIT_ROWS`], and a Window
-    /// menu with the three rows AppKit does not add itself.
-    ///
-    /// Called before the first bar of any kind is applied: after a
-    /// declaration the menu on `NSApp` is that declaration's first, which
-    /// is not the one to keep.
-    fn standard(&self, mtm: MainThreadMarker, app: &NSApplication) {
-        if self.standard.borrow().is_some() {
-            return;
-        }
-        // A fresh root, with winit's application-menu item moved across —
-        // it stays the menu its Services entry was registered on. Moved
-        // rather than copied, since an `NSMenu` has one supermenu and
-        // re-parenting the menu itself is an exception; and a fresh root
-        // rather than winit's with two items appended, because AppKit
-        // scans a bar for the menus it knows by title only in
-        // `setMainMenu:` of a root it has not seen — and that scan is
-        // where Edit gains Emoji & Symbols and Dictation, which W15 made
-        // work (`trim_edit` keeps those two and removes the two that
-        // cannot). A process built without winit's menu
-        // (`EventLoopBuilderExtMacOS::with_default_menu(false)`) gets the
-        // one row nothing can do without.
-        let root = NSMenu::new(mtm);
-        let app_head = app
-            .mainMenu()
+    /// Keep the original menu item. Copying the submenu would lose its
+    /// Services registration, and a submenu can have only one supermenu.
+    /// A process built without winit's default menu gets a Quit row.
+    fn application_item(mtm: MainThreadMarker, app: &NSApplication) -> Retained<NSMenuItem> {
+        app.mainMenu()
             .filter(|m| m.numberOfItems() > 0)
             .map(|m| {
                 let head = m.itemAtIndex(0).expect("counted");
@@ -1000,19 +991,24 @@ impl MacMenuBar {
                 let head = NSMenuItem::new(mtm);
                 head.setSubmenu(Some(&app_menu));
                 head
-            });
-        root.addItem(&app_head);
+            })
+    }
+
+    /// AppKit scans a fresh root on installation and adds Dictation and
+    /// Emoji & Symbols to Edit. Reusing winit's root would skip that scan.
+    /// The caller moves the application item to index zero before installing.
+    fn standard_bar(&self, mtm: MainThreadMarker) -> Standard {
+        let root = NSMenu::new(mtm);
         let (edit, edit_own) = self.edit_menu(mtm);
         root.addItem(&titled_head(mtm, "Edit", &edit));
         let window = window_menu(mtm);
         root.addItem(&titled_head(mtm, "Window", &window));
 
-        *self.standard.borrow_mut() = Some(Standard {
+        Standard {
             root,
-            app_head,
             window,
             edit: (edit, edit_own),
-        });
+        }
     }
 
     /// The standard Edit menu, built new: every row is a chord the runner
@@ -1063,14 +1059,18 @@ impl MacMenuBar {
     /// AppKit appends its rows to an Edit menu in the scan of a root it
     /// has not seen, and to the registered Window menu when it is first
     /// asked for, so the kept ones would gather a second copy.
-    fn apply_beside_standard(&self, mtm: MainThreadMarker, app: &NSApplication, bar: &MenuBar) {
-        let standard = self.standard.borrow();
-        let standard = standard.as_ref().expect("built before any bar");
+    fn apply_beside_standard(
+        &self,
+        mtm: MainThreadMarker,
+        app: &NSApplication,
+        app_head: &NSMenuItem,
+        bar: &MenuBar,
+    ) {
         let mut map = Vec::new();
         let mut edit_menus = Vec::new();
         let root = NSMenu::new(mtm);
         root.setAutoenablesItems(false);
-        home(&standard.app_head, &root, 0);
+        home(app_head, &root, 0);
         let (edit, own) = self.edit_menu(mtm);
         root.addItem(&titled_head(mtm, "Edit", &edit));
         edit_menus.push((edit, own));

@@ -16,6 +16,15 @@ Monospace fallback yields its preferred face before preparing the
 remaining candidates and resumes their existing order if shaping needs them.
 Additional edits satisfy the workspace's lint checks.
 
+The font system shares the host’s validated database through an `Arc`.
+The first session edit or mapping of an unprepared file takes a private
+copy, preserving face IDs while keeping other sessions unchanged. Reading
+shared or in-memory fonts keeps the database shared. A fresh shape run
+reserves its measured glyph count so each single space occupies one glyph
+slot. Appending further runs to a word still grows its buffer geometrically.
+Fresh nonempty lines reserve one span before either the ASCII or general
+bidirectional path. Extra direction changes grow the vector as needed.
+
 The workspace uses HarfRust 0.12 and Skrifa 0.44 so shaping, metrics, and
 Swash 0.2.10's rasterizer share read-fonts 0.41. The shaping call uses
 `ShapeOptions` with the existing cached plan and the run's font features;
@@ -28,6 +37,27 @@ against the existing image references.
 The shape-run cache also includes the run's direction. This fixes FZ14
 and FZ18, where neutral text shaped right to left could be reused in a
 left-to-right paragraph, including another window sharing the session.
+
+For uniformly styled words of up to 15 UTF-8 bytes, the run cache groups
+entries by their full default attributes. Each word keeps its bytes, byte
+length and writing direction inline in a 16-byte key. Words with attribute
+spans and longer words use the original key. Both maps age together.
+
+For nonempty lines consisting entirely of printable ASCII (0x20–0x7e),
+the automatic paragraph direction and all embedding levels resolve to
+left-to-right at level zero. `src/shape.rs` builds that single span directly,
+skipping Unicode property lookup, level arrays and tab adjustment. Controls,
+tabs and non-ASCII text still take the full bidi path. Both paths use the
+same word breaks, font selection, shaping and layout. A plain ASCII word
+without attribute spans skips the compatibility scan, and cache keys clone
+the defaults stored in `src/attrs.rs` directly.
+
+For a plain recycled label, `BufferLine::try_update_label` in
+`src/buffer_line.rs` can keep unchanged words of an existing printable
+ASCII shape. The edit must fit inside one word and preserve byte length,
+line-break classes, punctuation and shaping attributes. The shaper rebuilds
+the entire changed word, including any ligatures and font fallback. Layout
+and painting are recomputed. Other edits follow the ordinary full-line path.
 
 The source is a private module of kui-core and ships inside its package.
 The unpublished `kui-cosmic-text-tests` workspace package in

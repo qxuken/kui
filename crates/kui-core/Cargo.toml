@@ -49,6 +49,8 @@ usvg = { version = "0.46", default-features = false, optional = true }
 resvg = { version = "0.46", default-features = false, optional = true }
 
 [features]
+# Translate the stock quad shader on the host for direct Metal submission.
+metal-shaders = ["naga/msl-out"]
 default = ["devtools", "svg"]
 # The devtools panel the core draws into any app's frame when asked
 # (`Core::set_devtools`, `KUI_DEVTOOLS=1`; docs/adr/0024). On by default so

@@ -95,6 +95,15 @@ use winit::window::{CursorIcon, ResizeDirection, Window, WindowId as WinitWindow
 
 use crate::App;
 
+/// Metadata for the finished list in the pane's core. A continuing
+/// animation can finish its view before Metal returns a drawable.
+#[derive(Clone, Copy)]
+struct PreparedFrame {
+    view_ms: f32,
+    layout_ms: f32,
+    size: winit::dpi::PhysicalSize<u32>,
+}
+
 /// A handle into the event loop that any thread may hold; [`Waker::wake`]
 /// asks for a frame from wherever the app's data arrived. Cheap to clone,
 /// and harmless after the loop has ended (a wake nobody hears is dropped).
@@ -1050,7 +1059,7 @@ impl Launcher {
     /// that has used [`Launcher::open`] opens again rather than calling
     /// `run`.
     pub fn run<A: App>(self, app: A) -> Result<(), Box<dyn std::error::Error>> {
-        let event_loop = run_loop()?;
+        let event_loop = run_loop(self.core.is_none())?;
         run_shell(event_loop, self.shell(app))
     }
 
@@ -1062,7 +1071,7 @@ impl Launcher {
     /// in turn: a runner whose main window has closed parks the loop, and
     /// the next `open` on the thread takes it back.
     pub fn open<A: App>(self, app: A) -> Result<PumpRunner<A>, Box<dyn std::error::Error>> {
-        let event_loop = take_event_loop()?;
+        let event_loop = take_event_loop(self.core.is_none())?;
         let mut shell = self.shell(app);
         let state = PumpState::open(event_loop, &mut *shell);
         let mut runner = PumpRunner {
@@ -1085,7 +1094,9 @@ impl Launcher {
 /// winit's loop *running* (it never exits it — see `PARKED_LOOP`), and
 /// `run_app` on a running loop is a `debug_assert` in winit's macOS path.
 /// `run` is the one-shot runner; a process that has pumped opens again.
-fn run_loop() -> Result<EventLoop<access_bridge::UserEvent>, Box<dyn std::error::Error>> {
+fn run_loop(
+    needs_fonts: bool,
+) -> Result<EventLoop<access_bridge::UserEvent>, Box<dyn std::error::Error>> {
     if PARKED_LOOP.with(|p| p.borrow().is_some()) {
         return Err(
             "kui: `run` cannot follow a pumped runner in this process — a loop \
@@ -1093,7 +1104,29 @@ fn run_loop() -> Result<EventLoop<access_bridge::UserEvent>, Box<dyn std::error:
                 .into(),
         );
     }
-    Ok(EventLoop::<access_bridge::UserEvent>::with_user_event().build()?)
+    Ok(new_event_loop(needs_fonts)?)
+}
+
+/// On macOS, winit's first NSApplication setup takes longer than scanning
+/// the installed fonts. Start the process-wide catalog while AppKit works
+/// on the main thread. A caller supplying its own core may use a completely
+/// different font set, and a parked loop skips this path altogether.
+fn new_event_loop(
+    _needs_fonts: bool,
+) -> Result<EventLoop<access_bridge::UserEvent>, winit::error::EventLoopError> {
+    let build = || EventLoop::<access_bridge::UserEvent>::with_user_event().build();
+    #[cfg(target_os = "macos")]
+    if _needs_fonts {
+        return std::thread::scope(|scope| {
+            // If spawning fails, new_session still prepares the catalog
+            // synchronously. The scope joins even when loop creation fails.
+            let _ = std::thread::Builder::new()
+                .name("kui-font-catalog".into())
+                .spawn_scoped(scope, system::warm_font_catalog);
+            build()
+        });
+    }
+    build()
 }
 
 /// `Launcher::run` past the one generic step: compiled here, once.
@@ -1192,11 +1225,13 @@ thread_local! {
 /// The parked loop if an earlier runner left one, else a new one — which
 /// winit allows once per process. For `open` only: `run` builds its own
 /// (above), since a parked loop is a running one.
-fn take_event_loop() -> Result<EventLoop<access_bridge::UserEvent>, winit::error::EventLoopError> {
+fn take_event_loop(
+    needs_fonts: bool,
+) -> Result<EventLoop<access_bridge::UserEvent>, winit::error::EventLoopError> {
     if let Some(parked) = PARKED_LOOP.with(|p| p.borrow_mut().take()) {
         return Ok(parked);
     }
-    EventLoop::<access_bridge::UserEvent>::with_user_event().build()
+    new_event_loop(needs_fonts)
 }
 
 /// Whether this input is one whose own visible effect is finished, so the
@@ -2248,6 +2283,24 @@ impl DynShell<'_> {
         kui_wgpu::GpuOptions::transparent(self.backdrop.is_translucent())
     }
 
+    async fn open_renderer(
+        window: Arc<winit::window::Window>,
+        width: u32,
+        height: u32,
+        options: kui_wgpu::GpuOptions,
+    ) -> Result<kui_wgpu::Renderer, Box<dyn std::error::Error>> {
+        #[cfg(target_os = "macos")]
+        // SAFETY: the shell owns every renderer sharing this GPU, including
+        // popups and replacement surfaces. Only kui-wgpu records commands
+        // (direct draws, including fallback passes). Apps supply display
+        // lists and fragment source, never encoders or indirect arguments.
+        unsafe {
+            kui_wgpu::Renderer::new_for_native_runner(window, width, height, options).await
+        }
+        #[cfg(not(target_os = "macos"))]
+        kui_wgpu::Renderer::new_with(window, width, height, options).await
+    }
+
     /// Main inner size in logical px plus the scale factor; the launcher's
     /// requested size until the window exists.
     fn window_size(&self) -> (Size, f32) {
@@ -2424,6 +2477,8 @@ impl DynShell<'_> {
         // the device warm (`AUDIO_IDLE_CLOSE`).
         self.audio_touch = t0;
         let completes = input_completes(&ev);
+        #[cfg(target_os = "macos")]
+        self.panes[i].pacer.prepare_input();
         let here = self.panes[i].id;
         self.stamp_clock();
         let pane = &mut self.panes[i];
@@ -2618,25 +2673,6 @@ impl DynShell<'_> {
     fn draw_admitted(&mut self, event_loop: &ActiveEventLoop, i: usize) {
         self.panes[i].deferred_frame = false;
         self.redraw(i);
-        // KUI_SMOKE_FRAMES: count what the main window actually
-        // landed and quit at the target. Counted only once a
-        // present succeeded, so a window that never draws never
-        // counts and the run fails on the caller's timeout rather
-        // than passing quietly. Asking for the next
-        // one keeps an app that paints only on input painting, so
-        // every example reaches the count at the same speed.
-        if let Some(n) = self.smoke_frames
-            && let Some(p) = self.panes.get(i)
-            && p.id == WindowId::MAIN
-            && p.retry.presented_once()
-        {
-            self.frames_drawn += 1;
-            if self.frames_drawn >= n {
-                self.exit_requested = true;
-            } else {
-                self.panes[i].redraw_for(FrameCause::SMOKE);
-            }
-        }
         let here = self.panes[i].id;
         self.after_frame(event_loop, here);
     }
@@ -2657,8 +2693,6 @@ impl DynShell<'_> {
             system,
             pinned_system,
             audio,
-            pretended_loss,
-            proxy,
             ..
         } = self;
         let pane = &mut panes[i];
@@ -2683,17 +2717,17 @@ impl DynShell<'_> {
         // with the rest of the pending events after this frame. Unseen,
         // the size the window last drew at: a minimized window is no size
         // at all on Windows, and the app would hear it as a resize.
+        let size = window.inner_size();
         let (viewport, scale) = if seen {
-            let (viewport, scale) = pane.size();
+            let (viewport, scale) = pane.logical_size(size);
             pane.unseen.drew(viewport, scale);
             (viewport, scale)
         } else {
-            pane.unseen.size(pane.size())
+            pane.unseen.size(pane.logical_size(size))
         };
         // The view runs in this frame, drawn or not: what an unseen one
         // was owed for is answered.
         pane.unseen.answered();
-        let size = window.inner_size();
         pane.core.set_time(epoch.elapsed().as_secs_f64());
         pane.core.set_text_maintenance_after_render(true);
         if pane.menu_pane.is_none() {
@@ -2828,6 +2862,8 @@ impl DynShell<'_> {
             let want = clamp_size((mw + inset.w as f64, mh + inset.h as f64), None, *max_size);
             if pane.applied_min != Some(want) {
                 pane.applied_min = Some(want);
+                #[cfg(target_os = "macos")]
+                pane.displays.forget_zoom();
                 window.set_min_inner_size(Some(LogicalSize::new(want.0, want.1)));
             }
         }
@@ -2847,6 +2883,36 @@ impl DynShell<'_> {
             pane.core.finish_text_maintenance();
             return;
         }
+        let frame = PreparedFrame {
+            view_ms,
+            layout_ms,
+            size,
+        };
+        #[cfg(target_os = "macos")]
+        if pane.pacer.defer_submit(frame) {
+            // Capture and app effects belong to the view even if input
+            // supersedes it before presentation, just like a skipped frame.
+            Self::serve_captures(pane, self.proxy.as_ref());
+            return;
+        }
+        self.submit_prepared(i, frame, false);
+    }
+
+    fn submit_prepared(&mut self, i: usize, frame: PreparedFrame, resumed: bool) {
+        let PreparedFrame {
+            view_ms,
+            layout_ms,
+            size,
+        } = frame;
+        let Shell {
+            panes,
+            epoch,
+            pretended_loss,
+            proxy,
+            ..
+        } = self;
+        let pane = &mut panes[i];
+        let window = &pane.window;
         let t_render = std::time::Instant::now();
         // KUI_LOSE_DEVICE=SECS marks the device lost that long after
         // launch, once, to see the reopening below happen without a
@@ -2888,9 +2954,9 @@ impl DynShell<'_> {
             }
         };
         let frame_number = pane.core.stats.total + 1;
-        let (dl, atlas) = pane.core.output();
         let mut wait_ms = 0.0;
         let mut reopen = false;
+        let animating = cfg!(target_os = "macos") && pane.core.animating();
         #[cfg(target_os = "macos")]
         let (drawable, waited_since) = pane.pacer.drawable();
         #[cfg(not(target_os = "macos"))]
@@ -2898,22 +2964,38 @@ impl DynShell<'_> {
         let drawn = pane.renderer.as_mut().map(|r| {
             r.label_frame(u64::from(pane.id.0), frame_number);
             r.clear_color = clear;
-            #[cfg(target_os = "macos")]
-            if let Some(attempt) = drawable.as_ref() {
-                let Some(drawable) = attempt else {
-                    return Err(kui_wgpu::RenderError::Skip);
-                };
-                // SAFETY: acquired from this renderer's own surface layer.
-                return unsafe { r.render_metal_drawable(dl, atlas, &drawable.0) };
-            }
-            r.render(dl, atlas)
+            pane.core.try_output(|dl, atlas| {
+                #[cfg(target_os = "macos")]
+                if let Some(attempt) = drawable.as_ref() {
+                    let drawable = attempt.as_ref().ok_or(kui_wgpu::RenderError::Skip)?;
+                    // SAFETY: acquired from this renderer's own surface layer.
+                    return unsafe { r.render_metal_drawable(dl, atlas, &drawable.0) };
+                }
+                r.render(dl, atlas)
+            })
         });
         match drawn {
             Some(Ok(report)) => {
                 wait_ms = report.vsync_wait_ms;
-                pane.pacer
-                    .presented(std::time::Instant::now(), (size.width, size.height));
+                pane.pacer.presented(
+                    std::time::Instant::now(),
+                    (size.width, size.height),
+                    animating,
+                );
                 pane.retry.presented();
+                // Only a successful submission counts toward KUI_SMOKE_FRAMES.
+                // This is shared by immediate and resumed frames. A skip,
+                // hidden redraw or device loss cannot satisfy the target.
+                if pane.id == WindowId::MAIN
+                    && let Some(target) = self.smoke_frames
+                {
+                    self.frames_drawn += 1;
+                    if self.frames_drawn >= target {
+                        self.exit_requested = true;
+                    } else {
+                        pane.redraw_for(FrameCause::SMOKE);
+                    }
+                }
                 pane.surface_tries = 0;
                 pane.awaits_device = false;
                 // A window kept off the screen until there was a frame of
@@ -2976,28 +3058,21 @@ impl DynShell<'_> {
                 // what asks while the surface skips (a waker, the host) is
                 // held for the display, or its fallback, instead of drawn
                 // at once into another skip (backlog RG98).
-                pane.pacer.presented(now, (size.width, size.height));
+                // The retry deadline is independent of whether the app
+                // wants animation. An idle skip must not enable overlap
+                // or promote the window to three drawable buffers.
+                pane.pacer
+                    .presented(now, (size.width, size.height), animating);
             }
             // The device is gone (a driver update, a GPU reset), or a
             // frame ago it was and no new one could be opened: open one.
             Some(Err(kui_wgpu::RenderError::DeviceLost)) | None => reopen = true,
         }
         pane.awaits_device |= reopen;
-        let render_ms = (t_render.elapsed().as_secs_f32() * 1e3 - wait_ms).max(0.0); // What the app asked to keep of the window (ADR 0055): the frame
-        // just finished, drawn again on the process's capture device, so
-        // it does not matter whether this one reached the screen. Its
-        // `capture` events go out with the frame's others (`after_frame`).
-        // A recording is written on a thread of its own, so recording a
-        // window costs it a draw and a submit a frame, not a wait for the
-        // GPU and the encode; the thread wakes the loop when the file is
-        // written, for the frame that answers.
-        if !pane.captures.writes_on_thread()
-            && let Some(p) = proxy.as_ref()
-        {
-            let waker = Waker::of(p.clone());
-            pane.captures.write_on_thread(move || waker.wake());
+        let render_ms = (t_render.elapsed().as_secs_f32() * 1e3 - wait_ms).max(0.0);
+        if !resumed {
+            Self::serve_captures(pane, proxy.as_ref());
         }
-        pane.captures.serve(&mut pane.core);
 
         pane.core.push_frame_sample(FrameSample {
             input_ms: 0.0,
@@ -3015,6 +3090,24 @@ impl DynShell<'_> {
         if reopen {
             self.reopen_device();
         }
+    }
+
+    fn serve_captures(pane: &mut Pane, proxy: Option<&EventLoopProxy<access_bridge::UserEvent>>) {
+        // What the app asked to keep of the window (ADR 0055): the frame
+        // just finished, drawn again on the process's capture device, so
+        // it does not matter whether this one reached the screen. Its
+        // `capture` events go out with the frame's others (`after_frame`).
+        // A recording is written on a thread of its own, so recording a
+        // window costs it a draw and a submit a frame, not a wait for the
+        // GPU and the encode; the thread wakes the loop when the file is
+        // written, for the frame that answers.
+        if !pane.captures.writes_on_thread()
+            && let Some(p) = proxy
+        {
+            let waker = Waker::of(p.clone());
+            pane.captures.write_on_thread(move || waker.wake());
+        }
+        pane.captures.serve(&mut pane.core);
     }
 
     /// What follows a frame of window `here`, drawn or unseen: what it
@@ -3141,7 +3234,7 @@ impl DynShell<'_> {
         for pane in &mut self.panes {
             let px = pane.window.inner_size();
             let made = match &gpu {
-                None => pollster::block_on(kui_wgpu::Renderer::new_with(
+                None => pollster::block_on(Self::open_renderer(
                     pane.window.clone(),
                     px.width,
                     px.height,
@@ -3271,7 +3364,7 @@ impl ApplicationHandler<access_bridge::UserEvent> for DynShell<'_> {
         self.icon.set_on(&window);
         self.icon.show_in_dock();
         let px = window.inner_size();
-        let renderer = pollster::block_on(kui_wgpu::Renderer::new_with(
+        let renderer = pollster::block_on(Self::open_renderer(
             window.clone(),
             px.width,
             px.height,
@@ -3314,6 +3407,14 @@ impl ApplicationHandler<access_bridge::UserEvent> for DynShell<'_> {
         );
         self.panes[0].applied_title = self.title.clone();
         self.panes[0].applied_min = self.min_size;
+        // AppKit can take another turn to deliver the first redraw. Only
+        // the standalone main window prefetches a drawable in push_pane.
+        // The regular redraw path still owns admission, effects and exit.
+        #[cfg(target_os = "macos")]
+        if self.panes[0].pacer.first_drawable_ready() && !macos_open::pending() {
+            let id = self.panes[0].window.id();
+            self.window_event(event_loop, id, WinitWindowEvent::RedrawRequested);
+        }
     }
 
     fn window_event(
@@ -3323,6 +3424,15 @@ impl ApplicationHandler<access_bridge::UserEvent> for DynShell<'_> {
         event: WinitWindowEvent,
     ) {
         let Some(i) = self.pane_index(id) else { return };
+        #[cfg(target_os = "macos")]
+        if matches!(
+            event,
+            WinitWindowEvent::RedrawRequested
+                | WinitWindowEvent::Resized(_)
+                | WinitWindowEvent::ScaleFactorChanged { .. }
+        ) {
+            self.panes[i].pacer.invalidate_prepared();
+        }
         // The OS events no input comes of, in a recording (ADR 0058,
         // decision 5): what kept the loop awake without the app hearing.
         if i == 0 && self.panes[0].core.perf_measuring() {
@@ -3350,6 +3460,17 @@ impl ApplicationHandler<access_bridge::UserEvent> for DynShell<'_> {
             if let Some(bridge) = &mut pane.access {
                 bridge.process_event(&pane.window, &event);
             }
+        }
+        #[cfg(target_os = "macos")]
+        if matches!(
+            event,
+            WinitWindowEvent::Moved(_)
+                | WinitWindowEvent::Resized(_)
+                | WinitWindowEvent::ScaleFactorChanged { .. }
+                | WinitWindowEvent::Focused(_)
+                | WinitWindowEvent::Occluded(_)
+        ) {
+            self.panes[i].displays.forget_zoom();
         }
         match event {
             WinitWindowEvent::CloseRequested => {
@@ -3833,9 +3954,14 @@ impl ApplicationHandler<access_bridge::UserEvent> for DynShell<'_> {
             if let Some(i) = self.pane_index(window)
                 && self.panes[i].pacer.drawable_ready()
                 && !frame_waits_for_host(self.owed.get(), self.panes[i].deferred_frame)
-                && self.panes[i].admit_frame(self.proxy.as_ref())
             {
-                self.draw_admitted(event_loop, i);
+                if let Some(frame) = self.panes[i].pacer.resume_prepared() {
+                    // App effects ran once when the view finished. A
+                    // worker wake only owes the actual submission.
+                    self.submit_prepared(i, frame, true);
+                } else if self.panes[i].admit_frame(self.proxy.as_ref()) {
+                    self.draw_admitted(event_loop, i);
+                }
                 if self.exit_requested {
                     self.exit_main(event_loop);
                 }
@@ -4008,7 +4134,7 @@ impl ApplicationHandler<access_bridge::UserEvent> for DynShell<'_> {
             // apart instead of on the loop's next turn (`mod retry`).
             if pane.animates_now() && !pane.pacer.holding() {
                 match pane.retry.animation_waits(now) {
-                    None => pane.redraw_for(FrameCause::OWED),
+                    None => pane.request_animation(now),
                     Some(at) => deadline = Some(deadline.map_or(at, |d| d.min(at))),
                 }
             }

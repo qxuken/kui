@@ -107,6 +107,23 @@ no window opens in 12–28 ms. None of it is a reason not to.
      Odin; `kui.encodeImage` and the class `kui.AnimationEncoder` in Node;
      `GUEST` in Lua. New functions, no struct moved, so no ABI change.
 
+## Amendment on 2026-12-18 · macOS drawable submission
+
+Decision 2 has one exception. On a Kui-owned, unified-memory Metal device,
+a window may submit an eligible single pass directly. Capture and host
+targets continue through wgpu. Both paths use the same display list,
+instance packer and WGSL source. A compact Metal variant may omit fields
+only when the entire pass is independent of them. The pixel comparison
+in [the Metal tests](../../crates/kui-wgpu/src/metal/submit.rs) checks
+both variants against wgpu readback.
+
+A busy buffer pool, unsupported pass or atlas outside the direct path's
+limits sends that frame through wgpu. A change of rendering path must
+synchronize the whole atlas before applying incremental updates again.
+Capture leaves pending atlas edits and retirement notices for the window.
+The native runner uses `Core::try_output` so a failed submission carries
+texture and fragment removals forward to its next frame.
+
 ## Considered options
 
 - **Read the window's swapchain.** Configure the surface `COPY_SRC` and

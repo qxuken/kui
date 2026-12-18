@@ -1,5 +1,6 @@
 // Modified for kui to embed this source as a private module.
 // Modified for kui to cache variable-weight ranges and check them on demand.
+// Modified for kui to share a validated catalog until a session edits it.
 use crate::cosmic_text::{Attrs, Font, FontMatchAttrs, HashMap, ShapeBuffer};
 use alloc::boxed::Box;
 use alloc::collections::BTreeSet;
@@ -127,7 +128,7 @@ pub struct FontSystem {
     locale: String,
 
     /// The underlying font database.
-    db: fontdb::Database,
+    db: Arc<fontdb::Database>,
 
     /// Cache for loaded fonts from the database.
     font_cache: HashMap<(fontdb::ID, fontdb::Weight), Option<Arc<Font>>>,
@@ -177,9 +178,10 @@ impl FontSystem {
     /// Create a new [`FontSystem`] with a pre-specified locale, font database and font fallback list.
     pub fn new_with_locale_and_db_and_fallback(
         locale: String,
-        db: fontdb::Database,
+        db: impl Into<Arc<fontdb::Database>>,
         impl_fallback: impl Fallback + 'static,
     ) -> Self {
+        let db = db.into();
         let mut monospace_font_ids = db
             .faces()
             .filter(|face_info| {
@@ -248,7 +250,7 @@ impl FontSystem {
     }
 
     /// Get the database.
-    pub const fn db(&self) -> &fontdb::Database {
+    pub fn db(&self) -> &fontdb::Database {
         &self.db
     }
 
@@ -256,11 +258,11 @@ impl FontSystem {
     pub fn db_mut(&mut self) -> &mut fontdb::Database {
         self.font_matches_cache.clear();
         self.font_weight_ranges.clear();
-        &mut self.db
+        Arc::make_mut(&mut self.db)
     }
 
     /// Consume this [`FontSystem`] and return the locale and database.
-    pub fn into_locale_and_db(self) -> (String, fontdb::Database) {
+    pub fn into_locale_and_db(self) -> (String, Arc<fontdb::Database>) {
         (self.locale, self.db)
     }
 
@@ -269,8 +271,12 @@ impl FontSystem {
         self.font_cache
             .entry((id, weight))
             .or_insert_with(|| {
-                unsafe {
-                    self.db.make_shared_face_data(id);
+                // Prepared catalogs already contain shared or binary sources.
+                // Only a file from an unprepared database needs to be mapped.
+                if matches!(self.db.face(id)?.source, fontdb::Source::File(_)) {
+                    unsafe {
+                        Arc::make_mut(&mut self.db).make_shared_face_data(id);
+                    }
                 }
                 if let Some(font) = Font::new(&self.db, id, weight) {
                     Some(Arc::new(font))

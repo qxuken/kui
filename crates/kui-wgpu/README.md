@@ -2,8 +2,46 @@
 
 The wgpu renderer batches a `kui_core::DisplayList` into instanced draws in paint order.
 Consecutive draws of the same texture share a binding and retain their own crops.
-On Metal, long runs of solids or mask glyphs use specialized pipelines.
+On the wgpu Metal path, long runs of solids or mask glyphs use specialized pipelines.
 Short mixed runs use the general pipeline to limit draw calls.
+
+On unified-memory Macs, `render_metal_drawable` can encode and present a
+single pass directly on the renderer's Metal queue. It requires a Kui-owned
+device with mapped frames and an atlas of at most 1024 × 1024. It writes
+instances into up to three reusable shared buffers and uploads the changed
+atlas region when the previous reader has finished. For the initial
+256-wide atlas, Metal allocates the occupied shelf rows rounded up to a
+power of two. A new shelf that exceeds this height triggers a full upload
+into a taller texture. The CPU layout and sample positions stay unchanged.
+
+The build translates the same WGSL into Metal source for two kinds of
+pass. The simpler shader handles borderless fills, glyphs and atlas images
+with ordinary clips. It consumes the first 128 bytes of each quad record
+and omits the identity transform, stretch and inner clip. A border, a
+transformed or nested inner clip, a segment or a shadow selects the full
+192-byte record and general shader for the whole pass. The device compiles
+each pipeline on first use. Each reusable buffer has its own completion
+handler to signal when the GPU has finished reading it.
+
+When all three buffers are busy, the atlas exceeds the size limit, or
+a supplied atlas has samples outside the recorded shelves, wgpu handles
+that frame. The next eligible frame can use Metal again. If Metal fails
+to create a pipeline or allocate resources, the renderer stays on wgpu
+for its remaining lifetime.
+
+Custom fragments, separate image textures, backgrounds supplied by the
+runner, group compositing and backdrop effects use wgpu. Direct Metal
+windows defer the wgpu layouts, samplers, shader, pipelines, atlas texture and frame buffers
+until a fallback or capture needs them. Set `KUI_NATIVE_METAL=0` before
+opening a window to use wgpu throughout.
+
+The private macOS runner only encodes direct draws, including on the wgpu
+fallback path. When using Metal alone outside validation runs, it skips
+creating wgpu's indirect command validation pipelines. Set
+`WGPU_VALIDATION_INDIRECT_CALL=1` to restore eager setup. Public GPU and
+renderer constructors retain wgpu's settings. Before adding indirect
+commands or exposing the runner's device to application code, switch the
+runner back to the ordinary renderer constructor.
 
 kui splits a UI into a model that lays out and paints into a display list (`kui-core`), a renderer that puts that list on screen (this crate) and a runner that owns the window and the event loop (`kui-native`, the one most apps use). Reach for `kui-wgpu` directly when you are writing your own runner: you already have a window, or an event loop, that `kui-native` does not fit. A `Renderer` owns one window's swapchain and a GPU copy of the core's glyph atlas; several windows share one device through `Gpu`.
 

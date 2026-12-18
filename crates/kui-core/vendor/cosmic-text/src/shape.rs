@@ -208,7 +208,7 @@ fn shape_fallback(
     let glyph_positions = glyph_buffer.glyph_positions();
 
     let mut missing = Vec::new();
-    glyphs.reserve(glyph_infos.len());
+    reserve_run(glyphs, glyph_infos.len());
     let glyph_start = glyphs.len();
     for (info, pos) in glyph_infos.iter().zip(glyph_positions.iter()) {
         let start_glyph = start_run + info.cluster as usize;
@@ -418,6 +418,17 @@ fn shape_run(
     font_system.shape_buffer.scripts = scripts;
 }
 
+// Short runs, especially one-glyph spaces, each own a glyph vector.
+// On the first fill we know the exact count. Keep geometric growth on
+// later appends to the same word (e.g. multiple attribute spans).
+fn reserve_run(glyphs: &mut Vec<ShapeGlyph>, count: usize) {
+    if glyphs.capacity() == 0 {
+        glyphs.reserve_exact(count);
+    } else {
+        glyphs.reserve(count);
+    }
+}
+
 fn shape_run_cached(
     glyphs: &mut Vec<ShapeGlyph>,
     font_system: &mut FontSystem,
@@ -427,14 +438,14 @@ fn shape_run_cached(
     end_run: usize,
     span_rtl: bool,
 ) {
-    use crate::cosmic_text::{AttrsOwned, ShapeRunKey};
+    use crate::cosmic_text::ShapeRunKey;
 
     let run_range = start_run..end_run;
     let mut key = ShapeRunKey {
         text: font_system
             .shape_run_cache
             .lookup_text(&line[run_range.clone()]),
-        default_attrs: AttrsOwned::new(&attrs_list.defaults()),
+        default_attrs: attrs_list.defaults.clone(),
         attrs_spans: Vec::new(),
         rtl: span_rtl,
     };
@@ -454,7 +465,7 @@ fn shape_run_cached(
         }
     }
     if let Some(cache_glyphs) = font_system.shape_run_cache.get(&key) {
-        glyphs.reserve(cache_glyphs.len());
+        reserve_run(glyphs, cache_glyphs.len());
         for mut glyph in cache_glyphs.iter().cloned() {
             // Adjust glyph start and end to match run position
             glyph.start += start_run;
@@ -476,6 +487,7 @@ fn shape_run_cached(
         end_run,
         span_rtl,
     );
+    reserve_run(glyphs, cache_glyphs.len());
     glyphs.extend_from_slice(&cache_glyphs);
     for glyph in cache_glyphs.iter_mut() {
         // Adjust glyph start and end to remove run position
@@ -831,14 +843,17 @@ impl ShapeWord {
         let is_simple_ascii =
             word.is_ascii() && !word.chars().any(|c| c.is_ascii_control() && c != '\t');
 
-        if is_simple_ascii && !word.is_empty() && {
-            let attrs_start = attrs_list.get_span(word_range.start);
-            attrs_list.spans_iter().all(|(other_range, other_attrs)| {
-                word_range.end <= other_range.start
-                    || other_range.end <= word_range.start
-                    || attrs_start.compatible(&other_attrs.as_attrs())
+        if is_simple_ascii
+            && !word.is_empty()
+            && (attrs_list.spans.is_empty() || {
+                let attrs_start = attrs_list.get_span(word_range.start);
+                attrs_list.spans_iter().all(|(other_range, other_attrs)| {
+                    word_range.end <= other_range.start
+                        || other_range.end <= word_range.start
+                        || attrs_start.compatible(&other_attrs.as_attrs())
+                })
             })
-        } {
+        {
             shaping.run(
                 &mut glyphs,
                 font_system,
@@ -1370,83 +1385,105 @@ impl ShapeLine {
         cached_spans.clear();
         cached_spans.extend(spans.drain(..).rev());
 
-        let bidi = unicode_bidi::BidiInfo::new(line, None);
-        let rtl = if bidi.paragraphs.is_empty() {
-            false
-        } else {
-            bidi.paragraphs[0].level.is_rtl()
-        };
+        // Most paragraphs have one level run, including the ASCII fast
+        // path. Avoid Vec's minimum growth of four large spans per label.
+        if !line.is_empty() && spans.capacity() == 0 {
+            spans.reserve_exact(1);
+        }
 
-        log::trace!("Line {}: '{}'", if rtl { "RTL" } else { "LTR" }, line);
-
-        for para_info in &bidi.paragraphs {
-            let line_rtl = para_info.level.is_rtl();
-            assert_eq!(line_rtl, rtl);
-
-            let line_range = para_info.range.clone();
-            let levels = Self::adjust_levels(&unicode_bidi::Paragraph::new(&bidi, para_info));
-
-            // Find consecutive level runs. We use this to create Spans.
-            // Each span is a set of characters with equal levels.
-            let mut start = line_range.start;
-            let mut run_level = levels[start];
-            // Most paragraphs have one level run. Grow on level changes
-            // instead of retaining a ShapeSpan for every UTF-8 byte.
-            if spans.capacity() == 0 {
-                spans.reserve_exact(1);
-            }
-
-            for (i, &new_level) in levels
-                .iter()
-                .enumerate()
-                .take(line_range.end)
-                .skip(start + 1)
-            {
-                if new_level != run_level {
-                    // End of the previous run, start of a new one.
-                    let mut span = cached_spans.pop().unwrap_or_else(ShapeSpan::empty);
-                    span.build(
-                        font_system,
-                        line,
-                        attrs_list,
-                        start..i,
-                        line_rtl,
-                        run_level,
-                        shaping,
-                    );
-                    spans.push(span);
-                    start = i;
-                    run_level = new_level;
-                }
-            }
+        // Printable ASCII in an automatically directed paragraph always
+        // resolves to a single level-zero run. Skip the Unicode property
+        // table and level arrays. Keep the ordinary word segmentation,
+        // shaping, fallback and attribute handling, even on this path.
+        let rtl = if !line.is_empty() && line.bytes().all(|b| (b' '..=b'~').contains(&b)) {
             let mut span = cached_spans.pop().unwrap_or_else(ShapeSpan::empty);
             span.build(
                 font_system,
                 line,
                 attrs_list,
-                start..line_range.end,
-                line_rtl,
-                run_level,
+                0..line.len(),
+                false,
+                unicode_bidi::Level::ltr(),
                 shaping,
             );
             spans.push(span);
-        }
+            false
+        } else {
+            let bidi = unicode_bidi::BidiInfo::new(line, None);
+            let rtl = if bidi.paragraphs.is_empty() {
+                false
+            } else {
+                bidi.paragraphs[0].level.is_rtl()
+            };
 
-        // Adjust for tabs
-        let mut x = 0.0;
-        for span in &mut spans {
-            for word in &mut span.words {
-                for glyph in &mut word.glyphs {
-                    if line.get(glyph.start..glyph.end) == Some("\t") {
-                        // Tabs are shaped as spaces, so they will always have the x_advance of a space.
-                        let tab_x_advance = f32::from(tab_width) * glyph.x_advance;
-                        let tab_stop = (math::floorf(x / tab_x_advance) + 1.0) * tab_x_advance;
-                        glyph.x_advance = tab_stop - x;
+            log::trace!("Line {}: '{}'", if rtl { "RTL" } else { "LTR" }, line);
+
+            for para_info in &bidi.paragraphs {
+                let line_rtl = para_info.level.is_rtl();
+                assert_eq!(line_rtl, rtl);
+
+                let line_range = para_info.range.clone();
+                let levels = Self::adjust_levels(&unicode_bidi::Paragraph::new(&bidi, para_info));
+
+                // Find consecutive level runs. We use this to create Spans.
+                // Each span is a set of characters with equal levels.
+                let mut start = line_range.start;
+                let mut run_level = levels[start];
+
+                for (i, &new_level) in levels
+                    .iter()
+                    .enumerate()
+                    .take(line_range.end)
+                    .skip(start + 1)
+                {
+                    if new_level != run_level {
+                        // End of the previous run, start of a new one.
+                        let mut span = cached_spans.pop().unwrap_or_else(ShapeSpan::empty);
+                        span.build(
+                            font_system,
+                            line,
+                            attrs_list,
+                            start..i,
+                            line_rtl,
+                            run_level,
+                            shaping,
+                        );
+                        spans.push(span);
+                        start = i;
+                        run_level = new_level;
                     }
-                    x += glyph.x_advance;
+                }
+                let mut span = cached_spans.pop().unwrap_or_else(ShapeSpan::empty);
+                span.build(
+                    font_system,
+                    line,
+                    attrs_list,
+                    start..line_range.end,
+                    line_rtl,
+                    run_level,
+                    shaping,
+                );
+                spans.push(span);
+            }
+
+            // Adjust for tabs
+            let mut x = 0.0;
+            for span in &mut spans {
+                for word in &mut span.words {
+                    for glyph in &mut word.glyphs {
+                        if line.get(glyph.start..glyph.end) == Some("\t") {
+                            // Tabs are shaped as spaces, so they will always have the x_advance of a space.
+                            let tab_x_advance = f32::from(tab_width) * glyph.x_advance;
+                            let tab_stop = (math::floorf(x / tab_x_advance) + 1.0) * tab_x_advance;
+                            glyph.x_advance = tab_stop - x;
+                        }
+                        x += glyph.x_advance;
+                    }
                 }
             }
-        }
+
+            rtl
+        };
 
         self.rtl = rtl;
         self.spans = spans;
