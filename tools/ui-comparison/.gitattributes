@@ -1,0 +1,7 @@
+# Unified diff context lines for blank source lines contain one space.
+*.patch whitespace=-blank-at-eol linguist-generated=true
+# Keep the source of the probes visible in code review.
+*.csv linguist-generated=true
+*.jsonl linguist-generated=true
+*.out linguist-generated=true
+*.png linguist-generated=true

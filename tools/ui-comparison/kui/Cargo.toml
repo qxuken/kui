@@ -1,0 +1,18 @@
+[package]
+name = "probe-kui"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[workspace]
+
+[dependencies]
+kui-native = { path = "../../../crates/kui-native" }
+
+[features]
+small-cache = []
+frame-stats = []
+
+# Keep smoke/frame instrumentation out of the timed release executable.
+[profile.stability]
+inherits = "release"

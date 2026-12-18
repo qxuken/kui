@@ -1,0 +1,95 @@
+<!doctype html>
+<meta charset="utf-8">
+<style>
+  body { margin: 0; font-family: system-ui; }
+  section { display: flex; align-items: center; padding-left: 20px; }
+  span { white-space: pre; flex: none; }
+</style>
+<body>
+<script>
+// Same 600 px content and 20 px inset as samples.rs. Reuse DOM nodes.
+const scene = new URLSearchParams(location.search).get('scene')
+const ink='#132235', blue='#2447b7', mid='#50637e', sub='#e9eef6', white='#fff', mint='#087762', gold='#b14b13'
+const stripe = i => i%2 ? '#f6f8fb' : white
+const titles=['Refresh search index','Rebuild preview images','Publish release candidate','Reconcile inventory','Sync user directory','Import activity events','Run integration tests','Export analytics snapshot']
+const services=['Ingress','Identity','Payments','Catalog','Search','Warehouse','Messaging','Accounts','Analytics','Delivery','Storage','Webhooks']
+const scripts=[
+  ['English','Build complete'],['French','Mise à jour terminée'],['Greek','Η ενημέρωση ολοκληρώθηκε'],
+  ['Ukrainian','Оновлення завершено'],['Vietnamese','Cập nhật hoàn tất'],['Arabic','اكتمل التحديث'],
+  ['Hebrew','העדכון הושלם'],['Hindi','अपडेट पूरा हुआ'],['Bengali','আপডেট সম্পন্ন হয়েছে'],
+  ['Thai','อัปเดตเสร็จแล้ว'],['Japanese','更新が完了しました'],['Chinese','更新已完成'],
+  ['Korean','업데이트 완료'],['Combining','Cafe\u0301 • nai\u0308ve • A\u030angstro\u0308m'],
+  ['Emoji','👩🏽‍💻   🇯🇵   👨‍👩‍👧   🛰️']
+]
+let n=0, index=0
+const rows=[]
+function row(height,bg,cells) {
+  let r=rows[index++]
+  if (!r) {
+    const el=document.createElement('section')
+    el.style.height=height+'px'
+    document.body.append(el)
+    r={el, cells:cells.map(([width,size,color,text])=>{
+      const node=document.createElement('span')
+      node.style.width=width+'px'
+      if (text!==undefined) node.style.fontSize=size+'px'
+      el.append(node)
+      return node
+    })}
+    rows.push(r)
+  }
+  r.el.style.backgroundColor=bg
+  cells.forEach(([,size,color,text],i)=>{
+    const el=r.cells[i]
+    if (text===undefined) {
+      el.style.height=size+'px'
+      el.style.backgroundColor=color
+    } else {
+      el.style.color=color
+      if (el.textContent!==text) el.textContent=text
+    }
+  })
+}
+const pad = (v,w=5)=>String(v).padStart(w,'0')
+function render() {
+  index=0
+  const [title,badge]={
+    monitor:['Service health','LIVE METRICS'],queue:['Build queue','100,000 JOBS'],scripts:['Language preview','15 SAMPLES']
+  }[scene]
+  row(60,ink,[[94,14,'#86e5d1','ORBIT'],[388,22,white,title],[118,12,'#c6d5ee',badge]])
+  if (scene==='monitor') {
+    row(46,sub,[[145,15,ink,'12 services'],[145,15,mint,'10 healthy'],[145,15,gold,'2 degraded'],[165,15,blue,(18260+n%1000)+' req/s']])
+    row(32,white,[[128,11,mid,'SERVICE'],[188,11,mid,'LAST 20 SAMPLES'],[88,11,mid,'P95'],[94,11,mid,'REQ/S'],[102,11,mid,'HEALTH']])
+    services.forEach((name,i)=>{
+      const slow=i===2||i===9
+      const cells=[[128,14,ink,name]]
+      for (let j=0;j<20;j++) {
+        const t=(Math.floor(n/6)+j+i*5)%31
+        cells.push([8,4+(t*t+i*19)%17,slow?(j%2?'#d97135':'#f09c63'):(j%2?'#149683':'#40bea5')])
+      }
+      cells.push([28,12,mid,''],[88,13,ink,((slow?230:14)+(Math.floor(n/3)+i*13)%39)+' ms'],
+        [94,13,mid,String(800+(i*143+Math.floor(n/4))%1800)],[102,13,slow?gold:mint,slow?'Degraded':'Healthy'])
+      row(32,stripe(i+1),cells)
+    })
+    row(38,sub,[[360,12,mid,'Production    /    All regions'],[240,12,blue,'Sample '+pad(n,6)]])
+  } else if (scene==='queue') {
+    row(32,sub,[[85,11,mid,'JOB'],[250,11,mid,'TASK'],[105,11,mid,'OWNER'],[85,11,mid,'TIME'],[75,11,mid,'STATE']])
+    const first=Math.floor(n/5)%99987
+    for (let i=0;i<14;i++) {
+      const id=first+i
+      const [state,color]=id%7===0?['Retry',gold]:id%7<=2?['Active',blue]:['Passed',mint]
+      row(30,i===5?'#dde8ff':stripe(i),[[85,13,mid,'#'+pad(id)],[250,14,ink,titles[id%8]],
+        [105,13,mid,['Mina','Ari','Theo','Nora','Lee'][id%5]],[85,13,mid,(id%9)+'m '+pad((id*13)%60,2)+'s'],[75,13,color,state]])
+    }
+    row(48,ink,[[136,13,'#86e5d1','Selected #'+pad(first+5)],[332,14,white,titles[(first+5)%8]],[132,12,'#c6d5ee','Tick '+pad(n,6)]])
+  } else {
+    row(32,sub,[[156,11,mid,'LANGUAGE'],[444,11,mid,'SAMPLE WITH COUNTER']])
+    scripts.forEach(([lang,text],i)=>row(28,stripe(i),[[156,13,mid,lang],[444,15,ink,text+'   '+pad(n%100000)]]))
+    row(48,ink,[[600,13,'#c6d5ee','Default fonts    /    Direction, fallback, combining marks and emoji']])
+  }
+  n++
+  requestAnimationFrame(render)
+  console.log('sample ' + Math.round(performance.now()*1000))
+}
+render()
+</script>

@@ -1,0 +1,13 @@
+target/
+node_modules/
+__pycache__/
+local*.csv
+local*.jsonl
+
+# Keep the final gallery. Earlier runs retain their measurements in Git.
+/screenshots/
+/*-screenshots/
+/quiet-run/screenshots/
+/quiet-run/steady/screenshots/
+/footprint-run/screenshots/
+/default-run/screenshots/
