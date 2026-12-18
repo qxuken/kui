@@ -109,8 +109,8 @@ no window opens in 12–28 ms. None of it is a reason not to.
 
 ## Amendment on 2026-12-18 · macOS drawable submission
 
-Decision 2 has one exception. On a Kui-owned, unified-memory Metal device,
-a window may submit an eligible single pass directly. Capture and host
+Decision 2 has one exception. On a Kui-owned Apple GPU with unified
+memory, a window may submit an eligible single pass directly. Capture and host
 targets continue through wgpu. Both paths use the same display list,
 instance packer and WGSL source. A compact Metal variant may omit fields
 only when the entire pass is independent of them. The pixel comparison

@@ -144,7 +144,11 @@ fn vs_main(@builtin(vertex_index) vi: u32, inst: Instance) -> VsOut {
     out.color = inst.color;
     out.border_color = inst.border_color;
     out.params = inst.params;
-    out.uv = (inst.uv.xy + corner * inst.uv.zw) / globals.atlas_size;
+    // Nearest images must reach floor() in texel space. Normalizing
+    // vertices first can move an exact boundary below its integer on
+    // a non-power-of-two page, such as the 384-wide atlas.
+    let texel = inst.uv.xy + corner * inst.uv.zw;
+    out.uv = select(texel / globals.atlas_size, texel, k == 3u && inst.params.y > 0.5);
     out.clip = inst.clip;
     out.radii = inst.radii;
     out.clip_radii = inst.clip_radii;
@@ -347,7 +351,7 @@ fn shade(in: VsOut) -> Shaded {
         // Registered image tinted by color (white = as-is).
         // Sampling a texel center gives nearest filtering with the same sampler
         // as linear images. GLES requires one sampler per texture in a shader.
-        let center = (floor(in.uv * globals.atlas_size) + 0.5) / globals.atlas_size;
+        let center = (floor(in.uv) + 0.5) / globals.atlas_size;
         let uv = select(in.uv, center, in.params.y > 0.5);
         let t = textureSampleLevel(atlas_tex, atlas_smp, uv, 0.0);
         return Shaded(t.rgb * in.color.rgb, vec3<f32>(t.a * in.color.a * coverage * inside));

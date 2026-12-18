@@ -5,7 +5,7 @@ Consecutive draws of the same texture share a binding and retain their own crops
 On the wgpu Metal path, long runs of solids or mask glyphs use specialized pipelines.
 Short mixed runs use the general pipeline to limit draw calls.
 
-On unified-memory Macs, `render_metal_drawable` can encode and present a
+On Macs with Apple GPUs and unified memory, `render_metal_drawable` can encode and present a
 single pass directly on the renderer's Metal queue. It requires a Kui-owned
 device with mapped frames and an atlas of at most 1024 × 1024. It writes
 instances into up to three reusable shared buffers and uploads the changed

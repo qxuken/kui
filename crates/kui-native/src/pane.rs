@@ -653,6 +653,15 @@ fn ime_off_wanted(core: &Core, held: &[PhysicalKey]) -> bool {
 }
 
 impl Pane {
+    /// A host or event handler can replace the atlas (for example by
+    /// changing subpixel mode) before the next OS redraw. Never submit
+    /// the old quads with the new atlas if the worker wakes first.
+    pub(super) fn core_for_app(&mut self) -> &mut Core {
+        #[cfg(target_os = "macos")]
+        self.pacer.invalidate_prepared();
+        &mut self.core
+    }
+
     /// Whether this window's IME should be off now: the frame asked, a key
     /// pressed while it was off is still down (`ime_off_held`), or on macOS
     /// there is no focused caret to compose at. The last keeps AppKit from

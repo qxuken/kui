@@ -2173,11 +2173,8 @@ impl TextSystem {
         {
             return None;
         }
-        let Entry::Run(row) = self.entries.remove(&key)? else {
-            unreachable!("checked above")
-        };
+        let row = self.recycle_run(key)?;
         self.caret_rows.recycle_oldest(key);
-        self.bytes -= row.bytes;
         Some(row)
     }
 
@@ -2229,13 +2226,20 @@ impl TextSystem {
         {
             return None;
         }
-        let Entry::Run(row) = self.entries.remove(&key)? else {
-            unreachable!("checked above")
-        };
-        self.bytes -= row.bytes;
+        let row = self.recycle_run(key)?;
         self.recycled_labels.resize(HISTORY, 0);
         let tag = label_history_tag(key, slot, &row.content);
         self.recycled_labels[tag as usize % HISTORY] = tag;
+        Some(row)
+    }
+
+    // Both streams can keep the layout cache under budget indefinitely.
+    // Count their discarded layouts together when aging the word cache.
+    fn recycle_run(&mut self, key: u64) -> Option<CachedText> {
+        let Entry::Run(row) = self.entries.remove(&key)? else {
+            unreachable!("only a checked run can be recycled")
+        };
+        self.bytes -= row.bytes;
         self.recycled_bytes += row.bytes;
         Some(row)
     }

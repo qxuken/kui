@@ -1518,13 +1518,13 @@ impl PumpState {
 
 impl DynShell<'_> {
     fn core_mut_of(&mut self, id: WindowId) -> Option<&mut Core> {
-        if id == WindowId::MAIN {
-            return Some(self.core_mut());
+        if id == WindowId::MAIN && self.panes.is_empty() {
+            return self.main_core.as_mut();
         }
         self.panes
             .iter_mut()
             .find(|p| p.id == id)
-            .map(|p| &mut p.core)
+            .map(Pane::core_for_app)
     }
 
     fn window_id(&mut self, name: &str) -> Option<WindowId> {
@@ -1674,7 +1674,8 @@ impl<A: App> PumpRunner<A> {
     /// so resources registered through it draw in all of them, and
     /// `Core::windows` on it lists them.
     pub fn core_mut(&mut self) -> &mut Core {
-        self.shell_mut().core_mut()
+        self.core_mut_of(WindowId::MAIN)
+            .expect("the main core exists until its pane takes it")
     }
 
     /// The core of the window `id` names, if that window is open; the main
@@ -2204,7 +2205,7 @@ fn window_core<'a>(
         .position(|p| p.id == id)
         .or_else(|| panes.iter().position(|p| p.id == WindowId::MAIN));
     match at {
-        Some(i) => Some(&mut panes[i].core),
+        Some(i) => Some(panes[i].core_for_app()),
         None => main_core.as_mut(),
     }
 }

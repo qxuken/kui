@@ -1792,7 +1792,8 @@ impl Renderer {
             metal_submit: (surface.is_some()
                 && gpu.0.owned_metal
                 && gpu.0.mapped_frames
-                && std::env::var("KUI_NATIVE_METAL").as_deref() != Ok("0"))
+                && std::env::var("KUI_NATIVE_METAL").as_deref() != Ok("0")
+                && metal::Submit::supported(&gpu))
             .then(metal::Submit::default),
             gpu,
             surface,

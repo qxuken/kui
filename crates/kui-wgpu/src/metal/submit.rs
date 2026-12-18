@@ -1,4 +1,4 @@
-//! Single-pass Metal drawables on unified memory. Pass boundaries, binding
+//! Single-pass Metal drawables on Apple GPUs. Pass boundaries, binding
 //! changes and host-owned devices stay on the regular wgpu path.
 use super::*;
 use block2::RcBlock;
@@ -25,9 +25,6 @@ struct Pipeline {
 
 impl Pipeline {
     fn new(device: &Device, format: MTLPixelFormat, dual: bool, plain: bool) -> Option<Self> {
-        if !objc2::available!(macos = 10.15) || !device.hasUnifiedMemory() {
-            return None;
-        }
         let (source, vertex_name, fragment_name) = kui_core::gpu::metal_shader(dual, plain);
         let library = device
             .newLibraryWithSource_options_error(&NSString::from_str(source), None)
@@ -185,6 +182,21 @@ pub(super) struct Pass<'a> {
 }
 
 impl Submit {
+    /// Mappable buffers do not imply support for shared textures. In
+    /// particular, Intel integrated GPUs can report unified memory too.
+    /// Check before allocating either the atlas or a shared render target.
+    pub(crate) fn supported(gpu: &Gpu) -> bool {
+        if !objc2::available!(macos = 10.15) {
+            return false;
+        }
+        // SAFETY: only query capabilities while holding the HAL guard.
+        let Some(device) = (unsafe { gpu.device().as_hal::<wgpu::hal::api::Metal>() }) else {
+            return false;
+        };
+        let device = device.raw_device();
+        device.supportsFamily(MTLGPUFamily::Apple1) && device.hasUnifiedMemory()
+    }
+
     /// Decide all temporary fallback conditions before creating a command
     /// buffer. A large page or a busy GPU only rules out this frame.
     pub(super) fn pass<'a>(
@@ -510,14 +522,14 @@ mod tests {
             Err(e) if std::env::var_os("KUI_REQUIRE_GPU").is_some() => panic!("required GPU: {e}"),
             Err(_) => return,
         };
+        if !Submit::supported(&gpu) {
+            return;
+        }
         // SAFETY: retain Metal objects while the corresponding HAL guards are held.
         let device = unsafe { gpu.device().as_hal::<wgpu::hal::api::Metal>() }
             .unwrap()
             .raw_device()
             .clone();
-        if !objc2::available!(macos = 10.15) || !device.hasUnifiedMemory() {
-            return;
-        }
         let desc = MTLTextureDescriptor::new();
         const WIDTH: usize = 320;
         const HEIGHT: usize = 128;
