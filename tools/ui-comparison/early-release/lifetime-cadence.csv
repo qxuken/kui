@@ -1,0 +1,5 @@
+scene,build,intervals,p95_ms,p99_ms,max_ms,over_12.5_ms,over_12.5_ms_pct
+repeat,original_lifetime,1273,8.582,16.541,23.695,19,1.493
+repeat,scoped,1276,8.572,16.339,16.855,17,1.332
+text,original_lifetime,1287,8.619,8.907,16.622,7,0.544
+text,scoped,1277,8.586,16.347,16.802,15,1.175

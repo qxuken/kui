@@ -37,7 +37,10 @@ The text shaper is embedded as a private module. Custom font hosts use
 `text::FontCatalog`, `text::FontLoader`, and `fontdb` metadata.
 `FontCatalog::from_platform_database` supplies the current platform's
 fallback lists. A host can implement `text::FontFallback` to supply its
-own lists. `GlyphAtlas::get_or_insert` and the shaper-taking `EditStore`
+own lists. A native loader that owns file paths can use
+`FontCatalog::from_platform_sources` with reloadable `fontdb::Source::Binary`
+faces. Keep one shared backing per source revision and reuse it on unchanged
+scans. A collection's face index distinguishes faces with the same backing. `GlyphAtlas::get_or_insert` and the shaper-taking `EditStore`
 methods (`set_text`, `replace_all`, `replace_selection`, and
 `delete_selection`) are internal. Apps use Core's text and editor methods.
 

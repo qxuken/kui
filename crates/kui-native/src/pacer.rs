@@ -143,6 +143,17 @@ impl Beat {
         draws
     }
 
+    /// An animation can go straight onto the link unless a tick is
+    /// already available. Leave such a tick for the ordinary redraw.
+    fn hold_animation(&self) -> bool {
+        if self.fired.get() || self.missed.get() {
+            return false;
+        }
+        self.idle.set(0);
+        self.wanted.set(true);
+        true
+    }
+
     /// A held frame given up on: the redraw that draws it anyway is the
     /// link's, as if it had fired.
     fn give_up(&self) {
@@ -240,12 +251,7 @@ mod link {
                 rate: Cell::new(None),
                 rate_override,
             };
-            this.refresh_rate(
-                window
-                    .current_monitor()
-                    .and_then(|monitor| monitor.refresh_rate_millihertz())
-                    .map(|hz| hz as f32 / 1000.0),
-            );
+            this.refresh_rate(super::super::pane::refresh_hz(window));
             Some(this)
         }
 
@@ -271,7 +277,9 @@ mod link {
         }
 
         pub(super) fn run(&self) {
-            self.link.setPaused(false);
+            if self.link.isPaused() {
+                self.link.setPaused(false);
+            }
         }
     }
 
@@ -299,11 +307,20 @@ fn in_run(
 }
 
 /// One window's frame pacing; see the module docs.
+#[derive(Default)]
 pub(crate) struct Pacer {
     #[cfg(target_os = "macos")]
     acquire: Option<acquire::Acquire>,
     #[cfg(target_os = "macos")]
     drawable_due: Option<Instant>,
+    // The display list and atlas stay in Core. Only the timing and
+    // viewport need to survive a trip through the run loop.
+    #[cfg(target_os = "macos")]
+    prepared: Cell<Option<super::PreparedFrame>>,
+    #[cfg(target_os = "macos")]
+    overlap: bool,
+    #[cfg(target_os = "macos")]
+    check_after_view: bool,
     #[cfg(target_os = "macos")]
     link: Option<link::Link>,
     last_present: Option<Instant>,
@@ -331,18 +348,16 @@ impl Pacer {
         let _ = (window, wanted);
         Pacer {
             #[cfg(target_os = "macos")]
-            acquire: None,
-            #[cfg(target_os = "macos")]
-            drawable_due: None,
+            // Starting on the tick tightens callback intervals but increases
+            // CPU per update. Keep this opt-in for timing-sensitive apps.
+            overlap: std::env::var("KUI_OVERLAP_FRAME").is_ok_and(|v| v.trim() == "1"),
             #[cfg(target_os = "macos")]
             link: if wanted {
                 link::Link::new(window)
             } else {
                 None
             },
-            last_present: None,
-            last_size: (0, 0),
-            held_since: None,
+            ..Self::default()
         }
     }
 
@@ -357,10 +372,25 @@ impl Pacer {
     pub(crate) fn admit(&mut self, now: Instant, size: (u32, u32)) -> bool {
         #[cfg(target_os = "macos")]
         if let Some(link) = &self.link {
+            self.check_after_view = false;
             let running = in_run(self.last_present, self.last_size, now, size);
+            let tick = link.state().beat.fired.get();
             let draws = link.state().beat.admit(running);
             if running {
                 link.run();
+            }
+            // A continuing animation already has a drawable request in
+            // flight. Start the view on the tick, overlapping the wait.
+            // Defer registering a worker wake until the list is ready.
+            if self.overlap
+                && running
+                && tick
+                && self.drawable_due.is_none()
+                && self.acquire.as_ref().is_some_and(|a| a.animating())
+            {
+                self.check_after_view = true;
+                self.held_since = None;
+                return true;
             }
             if !draws && self.drawable_due.is_none() {
                 self.held_since.get_or_insert(now);
@@ -387,6 +417,24 @@ impl Pacer {
         true
     }
 
+    /// An animation redraw during a run would only arm the link. Do
+    /// that here, avoiding a second turn of the AppKit loop per frame.
+    /// A resize or a tick already in hand still draws through winit.
+    #[cfg(target_os = "macos")]
+    pub(crate) fn hold_animation(&mut self, now: Instant, size: (u32, u32)) -> bool {
+        let Some(link) = &self.link else { return false };
+        // The ordinary redraw sets up the acquire worker when needed.
+        if self.acquire.is_none()
+            || !in_run(self.last_present, self.last_size, now, size)
+            || !link.state().beat.hold_animation()
+        {
+            return false;
+        }
+        self.held_since = Some(now);
+        link.run();
+        true
+    }
+
     pub(crate) fn refresh_rate(&self, hz: Option<f32>) {
         #[cfg(target_os = "macos")]
         if let Some(link) = &self.link {
@@ -403,16 +451,74 @@ impl Pacer {
         window: &std::sync::Arc<winit::window::Window>,
         proxy: Option<&winit::event_loop::EventLoopProxy<crate::gui::access_bridge::UserEvent>>,
     ) {
-        if self.acquire.is_none()
-            && self.link.is_some()
-            && self.last_present.is_some()
-            && std::env::var("KUI_ACQUIRE_THREAD").map_or(true, |value| value != "0")
+        if self.last_present.is_some()
+            && let Some(renderer) = renderer
         {
-            self.acquire = renderer
-                .zip(proxy)
-                .and_then(|(r, p)| acquire::Acquire::new(r, window, p.clone()));
+            self.prefetch(renderer, window, proxy);
         }
     }
+
+    #[cfg(target_os = "macos")]
+    pub(crate) fn prefetch(
+        &mut self,
+        renderer: &kui_wgpu::Renderer,
+        window: &std::sync::Arc<winit::window::Window>,
+        proxy: Option<&winit::event_loop::EventLoopProxy<crate::gui::access_bridge::UserEvent>>,
+    ) {
+        if self.acquire.is_none()
+            && self.link.is_some()
+            && std::env::var("KUI_ACQUIRE_THREAD").map_or(true, |value| value != "0")
+        {
+            self.acquire = proxy.and_then(|p| acquire::Acquire::new(renderer, window, p.clone()));
+        }
+    }
+    #[cfg(target_os = "macos")]
+    pub(crate) fn first_drawable_ready(&self) -> bool {
+        self.last_present.is_none() && self.acquire.as_ref().is_some_and(|a| a.has_drawable())
+    }
+    /// Register for exactly one completion if the animation got to
+    /// submission before its drawable. A timeout admitted by the regular
+    /// path already has a deadline and must proceed to the retry logic.
+    #[cfg(target_os = "macos")]
+    pub(super) fn defer_submit(&mut self, frame: super::PreparedFrame) -> bool {
+        if !std::mem::take(&mut self.check_after_view)
+            || self.acquire.as_ref().is_none_or(|a| a.admit())
+        {
+            return false;
+        }
+        self.park_submission(frame, Instant::now());
+        true
+    }
+
+    #[cfg(target_os = "macos")]
+    fn park_submission(&mut self, frame: super::PreparedFrame, now: Instant) {
+        self.drawable_due = Some(now);
+        self.held_since = Some(now);
+        self.prepared.set(Some(frame));
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(super) fn invalidate_prepared(&self) {
+        // Keep the worker and deadline. Its completion will build the
+        // newest view instead of submitting the superseded one. There
+        // is no present to record for the discarded list. Core carries
+        // unread texture drops forward and finishes pending text
+        // maintenance before beginning the replacement frame.
+        self.prepared.set(None);
+    }
+
+    /// Called only for a ready drawable. A fresh redraw may already
+    /// have invalidated the display list while the worker was busy.
+    #[cfg(target_os = "macos")]
+    pub(super) fn resume_prepared(&mut self) -> Option<super::PreparedFrame> {
+        let frame = self.prepared.take()?;
+        self.held_since = None;
+        if let Some(link) = &self.link {
+            link.state().beat.answered();
+        }
+        Some(frame)
+    }
+
     #[cfg(target_os = "macos")]
     pub(crate) fn drawable(&mut self) -> (Option<Option<acquire::Drawable>>, Option<Instant>) {
         (
@@ -426,6 +532,8 @@ impl Pacer {
     }
     #[cfg(target_os = "macos")]
     pub(crate) fn reset_acquire(&mut self) {
+        self.invalidate_prepared();
+        self.check_after_view = false;
         self.acquire = None;
         if self.drawable_due.take().is_some() {
             self.held_since = None;
@@ -442,11 +550,21 @@ impl Pacer {
         self.held_since.is_some()
     }
 
-    /// A frame reached the surface, at this size.
-    pub(crate) fn presented(&mut self, now: Instant, size: (u32, u32)) {
-        #[cfg(target_os = "macos")]
+    /// Start acquisition alongside input processing or a scheduled
+    /// wake. A window opened idle does not reserve the next drawable.
+    #[cfg(target_os = "macos")]
+    pub(crate) fn prepare_input(&self) {
+        self.invalidate_prepared();
         if let Some(acquire) = &self.acquire {
             acquire.request();
+        }
+    }
+
+    /// A frame reached the surface, at this size.
+    pub(crate) fn presented(&mut self, now: Instant, size: (u32, u32), _animating: bool) {
+        #[cfg(target_os = "macos")]
+        if let Some(acquire) = &mut self.acquire {
+            acquire.presented(_animating);
         }
         self.last_present = Some(now);
         self.last_size = size;
@@ -460,6 +578,9 @@ impl Pacer {
         #[cfg(target_os = "macos")]
         if let Some(since) = self.drawable_due {
             let at = since + ACQUIRE_MAX;
+            if now >= at {
+                self.invalidate_prepared();
+            }
             return Some((at, now >= at));
         }
         let since = self.held_since?;
@@ -503,17 +624,9 @@ mod tests {
     #[test]
     fn a_held_frame_is_holding_until_it_is_overdue() {
         let t0 = Instant::now();
-        let mut p = Pacer {
-            #[cfg(target_os = "macos")]
-            acquire: None,
-            #[cfg(target_os = "macos")]
-            drawable_due: None,
-            #[cfg(target_os = "macos")]
-            link: None,
-            last_present: Some(t0),
-            last_size: (800, 600),
-            held_since: None,
-        };
+        let mut p = Pacer::default();
+        p.presented(t0, (800, 600), false);
+
         assert!(!p.holding());
         // What `admit` leaves behind when it holds a frame of a run.
         p.held_since = Some(t0 + Duration::from_millis(2));
@@ -547,6 +660,21 @@ mod tests {
         assert_eq!(b.tick(), Tick::Draw);
         assert!(b.admit(true), "the link's redraw draws");
         assert!(!b.admit(true), "and the next of the run is held again");
+    }
+
+    #[test]
+    fn animation_arms_once_and_preserves_an_available_tick() {
+        let b = Beat::default();
+        assert!(b.hold_animation());
+        assert_eq!(b.tick(), Tick::Draw);
+        assert!(!b.hold_animation(), "a redraw is on its way");
+        assert!(b.admit(true));
+        assert_eq!(b.tick(), Tick::Wait);
+        assert!(!b.hold_animation(), "this vsync is still available");
+        assert!(b.admit(true));
+        assert!(b.hold_animation());
+        b.give_up();
+        assert!(b.admit(true), "the overdue redraw draws");
     }
 
     /// Linked against the macOS 27 SDK, AppKit hands over an event in the
@@ -598,23 +726,63 @@ mod tests {
         assert_eq!(b.tick(), Tick::Wait, "counted from nothing again");
     }
 
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn parked_frame_is_consumed_once_and_new_input_keeps_the_worker_deadline() {
+        let now = Instant::now();
+        let mut p = Pacer::default();
+
+        let frame = super::super::PreparedFrame {
+            view_ms: 0.25,
+            layout_ms: 0.5,
+            size: winit::dpi::PhysicalSize::new(800, 600),
+        };
+        p.park_submission(frame, now);
+        assert!(p.holding(), "do not start a second animation");
+        let ready = p.resume_prepared().unwrap();
+        assert_eq!(ready.size, frame.size);
+        assert_eq!((ready.view_ms, ready.layout_ms), (0.25, 0.5));
+        assert!(!p.holding());
+        assert!(p.resume_prepared().is_none(), "ignore duplicate wake");
+        assert_eq!(p.drawable().1, Some(now));
+        assert_eq!(p.overdue(now), None);
+
+        p.park_submission(frame, now);
+        p.prepare_input();
+        assert!(p.resume_prepared().is_none(), "input needs a new view");
+        assert_eq!(p.overdue(now), Some((now + ACQUIRE_MAX, false)));
+        assert_eq!(
+            p.overdue(now + ACQUIRE_MAX),
+            Some((now + ACQUIRE_MAX, true))
+        );
+        p.reset_acquire();
+        assert_eq!(p.overdue(now), None);
+
+        p.park_submission(frame, now);
+        assert_eq!(
+            p.overdue(now + ACQUIRE_MAX),
+            Some((now + ACQUIRE_MAX, true))
+        );
+        assert!(
+            p.resume_prepared().is_none(),
+            "timeout invalidates the frame"
+        );
+        p.reset_acquire();
+
+        p.park_submission(frame, now);
+        p.reset_acquire();
+        assert!(p.resume_prepared().is_none(), "surface was replaced");
+        assert!(!p.holding());
+    }
+
     /// Without a link — any platform but macOS 14+, or pacing turned off —
     /// every redraw draws, and nothing is ever held.
     #[test]
     fn without_a_link_every_redraw_draws() {
-        let mut p = Pacer {
-            #[cfg(target_os = "macos")]
-            acquire: None,
-            #[cfg(target_os = "macos")]
-            drawable_due: None,
-            #[cfg(target_os = "macos")]
-            link: None,
-            last_present: None,
-            last_size: (0, 0),
-            held_since: None,
-        };
+        let mut p = Pacer::default();
+
         let t0 = Instant::now();
-        p.presented(t0, (800, 600));
+        p.presented(t0, (800, 600), false);
         assert!(p.admit(t0 + Duration::from_millis(4), (800, 600)));
         assert!(p.overdue(t0 + Duration::from_secs(1)).is_none());
     }

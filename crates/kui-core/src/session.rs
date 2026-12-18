@@ -82,7 +82,9 @@ pub(crate) struct SessionState {
     pub(crate) perf_host: crate::perf::PerfHost,
     pub(crate) svg_resolver: Option<crate::SvgFileResolver>,
     pub(crate) font_loader: Option<Rc<dyn crate::text::FontLoader>>,
-    pub(crate) system_face_ids: rustc_hash::FxHashSet<cosmic_text::fontdb::ID>,
+    /// Until the first rescan the catalog itself identifies the session's
+    /// system faces. Later scans can assign different slots to the same faces.
+    pub(crate) system_face_ids: Option<rustc_hash::FxHashSet<cosmic_text::fontdb::ID>>,
     /// Bumped by every image removal, so a `Core` can tell whether its
     /// atlas still holds a slot for an image the registry no longer has.
     /// The atlas is per window, so every core re-checks its own.
@@ -103,12 +105,6 @@ pub(crate) struct SessionState {
 
 impl SessionState {
     fn with_fonts(fonts: FontSystem, system: Arc<crate::text::FontCatalog>) -> Self {
-        let system_face_ids = system
-            .db
-            .faces()
-            .filter(|face| matches!(face.source, cosmic_text::fontdb::Source::SharedFile(..)))
-            .map(|face| face.id)
-            .collect();
         let id = SessionId::next();
         Self {
             id,
@@ -123,7 +119,7 @@ impl SessionState {
             svg_resolver: None,
             perf_host: Default::default(),
             platform: crate::rules::Platform::Other,
-            system_face_ids,
+            system_face_ids: None,
             images_rev: 0,
             dropped: Dropped::default(),
             windows: WindowRegistry::new(),

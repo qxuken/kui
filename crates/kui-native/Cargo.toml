@@ -272,6 +272,10 @@ objc2-foundation = { version = "0.3", default-features = false, optional = true,
     "NSGeometry",
     # The display link's run loop and mode (`mod pacer`).
     "NSRunLoop",
+    # Observe AppKit display changes (pane::displays).
+    "NSNotification",
+    "NSOperation",
+    "block2",
     "NSObjCRuntime",
     # The application menu's rows take the process's name (backlog F152).
     "NSProcessInfo",

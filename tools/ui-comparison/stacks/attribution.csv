@@ -1,0 +1,7 @@
+scene,framework,fontdb::FaceInfo::clone,fonts::source::Source::new,fonts::by_file,fonts::scan,NSApplication setMainMenu:,NSWindow initWithContentRect:,MacMenuBar::apply,TextSystem::intern_keyed,cosmic_text::Buffer::set_text,ShapeRunCache::lookup_text,cosmic_text::ShapeWord::build,cosmic_text::ShapeSpan::build,cosmic_text::ShapeLine::build,wgpu::indirect_validation,gpui::MetalRenderer::create_device,gpui::build_pipeline_state,gpui::AppleTextSystem,gpui::LineLayoutCache,gpui::MacWindow::open,other,total
+idle,before,5270,808,878,98,3508,5591,21,25,25,56,10,0,25,2440,0,0,0,0,0,19060,37815
+idle,kui,5270,96,26,122,3344,5611,21,25,25,1,10,0,25,2440,0,0,0,0,0,19143,36159
+idle,gpui,0,0,0,0,1,4690,0,0,0,0,0,0,0,0,757,1107,2028,25,475,17578,26661
+monitor,before,5270,808,878,125,3508,5590,21,138,138,1814,10,0,0,2440,0,0,0,0,0,19074,39814
+monitor,kui,5270,96,26,122,3507,5591,21,138,138,1,10,0,0,2440,0,0,0,0,0,19075,36435
+monitor,gpui,0,0,0,0,1,4710,0,0,0,0,0,0,0,0,757,1107,2619,46,475,17584,27299

@@ -1,0 +1,830 @@
+diff --git a/crates/kui-core/src/atlas.rs b/crates/kui-core/src/atlas.rs
+index d721fb2..b07f6a8 100644
+--- a/crates/kui-core/src/atlas.rs
++++ b/crates/kui-core/src/atlas.rs
+@@ -12,7 +12,7 @@ use crate::resources::ImageId;
+ /// 256 KiB of RGBA for each of the first page and its renderer-side mirror.
+ /// Larger working sets grow during emission, before the first upload.
+ pub const ATLAS_SIZE: u32 = 256;
+-/// The atlas doubles up to this when content (typically images) won't fit.
++/// The atlas grows up to this when content (typically images) won't fit.
+ pub const MAX_ATLAS_SIZE: u32 = 4096;
+ 
+ #[derive(Clone, Copy, Debug)]
+@@ -86,7 +86,7 @@ impl Prev {
+ /// frame is never moved or overwritten before that frame is presented:
+ /// the quads already emitted, the text templates built and the cell
+ /// tables filled all carry its texel rect, and nothing walks them again.
+-/// So a page that fills mid-frame is *extended* — doubled with its
++/// So a page that fills mid-frame is *extended* — enlarged with its
+ /// pixels kept where they are, which leaves every texel rect valid, since
+ /// `uv` is in texels and the renderer divides by the page's size at draw
+ /// time — and the reset that reclaims it waits for the next
+@@ -277,14 +277,14 @@ impl GlyphAtlas {
+     /// A set that turns
+     /// over a little each frame, a list scrolling through fonts, fills
+     /// the page every so often, and the rows foresee it, so the frame
+-    /// that would have extended the page mid-emit — a page four times
++    /// that would have extended the page mid-emit — a page up to four times
+     /// the size, its rows copied, a texture made and uploaded twice —
+     /// begins on an empty one instead. A fill it does not foresee still
+     /// extends.
+     ///
+     /// A page that needs emptying within two frames of the last time is
+     /// too small for its set and the rate it turns over at, and grows
+-    /// instead: an extension is kept, and a page about to fill doubles
++    /// instead: an extension is kept, and a page about to fill grows
+     /// with its slots in place. That is F83's thrash, a set between one
+     /// page and two, measured by what the page does rather than by which
+     /// glyphs come back; a fill long after the last empties it.
+@@ -320,7 +320,7 @@ impl GlyphAtlas {
+         } else if extended {
+             self.reset_to(self.base, true);
+         } else if filling && thrash && self.size < MAX_ATLAS_SIZE {
+-            self.extend_to((self.size * 2).min(MAX_ATLAS_SIZE));
++            self.extend_to(self.next_size(false));
+             self.base = self.size;
+         } else if filling {
+             self.reset_to(self.base, true);
+@@ -450,7 +450,7 @@ impl GlyphAtlas {
+         self.held = 0;
+     }
+ 
+-    /// Doubles the page with every slot kept where it is: the rows copy
++    /// Enlarges the page with every slot kept where it is: the rows copy
+     /// into the top-left of the bigger page, the shelves run on into the
+     /// new width and new ones open below. Nothing handed out is
+     /// invalidated, so it is safe mid-frame.
+@@ -491,6 +491,25 @@ impl GlyphAtlas {
+         pos
+     }
+ 
++    // For a well-packed mix of sizes, a 384 page more than doubles
++    // the area and saves 448 KiB on each side of the upload. Skip that
++    // step for fragmented pages (over a quarter wasted), uniform runs
++    // such as fixed cells, large images and rapidly turning pages.
++    fn next_size(&self, allow_intermediate: bool) -> u32 {
++        const MIDDLE: u32 = ATLAS_SIZE + ATLAS_SIZE / 2;
++        if allow_intermediate
++            && self.size == ATLAS_SIZE
++            && self.placed >= u64::from(ATLAS_SIZE * ATLAS_SIZE * 3 / 4)
++            && self.shelves.windows(2).any(|pair| pair[0].h != pair[1].h)
++        {
++            MIDDLE
++        } else if self.size == MIDDLE {
++            ATLAS_SIZE * 2
++        } else {
++            (self.size * 2).min(MAX_ATLAS_SIZE)
++        }
++    }
++
+     fn make_room(&mut self, w: u32, h: u32) -> Option<(u32, u32)> {
+         if let Some(pos) = self.alloc(w, h) {
+             return Some(pos);
+@@ -499,7 +518,7 @@ impl GlyphAtlas {
+             return None; // no page holds it: nothing to make room for
+         }
+         loop {
+-            let bigger = (self.size * 2).min(MAX_ATLAS_SIZE);
++            let bigger = self.next_size(w < ATLAS_SIZE && h < ATLAS_SIZE);
+             if bigger == self.size {
+                 // No room without dropping a slot this frame may have
+                 // used. A page that began the frame empty would refuse
+@@ -960,6 +979,60 @@ mod tests {
+         }
+     }
+ 
++    #[test]
++    fn mixed_glyph_sizes_can_share_an_intermediate_page() {
++        let mut atlas = GlyphAtlas::new();
++        let mut slots = Vec::new();
++        atlas.begin_frame();
++        for i in 0..260 {
++            let h = if i % 2 == 0 { 15 } else { 23 };
++            let slot = atlas
++                .get_or_insert(fake_key(i), || Some(raster(15, h)))
++                .unwrap();
++            slots.push((slot.x, slot.y));
++        }
++        assert_eq!(atlas.size, 384);
++        assert_eq!(atlas.dirty_rect(), Some([0, 0, 384, 384]));
++        atlas.end_frame();
++        atlas.begin_frame();
++        assert_eq!(atlas.size, 384);
++        assert_eq!(
++            atlas.next_size(false),
++            512,
++            "turnover resumes the usual sizes"
++        );
++        for i in 260..540 {
++            atlas
++                .get_or_insert(fake_key(i), || Some(raster(15, 23)))
++                .unwrap();
++        }
++        assert_eq!(atlas.size, 512);
++        for (i, pos) in slots.into_iter().enumerate() {
++            let s = atlas
++                .get_or_insert(fake_key(i as u32), || panic!("cached"))
++                .unwrap();
++            assert_eq!((s.x, s.y), pos);
++            let offset = ((s.y * atlas.size + s.x) * 4) as usize;
++            assert_eq!(atlas.pixels[offset], 255);
++        }
++    }
++
++    #[test]
++    fn fragmented_shelves_skip_the_intermediate_page() {
++        let mut atlas = GlyphAtlas::new();
++        atlas.begin_frame();
++        // These heights open the same 16 and 24 texel shelves as above
++        // but leave seven rows unused per shelf.
++        for i in 0..260 {
++            let h = if i % 2 == 0 { 8 } else { 16 };
++            atlas
++                .get_or_insert(fake_key(i), || Some(raster(15, h)))
++                .unwrap();
++        }
++        assert_eq!(atlas.size, 512);
++        assert_eq!(atlas.epoch, 2);
++    }
++
+     #[test]
+     fn slots_stay_in_bounds_and_do_not_overlap() {
+         let mut atlas = GlyphAtlas::with_size(256);
+diff --git a/crates/kui-core/src/text.rs b/crates/kui-core/src/text.rs
+index 0bb83e4..3697f1e 100644
+--- a/crates/kui-core/src/text.rs
++++ b/crates/kui-core/src/text.rs
+@@ -336,7 +336,7 @@ impl CaretRows {
+     }
+ }
+ 
+-/// Consecutive misses in one display slot suggest a changing label. Keep
++/// Successive values in one display slot suggest a changing label. Keep
+ /// a short history of layouts, then recycle their storage. The slot is
+ /// only a hint for eviction. Lookups still use the complete text key.
+ #[derive(Default)]
+@@ -349,8 +349,9 @@ struct LabelMisses {
+ }
+ 
+ impl LabelMisses {
+-    fn push(&mut self, frame: u64, key: u64) -> Option<u64> {
+-        if self.last.checked_add(1) != Some(frame) {
++    fn push(&mut self, frame: u64, key: u64) -> Option<(u64, u64)> {
++        let replaced_at = self.last;
++        if frame <= replaced_at {
+             self.count = 0;
+         }
+         self.last = frame;
+@@ -358,7 +359,7 @@ impl LabelMisses {
+         self.keys.rotate_left(1);
+         self.keys[self.keys.len() - 1] = key;
+         self.count = (self.count + 1).min(self.keys.len() + 1);
+-        (self.count > self.keys.len()).then_some(oldest)
++        (self.count > self.keys.len()).then_some((oldest, replaced_at))
+     }
+ }
+ 
+@@ -2161,7 +2162,8 @@ impl TextSystem {
+         // admit it to the ordinary cache and break the streak of misses.
+         // Leave undo/redo decisions to the caret history too.
+         const HISTORY: usize = 4096;
+-        if self.recycled_labels.get(incoming as usize % HISTORY) == Some(&incoming)
++        let tag = label_history_tag(incoming, slot, content);
++        if self.recycled_labels.get(tag as usize % HISTORY) == Some(&tag)
+             || self.caret_rows.recycled.contains(&incoming)
+         {
+             return None;
+@@ -2171,18 +2173,19 @@ impl TextSystem {
+                 .resize_with(slot + 1, LabelMisses::default);
+         }
+         let history = &mut self.label_misses[slot];
+-        let key = history.push(self.frame_no, incoming)?;
+-        let age = history.keys.len() as u64;
++        let (key, replaced_at) = history.push(self.frame_no, incoming)?;
+         // Short text undergoing caret queries also passes through here.
+         // Let the longer caret history control recycling for those rows.
+         if self.caret_rows.recent.contains(&Some(key)) {
+             return None;
+         }
+         let old = self.run(key)?;
+-        // A lookup from any other slot or measurement since the original
+-        // miss promotes that layout to the ordinary LRU cache.
+-        if self.frame_no.checked_sub(age) != Some(old.last_used)
+-            || !nearby_edit(&old.content, content)
++        // A counter may hold each value for several frames. Recycle only
++        // when the old value was last used just before its replacement.
++        // Since that replacement predates this frame, even the previous
++        // frame keeps its layouts. A later lookup promotes the old value.
++        if old.last_used.checked_add(1) != Some(replaced_at)
++            || !related_labels(&old.content, content)
+         {
+             return None;
+         }
+@@ -2191,7 +2194,8 @@ impl TextSystem {
+         };
+         self.bytes -= row.bytes;
+         self.recycled_labels.resize(HISTORY, 0);
+-        self.recycled_labels[key as usize % HISTORY] = key;
++        let tag = label_history_tag(key, slot, &row.content);
++        self.recycled_labels[tag as usize % HISTORY] = tag;
+         self.recycled_bytes += row.bytes;
+         Some(row)
+     }
+@@ -4207,6 +4211,28 @@ fn could_be_long(len: usize, style: &TextStyle) -> bool {
+         && style.initial_letter < 2
+ }
+ 
++/// Two counters passing the same number need not be cycling. Promote
++/// a recycled number on a revisit in the same slot. Other text can
++/// revisit a different slot when scrolling. This tag is an eviction
++/// hint only. Layout lookups always share the complete text key.
++fn label_history_tag(key: u64, slot: usize, text: &str) -> u64 {
++    if !text.is_empty() && text.bytes().all(|b| b.is_ascii_digit()) {
++        key ^ slot as u64
++    } else {
++        key
++    }
++}
++
++/// A carry can change every digit of a short numeric display. It
++/// still benefits from recycling. Keep caret and undo policy separate.
++fn related_labels(old: &str, new: &str) -> bool {
++    nearby_edit(old, new)
++        || (!old.is_empty()
++            && !new.is_empty()
++            && old != new
++            && old.bytes().chain(new.bytes()).all(|b| b.is_ascii_digit()))
++}
++
+ /// A small contiguous change to a caret row is a candidate for reuse.
+ /// This only selects storage to evict. Cache hits always use the full key.
+ fn nearby_edit(old: &str, new: &str) -> bool {
+diff --git a/crates/kui-core/tests/text_budget.rs b/crates/kui-core/tests/text_budget.rs
+index 94b383d..a8f6c00 100644
+--- a/crates/kui-core/tests/text_budget.rs
++++ b/crates/kui-core/tests/text_budget.rs
+@@ -485,6 +485,40 @@ fn changing_labels_reuse_storage_without_losing_recent_layouts() {
+     assert!(core.text_cache_len() > entries);
+ }
+ 
++#[test]
++fn sampled_counters_reuse_layouts_across_pauses_and_digit_carries() {
++    let _guard = serial();
++    let mut core = Core::new();
++    let mut frame = |n: u32| {
++        let mut ui = core.frame(Size::new(480., 80.), 1.);
++        ui.configure_root(NodeSpec::column().fill());
++        ui.text(&format!("{}", 980 + n / 4), TextStyle::new(14.));
++        ui.text(&format!("Count {:06}", n / 3), TextStyle::new(14.));
++        ui.finish();
++        core.text_cache_len()
++    };
++    for n in 0..241 {
++        assert!(frame(n) <= 4, "frame {n}");
++    }
++    // Frame 240 changed both labels. The previous pair must still be hot.
++    assert_eq!(frame(239), 4);
++}
++
++#[test]
++fn independent_counters_can_pass_through_the_same_values() {
++    let _guard = serial();
++    let mut core = Core::new();
++    for n in 0..300 {
++        let mut ui = core.frame(Size::new(480., 80.), 1.);
++        ui.configure_root(NodeSpec::column().fill());
++        for offset in [0, 11, 22] {
++            ui.text(&format!("{}", 990 + offset + n / 2), TextStyle::new(14.));
++        }
++        ui.finish();
++        assert!(core.text_cache_len() <= 6, "frame {n}");
++    }
++}
++
+ #[test]
+ fn short_labels_with_caret_queries_keep_the_undo_window() {
+     let _guard = serial();
+diff --git a/crates/kui-native/src/pane.rs b/crates/kui-native/src/pane.rs
+index 534b4c3..2b85132 100644
+--- a/crates/kui-native/src/pane.rs
++++ b/crates/kui-native/src/pane.rs
+@@ -81,15 +81,17 @@ mod displays {
+         }
+ 
+         /// AppKit computes the standard frame on every isZoomed call.
+-        /// Reuse its answer only during an uninterrupted animation with
+-        /// the same screen, window geometry, constraints and fullscreen state.
++        /// A worker wake or animation by itself cannot change the geometry.
++        /// Movement, resize, display changes, focus, occlusion, constraints
++        /// and zoom commands invalidate the reading independently. Always
++        /// ask again on an OS redraw or a wake mixed with other events.
+         pub(super) fn maximized(
+             &mut self,
+-            animation: bool,
++            cause: FrameCause,
+             fullscreen: bool,
+             query: impl FnOnce() -> bool,
+         ) -> bool {
+-            if animation
++            if matches!(cause, FrameCause::OWED | FrameCause::WAKE)
+                 && let Some((previous, zoom)) = self.zoom
+                 && previous == fullscreen
+             {
+@@ -110,24 +112,35 @@ mod displays {
+     }
+ 
+     #[test]
+-    fn only_uninterrupted_animation_reuses_zoom() {
++    fn a_wake_or_animation_alone_can_reuse_zoom() {
+         let mut reading = Reading::default();
+         reading.update(1, || (Some(60.), vec!["A".into()]));
+-        assert!(reading.maximized(true, false, || true));
+-        assert!(reading.maximized(true, false, || panic!("unchanged window")));
++        assert!(reading.maximized(FrameCause::OWED, false, || true));
++        assert!(reading.maximized(FrameCause::OWED, false, || panic!("unchanged window")));
+         assert!(
+-            !reading.maximized(true, true, || false),
++            !reading.maximized(FrameCause::OWED, true, || false),
+             "entered fullscreen"
+         );
+-        assert!(reading.maximized(true, false, || true), "left fullscreen");
+         assert!(
+-            !reading.maximized(false, false, || false),
++            reading.maximized(FrameCause::OWED, false, || true),
++            "left fullscreen"
++        );
++        assert!(
++            !reading.maximized(FrameCause::NONE, false, || false),
+             "non-animation frame"
+         );
++        assert!(!reading.maximized(FrameCause::WAKE, false, || panic!("worker wake")));
++        assert!(reading.maximized(FrameCause::WAKE | FrameCause::RESIZE, false, || true));
+         reading.forget_zoom();
+-        assert!(reading.maximized(true, false, || true), "changed geometry");
++        assert!(
++            !reading.maximized(FrameCause::WAKE, false, || false),
++            "changed geometry"
++        );
+         reading.update(2, || (Some(60.), vec!["B".into()]));
+-        assert!(!reading.maximized(true, false, || false), "changed screen");
++        assert!(
++            reading.maximized(FrameCause::WAKE, false, || true),
++            "changed screen"
++        );
+     }
+ 
+     #[test]
+@@ -221,11 +234,9 @@ pub(crate) fn sync_env(
+     );
+     let fullscreen = window.fullscreen().is_some();
+     #[cfg(target_os = "macos")]
+-    let maximized = pane.displays.maximized(
+-        pane.cause.noted.get() == FrameCause::OWED,
+-        fullscreen,
+-        || window.is_maximized(),
+-    );
++    let maximized = pane
++        .displays
++        .maximized(pane.cause.noted.get(), fullscreen, || window.is_maximized());
+     #[cfg(not(target_os = "macos"))]
+     let maximized = window.is_maximized();
+     pane.core.env.window = WindowEnv {
+diff --git a/crates/kui-native/src/system/fonts/source.rs b/crates/kui-native/src/system/fonts/source.rs
+index b77cb2d..98aa79e 100644
+--- a/crates/kui-native/src/system/fonts/source.rs
++++ b/crates/kui-native/src/system/fonts/source.rs
+@@ -1,6 +1,6 @@
+ use super::{FontBytes, Revision, Snapshots};
+ use std::collections::VecDeque;
+-use std::path::PathBuf;
++use std::path::Path;
+ use std::sync::atomic::{AtomicU8, Ordering};
+ use std::sync::{Arc, OnceLock, mpsc};
+ 
+@@ -9,8 +9,8 @@ pub(super) struct Source {
+ }
+ 
+ struct State {
+-    path: PathBuf,
+-    indices: Vec<u32>,
++    path: Arc<Path>,
++    indices: Box<[u32]>,
+     revision: Option<Revision>,
+     // Revision and face indices are checked on load. Keep only the
+     // bytes here. Even an unopened file reserves space for this cell.
+@@ -19,11 +19,11 @@ struct State {
+ }
+ 
+ impl Source {
+-    pub(super) fn new(path: PathBuf, indices: Vec<u32>, revision: Option<Revision>) -> Self {
++    pub(super) fn new(path: Arc<Path>, indices: Vec<u32>, revision: Option<Revision>) -> Self {
+         Self {
+             state: Arc::new(State {
+                 path,
+-                indices,
++                indices: indices.into_boxed_slice(),
+                 revision,
+                 mapping: OnceLock::new(),
+                 priority: AtomicU8::new(2),
+@@ -34,7 +34,7 @@ impl Source {
+     pub(super) fn can_reuse(&self, revision: Option<&Revision>, indices: &[u32]) -> bool {
+         revision.is_some()
+             && self.state.revision.as_ref() == revision
+-            && self.state.indices == indices
++            && self.state.indices.as_ref() == indices
+             && !self.failed()
+     }
+ 
+@@ -92,7 +92,7 @@ impl State {
+             super::map(&self.path, &self.indices, snapshots)
+                 .filter(|mapping| {
+                     (self.revision.is_none() || mapping.revision == self.revision)
+-                        && mapping.measurable == self.indices
++                        && mapping.measurable == self.indices.as_ref()
+                 })
+                 .map(|mapping| mapping.bytes)
+         });
+@@ -157,11 +157,7 @@ mod tests {
+         let bytes = include_bytes!("../../../../kui-cli/assets/fonts/NotoSans-Regular.ttf");
+         let mut file = tempfile::NamedTempFile::new().unwrap();
+         file.write_all(bytes).unwrap();
+-        let source = Source::new(
+-            file.path().to_owned(),
+-            vec![0],
+-            Revision::read(file.as_file()),
+-        );
++        let source = Source::new(file.path().into(), vec![0], Revision::read(file.as_file()));
+         assert!(!source.prepared());
+         assert_eq!(source.as_ref(), bytes);
+         assert!(source.prepared());
+@@ -171,8 +167,8 @@ mod tests {
+ 
+     #[test]
+     fn requested_fonts_run_ahead_of_prefetches() {
+-        let low = Source::new("low".into(), vec![0], None);
+-        let high = Source::new("high".into(), vec![0], None);
++        let low = Source::new(Path::new("low").into(), vec![0], None);
++        let high = Source::new(Path::new("high").into(), vec![0], None);
+         let (sender, receiver) = mpsc::channel();
+         sender
+             .send(Request {
+@@ -197,7 +193,7 @@ mod tests {
+ 
+     #[test]
+     fn cancelled_requests_release_waiters() {
+-        let source = Source::new("missing".into(), vec![0], None);
++        let source = Source::new(Path::new("missing").into(), vec![0], None);
+         drop(Request {
+             source: source.state.clone(),
+             urgent: true,
+@@ -212,11 +208,7 @@ mod tests {
+             "../../../../kui-cli/assets/fonts/NotoSans-Regular.ttf"
+         ))
+         .unwrap();
+-        let source = Source::new(
+-            file.path().to_owned(),
+-            vec![0],
+-            Revision::read(file.as_file()),
+-        );
++        let source = Source::new(file.path().into(), vec![0], Revision::read(file.as_file()));
+         file.as_file().set_len(0).unwrap();
+         assert!(source.as_ref().is_empty());
+         assert!(source.failed());
+diff --git a/crates/kui-native/src/system/fonts/startup_tests.rs b/crates/kui-native/src/system/fonts/startup_tests.rs
+index fd69582..f3ef9b3 100644
+--- a/crates/kui-native/src/system/fonts/startup_tests.rs
++++ b/crates/kui-native/src/system/fonts/startup_tests.rs
+@@ -77,8 +77,8 @@ fn a_rescan_can_find_another_face_in_the_same_collection() {
+     let mut partial = db.clone();
+     let second = partial.faces().find(|f| f.index == 1).unwrap().id;
+     partial.remove_face(second);
+-    let first = super::prepare_catalog("en-US".into(), &partial, &Default::default());
+-    let next = super::prepare_catalog("en-US".into(), &db, &first.sources);
++    let first = super::prepare_catalog("en-US".into(), partial, &Default::default());
++    let next = super::prepare_catalog("en-US".into(), db, &first.sources);
+     let session = Session::with_font_catalog(first.fonts);
+     let mut core = Core::new_in(&session);
+     assert_eq!(core.system_font_families(), ["Kui First"]);
+@@ -86,3 +86,36 @@ fn a_rescan_can_find_another_face_in_the_same_collection() {
+     assert_eq!(core.system_font_families(), ["Kui First", "Kui Second"]);
+     assert!(core.add_system_font("Kui Second").is_some());
+ }
++
++#[test]
++fn preparing_file_faces_preserves_order_around_invalid_and_in_memory_faces() {
++    use fontdb::{Database, Source};
++
++    let dir = tempfile::tempdir().unwrap();
++    let path = dir.path().join("collection.ttc");
++    std::fs::write(
++        &path,
++        collection([
++            unmeasurable_face("Kui Missing Metrics"),
++            font_face("Kui First", 400, false, false),
++        ]),
++    )
++    .unwrap();
++    let last = dir.path().join("last.ttf");
++    std::fs::write(&last, font_face("Kui Last", 400, false, false)).unwrap();
++
++    let mut db = Database::new();
++    db.load_font_file(&path).unwrap();
++    db.load_font_data(font_face("Kui Middle", 400, false, false));
++    db.load_font_file(&last).unwrap();
++    assert_eq!(db.len(), 4);
++
++    super::install_sources(&mut db, &Default::default());
++    let faces: Vec<_> = db.faces().collect();
++    let names: Vec<_> = faces.iter().map(|f| f.families[0].0.as_str()).collect();
++    assert_eq!(names, ["Kui First", "Kui Middle", "Kui Last"]);
++    assert_eq!(faces[0].index, 1);
++    assert!(matches!(&faces[0].source, Source::SharedFile(p, _) if p == &path));
++    assert!(matches!(faces[1].source, Source::Binary(_)));
++    assert!(matches!(&faces[2].source, Source::SharedFile(p, _) if p == &last));
++}
+diff --git a/crates/kui-native/src/system/fonts.rs b/crates/kui-native/src/system/fonts.rs
+index b2bb64f..e88ad82 100644
+--- a/crates/kui-native/src/system/fonts.rs
++++ b/crates/kui-native/src/system/fonts.rs
+@@ -38,9 +38,11 @@ const FAMILIES: [&[&str]; 3] = [
+     ],
+ ];
+ 
++type Sources = HashMap<Arc<Path>, Arc<source::Source>>;
++
+ struct Scan {
+     fonts: Arc<FontCatalog>,
+-    sources: HashMap<PathBuf, Arc<source::Source>>,
++    sources: Sources,
+ }
+ 
+ static CATALOG: Mutex<Option<Scan>> = Mutex::new(None);
+@@ -53,21 +55,23 @@ pub(super) fn catalog() -> Arc<FontCatalog> {
+         .clone()
+ }
+ 
+-fn scan(previous: &HashMap<PathBuf, Arc<source::Source>>) -> Scan {
++fn scan(previous: &Sources) -> Scan {
+     let locale = sys_locale::get_locale().unwrap_or_else(|| "en-US".into());
+     let mut db = Database::new();
+     db.load_system_fonts();
+     db.set_monospace_family("Noto Sans Mono");
+     db.set_sans_serif_family("Open Sans");
+     db.set_serif_family("DejaVu Serif");
+-    prepare_catalog(locale, &db, previous)
++    prepare_catalog(locale, db, previous)
+ }
+ 
+-fn prepare_catalog(
+-    locale: String,
+-    db: &Database,
+-    previous: &HashMap<PathBuf, Arc<source::Source>>,
+-) -> Scan {
++fn prepare_catalog(locale: String, mut db: Database, previous: &Sources) -> Scan {
++    let sources = install_sources(&mut db, previous);
++    let fonts = Arc::new(FontCatalog::from_platform_database(locale, db, FAMILIES));
++    Scan { fonts, sources }
++}
++
++fn install_sources(db: &mut Database, previous: &Sources) -> Sources {
+     use fontdb::{Family, Query};
+ 
+     // Catalog work only reads the metadata and checks face metrics.
+@@ -77,31 +81,37 @@ fn prepare_catalog(
+         let indices = db.with_face_data(file.representative_face, |bytes, _| {
+             measurable_indices(bytes, &file.indices)
+         })??;
+-        let revision = std::fs::metadata(file.path)
++        let revision = std::fs::metadata(&file.path)
+             .ok()
+             .and_then(Revision::from_metadata);
+-        if let Some(source) = previous.get(file.path)
++        if let Some(source) = previous.get(&file.path)
+             && source.can_reuse(revision.as_ref(), &indices)
+         {
+             return Some(source.clone());
+         }
+         Some(Arc::new(source::Source::new(
+-            file.path.to_owned(),
++            file.path.clone(),
+             indices,
+             revision,
+         )))
+     });
+-    let faces = db
+-        .faces()
+-        .filter(|face| match &face.source {
++    let mut faces = Vec::with_capacity(db.len());
++    let mut invalid = Vec::new();
++    for face in db.faces() {
++        let valid = match &face.source {
+             Source::File(path) => sources
+-                .get(path)
++                .get(path.as_path())
+                 .is_some_and(|s| s.contains_index(face.index)),
+             _ => db
+                 .with_face_data(face.id, FontCatalog::can_measure)
+                 .unwrap_or(false),
+-        })
+-        .collect::<Vec<_>>();
++        };
++        if valid {
++            faces.push(face.id);
++        } else {
++            invalid.push(face.id);
++        }
++    }
+ 
+     // Keep a usable default resident even if another font is removed
+     // before its first use. Remaining files are prepared on demand.
+@@ -113,39 +123,15 @@ fn prepare_catalog(
+     });
+     let usable = preferred
+         .into_iter()
+-        .chain(faces.iter().map(|face| face.id))
++        .chain(faces.iter().copied())
+         .any(|id| {
+             db.face(id).is_some_and(|face| match &face.source {
+-                Source::File(path) => sources.get(path).is_some_and(|source| source.prepare()),
++                Source::File(path) => sources
++                    .get(path.as_path())
++                    .is_some_and(|source| source.prepare()),
+                 _ => true,
+             })
+         });
+-    let mut prepared = Database::new();
+-    for family in [
+-        fontdb::Family::SansSerif,
+-        fontdb::Family::Serif,
+-        fontdb::Family::Monospace,
+-    ] {
+-        let name = db.family_name(&family);
+-        match family {
+-            fontdb::Family::SansSerif => prepared.set_sans_serif_family(name),
+-            fontdb::Family::Serif => prepared.set_serif_family(name),
+-            _ => prepared.set_monospace_family(name),
+-        }
+-    }
+-    for face in faces {
+-        let mut face = face.clone();
+-        if let Source::File(path) = &face.source {
+-            if !usable {
+-                continue;
+-            }
+-            face.source = Source::SharedFile(path.clone(), sources[path].clone());
+-        }
+-        prepared.push_face_info(face);
+-    }
+-    let fonts = Arc::new(FontCatalog::from_platform_database(
+-        locale, prepared, FAMILIES,
+-    ));
+     // A requested family can overtake these small default-family warmups.
+     for family in [fontdb::Family::Serif, fontdb::Family::Monospace] {
+         let names = if family == Family::Serif {
+@@ -161,12 +147,32 @@ fn prepare_catalog(
+         });
+         if let Some(face) = id.and_then(|id| db.face(id))
+             && let Source::File(path) = &face.source
+-            && let Some(source) = sources.get(path)
++            && let Some(source) = sources.get(path.as_path())
+         {
+             source.request(false);
+         }
+     }
+-    Scan { fonts, sources }
++    // fontdb stores faces in a slot map. Replacing one file face at a
++    // time reuses its own slot, preserving fallback order while avoiding
++    // a second database of every installed family at startup. Discard
++    // failed faces only afterwards, so they leave no holes to fill.
++    for id in faces {
++        let mut face = db.face(id).unwrap().clone();
++        if let Source::File(path) = face.source {
++            if !usable {
++                invalid.push(id);
++                continue;
++            }
++            let source = sources[path.as_path()].clone();
++            face.source = Source::SharedFile(path, source);
++            db.remove_face(id);
++            db.push_face_info(face);
++        }
++    }
++    for id in invalid {
++        db.remove_face(id);
++    }
++    sources
+ }
+ 
+ type FontBytes = Arc<dyn AsRef<[u8]> + Send + Sync>;
+@@ -381,8 +387,8 @@ fn map_snapshot(file: &File) -> Option<memmap2::Mmap> {
+     Some(bytes)
+ }
+ 
+-struct FontFile<'a> {
+-    path: &'a Path,
++struct FontFile {
++    path: Arc<Path>,
+     representative_face: fontdb::ID,
+     indices: Vec<u32>,
+ }
+@@ -392,13 +398,13 @@ struct FontFile<'a> {
+ fn by_file<T: Send>(
+     db: &Database,
+     files_per_worker: usize,
+-    visit: impl Fn(&FontFile<'_>, &mut Snapshots) -> Option<T> + Sync,
+-) -> HashMap<PathBuf, T> {
++    visit: impl Fn(&FontFile, &mut Snapshots) -> Option<T> + Sync,
++) -> HashMap<Arc<Path>, T> {
+     let mut groups = HashMap::new();
+     for face in db.faces() {
+         if let Source::File(path) = &face.source {
+             let file = groups.entry(path).or_insert_with(|| FontFile {
+-                path,
++                path: Arc::from(path.as_path()),
+                 representative_face: face.id,
+                 indices: Vec::new(),
+             });
+@@ -411,7 +417,7 @@ fn by_file<T: Send>(
+         let mut snapshots = Snapshots::default();
+         return groups
+             .into_values()
+-            .filter_map(|file| Some((file.path.to_owned(), visit(&file, &mut snapshots)?)))
++            .filter_map(|file| Some((file.path.clone(), visit(&file, &mut snapshots)?)))
+             .collect();
+     }
+     // Bound concurrent opens and snapshot writers, including the caller.
+@@ -426,7 +432,7 @@ fn by_file<T: Send>(
+             .iter()
+             .skip(lane)
+             .step_by(workers)
+-            .filter_map(|file| Some((file.path.to_owned(), visit(file, &mut snapshots)?)))
++            .filter_map(|file| Some((file.path.clone(), visit(file, &mut snapshots)?)))
+             .collect::<Vec<_>>()
+     };
+     let mut results = HashMap::with_capacity(files.len());
+@@ -464,13 +470,13 @@ impl FontLoader for Loader {
+         db.load_fonts_dir(path);
+         // Bundled files need private snapshots, much more work per file.
+         let mappings = by_file(&db, BUNDLED_FILES_PER_WORKER, |file, snapshots| {
+-            map(file.path, &file.indices, snapshots)
++            map(&file.path, &file.indices, snapshots)
+         });
+         db.faces()
+             .filter_map(|face| {
+                 let mut face = face.clone();
+                 if let Source::File(path) = &face.source {
+-                    let mapping = mappings.get(path)?;
++                    let mapping = mappings.get(path.as_path())?;
+                     if !mapping.measurable.contains(&face.index) {
+                         return None;
+                     }
+@@ -530,12 +536,12 @@ mod tests {
+         let mut db = fontdb::Database::new();
+         db.load_font_file(&regular).unwrap();
+         db.load_font_file(&bold).unwrap();
+-        let scan = super::prepare_catalog("en-US".into(), &db, &Default::default());
++        let scan = super::prepare_catalog("en-US".into(), db, &Default::default());
+         let session = kui_core::Session::with_font_catalog(scan.fonts);
+         let mut core = kui_core::Core::new_in(&session);
+-        assert!(scan.sources[&regular].prepared());
++        assert!(scan.sources[regular.as_path()].prepared());
+         assert!(
+-            !scan.sources[&bold].prepared(),
++            !scan.sources[bold.as_path()].prepared(),
+             "startup copied an unrequested font file"
+         );
+         assert_eq!(core.system_font_families(), ["Noto Sans"]);
+@@ -544,18 +550,18 @@ mod tests {
+         ui.text("The first regular label", kui_core::TextStyle::new(18.0));
+         ui.finish();
+         assert!(
+-            !scan.sources[&bold].prepared(),
++            !scan.sources[bold.as_path()].prepared(),
+             "matching a regular label loaded an unrelated weight"
+         );
+ 
+         let font = core.add_system_font("Noto Sans").unwrap();
+         assert!(
+-            !scan.sources[&bold].prepared(),
++            !scan.sources[bold.as_path()].prepared(),
+             "registering a regular face loaded an unrequested weight"
+         );
+         let style = kui_core::TextStyle::new(18.0).font(font).bold();
+         let measured = core.measure_text("Bold is ready on its first use", &style, None);
+-        assert!(scan.sources[&bold].prepared());
++        assert!(scan.sources[bold.as_path()].prepared());
+         std::fs::OpenOptions::new()
+             .write(true)
+             .open(&bold)
+@@ -577,8 +583,8 @@ mod tests {
+         .unwrap();
+         let mut db = fontdb::Database::new();
+         db.load_font_file(file.path()).unwrap();
+-        let first = super::prepare_catalog("en-US".into(), &db, &Default::default());
+-        let next = super::prepare_catalog("en-US".into(), &db, &first.sources);
++        let first = super::prepare_catalog("en-US".into(), db.clone(), &Default::default());
++        let next = super::prepare_catalog("en-US".into(), db, &first.sources);
+         assert!(std::sync::Arc::ptr_eq(
+             &first.sources[file.path()],
+             &next.sources[file.path()]

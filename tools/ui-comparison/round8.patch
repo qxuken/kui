@@ -1,0 +1,1435 @@
+diff --git a/crates/kui-core/src/atlas.rs b/crates/kui-core/src/atlas.rs
+index b07f6a8..9d94326 100644
+--- a/crates/kui-core/src/atlas.rs
++++ b/crates/kui-core/src/atlas.rs
+@@ -595,6 +595,13 @@ impl GlyphAtlas {
+         self.dirty = true;
+     }
+ 
++    /// Height in texels of the allocated shelves, including padding. A
++    /// renderer mirroring only populated rows must still use the full row
++    /// stride and recheck the height when the atlas changes.
++    pub fn occupied_rows(&self) -> u32 {
++        self.next_shelf_y
++    }
++
+     /// What changed since the last upload, `[x, y, w, h]` in texels:
+     /// `None` when `dirty` is clear. The whole page after a reset or a
+     /// growth, which also moves `epoch`; otherwise the union of the
+diff --git a/crates/kui-core/src/runtime/resources_api.rs b/crates/kui-core/src/runtime/resources_api.rs
+index 1a4a0d9..3cc2dae 100644
+--- a/crates/kui-core/src/runtime/resources_api.rs
++++ b/crates/kui-core/src/runtime/resources_api.rs
+@@ -726,20 +726,33 @@ impl crate::session::SessionState {
+         &mut self,
+         fresh: std::sync::Arc<crate::text::FontCatalog>,
+     ) -> usize {
++        if std::sync::Arc::ptr_eq(&self.system, &fresh) {
++            return 0;
++        }
+         let old = std::mem::replace(&mut self.system, fresh.clone());
++        // Capture the original slot IDs before even a no-change rescan.
++        // An equivalent catalog can assign different IDs, and the session's
++        // own database may already include fonts registered by the app.
++        let system_face_ids = self.system_face_ids.get_or_insert_with(|| {
++            old.db
++                .faces()
++                .filter(|face| old.tracks_source(&face.source))
++                .map(|face| face.id)
++                .collect()
++        });
+         if old.same_faces(&fresh) {
+             return 0;
+         }
+         let db = self.fonts.db_mut();
+         let leaving: Vec<_> = db
+             .faces()
+-            .filter(|face| self.system_face_ids.contains(&face.id) && !fresh.contains_face(face))
++            .filter(|face| system_face_ids.contains(&face.id) && !fresh.contains_face(face))
+             .map(|face| face.id)
+             .collect();
+         let mut touched = families_of(db, &leaving);
+         for &id in &leaving {
+             db.remove_face(id);
+-            self.system_face_ids.remove(&id);
++            system_face_ids.remove(&id);
+         }
+         let arrived: Vec<_> = fresh
+             .db
+@@ -747,7 +760,7 @@ impl crate::session::SessionState {
+             .filter(|face| fresh.contains_face(face) && !old.contains_face(face))
+             .map(|face| db.push_face_info(face.clone()))
+             .collect();
+-        self.system_face_ids.extend(arrived.iter().copied());
++        system_face_ids.extend(arrived.iter().copied());
+         touched.extend(families_of(db, &arrived));
+         if fresh.last_resort
+             && !db.faces().any(|face| {
+@@ -900,6 +913,37 @@ mod tests {
+         );
+     }
+ 
++    #[test]
++    fn first_rescan_indexes_original_slots_even_if_the_same_faces_moved() {
++        use crate::text::FontCatalog;
++        use cosmic_text::fontdb::{Database, Source};
++        use std::sync::Arc;
++
++        let bytes = Arc::new(crate::testing::font_face("Kui Host", 400, false, false));
++        let source = Source::SharedFile("host.ttf".into(), bytes);
++        let catalog = |db| Arc::new(FontCatalog::from_db("en-US".into(), db));
++        let mut db = Database::new();
++        let original = db.load_font_source(source.clone())[0];
++        let initial = catalog(db);
++        let mut core = Core::new_in(&crate::Session::with_font_catalog(initial.clone()));
++        let app = core
++            .add_font_data(crate::testing::font_face("Kui App", 400, false, false))
++            .unwrap();
++        assert_eq!(core.apply_font_catalog(initial), 0);
++        assert!(core.session.state().system_face_ids.is_none());
++
++        let mut db = Database::new();
++        let temporary = db.load_font_source(source.clone())[0];
++        let moved = db.load_font_source(source)[0];
++        db.remove_face(temporary);
++        assert_ne!(moved, original);
++        assert_eq!(core.apply_font_catalog(catalog(db)), 0);
++        assert_eq!(core.apply_font_catalog(catalog(Database::new())), 1);
++        assert!(core.add_system_font("Kui Host").is_none());
++        assert_eq!(core.font_family(app), Some("Kui App"));
++        assert!(core.add_system_font("Kui App").is_some());
++    }
++
+     #[test]
+     fn rescan_replaces_changed_bytes_at_the_same_path() {
+         use cosmic_text::fontdb::{Database, Source};
+diff --git a/crates/kui-core/src/session.rs b/crates/kui-core/src/session.rs
+index 9536e9d..3002dab 100644
+--- a/crates/kui-core/src/session.rs
++++ b/crates/kui-core/src/session.rs
+@@ -82,7 +82,9 @@ pub(crate) struct SessionState {
+     pub(crate) perf_host: crate::perf::PerfHost,
+     pub(crate) svg_resolver: Option<crate::SvgFileResolver>,
+     pub(crate) font_loader: Option<Rc<dyn crate::text::FontLoader>>,
+-    pub(crate) system_face_ids: rustc_hash::FxHashSet<cosmic_text::fontdb::ID>,
++    /// Until the first rescan the catalog itself identifies the session's
++    /// system faces. Later scans can assign different slots to the same faces.
++    pub(crate) system_face_ids: Option<rustc_hash::FxHashSet<cosmic_text::fontdb::ID>>,
+     /// Bumped by every image removal, so a `Core` can tell whether its
+     /// atlas still holds a slot for an image the registry no longer has.
+     /// The atlas is per window, so every core re-checks its own.
+@@ -103,12 +105,6 @@ pub(crate) struct SessionState {
+ 
+ impl SessionState {
+     fn with_fonts(fonts: FontSystem, system: Arc<crate::text::FontCatalog>) -> Self {
+-        let system_face_ids = system
+-            .db
+-            .faces()
+-            .filter(|face| system.tracks_source(&face.source))
+-            .map(|face| face.id)
+-            .collect();
+         let id = SessionId::next();
+         Self {
+             id,
+@@ -123,7 +119,7 @@ impl SessionState {
+             svg_resolver: None,
+             perf_host: Default::default(),
+             platform: crate::rules::Platform::Other,
+-            system_face_ids,
++            system_face_ids: None,
+             images_rev: 0,
+             dropped: Dropped::default(),
+             windows: WindowRegistry::new(),
+diff --git a/crates/kui-native/src/acquire.rs b/crates/kui-native/src/acquire.rs
+index 999faa9..fbc90a6 100644
+--- a/crates/kui-native/src/acquire.rs
++++ b/crates/kui-native/src/acquire.rs
+@@ -212,6 +212,10 @@ impl Acquire {
+             }
+         }
+     }
++    pub(super) fn animating(&self) -> bool {
++        self.buffers.animating
++    }
++
+     pub(crate) fn admit(&self) -> bool {
+         let mut slot = self.ready.lock().unwrap();
+         if slot.ready() {
+diff --git a/crates/kui-native/src/gui.rs b/crates/kui-native/src/gui.rs
+index 434e407..c5f97f0 100644
+--- a/crates/kui-native/src/gui.rs
++++ b/crates/kui-native/src/gui.rs
+@@ -95,6 +95,15 @@ use winit::window::{CursorIcon, ResizeDirection, Window, WindowId as WinitWindow
+ 
+ use crate::App;
+ 
++/// Metadata for the finished list in the pane's core. A continuing
++/// animation can finish its view before Metal returns a drawable.
++#[derive(Clone, Copy)]
++struct PreparedFrame {
++    view_ms: f32,
++    layout_ms: f32,
++    size: winit::dpi::PhysicalSize<u32>,
++}
++
+ /// A handle into the event loop that any thread may hold; [`Waker::wake`]
+ /// asks for a frame from wherever the app's data arrived. Cheap to clone,
+ /// and harmless after the loop has ended (a wake nobody hears is dropped).
+@@ -2664,6 +2673,14 @@ impl DynShell<'_> {
+     fn draw_admitted(&mut self, event_loop: &ActiveEventLoop, i: usize) {
+         self.panes[i].deferred_frame = false;
+         self.redraw(i);
++        if !self.panes[i].pacer.holding() {
++            self.count_smoke_frame(i);
++        }
++        let here = self.panes[i].id;
++        self.after_frame(event_loop, here);
++    }
++
++    fn count_smoke_frame(&mut self, i: usize) {
+         // KUI_SMOKE_FRAMES: count what the main window actually
+         // landed and quit at the target. Counted only once a
+         // present succeeded, so a window that never draws never
+@@ -2683,8 +2700,6 @@ impl DynShell<'_> {
+                 self.panes[i].redraw_for(FrameCause::SMOKE);
+             }
+         }
+-        let here = self.panes[i].id;
+-        self.after_frame(event_loop, here);
+     }
+ 
+     /// Builds one window's frame and, `seen`, draws it. Unseen, it is the
+@@ -2703,8 +2718,6 @@ impl DynShell<'_> {
+             system,
+             pinned_system,
+             audio,
+-            pretended_loss,
+-            proxy,
+             ..
+         } = self;
+         let pane = &mut panes[i];
+@@ -2895,6 +2908,36 @@ impl DynShell<'_> {
+             pane.core.finish_text_maintenance();
+             return;
+         }
++        let frame = PreparedFrame {
++            view_ms,
++            layout_ms,
++            size,
++        };
++        #[cfg(target_os = "macos")]
++        if pane.pacer.defer_submit(frame) {
++            // Capture and app effects belong to the view even if input
++            // supersedes it before presentation, just like a skipped frame.
++            Self::serve_captures(pane, self.proxy.as_ref());
++            return;
++        }
++        self.submit_prepared(i, frame, false);
++    }
++
++    fn submit_prepared(&mut self, i: usize, frame: PreparedFrame, resumed: bool) {
++        let PreparedFrame {
++            view_ms,
++            layout_ms,
++            size,
++        } = frame;
++        let Shell {
++            panes,
++            epoch,
++            pretended_loss,
++            proxy,
++            ..
++        } = self;
++        let pane = &mut panes[i];
++        let window = &pane.window;
+         let t_render = std::time::Instant::now();
+         // KUI_LOSE_DEVICE=SECS marks the device lost that long after
+         // launch, once, to see the reopening below happen without a
+@@ -3034,21 +3077,10 @@ impl DynShell<'_> {
+             Some(Err(kui_wgpu::RenderError::DeviceLost)) | None => reopen = true,
+         }
+         pane.awaits_device |= reopen;
+-        let render_ms = (t_render.elapsed().as_secs_f32() * 1e3 - wait_ms).max(0.0); // What the app asked to keep of the window (ADR 0055): the frame
+-        // just finished, drawn again on the process's capture device, so
+-        // it does not matter whether this one reached the screen. Its
+-        // `capture` events go out with the frame's others (`after_frame`).
+-        // A recording is written on a thread of its own, so recording a
+-        // window costs it a draw and a submit a frame, not a wait for the
+-        // GPU and the encode; the thread wakes the loop when the file is
+-        // written, for the frame that answers.
+-        if !pane.captures.writes_on_thread()
+-            && let Some(p) = proxy.as_ref()
+-        {
+-            let waker = Waker::of(p.clone());
+-            pane.captures.write_on_thread(move || waker.wake());
++        let render_ms = (t_render.elapsed().as_secs_f32() * 1e3 - wait_ms).max(0.0);
++        if !resumed {
++            Self::serve_captures(pane, proxy.as_ref());
+         }
+-        pane.captures.serve(&mut pane.core);
+ 
+         pane.core.push_frame_sample(FrameSample {
+             input_ms: 0.0,
+@@ -3068,6 +3100,24 @@ impl DynShell<'_> {
+         }
+     }
+ 
++    fn serve_captures(pane: &mut Pane, proxy: Option<&EventLoopProxy<access_bridge::UserEvent>>) {
++        // What the app asked to keep of the window (ADR 0055): the frame
++        // just finished, drawn again on the process's capture device, so
++        // it does not matter whether this one reached the screen. Its
++        // `capture` events go out with the frame's others (`after_frame`).
++        // A recording is written on a thread of its own, so recording a
++        // window costs it a draw and a submit a frame, not a wait for the
++        // GPU and the encode; the thread wakes the loop when the file is
++        // written, for the frame that answers.
++        if !pane.captures.writes_on_thread()
++            && let Some(p) = proxy
++        {
++            let waker = Waker::of(p.clone());
++            pane.captures.write_on_thread(move || waker.wake());
++        }
++        pane.captures.serve(&mut pane.core);
++    }
++
+     /// What follows a frame of window `here`, drawn or unseen: what it
+     /// declared applied and the events it made routed.
+     fn after_frame(&mut self, event_loop: &ActiveEventLoop, here: WindowId) {
+@@ -3382,6 +3432,15 @@ impl ApplicationHandler<access_bridge::UserEvent> for DynShell<'_> {
+         event: WinitWindowEvent,
+     ) {
+         let Some(i) = self.pane_index(id) else { return };
++        #[cfg(target_os = "macos")]
++        if matches!(
++            event,
++            WinitWindowEvent::RedrawRequested
++                | WinitWindowEvent::Resized(_)
++                | WinitWindowEvent::ScaleFactorChanged { .. }
++        ) {
++            self.panes[i].pacer.invalidate_prepared();
++        }
+         // The OS events no input comes of, in a recording (ADR 0058,
+         // decision 5): what kept the loop awake without the app hearing.
+         if i == 0 && self.panes[0].core.perf_measuring() {
+@@ -3903,9 +3962,15 @@ impl ApplicationHandler<access_bridge::UserEvent> for DynShell<'_> {
+             if let Some(i) = self.pane_index(window)
+                 && self.panes[i].pacer.drawable_ready()
+                 && !frame_waits_for_host(self.owed.get(), self.panes[i].deferred_frame)
+-                && self.panes[i].admit_frame(self.proxy.as_ref())
+             {
+-                self.draw_admitted(event_loop, i);
++                if let Some(frame) = self.panes[i].pacer.resume_prepared() {
++                    // App effects ran once when the view finished. A
++                    // worker wake only owes the actual submission.
++                    self.submit_prepared(i, frame, true);
++                    self.count_smoke_frame(i);
++                } else if self.panes[i].admit_frame(self.proxy.as_ref()) {
++                    self.draw_admitted(event_loop, i);
++                }
+                 if self.exit_requested {
+                     self.exit_main(event_loop);
+                 }
+diff --git a/crates/kui-native/src/macos_menu.rs b/crates/kui-native/src/macos_menu.rs
+index 464f50c..9cbb41c 100644
+--- a/crates/kui-native/src/macos_menu.rs
++++ b/crates/kui-native/src/macos_menu.rs
+@@ -44,7 +44,7 @@
+ //! AppKit opens itself, in both; a chosen row inside reports its path.
+ //! What this is still not: a Services entry.
+ 
+-use std::cell::{Cell, RefCell};
++use std::cell::{Cell, OnceCell, RefCell};
+ 
+ use kui_core::{MenuBar, MenuItem, MenuRole, Vec2};
+ use objc2::rc::Retained;
+@@ -480,8 +480,10 @@ fn responder_row(
+ /// nothing, because the view cannot hand back the selected text; AutoFill
+ /// greys its own rows, wanting an `NSTextField`. A row that opens a panel
+ /// that cannot act is worse than no row, so those two go, with their
+-/// separator when nothing is left after it. Removing them holds: AppKit
+-/// appends in the scan and not on open, and does not scan a root twice.
++/// separator when nothing is left after it. On macOS 27.2, reinstalling
++/// the same root adds another copy of each hidden shortcut and a trailing
++/// separator. Preserve distinct alternates, including on systems that do
++/// not scan a root again, and never touch the declared rows.
+ fn trim_edit(menu: &NSMenu, own: isize) {
+     let kept = |item: &NSMenuItem| {
+         item.action()
+@@ -490,17 +492,28 @@ fn trim_edit(menu: &NSMenu, own: isize) {
+     let mut i = own;
+     while i < menu.numberOfItems() {
+         let item = menu.itemAtIndex(i).expect("counted");
+-        if item.isSeparatorItem() || kept(&item) {
++        let duplicate = item.isHidden()
++            && kept(&item)
++            && (own..i).any(|j| {
++                let previous = menu.itemAtIndex(j).expect("counted");
++                previous.isHidden()
++                    && previous.action() == item.action()
++                    && previous.keyEquivalentModifierMask() == item.keyEquivalentModifierMask()
++                    && previous.keyEquivalent() == item.keyEquivalent()
++            });
++        if item.isSeparatorItem() || (kept(&item) && !duplicate) {
+             i += 1;
+         } else {
+             menu.removeItemAtIndex(i);
+         }
+     }
+-    // The separator AppKit put before its rows, alone: nothing after it.
+-    if menu.numberOfItems() == own + 1
+-        && menu.itemAtIndex(own).is_some_and(|it| it.isSeparatorItem())
++    while i > own
++        && menu
++            .itemAtIndex(i - 1)
++            .is_some_and(|it| it.isSeparatorItem())
+     {
+-        menu.removeItemAtIndex(own);
++        i -= 1;
++        menu.removeItemAtIndex(i);
+     }
+ }
+ 
+@@ -753,22 +766,19 @@ pub struct MacMenuBar {
+     target: Retained<BarTarget>,
+     /// `(menu, path)` per flat tag, so a pick is one index lookup.
+     map: RefCell<Vec<(usize, Vec<usize>)>>,
++    /// Capture winit's application item before installing any declaration.
++    /// Its Services submenu is registered with AppKit and must move intact.
++    app_head: OnceCell<Retained<NSMenuItem>>,
+     /// The standard bar, built the first time it is wanted and
+     /// kept: applying it again after a declaration is one `setMainMenu:`,
+     /// and its Window menu stays the one `NSApp.windowsMenu` names.
+-    standard: RefCell<Option<Standard>>,
++    standard: OnceCell<Standard>,
+ }
+ 
+ /// The standard bar and the one menu of it the platform must be told
+ /// about by name.
+ struct Standard {
+     root: Retained<NSMenu>,
+-    /// The application menu's item, the one row of the bar that cannot
+-    /// be built again: winit's, with its Services registration. It sits
+-    /// in `root`, or at the head of a bar declared beside the standard
+-    /// menus while that one is up (ADR 0052), and moves back first thing
+-    /// when `root` goes up again.
+-    app_head: Retained<NSMenuItem>,
+     window: Retained<NSMenu>,
+     /// The Edit menu and how many of its rows are kui's, for
+     /// [`trim_edit`] after every `setMainMenu:`.
+@@ -870,7 +880,8 @@ impl MacMenuBar {
+         Some(Self {
+             target: BarTarget::new(mtm),
+             map: RefCell::new(Vec::new()),
+-            standard: RefCell::new(None),
++            app_head: OnceCell::new(),
++            standard: OnceCell::new(),
+         })
+     }
+ 
+@@ -902,21 +913,23 @@ impl MacMenuBar {
+             return;
+         };
+         let app = NSApplication::sharedApplication(mtm);
+-        // Built before anything else is applied, so that the application
+-        // menu it keeps is winit's and not a declaration's first menu.
+-        self.standard(mtm, &app);
++        // Save the process menu even if a declaration immediately replaces it.
++        // A declared bar (including standard_menus) builds its own tree. Do
++        // not retain a second, unused Edit and Window menu in those apps.
++        let app_head = self
++            .app_head
++            .get_or_init(|| Self::application_item(mtm, &app));
+         if bar.is_empty() {
+             self.map.borrow_mut().clear();
+-            let standard = self.standard.borrow();
+-            let standard = standard.as_ref().expect("built above");
+-            home(&standard.app_head, &standard.root, 0);
++            let standard = self.standard.get_or_init(|| self.standard_bar(mtm));
++            home(app_head, &standard.root, 0);
+             app.setWindowsMenu(Some(&standard.window));
+             app.setMainMenu(Some(&standard.root));
+             trim_edit(&standard.edit.0, standard.edit.1);
+             return;
+         }
+         if bar.standard_menus {
+-            self.apply_beside_standard(mtm, &app, bar);
++            self.apply_beside_standard(mtm, &app, app_head, bar);
+             return;
+         }
+         let mut map = Vec::new();
+@@ -953,33 +966,11 @@ impl MacMenuBar {
+         }
+     }
+ 
+-    /// The standard bar, built once: the application menu
+-    /// already on `NSApp` — winit's, with its Services entry still the one
+-    /// the app registered — an Edit menu of [`EDIT_ROWS`], and a Window
+-    /// menu with the three rows AppKit does not add itself.
+-    ///
+-    /// Called before the first bar of any kind is applied: after a
+-    /// declaration the menu on `NSApp` is that declaration's first, which
+-    /// is not the one to keep.
+-    fn standard(&self, mtm: MainThreadMarker, app: &NSApplication) {
+-        if self.standard.borrow().is_some() {
+-            return;
+-        }
+-        // A fresh root, with winit's application-menu item moved across —
+-        // it stays the menu its Services entry was registered on. Moved
+-        // rather than copied, since an `NSMenu` has one supermenu and
+-        // re-parenting the menu itself is an exception; and a fresh root
+-        // rather than winit's with two items appended, because AppKit
+-        // scans a bar for the menus it knows by title only in
+-        // `setMainMenu:` of a root it has not seen — and that scan is
+-        // where Edit gains Emoji & Symbols and Dictation, which W15 made
+-        // work (`trim_edit` keeps those two and removes the two that
+-        // cannot). A process built without winit's menu
+-        // (`EventLoopBuilderExtMacOS::with_default_menu(false)`) gets the
+-        // one row nothing can do without.
+-        let root = NSMenu::new(mtm);
+-        let app_head = app
+-            .mainMenu()
++    /// Keep the original menu item. Copying the submenu would lose its
++    /// Services registration, and a submenu can have only one supermenu.
++    /// A process built without winit's default menu gets a Quit row.
++    fn application_item(mtm: MainThreadMarker, app: &NSApplication) -> Retained<NSMenuItem> {
++        app.mainMenu()
+             .filter(|m| m.numberOfItems() > 0)
+             .map(|m| {
+                 let head = m.itemAtIndex(0).expect("counted");
+@@ -1000,19 +991,24 @@ impl MacMenuBar {
+                 let head = NSMenuItem::new(mtm);
+                 head.setSubmenu(Some(&app_menu));
+                 head
+-            });
+-        root.addItem(&app_head);
++            })
++    }
++
++    /// AppKit scans a fresh root on installation and adds Dictation and
++    /// Emoji & Symbols to Edit. Reusing winit's root would skip that scan.
++    /// The caller moves the application item to index zero before installing.
++    fn standard_bar(&self, mtm: MainThreadMarker) -> Standard {
++        let root = NSMenu::new(mtm);
+         let (edit, edit_own) = self.edit_menu(mtm);
+         root.addItem(&titled_head(mtm, "Edit", &edit));
+         let window = window_menu(mtm);
+         root.addItem(&titled_head(mtm, "Window", &window));
+ 
+-        *self.standard.borrow_mut() = Some(Standard {
++        Standard {
+             root,
+-            app_head,
+             window,
+             edit: (edit, edit_own),
+-        });
++        }
+     }
+ 
+     /// The standard Edit menu, built new: every row is a chord the runner
+@@ -1063,14 +1059,18 @@ impl MacMenuBar {
+     /// AppKit appends its rows to an Edit menu in the scan of a root it
+     /// has not seen, and to the registered Window menu when it is first
+     /// asked for, so the kept ones would gather a second copy.
+-    fn apply_beside_standard(&self, mtm: MainThreadMarker, app: &NSApplication, bar: &MenuBar) {
+-        let standard = self.standard.borrow();
+-        let standard = standard.as_ref().expect("built before any bar");
++    fn apply_beside_standard(
++        &self,
++        mtm: MainThreadMarker,
++        app: &NSApplication,
++        app_head: &NSMenuItem,
++        bar: &MenuBar,
++    ) {
+         let mut map = Vec::new();
+         let mut edit_menus = Vec::new();
+         let root = NSMenu::new(mtm);
+         root.setAutoenablesItems(false);
+-        home(&standard.app_head, &root, 0);
++        home(app_head, &root, 0);
+         let (edit, own) = self.edit_menu(mtm);
+         root.addItem(&titled_head(mtm, "Edit", &edit));
+         edit_menus.push((edit, own));
+diff --git a/crates/kui-native/src/pacer.rs b/crates/kui-native/src/pacer.rs
+index 5456bd5..c1cf5d3 100644
+--- a/crates/kui-native/src/pacer.rs
++++ b/crates/kui-native/src/pacer.rs
+@@ -317,6 +317,14 @@ pub(crate) struct Pacer {
+     acquire: Option<acquire::Acquire>,
+     #[cfg(target_os = "macos")]
+     drawable_due: Option<Instant>,
++    // The display list and atlas stay in Core. Only the timing and
++    // viewport need to survive a trip through the run loop.
++    #[cfg(target_os = "macos")]
++    prepared: Cell<Option<super::PreparedFrame>>,
++    #[cfg(target_os = "macos")]
++    overlap: bool,
++    #[cfg(target_os = "macos")]
++    check_after_view: bool,
+     #[cfg(target_os = "macos")]
+     link: Option<link::Link>,
+     last_present: Option<Instant>,
+@@ -348,6 +356,14 @@ impl Pacer {
+             #[cfg(target_os = "macos")]
+             drawable_due: None,
+             #[cfg(target_os = "macos")]
++            prepared: Cell::new(None),
++            #[cfg(target_os = "macos")]
++            check_after_view: false,
++            #[cfg(target_os = "macos")]
++            // Starting on the tick tightens callback intervals but increases
++            // CPU per update. Keep this opt-in for timing-sensitive apps.
++            overlap: std::env::var("KUI_OVERLAP_FRAME").is_ok_and(|v| v.trim() == "1"),
++            #[cfg(target_os = "macos")]
+             link: if wanted {
+                 link::Link::new(window)
+             } else {
+@@ -370,11 +386,26 @@ impl Pacer {
+     pub(crate) fn admit(&mut self, now: Instant, size: (u32, u32)) -> bool {
+         #[cfg(target_os = "macos")]
+         if let Some(link) = &self.link {
++            self.check_after_view = false;
+             let running = in_run(self.last_present, self.last_size, now, size);
++            let tick = link.state().beat.fired.get();
+             let draws = link.state().beat.admit(running);
+             if running {
+                 link.run();
+             }
++            // A continuing animation already has a drawable request in
++            // flight. Start the view on the tick, overlapping the wait.
++            // Defer registering a worker wake until the list is ready.
++            if self.overlap
++                && running
++                && tick
++                && self.drawable_due.is_none()
++                && self.acquire.as_ref().is_some_and(|a| a.animating())
++            {
++                self.check_after_view = true;
++                self.held_since = None;
++                return true;
++            }
+             if !draws && self.drawable_due.is_none() {
+                 self.held_since.get_or_insert(now);
+                 return false;
+@@ -459,6 +490,49 @@ impl Pacer {
+     pub(crate) fn first_drawable_ready(&self) -> bool {
+         self.last_present.is_none() && self.acquire.as_ref().is_some_and(|a| a.has_drawable())
+     }
++    /// Register for exactly one completion if the animation got to
++    /// submission before its drawable. A timeout admitted by the regular
++    /// path already has a deadline and must proceed to the retry logic.
++    #[cfg(target_os = "macos")]
++    pub(super) fn defer_submit(&mut self, frame: super::PreparedFrame) -> bool {
++        if !std::mem::take(&mut self.check_after_view)
++            || self.acquire.as_ref().is_none_or(|a| a.admit())
++        {
++            return false;
++        }
++        self.park_submission(frame, Instant::now());
++        true
++    }
++
++    #[cfg(target_os = "macos")]
++    fn park_submission(&mut self, frame: super::PreparedFrame, now: Instant) {
++        self.drawable_due = Some(now);
++        self.held_since = Some(now);
++        self.prepared.set(Some(frame));
++    }
++
++    #[cfg(target_os = "macos")]
++    pub(super) fn invalidate_prepared(&self) {
++        // Keep the worker and deadline. Its completion will build the
++        // newest view instead of submitting the superseded one. There
++        // is no present to record for the discarded list. Core carries
++        // unread texture drops forward and finishes pending text
++        // maintenance before beginning the replacement frame.
++        self.prepared.set(None);
++    }
++
++    /// Called only for a ready drawable. A fresh redraw may already
++    /// have invalidated the display list while the worker was busy.
++    #[cfg(target_os = "macos")]
++    pub(super) fn resume_prepared(&mut self) -> Option<super::PreparedFrame> {
++        let frame = self.prepared.take()?;
++        self.held_since = None;
++        if let Some(link) = &self.link {
++            link.state().beat.answered();
++        }
++        Some(frame)
++    }
++
+     #[cfg(target_os = "macos")]
+     pub(crate) fn drawable(&mut self) -> (Option<Option<acquire::Drawable>>, Option<Instant>) {
+         (
+@@ -472,6 +546,8 @@ impl Pacer {
+     }
+     #[cfg(target_os = "macos")]
+     pub(crate) fn reset_acquire(&mut self) {
++        self.invalidate_prepared();
++        self.check_after_view = false;
+         self.acquire = None;
+         if self.drawable_due.take().is_some() {
+             self.held_since = None;
+@@ -492,6 +568,7 @@ impl Pacer {
+     /// wake. A window opened idle does not reserve the next drawable.
+     #[cfg(target_os = "macos")]
+     pub(crate) fn prepare_input(&self) {
++        self.invalidate_prepared();
+         if let Some(acquire) = &self.acquire {
+             acquire.request();
+         }
+@@ -515,6 +592,9 @@ impl Pacer {
+         #[cfg(target_os = "macos")]
+         if let Some(since) = self.drawable_due {
+             let at = since + ACQUIRE_MAX;
++            if now >= at {
++                self.invalidate_prepared();
++            }
+             return Some((at, now >= at));
+         }
+         let since = self.held_since?;
+@@ -564,6 +644,12 @@ mod tests {
+             #[cfg(target_os = "macos")]
+             drawable_due: None,
+             #[cfg(target_os = "macos")]
++            prepared: Cell::new(None),
++            #[cfg(target_os = "macos")]
++            check_after_view: false,
++            #[cfg(target_os = "macos")]
++            overlap: true,
++            #[cfg(target_os = "macos")]
+             link: None,
+             last_present: Some(t0),
+             last_size: (800, 600),
+@@ -668,6 +754,64 @@ mod tests {
+         assert_eq!(b.tick(), Tick::Wait, "counted from nothing again");
+     }
+ 
++    #[cfg(target_os = "macos")]
++    #[test]
++    fn parked_frame_is_consumed_once_and_new_input_keeps_the_worker_deadline() {
++        let now = Instant::now();
++        let mut p = Pacer {
++            acquire: None,
++            drawable_due: None,
++            link: None,
++            prepared: Cell::new(None),
++            check_after_view: false,
++            overlap: true,
++            last_present: Some(now),
++            last_size: (800, 600),
++            held_since: None,
++        };
++        let frame = super::super::PreparedFrame {
++            view_ms: 0.25,
++            layout_ms: 0.5,
++            size: winit::dpi::PhysicalSize::new(800, 600),
++        };
++        p.park_submission(frame, now);
++        assert!(p.holding(), "do not start a second animation");
++        let ready = p.resume_prepared().unwrap();
++        assert_eq!(ready.size, frame.size);
++        assert_eq!((ready.view_ms, ready.layout_ms), (0.25, 0.5));
++        assert!(!p.holding());
++        assert!(p.resume_prepared().is_none(), "ignore duplicate wake");
++        assert_eq!(p.drawable().1, Some(now));
++        assert_eq!(p.overdue(now), None);
++
++        p.park_submission(frame, now);
++        p.prepare_input();
++        assert!(p.resume_prepared().is_none(), "input needs a new view");
++        assert_eq!(p.overdue(now), Some((now + ACQUIRE_MAX, false)));
++        assert_eq!(
++            p.overdue(now + ACQUIRE_MAX),
++            Some((now + ACQUIRE_MAX, true))
++        );
++        p.reset_acquire();
++        assert_eq!(p.overdue(now), None);
++
++        p.park_submission(frame, now);
++        assert_eq!(
++            p.overdue(now + ACQUIRE_MAX),
++            Some((now + ACQUIRE_MAX, true))
++        );
++        assert!(
++            p.resume_prepared().is_none(),
++            "timeout invalidates the frame"
++        );
++        p.reset_acquire();
++
++        p.park_submission(frame, now);
++        p.reset_acquire();
++        assert!(p.resume_prepared().is_none(), "surface was replaced");
++        assert!(!p.holding());
++    }
++
+     /// Without a link — any platform but macOS 14+, or pacing turned off —
+     /// every redraw draws, and nothing is ever held.
+     #[test]
+@@ -678,6 +822,12 @@ mod tests {
+             #[cfg(target_os = "macos")]
+             drawable_due: None,
+             #[cfg(target_os = "macos")]
++            prepared: Cell::new(None),
++            #[cfg(target_os = "macos")]
++            check_after_view: false,
++            #[cfg(target_os = "macos")]
++            overlap: true,
++            #[cfg(target_os = "macos")]
+             link: None,
+             last_present: None,
+             last_size: (0, 0),
+diff --git a/crates/kui-native/src/system/fonts/startup_tests.rs b/crates/kui-native/src/system/fonts/startup_tests.rs
+index fbc4cc7..592d36f 100644
+--- a/crates/kui-native/src/system/fonts/startup_tests.rs
++++ b/crates/kui-native/src/system/fonts/startup_tests.rs
+@@ -110,6 +110,15 @@ fn preparing_file_faces_preserves_order_around_invalid_and_in_memory_faces() {
+     db.load_font_file(&last).unwrap();
+     assert_eq!(db.len(), 4);
+ 
++    let groups = super::by_file(&db, usize::MAX, |file, _| {
++        Some((
++            matches!(file.indices, std::borrow::Cow::Borrowed(_)),
++            file.indices.to_vec(),
++        ))
++    });
++    assert_eq!(groups[path.as_path()], (false, vec![0, 1]));
++    assert_eq!(groups[last.as_path()], (true, vec![0]));
++
+     let sources = super::install_sources(&mut db, &[]);
+     let faces: Vec<_> = db.faces().collect();
+     let names: Vec<_> = faces.iter().map(|f| f.families[0].0.as_str()).collect();
+diff --git a/crates/kui-native/src/system/fonts.rs b/crates/kui-native/src/system/fonts.rs
+index 5e23385..e968d12 100644
+--- a/crates/kui-native/src/system/fonts.rs
++++ b/crates/kui-native/src/system/fonts.rs
+@@ -1,5 +1,6 @@
+ use fontdb::{Database, FaceInfo, Source};
+ use kui_core::text::{FontCatalog, FontLoader};
++use std::borrow::Cow;
+ use std::collections::HashMap;
+ use std::fs::File;
+ use std::io::{self, Read, Seek};
+@@ -394,10 +395,12 @@ fn map_snapshot(file: &File) -> Option<memmap2::Mmap> {
+     Some(bytes)
+ }
+ 
+-struct FontFile {
++struct FontFile<'a> {
+     path: Arc<Path>,
+     representative_face: fontdb::ID,
+-    indices: Vec<u32>,
++    // The database owns the common single-face index for the whole scan.
++    // Only a collection needs its own work list.
++    indices: Cow<'a, [u32]>,
+ }
+ 
+ // The scan order selects the default faces. Parallelize only the file
+@@ -405,7 +408,7 @@ struct FontFile {
+ fn by_file<T: Send>(
+     db: &Database,
+     files_per_worker: usize,
+-    visit: impl Fn(&FontFile, &mut Snapshots) -> Option<T> + Sync,
++    visit: impl Fn(&FontFile<'_>, &mut Snapshots) -> Option<T> + Sync,
+ ) -> HashMap<Arc<Path>, T> {
+     let mut groups = HashMap::new();
+     for face in db.faces() {
+@@ -413,10 +416,10 @@ fn by_file<T: Send>(
+             let file = groups.entry(path).or_insert_with(|| FontFile {
+                 path: Arc::from(path.as_path()),
+                 representative_face: face.id,
+-                indices: Vec::new(),
++                indices: Cow::Borrowed(std::slice::from_ref(&face.index)),
+             });
+             if !file.indices.contains(&face.index) {
+-                file.indices.push(face.index);
++                file.indices.to_mut().push(face.index);
+             }
+         }
+     }
+diff --git a/crates/kui-wgpu/README.md b/crates/kui-wgpu/README.md
+index 15c91cf..252d3f1 100644
+--- a/crates/kui-wgpu/README.md
++++ b/crates/kui-wgpu/README.md
+@@ -9,7 +9,10 @@ On unified-memory Macs, `render_metal_drawable` can encode and present a
+ single pass directly on the renderer's Metal queue. It requires a Kui-owned
+ device with mapped frames and an atlas of at most 1024 × 1024. It writes
+ instances into up to three reusable shared buffers and uploads the changed
+-atlas region when the previous reader has finished.
++atlas region when the previous reader has finished. For the initial
++256-wide atlas, Metal allocates the occupied shelf rows rounded up to a
++power of two. A new shelf that exceeds this height triggers a full upload
++into a taller texture. The CPU layout and sample positions stay unchanged.
+ 
+ The build translates the same WGSL into Metal source for two kinds of
+ pass. The simpler shader handles borderless fills, glyphs and atlas images
+@@ -22,7 +25,7 @@ handler to signal when the GPU has finished reading it.
+ 
+ Custom fragments, separate image textures, backgrounds supplied by the
+ runner, group compositing and backdrop effects use wgpu. Direct Metal
+-windows defer the wgpu shader, pipelines, atlas texture and frame buffers
++windows defer the wgpu layouts, samplers, shader, pipelines, atlas texture and frame buffers
+ until a fallback or capture needs them. Set `KUI_NATIVE_METAL=0` before
+ opening a window to use wgpu throughout.
+ 
+diff --git a/crates/kui-wgpu/src/lib.rs b/crates/kui-wgpu/src/lib.rs
+index c7ac3a0..5bce6e4 100644
+--- a/crates/kui-wgpu/src/lib.rs
++++ b/crates/kui-wgpu/src/lib.rs
+@@ -907,6 +907,133 @@ impl Gpu {
+     }
+ }
+ 
++// Direct Metal frames have their own bindings. Keep this cache separate
++// from the frame slots so an atlas resize can rebuild slot bind groups
++// without borrowing the rest of the renderer.
++#[derive(Default)]
++struct LazyBindings(std::sync::OnceLock<Bindings>);
++
++impl LazyBindings {
++    fn get(&self, gpu: &Gpu) -> &Bindings {
++        self.0.get_or_init(|| Bindings::new(gpu.device()))
++    }
++}
++
++struct Bindings {
++    quad_layout: wgpu::PipelineLayout,
++    bind_layout: wgpu::BindGroupLayout,
++    /// The two samplers every group-0 bind group carries: linear at
++    /// binding 2, nearest at 3.
++    samplers: Samplers,
++    /// What a fragment pipeline is built against: kui's vertex stage and
++    /// the two-group layout. Built once per renderer, handed to the
++    /// device's shared cache.
++    fragment_layouts: FragmentLayouts,
++    /// Group 1 of a fragment pipeline: its parameter slot in the frame
++    /// slot's buffer, picked by dynamic offset.
++    fragment_bind_layout: wgpu::BindGroupLayout,
++}
++
++impl Bindings {
++    fn new(device: &wgpu::Device) -> Self {
++        let bind_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
++            label: Some("kui.globals"),
++            entries: &[
++                wgpu::BindGroupLayoutEntry {
++                    binding: 0,
++                    visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
++                    ty: wgpu::BindingType::Buffer {
++                        ty: wgpu::BufferBindingType::Uniform,
++                        has_dynamic_offset: false,
++                        min_binding_size: None,
++                    },
++                    count: None,
++                },
++                wgpu::BindGroupLayoutEntry {
++                    binding: 1,
++                    visibility: wgpu::ShaderStages::FRAGMENT,
++                    ty: wgpu::BindingType::Texture {
++                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
++                        view_dimension: wgpu::TextureViewDimension::D2,
++                        multisampled: false,
++                    },
++                    count: None,
++                },
++                wgpu::BindGroupLayoutEntry {
++                    binding: 2,
++                    visibility: wgpu::ShaderStages::FRAGMENT,
++                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
++                    count: None,
++                },
++                wgpu::BindGroupLayoutEntry {
++                    binding: 3,
++                    visibility: wgpu::ShaderStages::FRAGMENT,
++                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
++                    count: None,
++                },
++            ],
++        });
++
++        let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
++            label: Some("kui"),
++            bind_group_layouts: &[Some(&bind_layout)],
++            immediate_size: 0,
++        });
++
++        let samplers = Samplers {
++            linear: device.create_sampler(&wgpu::SamplerDescriptor {
++                label: Some("kui.linear"),
++                mag_filter: wgpu::FilterMode::Linear,
++                min_filter: wgpu::FilterMode::Linear,
++                ..Default::default()
++            }),
++            nearest: device.create_sampler(&wgpu::SamplerDescriptor {
++                label: Some("kui.nearest"),
++                mag_filter: wgpu::FilterMode::Nearest,
++                min_filter: wgpu::FilterMode::Nearest,
++                ..Default::default()
++            }),
++        };
++
++        // Fragments: one uniform slot per draw in the frame slot, picked by
++        // dynamic offset, and the layout their pipelines are built
++        // against. Each frame slot reserves room for at least sixteen
++        // parameters. Pipelines are built on first use.
++        let fragment_bind_layout =
++            device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
++                label: Some("kui.fragment.params"),
++                entries: &[wgpu::BindGroupLayoutEntry {
++                    binding: 0,
++                    visibility: wgpu::ShaderStages::FRAGMENT,
++                    ty: wgpu::BindingType::Buffer {
++                        ty: wgpu::BufferBindingType::Uniform,
++                        has_dynamic_offset: true,
++                        min_binding_size: std::num::NonZeroU64::new(std::mem::size_of::<
++                            FragmentParams,
++                        >()
++                            as u64),
++                    },
++                    count: None,
++                }],
++            });
++        let fragment_layouts = FragmentLayouts {
++            vertex: Default::default(),
++            pipeline: device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
++                label: Some("kui.fragment"),
++                bind_group_layouts: &[Some(&bind_layout), Some(&fragment_bind_layout)],
++                immediate_size: 0,
++            }),
++        };
++        Self {
++            quad_layout: pipeline_layout,
++            bind_layout,
++            samplers,
++            fragment_layouts,
++            fragment_bind_layout,
++        }
++    }
++}
++
+ /// What building a fragment pipeline needs besides its own source: kui's
+ /// vertex stage, and the layout that puts the globals at group 0 and the
+ /// parameters at group 1.
+@@ -1019,7 +1146,7 @@ pub struct Renderer {
+     frame_label: Option<(u64, u64)>,
+     #[cfg(target_os = "macos")]
+     metal_submit: Option<metal::Submit>,
+-    quad_layout: wgpu::PipelineLayout,
++    bindings: LazyBindings,
+     blend: wgpu::BlendState,
+     specialize: bool,
+     quads: std::sync::OnceLock<QuadPipelines>,
+@@ -1030,10 +1157,6 @@ pub struct Renderer {
+     slot: usize,
+     /// A host encoder still references this renderer's mutable frame resources.
+     recording: Option<ImageReads>,
+-    bind_layout: wgpu::BindGroupLayout,
+-    /// The two samplers every group-0 bind group carries: linear at
+-    /// binding 2, nearest at 3.
+-    samplers: Samplers,
+     /// Per texture-backed image this window has drawn: the device's
+     /// texture, and a bind group of this window's own — group 0 with that
+     /// texture in the atlas's place and a globals copy whose `atlas_size`
+@@ -1061,13 +1184,6 @@ pub struct Renderer {
+     /// Scratch only when opacity groups require patching after packing.
+     instances: Vec<Instance>,
+     visibility: batches::Visibility,
+-    /// What a fragment pipeline is built against: kui's vertex stage and
+-    /// the two-group layout. Built once per renderer, handed to the
+-    /// device's shared cache.
+-    fragment_layouts: FragmentLayouts,
+-    /// Group 1 of a fragment pipeline: its parameter slot in the frame
+-    /// slot's buffer, picked by dynamic offset.
+-    fragment_bind_layout: wgpu::BindGroupLayout,
+     /// The alignment slots are padded to; `dynamic_offset` steps by it.
+     uniform_align: u32,
+     /// Scratch for one frame's padded parameter slots.
+@@ -1659,99 +1775,11 @@ impl Renderer {
+             wgpu::BlendState::ALPHA_BLENDING
+         };
+ 
+-        let bind_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+-            label: Some("kui.globals"),
+-            entries: &[
+-                wgpu::BindGroupLayoutEntry {
+-                    binding: 0,
+-                    visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
+-                    ty: wgpu::BindingType::Buffer {
+-                        ty: wgpu::BufferBindingType::Uniform,
+-                        has_dynamic_offset: false,
+-                        min_binding_size: None,
+-                    },
+-                    count: None,
+-                },
+-                wgpu::BindGroupLayoutEntry {
+-                    binding: 1,
+-                    visibility: wgpu::ShaderStages::FRAGMENT,
+-                    ty: wgpu::BindingType::Texture {
+-                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+-                        view_dimension: wgpu::TextureViewDimension::D2,
+-                        multisampled: false,
+-                    },
+-                    count: None,
+-                },
+-                wgpu::BindGroupLayoutEntry {
+-                    binding: 2,
+-                    visibility: wgpu::ShaderStages::FRAGMENT,
+-                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+-                    count: None,
+-                },
+-                wgpu::BindGroupLayoutEntry {
+-                    binding: 3,
+-                    visibility: wgpu::ShaderStages::FRAGMENT,
+-                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+-                    count: None,
+-                },
+-            ],
+-        });
+-
+-        let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+-            label: Some("kui"),
+-            bind_group_layouts: &[Some(&bind_layout)],
+-            immediate_size: 0,
+-        });
+-
+         let specialization = std::env::var("KUI_SPECIALIZE");
+         let specialize = specialization.as_deref() == Ok("1")
+             || (gpu.adapter().get_info().backend == wgpu::Backend::Metal
+                 && specialization.as_deref() != Ok("0"));
+         let atlas_size = kui_core::atlas::ATLAS_SIZE;
+-        let samplers = Samplers {
+-            linear: device.create_sampler(&wgpu::SamplerDescriptor {
+-                label: Some("kui.linear"),
+-                mag_filter: wgpu::FilterMode::Linear,
+-                min_filter: wgpu::FilterMode::Linear,
+-                ..Default::default()
+-            }),
+-            nearest: device.create_sampler(&wgpu::SamplerDescriptor {
+-                label: Some("kui.nearest"),
+-                mag_filter: wgpu::FilterMode::Nearest,
+-                min_filter: wgpu::FilterMode::Nearest,
+-                ..Default::default()
+-            }),
+-        };
+-
+-        // Fragments: one uniform slot per draw in the frame slot, picked by
+-        // dynamic offset, and the layout their pipelines are built
+-        // against. Each frame slot reserves room for at least sixteen
+-        // parameters. Pipelines are built on first use.
+-        let fragment_bind_layout =
+-            device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+-                label: Some("kui.fragment.params"),
+-                entries: &[wgpu::BindGroupLayoutEntry {
+-                    binding: 0,
+-                    visibility: wgpu::ShaderStages::FRAGMENT,
+-                    ty: wgpu::BindingType::Buffer {
+-                        ty: wgpu::BufferBindingType::Uniform,
+-                        has_dynamic_offset: true,
+-                        min_binding_size: std::num::NonZeroU64::new(std::mem::size_of::<
+-                            FragmentParams,
+-                        >()
+-                            as u64),
+-                    },
+-                    count: None,
+-                }],
+-            });
+-        let fragment_layouts = FragmentLayouts {
+-            vertex: Default::default(),
+-            pipeline: device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+-                label: Some("kui.fragment"),
+-                bind_group_layouts: &[Some(&bind_layout), Some(&fragment_bind_layout)],
+-                immediate_size: 0,
+-            }),
+-        };
+         // The *device's* limit, not the adapter's: the device is opened with
+         // `Limits::default()`, whose `min_uniform_buffer_offset_alignment` is
+         // 256, and validation holds a dynamic offset to what the device asked
+@@ -1770,15 +1798,13 @@ impl Renderer {
+             surface,
+             config,
+             frame_label: None,
+-            quad_layout: pipeline_layout,
++            bindings: LazyBindings::default(),
+             blend,
+             specialize,
+             quads: std::sync::OnceLock::new(),
+             slots: Vec::new(),
+             slot: 0,
+             recording: None,
+-            bind_layout,
+-            samplers,
+             texture_binds: Default::default(),
+             texture_epoch: 0,
+             image_frame: 0,
+@@ -1795,8 +1821,6 @@ impl Renderer {
+             capture_target: None,
+             instances: Vec::new(),
+             visibility: batches::Visibility::default(),
+-            fragment_layouts,
+-            fragment_bind_layout,
+             uniform_align,
+             fragment_bytes: Vec::new(),
+             clear_color: wgpu::Color {
+@@ -1828,11 +1852,12 @@ impl Renderer {
+ 
+     fn quad_pipelines(&self) -> &QuadPipelines {
+         self.quads.get_or_init(|| {
++            let bindings = self.bindings.get(&self.gpu);
+             let build = |kind| {
+                 quad_pipeline(
+                     self.gpu.device(),
+-                    &self.quad_layout,
+-                    self.fragment_layouts.vertex(&self.gpu),
++                    &bindings.quad_layout,
++                    bindings.fragment_layouts.vertex(&self.gpu),
+                     self.config.format,
+                     self.blend,
+                     kind,
+@@ -1960,7 +1985,9 @@ impl Renderer {
+                 },
+                 wgpu::BindGroupEntry {
+                     binding: 2,
+-                    resource: wgpu::BindingResource::Sampler(&self.samplers.linear),
++                    resource: wgpu::BindingResource::Sampler(
++                        &self.bindings.get(&self.gpu).samplers.linear,
++                    ),
+                 },
+             ],
+         });
+@@ -2115,13 +2142,14 @@ impl Renderer {
+             return;
+         }
+         let view = atlas.create_view(&wgpu::TextureViewDescriptor::default());
++        let bindings = self.bindings.get(&self.gpu);
+         for slot in &mut self.slots {
+             slot.bind = create_bind_group(
+                 self.gpu.device(),
+-                &self.bind_layout,
++                &bindings.bind_layout,
+                 &globals_binding(&slot.buf),
+                 &view,
+-                &self.samplers,
++                &bindings.samplers,
+             );
+         }
+     }
+@@ -2196,16 +2224,17 @@ impl Renderer {
+             }
+         };
+         let frags = self.fragment_bytes.len() / self.uniform_align as usize;
++        let bindings = self.bindings.get(&self.gpu);
+         let kit = SlotKit {
+             device: self.gpu.device(),
+             mapped: self.gpu.0.mapped_frames,
+-            layout: &self.bind_layout,
+-            frag_layout: &self.fragment_bind_layout,
++            layout: &bindings.bind_layout,
++            frag_layout: &bindings.fragment_bind_layout,
+             atlas: self
+                 .atlas_tex
+                 .as_ref()
+                 .expect("atlas initialized before drawing"),
+-            samplers: &self.samplers,
++            samplers: &bindings.samplers,
+             align: self.uniform_align,
+         };
+         if self.slots.is_empty() {
+@@ -3193,12 +3222,13 @@ impl Renderer {
+                         usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                         mapped_at_creation: false,
+                     });
++                    let bindings = self.bindings.get(&self.gpu);
+                     let bind = create_bind_group(
+                         device,
+-                        &self.bind_layout,
++                        &bindings.bind_layout,
+                         &globals_buf.as_entire_buffer_binding(),
+                         &texture.view,
+-                        &self.samplers,
++                        &bindings.samplers,
+                     );
+                     self.texture_binds.insert(
+                         id,
+@@ -3239,8 +3269,12 @@ impl Renderer {
+         for (draw, source) in dl.fragments.iter().zip(&dl.fragment_sources) {
+             let id = draw.id.to_ffi();
+             fragment_pipelines.entry(id).or_insert_with(|| {
+-                self.gpu
+-                    .fragment_pipeline(id, source, self.config.format, &self.fragment_layouts)
++                self.gpu.fragment_pipeline(
++                    id,
++                    source,
++                    self.config.format,
++                    &self.bindings.get(&self.gpu).fragment_layouts,
++                )
+             });
+         }
+         #[cfg(test)]
+@@ -3303,14 +3337,15 @@ impl Renderer {
+             [None, None]
+         } else {
+             let frame = &self.slots[self.slot];
++            let bindings = self.bindings.get(&self.gpu);
+             [0, 1].map(|t| {
+                 self.group_targets.view(t).map(|view| {
+                     create_bind_group(
+                         self.gpu.device(),
+-                        &self.bind_layout,
++                        &bindings.bind_layout,
+                         &globals_binding(&frame.buf),
+                         view,
+-                        &self.samplers,
++                        &bindings.samplers,
+                     )
+                 })
+             })
+@@ -4065,6 +4100,31 @@ mod tests {
+         }
+     }
+ 
++    #[test]
++    fn first_capture_builds_deferred_wgpu_resources_once() {
++        let Some(gpu) = test_gpu() else { return };
++        let mut renderer = Renderer::windowless(&gpu, wgpu::TextureFormat::Rgba8Unorm).unwrap();
++        // Windowless renderers are eager. Return to the state a direct
++        // Metal window has before its first fallback or capture.
++        assert!(renderer.quads.take().is_some());
++        assert!(renderer.bindings.0.take().is_some());
++        renderer.atlas_tex = None;
++        let mut core = kui_core::Core::new();
++        let mut ui = core.frame(kui_core::Size::new(16., 16.), 1.);
++        ui.leaf(
++            kui_core::NodeSpec::column()
++                .fill()
++                .bg(kui_core::Color::WHITE),
++        );
++        ui.finish();
++        let (dl, atlas) = core.drawn();
++        let first = renderer.capture(dl, atlas).unwrap();
++        assert!(first.rgba.iter().all(|&byte| byte == 255));
++        let layout = renderer.bindings.0.get().unwrap().bind_layout.clone();
++        assert_eq!(renderer.capture(dl, atlas).unwrap(), first);
++        assert_eq!(renderer.bindings.0.get().unwrap().bind_layout, layout);
++    }
++
+     #[test]
+     fn loaded_attachment_without_copy_source_skips_only_the_blur() {
+         let Some(gpu) = test_gpu() else { return };
+diff --git a/crates/kui-wgpu/src/metal/submit.rs b/crates/kui-wgpu/src/metal/submit.rs
+index 15b34a8..3a2f499 100644
+--- a/crates/kui-wgpu/src/metal/submit.rs
++++ b/crates/kui-wgpu/src/metal/submit.rs
+@@ -153,6 +153,7 @@ impl Slot {
+ 
+ struct Page {
+     texture: Retained<Texture>,
++    height: usize,
+     id: u64,
+     epoch: u64,
+     rev: u64,
+@@ -223,8 +224,23 @@ impl Submit {
+         if side == 0 || side > MAX_SHARED_SIDE || atlas.pixels.len() != side * side * 4 {
+             return None;
+         }
++        // Keep the CPU shelf layout intact. The first atlas often uses
++        // only a few rows. Mirror those plus padding, rounded up so the UV
++        // scale stays an exact power of two. A larger page already grew
++        // to accommodate a busy working set, so upload it at full height.
++        let height = if atlas.size == kui_core::atlas::ATLAS_SIZE {
++            atlas.occupied_rows().max(16).next_power_of_two() as usize
++        } else {
++            side
++        };
++        if height > side {
++            return None;
++        }
+         let same_page = self.page.as_ref().is_some_and(|p| {
+-            p.id == atlas.id() && p.epoch == atlas.epoch && p.texture.width() == side
++            p.id == atlas.id()
++                && p.epoch == atlas.epoch
++                && p.texture.width() == side
++                && p.height >= height
+         });
+         if same_page && !atlas.dirty && self.page.as_ref()?.rev == atlas.rev {
+             return Some(());
+@@ -238,13 +254,14 @@ impl Submit {
+             // SAFETY: dimensions checked against the atlas limit above.
+             unsafe {
+                 desc.setWidth(side);
+-                desc.setHeight(side);
++                desc.setHeight(height);
+             }
+             desc.setPixelFormat(MTLPixelFormat::RGBA8Unorm);
+             desc.setStorageMode(MTLStorageMode::Shared);
+             desc.setUsage(MTLTextureUsage::ShaderRead);
+             self.page = Some(Page {
+                 texture: device.newTextureWithDescriptor(&desc)?,
++                height,
+                 id: atlas.id(),
+                 epoch: atlas.epoch,
+                 rev: atlas.rev,
+@@ -252,9 +269,9 @@ impl Submit {
+         }
+         let page = self.page.as_mut()?;
+         let [x, y, w, h] = rect
+-            .unwrap_or([0, 0, atlas.size, atlas.size])
++            .unwrap_or([0, 0, atlas.size, page.height as u32])
+             .map(|v| v as usize);
+-        if w == 0 || h == 0 || x + w > side || y + h > side {
++        if w == 0 || h == 0 || x + w > side || y + h > page.height {
+             return None;
+         }
+         let bytes = NonNull::from(atlas.pixels.get((y * side + x) * 4)?).cast();
+@@ -318,7 +335,7 @@ impl Submit {
+             )?);
+         }
+         let pipeline = variant.as_ref()?;
+-        let page = &self.page.as_ref()?.texture;
++        let page = self.page.as_ref()?;
+         let capacity = self.slots.get(slot).map_or(0, |s| s.buffer.length());
+         if capacity < size || (capacity > 1024 * 1024 && size < capacity / 4) {
+             let length = size.next_multiple_of(4096);
+@@ -337,7 +354,7 @@ impl Submit {
+         let slot = &self.slots[slot];
+         let globals = Globals {
+             viewport: [dl.viewport.w.max(1.), dl.viewport.h.max(1.)],
+-            atlas_size: [atlas.size as f32; 2],
++            atlas_size: [atlas.size as f32, page.height as f32],
+             time: dl.time,
+             scale: dl.scale,
+             _pad: [0.; 2],
+@@ -374,7 +391,7 @@ impl Submit {
+                 encoder.setVertexBuffer_offset_atIndex(Some(&slot.buffer), 0, 0);
+                 encoder.setVertexBuffer_offset_atIndex(Some(&slot.buffer), OFFSET, 1);
+                 encoder.setFragmentBuffer_offset_atIndex(Some(&slot.buffer), 0, 0);
+-                encoder.setFragmentTexture_atIndex(Some(page), 0);
++                encoder.setFragmentTexture_atIndex(Some(&page.texture), 0);
+                 encoder.setFragmentSamplerState_atIndex(Some(&pipeline.linear), 0);
+                 encoder.setFragmentSamplerState_atIndex(Some(&pipeline.nearest), 1);
+                 encoder.drawPrimitives_vertexStart_vertexCount_instanceCount(
+@@ -529,6 +546,26 @@ mod tests {
+             assert_eq!(differences, 0, "frame {i}");
+             atlas.mark_uploaded();
+         }
++        // Growing into a previously absent shelf needs a full upload,
++        // even if another consumer cleared the dirty rectangle.
++        let mut mirror = Submit::default();
++        let mut sheet = GlyphAtlas::new();
++        sheet.get_or_insert_path(1, 8, 8, || vec![127; 64]).unwrap();
++        mirror.sync_atlas(&device, &sheet).unwrap();
++        let initial = mirror.page.as_ref().unwrap();
++        assert_eq!(initial.height, 16);
++        assert_eq!(initial.texture.height(), initial.height);
++        let first = initial.texture.clone();
++        sheet.mark_uploaded();
++        sheet
++            .get_or_insert_path(2, 32, 64, || vec![255; 2048])
++            .unwrap();
++        sheet.mark_uploaded();
++        mirror.sync_atlas(&device, &sheet).unwrap();
++        let grown = mirror.page.as_ref().unwrap();
++        assert_eq!(grown.height, 128);
++        assert_eq!(grown.texture.height(), grown.height);
++        assert_ne!(Retained::as_ptr(&first), Retained::as_ptr(&grown.texture));
+         // Hold the encoded commands so the GPU can't make a slot ready
+         // before the next atlas edit. Each edit needs a private page.
+         let mut pending = Vec::new();

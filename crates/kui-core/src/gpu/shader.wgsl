@@ -5,6 +5,10 @@
 //DUAL:enable dual_source_blending;
 
 override KUI_KIND: i32 = -1;
+// Direct Metal can omit unused interpolants for passes without inner
+// clips, borders, segments, shadows or group pictures. Other renderers
+// always compile the full variant.
+const KUI_PLAIN: bool = false;
 
 // Must stay byte for byte what `kui_core::fragment::PRELUDE` declares as
 // `KuiGlobals`, because a fragment pipeline binds this same buffer at
@@ -47,6 +51,7 @@ struct Instance {
     @location(7) radii: vec4<f32>,
     // radii of the clip itself, same order; all zero = a plain rect clip
     @location(8) clip_radii: vec4<f32>,
+    //BEGIN_FULL
     // the turn every quad of its clip entry is drawn through (ADR 0043):
     // angle in radians (clockwise, y down), scale, tx, ty — the identity
     // (0, 1, 0, 0) on a frame that turns nothing
@@ -59,6 +64,7 @@ struct Instance {
     // scaleY): sx, sy, shear, unused - p becomes (sx·x + shear·y, sy·y);
     // the identity (1, 1, 0, 0) on a frame that stretches nothing
     @location(12) stretch: vec4<f32>,
+    //END_FULL
 };
 
 struct VsOut {
@@ -117,6 +123,7 @@ fn vs_main(@builtin(vertex_index) vi: u32, inst: Instance) -> VsOut {
     // nothing pays nine multiplies a vertex and no divergence. `pre` keeps
     // the corner before the turn.
     let pre = px;
+    //BEGIN_FULL
     let xs = vec2<f32>(cos(inst.xform.x), sin(inst.xform.x));
     let st = vec2<f32>(
         pre.x * inst.stretch.x + pre.y * inst.stretch.z,
@@ -124,6 +131,7 @@ fn vs_main(@builtin(vertex_index) vi: u32, inst: Instance) -> VsOut {
     );
     let sp = st * inst.xform.y;
     px = vec2<f32>(sp.x * xs.x - sp.y * xs.y, sp.x * xs.y + sp.y * xs.x) + inst.xform.zw;
+    //END_FULL
     let ndc = vec2<f32>(
         px.x / globals.viewport.x * 2.0 - 1.0,
         1.0 - px.y / globals.viewport.y * 2.0,
@@ -136,14 +144,20 @@ fn vs_main(@builtin(vertex_index) vi: u32, inst: Instance) -> VsOut {
     out.color = inst.color;
     out.border_color = inst.border_color;
     out.params = inst.params;
-    out.uv = (inst.uv.xy + corner * inst.uv.zw) / globals.atlas_size;
+    // Nearest images must reach floor() in texel space. Normalizing
+    // vertices first can move an exact boundary below its integer on
+    // a non-power-of-two page, such as the 384-wide atlas.
+    let texel = inst.uv.xy + corner * inst.uv.zw;
+    out.uv = select(texel / globals.atlas_size, texel, k == 3u && inst.params.y > 0.5);
     out.clip = inst.clip;
     out.radii = inst.radii;
     out.clip_radii = inst.clip_radii;
     out.seg = inst.uv;
     out.pre = pre;
+    //BEGIN_FULL
     out.inner = inst.inner;
     out.inner_radii = inst.inner_radii;
+    //END_FULL
     out.screen = px;
     return out;
 }
@@ -229,14 +243,16 @@ fn shade(in: VsOut) -> Shaded {
     // are turned on screen, so a square one is ramped over `AA` as a
     // rounded one is, or it stairs (backlog RG155).
     let q = in.pre;
-    if all(in.inner_radii <= vec4<f32>(0.0)) {
-        let ih = in.inner.zw * 0.5;
-        let iq = abs(q - (in.inner.xy + ih)) - ih;
-        inside *= 1.0 - smoothstep(-AA, AA, max(iq.x, iq.y));
-    } else {
-        let ih = in.inner.zw * 0.5;
-        let id = sd_rounded_box(q - (in.inner.xy + ih), ih, in.inner_radii);
-        inside *= 1.0 - smoothstep(-AA, AA, id);
+    if !KUI_PLAIN {
+        if all(in.inner_radii <= vec4<f32>(0.0)) {
+            let ih = in.inner.zw * 0.5;
+            let iq = abs(q - (in.inner.xy + ih)) - ih;
+            inside *= 1.0 - smoothstep(-AA, AA, max(iq.x, iq.y));
+        } else {
+            let ih = in.inner.zw * 0.5;
+            let id = sd_rounded_box(q - (in.inner.xy + ih), ih, in.inner_radii);
+            inside *= 1.0 - smoothstep(-AA, AA, id);
+        }
     }
 
     var kind = u32(in.params.z + 0.5);
@@ -274,7 +290,7 @@ fn shade(in: VsOut) -> Shaded {
         return Shaded(in.color.rgb, mask * in.color.a * inside);
     }
 
-    if kind == 8u {
+    if !KUI_PLAIN && kind == 8u {
         // A group's picture (ADR 0056): the texels its pass drew, found
         // `seg.xy` from this pixel's place in the frame. They are
         // premultiplied (drawn over nothing), so straightened here for
@@ -284,7 +300,7 @@ fn shade(in: VsOut) -> Shaded {
         return Shaded(rgb, vec3<f32>(t.a * in.color.a * inside));
     }
 
-    if kind == 6u {
+    if !KUI_PLAIN && kind == 6u {
         // A round-capped stroke between two endpoints, in the quad's own
         // space (the framebuffer's when nothing turns): the capsule SDF
         // against the fragment's position before the turn, half the stroke
@@ -300,7 +316,7 @@ fn shade(in: VsOut) -> Shaded {
     // share the SDF so radius rounds their corners too.
     let half = in.size * 0.5;
 
-    if kind == 5u {
+    if !KUI_PLAIN && kind == 5u {
         // Drop shadow: the quad is the shadow's shape inflated by `blur`
         // on every side, so inset by the same amount to get the shape back
         // and ramp the edge over the blur. A linear-ish ramp, not a true
@@ -335,7 +351,7 @@ fn shade(in: VsOut) -> Shaded {
         // Registered image tinted by color (white = as-is).
         // Sampling a texel center gives nearest filtering with the same sampler
         // as linear images. GLES requires one sampler per texture in a shader.
-        let center = (floor(in.uv * globals.atlas_size) + 0.5) / globals.atlas_size;
+        let center = (floor(in.uv) + 0.5) / globals.atlas_size;
         let uv = select(in.uv, center, in.params.y > 0.5);
         let t = textureSampleLevel(atlas_tex, atlas_smp, uv, 0.0);
         return Shaded(t.rgb * in.color.rgb, vec3<f32>(t.a * in.color.a * coverage * inside));
@@ -343,7 +359,7 @@ fn shade(in: VsOut) -> Shaded {
 
     var rgba = in.color;
     let bw = in.params.y;
-    if bw > 0.0 {
+    if !KUI_PLAIN && bw > 0.0 {
         let border_mix = 1.0 - smoothstep(-bw - AA, -bw + AA, d);
         rgba = mix(in.border_color, in.color, border_mix);
         // Border-only nodes (transparent fill) still show their outline.

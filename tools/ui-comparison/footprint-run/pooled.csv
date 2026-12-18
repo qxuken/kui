@@ -1,0 +1,7 @@
+scene,build,callbacks,zero_time,submit_p95_ms,intervals,present_p95_ms,present_over_12.5_ms,delay_p50_ms,delay_p95_ms
+repeat,before,1077,0,9.0182,1074,8.3336,3,31.8553,32.2395
+repeat,gpui,1077,0,8.8893,1074,8.3337,3,31.9944,32.2683
+repeat,kui,1079,0,9.0603,1076,8.3336,1,31.9804,32.3491
+text,before,1079,0,9.0558,1076,8.3336,1,31.6199,32.0192
+text,gpui,1078,0,9.0726,1075,8.336,2,31.3253,31.7084
+text,kui,1080,0,8.9275,1077,8.3336,0,31.962,32.296

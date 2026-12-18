@@ -1,0 +1,44 @@
+<!doctype html>
+<meta charset="utf-8">
+<style>
+  body { margin: 0; font: 14px/20px system-ui }
+  section { white-space: pre; display: flex }
+  i { width: 5px; height: 5px }
+</style>
+<body>
+<script>
+const scene = new URLSearchParams(location.search).get('scene')
+const grid = scene === 'grid'
+const items = []
+let n = 0
+for (let y = 0; y < (grid ? 100 : 25); y++) {
+  const row = document.createElement('section')
+  document.body.append(row)
+  if (grid) {
+    for (let x = 0; x < 100; x++) {
+      const cell = document.createElement('i')
+      items.push(cell)
+      row.append(cell)
+    }
+  } else {
+    items.push(row)
+  }
+}
+function render() {
+  if (grid) {
+    for (let y = 0; y < 100; y++) {
+      for (let x = 0; x < 100; x++) {
+        items[y*100+x].style.backgroundColor = `rgb(${(x+y+n)%128+64},132,174)`
+      }
+    }
+  } else {
+    for (let i = 0; i < 25; i++) {
+      items[i].textContent = `Worker ${String(i).padStart(2,'0')}    completed ${String((n+i*11)%100000).padStart(5,'0')} jobs`
+    }
+  }
+  if (scene !== 'repeat') n++
+  if (scene !== 'idle') requestAnimationFrame(render)
+  console.log('sample ' + Math.round(performance.now()*1000))
+}
+render()
+</script>

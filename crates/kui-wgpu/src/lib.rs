@@ -179,6 +179,10 @@ struct GpuInner {
     /// Whether a frame's instances and globals are written into mapped
     /// buffers rather than copied in by `write_buffer` ([`FrameSlot`]).
     mapped_frames: bool,
+    /// Only Metal devices opened here can submit directly and compile on
+    /// worker threads. A host may rely on a thread-local validation scope.
+    #[cfg(target_os = "macos")]
+    owned_metal: bool,
     /// One pipeline per registered fragment per surface format, built the
     /// first time a frame draws it (about 0.2 ms, paid once) and shared by
     /// every window on this device, dropped when a frame's list says the
@@ -230,6 +234,17 @@ impl ImageTexture {
         reads.push(rev.clone());
         true
     }
+}
+
+// Keep the profiler's window/frame correlation without allocating a
+// temporary String for each encoder and render pass. Two u64 values
+// need at most 40 decimal digits, plus the 18 bytes of punctuation/text.
+fn format_label(storage: &mut [u8; 64], window: u64, frame: u64) -> &str {
+    use std::io::Write;
+    let mut remaining = &mut storage[..];
+    write!(remaining, "kui.window.{window}.frame.{frame}").unwrap();
+    let used = 64 - remaining.len();
+    std::str::from_utf8(&storage[..used]).unwrap()
 }
 
 /// How a [`Gpu`] is opened: what its surfaces must be able to do, decided
@@ -330,22 +345,25 @@ impl Gpu {
         target: impl Into<wgpu::SurfaceTarget<'static>>,
         options: GpuOptions,
     ) -> Result<(Self, wgpu::Surface<'static>), Box<dyn std::error::Error>> {
-        Self::with_surface(target.into(), options, |gpu, surface| async {
-            Ok((gpu, surface))
-        })
+        Self::with_surface(
+            target.into(),
+            options,
+            Self::instance_descriptor(options),
+            |gpu, surface| async { Ok((gpu, surface)) },
+        )
         .await
     }
 
     async fn with_surface<T, F>(
         target: wgpu::SurfaceTarget<'static>,
         options: GpuOptions,
+        desc: wgpu::InstanceDescriptor,
         finish: impl Fn(Self, wgpu::Surface<'static>) -> F,
     ) -> Result<T, Box<dyn std::error::Error>>
     where
         F: Future<Output = Result<T, Box<dyn std::error::Error>>>,
     {
         report_faults();
-        let desc = Self::instance_descriptor(options);
         let try_backend = |desc, target| {
             let finish = &finish;
             async move {
@@ -442,6 +460,8 @@ impl Gpu {
             alpha: !cfg!(windows),
             dual_source: features.contains(wgpu::Features::DUAL_SOURCE_BLENDING),
             mapped_frames,
+            #[cfg(target_os = "macos")]
+            owned_metal: false,
             fragment_pipelines: Default::default(),
             textures: Default::default(),
             texture_epoch: Default::default(),
@@ -569,6 +589,8 @@ impl Gpu {
             }
         });
         Ok(Self(std::sync::Arc::new(GpuInner {
+            #[cfg(target_os = "macos")]
+            owned_metal: adapter.get_info().backend == wgpu::Backend::Metal,
             instance,
             adapter,
             device,
@@ -847,7 +869,7 @@ impl Gpu {
                 label: Some("kui.fragment"),
                 layout: Some(&layouts.pipeline),
                 vertex: wgpu::VertexState {
-                    module: &layouts.vertex,
+                    module: layouts.vertex(self),
                     entry_point: Some("vs_main"),
                     compilation_options: Default::default(),
                     buffers: &[Some(instance_buffer_layout(&INSTANCE_ATTRS))],
@@ -885,12 +907,151 @@ impl Gpu {
     }
 }
 
+// Direct Metal frames have their own bindings. Keep this cache separate
+// from the frame slots so an atlas resize can rebuild slot bind groups
+// without borrowing the rest of the renderer.
+#[derive(Default)]
+struct LazyBindings(std::sync::OnceLock<Bindings>);
+
+impl LazyBindings {
+    fn get(&self, gpu: &Gpu) -> &Bindings {
+        self.0.get_or_init(|| Bindings::new(gpu.device()))
+    }
+}
+
+struct Bindings {
+    quad_layout: wgpu::PipelineLayout,
+    bind_layout: wgpu::BindGroupLayout,
+    /// The two samplers every group-0 bind group carries: linear at
+    /// binding 2, nearest at 3.
+    samplers: Samplers,
+    /// What a fragment pipeline is built against: kui's vertex stage and
+    /// the two-group layout. Built once per renderer, handed to the
+    /// device's shared cache.
+    fragment_layouts: FragmentLayouts,
+    /// Group 1 of a fragment pipeline: its parameter slot in the frame
+    /// slot's buffer, picked by dynamic offset.
+    fragment_bind_layout: wgpu::BindGroupLayout,
+}
+
+impl Bindings {
+    fn new(device: &wgpu::Device) -> Self {
+        let bind_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("kui.globals"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 2,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 3,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+            ],
+        });
+
+        let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("kui"),
+            bind_group_layouts: &[Some(&bind_layout)],
+            immediate_size: 0,
+        });
+
+        let samplers = Samplers {
+            linear: device.create_sampler(&wgpu::SamplerDescriptor {
+                label: Some("kui.linear"),
+                mag_filter: wgpu::FilterMode::Linear,
+                min_filter: wgpu::FilterMode::Linear,
+                ..Default::default()
+            }),
+            nearest: device.create_sampler(&wgpu::SamplerDescriptor {
+                label: Some("kui.nearest"),
+                mag_filter: wgpu::FilterMode::Nearest,
+                min_filter: wgpu::FilterMode::Nearest,
+                ..Default::default()
+            }),
+        };
+
+        // Fragments: one uniform slot per draw in the frame slot, picked by
+        // dynamic offset, and the layout their pipelines are built
+        // against. Each frame slot reserves room for at least sixteen
+        // parameters. Pipelines are built on first use.
+        let fragment_bind_layout =
+            device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                label: Some("kui.fragment.params"),
+                entries: &[wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: true,
+                        min_binding_size: std::num::NonZeroU64::new(std::mem::size_of::<
+                            FragmentParams,
+                        >()
+                            as u64),
+                    },
+                    count: None,
+                }],
+            });
+        let fragment_layouts = FragmentLayouts {
+            vertex: Default::default(),
+            pipeline: device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("kui.fragment"),
+                bind_group_layouts: &[Some(&bind_layout), Some(&fragment_bind_layout)],
+                immediate_size: 0,
+            }),
+        };
+        Self {
+            quad_layout: pipeline_layout,
+            bind_layout,
+            samplers,
+            fragment_layouts,
+            fragment_bind_layout,
+        }
+    }
+}
+
 /// What building a fragment pipeline needs besides its own source: kui's
 /// vertex stage, and the layout that puts the globals at group 0 and the
 /// parameters at group 1.
 struct FragmentLayouts {
-    vertex: wgpu::ShaderModule,
+    vertex: std::sync::OnceLock<wgpu::ShaderModule>,
     pipeline: wgpu::PipelineLayout,
+}
+
+impl FragmentLayouts {
+    fn vertex(&self, gpu: &Gpu) -> &wgpu::ShaderModule {
+        self.vertex.get_or_init(|| {
+            gpu.device()
+                .create_shader_module(wgpu::ShaderModuleDescriptor {
+                    label: Some("kui"),
+                    source: wgpu::ShaderSource::Wgsl(preprocess_shader(gpu.dual_source()).into()),
+                })
+        })
+    }
 }
 
 /// The instance attributes both pipelines read; one array so the vertex
@@ -961,6 +1122,12 @@ impl std::fmt::Debug for Gpu {
     }
 }
 
+struct QuadPipelines {
+    general: wgpu::RenderPipeline,
+    /// Only contiguous instances share a specialized draw, in paint order.
+    specialized: Option<[wgpu::RenderPipeline; 2]>,
+}
+
 /// One window's renderer: its surface, the pipelines and a GPU copy of the core's glyph atlas.
 ///
 /// Open one per window with [`Renderer::new`] (first window, on a device
@@ -977,10 +1144,12 @@ pub struct Renderer {
     /// pipelines were built for and the size of the last target drawn.
     config: wgpu::SurfaceConfiguration,
     frame_label: Option<(u64, u64)>,
-    pipeline: wgpu::RenderPipeline,
-    /// Metal can discard unrelated shader branches for the two common kinds.
-    /// Keep paint order: only contiguous instances share a specialized draw.
-    specialized: Option<[wgpu::RenderPipeline; 2]>,
+    #[cfg(target_os = "macos")]
+    metal_submit: Option<metal::Submit>,
+    bindings: LazyBindings,
+    blend: wgpu::BlendState,
+    specialize: bool,
+    quads: std::sync::OnceLock<QuadPipelines>,
     /// What frames draw from: one slot written by `write_buffer`, or on a
     /// device with mapped frames a ring of them (backlog C53).
     slots: Vec<FrameSlot>,
@@ -988,10 +1157,6 @@ pub struct Renderer {
     slot: usize,
     /// A host encoder still references this renderer's mutable frame resources.
     recording: Option<ImageReads>,
-    bind_layout: wgpu::BindGroupLayout,
-    /// The two samplers every group-0 bind group carries: linear at
-    /// binding 2, nearest at 3.
-    samplers: Samplers,
     /// Per texture-backed image this window has drawn: the device's
     /// texture, and a bind group of this window's own — group 0 with that
     /// texture in the atlas's place and a globals copy whose `atlas_size`
@@ -1003,7 +1168,7 @@ pub struct Renderer {
     image_globals_since: u64,
     #[cfg(test)]
     image_work: ImageWork,
-    atlas_tex: wgpu::Texture,
+    atlas_tex: Option<wgpu::Texture>,
     atlas_size: u32,
     atlas_epoch: u64,
     /// The atlas's `rev` the texture holds, for a renderer that does not
@@ -1019,13 +1184,6 @@ pub struct Renderer {
     /// Scratch only when opacity groups require patching after packing.
     instances: Vec<Instance>,
     visibility: batches::Visibility,
-    /// What a fragment pipeline is built against: kui's vertex stage and
-    /// the two-group layout. Built once per renderer, handed to the
-    /// device's shared cache.
-    fragment_layouts: FragmentLayouts,
-    /// Group 1 of a fragment pipeline: its parameter slot in the frame
-    /// slot's buffer, picked by dynamic offset.
-    fragment_bind_layout: wgpu::BindGroupLayout,
     /// The alignment slots are padded to; `dynamic_offset` steps by it.
     uniform_align: u32,
     /// Scratch for one frame's padded parameter slots.
@@ -1314,7 +1472,62 @@ impl Renderer {
         height: u32,
         options: GpuOptions,
     ) -> Result<Self, Box<dyn std::error::Error>> {
-        Gpu::with_surface(target.into(), options, |gpu, surface| {
+        Self::open_window(
+            target.into(),
+            width,
+            height,
+            options,
+            Gpu::instance_descriptor(options),
+        )
+        .await
+    }
+
+    /// The private macOS runner never records indirect draws or dispatches.
+    /// Skip building wgpu's otherwise unused indirect-validation pipelines.
+    ///
+    /// # Safety
+    /// Only use the resulting device inside the runner. No indirect command
+    /// may be encoded on it, including through a clone or a second window.
+    /// Never expose this renderer, device or queue to application code.
+    #[cfg(target_os = "macos")]
+    #[doc(hidden)]
+    pub async unsafe fn new_for_native_runner(
+        target: impl Into<wgpu::SurfaceTarget<'static>>,
+        width: u32,
+        height: u32,
+        options: GpuOptions,
+    ) -> Result<Self, Box<dyn std::error::Error>> {
+        let mut desc = Gpu::instance_descriptor(options);
+        if std::env::var_os("WGPU_VALIDATION_INDIRECT_CALL").is_none() {
+            Self::direct_draws_only(&mut desc);
+        }
+        Self::open_window(target.into(), width, height, options, desc).await
+    }
+
+    #[cfg(target_os = "macos")]
+    fn direct_draws_only(desc: &mut wgpu::InstanceDescriptor) {
+        // Preserve validation runs and any alternate backend configuration.
+        if !desc
+            .flags
+            .intersects(wgpu::InstanceFlags::VALIDATION | wgpu::InstanceFlags::GPU_BASED_VALIDATION)
+            && desc
+                .backends
+                .intersection(wgpu::Instance::enabled_backend_features())
+                == wgpu::Backends::METAL
+        {
+            desc.flags
+                .remove(wgpu::InstanceFlags::VALIDATION_INDIRECT_CALL);
+        }
+    }
+
+    async fn open_window(
+        target: wgpu::SurfaceTarget<'static>,
+        width: u32,
+        height: u32,
+        options: GpuOptions,
+        desc: wgpu::InstanceDescriptor,
+    ) -> Result<Self, Box<dyn std::error::Error>> {
+        Gpu::with_surface(target, options, desc, |gpu, surface| {
             Self::for_surface(gpu, surface, width, height, options.transparent)
         })
         .await
@@ -1404,9 +1617,9 @@ impl Renderer {
         self.frame_label = Some((window, frame));
     }
 
-    fn frame_label(&self) -> Option<String> {
+    fn frame_label<'a>(&self, storage: &'a mut [u8; 64]) -> Option<&'a str> {
         self.frame_label
-            .map(|(window, frame)| format!("kui.window.{window}.frame.{frame}"))
+            .map(|(window, frame)| format_label(storage, window, frame))
     }
 
     /// The device this renderer draws with, to open another window on.
@@ -1532,8 +1745,8 @@ impl Renderer {
         Ok(Self::assemble(gpu.clone(), None, config))
     }
 
-    /// Everything but the surface: the pipelines for `config.format`, the
-    /// atlas, the samplers and the first frame slot.
+    /// A direct Metal window defers wgpu's stock shader, atlas and frame
+    /// slots until the first fallback or capture.
     fn assemble(
         gpu: Gpu,
         surface: Option<wgpu::Surface<'static>>,
@@ -1541,12 +1754,6 @@ impl Renderer {
     ) -> Self {
         let device = gpu.device();
         let dual_source = gpu.dual_source();
-        let format = config.format;
-
-        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("kui"),
-            source: wgpu::ShaderSource::Wgsl(preprocess_shader(dual_source).into()),
-        });
         // Dual source: the shader outputs premultiplied color and a
         // per-channel coverage; out = src + dst * (1 - coverage). For
         // ordinary quads every channel's coverage equals alpha, which is
@@ -1568,109 +1775,11 @@ impl Renderer {
             wgpu::BlendState::ALPHA_BLENDING
         };
 
-        let bind_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("kui.globals"),
-            entries: &[
-                wgpu::BindGroupLayoutEntry {
-                    binding: 0,
-                    visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
-                    ty: wgpu::BindingType::Buffer {
-                        ty: wgpu::BufferBindingType::Uniform,
-                        has_dynamic_offset: false,
-                        min_binding_size: None,
-                    },
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 1,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Texture {
-                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
-                        view_dimension: wgpu::TextureViewDimension::D2,
-                        multisampled: false,
-                    },
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 2,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 3,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
-                    count: None,
-                },
-            ],
-        });
-
-        let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("kui"),
-            bind_group_layouts: &[Some(&bind_layout)],
-            immediate_size: 0,
-        });
-
-        let pipeline = quad_pipeline(device, &pipeline_layout, &shader, format, blend, -1);
         let specialization = std::env::var("KUI_SPECIALIZE");
         let specialize = specialization.as_deref() == Ok("1")
             || (gpu.adapter().get_info().backend == wgpu::Backend::Metal
                 && specialization.as_deref() != Ok("0"));
-        let specialized = specialize.then(|| {
-            [
-                quad_pipeline(device, &pipeline_layout, &shader, format, blend, 0),
-                quad_pipeline(device, &pipeline_layout, &shader, format, blend, 1),
-            ]
-        });
-
         let atlas_size = kui_core::atlas::ATLAS_SIZE;
-        let atlas_tex = create_atlas_texture(device, atlas_size);
-        let samplers = Samplers {
-            linear: device.create_sampler(&wgpu::SamplerDescriptor {
-                label: Some("kui.linear"),
-                mag_filter: wgpu::FilterMode::Linear,
-                min_filter: wgpu::FilterMode::Linear,
-                ..Default::default()
-            }),
-            nearest: device.create_sampler(&wgpu::SamplerDescriptor {
-                label: Some("kui.nearest"),
-                mag_filter: wgpu::FilterMode::Nearest,
-                min_filter: wgpu::FilterMode::Nearest,
-                ..Default::default()
-            }),
-        };
-
-        // Fragments: one uniform slot per draw in the frame slot, picked by
-        // dynamic offset, and the layout their pipelines are built
-        // against. All of it is built whether or not a frame ever draws
-        // one — a bind group layout and sixteen slots, not a pipeline,
-        // which is the part that costs and is built on first sight.
-        let fragment_bind_layout =
-            device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-                label: Some("kui.fragment.params"),
-                entries: &[wgpu::BindGroupLayoutEntry {
-                    binding: 0,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Buffer {
-                        ty: wgpu::BufferBindingType::Uniform,
-                        has_dynamic_offset: true,
-                        min_binding_size: std::num::NonZeroU64::new(std::mem::size_of::<
-                            FragmentParams,
-                        >()
-                            as u64),
-                    },
-                    count: None,
-                }],
-            });
-        let fragment_layouts = FragmentLayouts {
-            vertex: shader,
-            pipeline: device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-                label: Some("kui.fragment"),
-                bind_group_layouts: &[Some(&bind_layout), Some(&fragment_bind_layout)],
-                immediate_size: 0,
-            }),
-        };
         // The *device's* limit, not the adapter's: the device is opened with
         // `Limits::default()`, whose `min_uniform_buffer_offset_alignment` is
         // 256, and validation holds a dynamic offset to what the device asked
@@ -1678,33 +1787,25 @@ impl Renderer {
         // reporting the smaller 64 — which DX12 does — then gave 64-byte slots
         // and a validation error on the frame's second fragment.
         let uniform_align = device.limits().min_uniform_buffer_offset_alignment;
-        let slot = FrameSlot::new(
-            &SlotKit {
-                device,
-                mapped: gpu.0.mapped_frames,
-                layout: &bind_layout,
-                frag_layout: &fragment_bind_layout,
-                atlas: &atlas_tex,
-                samplers: &samplers,
-                align: uniform_align,
-            },
-            // A ring may hold several; each grows to what its frames need.
-            if gpu.0.mapped_frames { 1024 } else { 4096 },
-            16,
-        );
-
-        Self {
+        let mut renderer = Self {
+            #[cfg(target_os = "macos")]
+            metal_submit: (surface.is_some()
+                && gpu.0.owned_metal
+                && gpu.0.mapped_frames
+                && std::env::var("KUI_NATIVE_METAL").as_deref() != Ok("0")
+                && metal::Submit::supported(&gpu))
+            .then(metal::Submit::default),
             gpu,
             surface,
             config,
             frame_label: None,
-            pipeline,
-            specialized,
-            slots: vec![slot],
+            bindings: LazyBindings::default(),
+            blend,
+            specialize,
+            quads: std::sync::OnceLock::new(),
+            slots: Vec::new(),
             slot: 0,
             recording: None,
-            bind_layout,
-            samplers,
             texture_binds: Default::default(),
             texture_epoch: 0,
             image_frame: 0,
@@ -1712,7 +1813,7 @@ impl Renderer {
             image_globals_since: 1,
             #[cfg(test)]
             image_work: ImageWork::default(),
-            atlas_tex,
+            atlas_tex: None,
             atlas_size,
             atlas_epoch: u64::MAX,
             atlas_rev: 0,
@@ -1721,8 +1822,6 @@ impl Renderer {
             capture_target: None,
             instances: Vec::new(),
             visibility: batches::Visibility::default(),
-            fragment_layouts,
-            fragment_bind_layout,
             uniform_align,
             fragment_bytes: Vec::new(),
             clear_color: wgpu::Color {
@@ -1740,7 +1839,44 @@ impl Renderer {
             group_depths: groups::Order::default(),
             group_targets: groups::Targets::default(),
             blurs: Vec::new(),
+        };
+        // The wgpu paths upload to their atlas before drawing. A direct
+        // submission has its own texture and never needs this mirror.
+        #[cfg(target_os = "macos")]
+        if renderer.metal_submit.is_some() {
+            return renderer;
         }
+        renderer.ensure_atlas_size(atlas_size);
+        renderer.quad_pipelines();
+        renderer
+    }
+
+    fn quad_pipelines(&self) -> &QuadPipelines {
+        self.quads.get_or_init(|| {
+            let bindings = self.bindings.get(&self.gpu);
+            let build = |kind| {
+                quad_pipeline(
+                    self.gpu.device(),
+                    &bindings.quad_layout,
+                    bindings.fragment_layouts.vertex(&self.gpu),
+                    self.config.format,
+                    self.blend,
+                    kind,
+                )
+            };
+            #[cfg(target_os = "macos")]
+            if self.specialize && self.gpu.0.owned_metal {
+                let (general, specialized) = metal::compile_pipelines(build);
+                return QuadPipelines {
+                    general,
+                    specialized,
+                };
+            }
+            QuadPipelines {
+                general: build(-1),
+                specialized: self.specialize.then(|| [build(0), build(1)]),
+            }
+        })
     }
 
     /// Draws `rgba` (`width` by `height` pixels, four bytes each, row by
@@ -1850,7 +1986,9 @@ impl Renderer {
                 },
                 wgpu::BindGroupEntry {
                     binding: 2,
-                    resource: wgpu::BindingResource::Sampler(&self.samplers.linear),
+                    resource: wgpu::BindingResource::Sampler(
+                        &self.bindings.get(&self.gpu).samplers.linear,
+                    ),
                 },
             ],
         });
@@ -1958,6 +2096,12 @@ impl Renderer {
     /// does not and must leave the flag alone, a capture's. Leaves `dirty`
     /// to the caller.
     fn sync_atlas(&mut self, atlas: &GlyphAtlas, owns: bool) {
+        // Consuming the dirty rect here invalidates the independent Metal
+        // mirror. A subsequent native draw must start with the whole page.
+        #[cfg(target_os = "macos")]
+        if owns && let Some(native) = &mut self.metal_submit {
+            native.reset();
+        }
         self.ensure_atlas_size(atlas.size);
         let changed = if owns {
             atlas.dirty
@@ -1987,30 +2131,37 @@ impl Renderer {
     }
 
     fn ensure_atlas_size(&mut self, size: u32) {
-        if size == self.atlas_size {
+        if size == self.atlas_size && self.atlas_tex.is_some() {
             return;
         }
         self.atlas_size = size;
-        self.atlas_tex = create_atlas_texture(self.gpu.device(), size);
-        let view = self
+        let atlas = self
             .atlas_tex
-            .create_view(&wgpu::TextureViewDescriptor::default());
+            .insert(create_atlas_texture(self.gpu.device(), size));
+        self.atlas_epoch = u64::MAX;
+        if self.slots.is_empty() {
+            return;
+        }
+        let view = atlas.create_view(&wgpu::TextureViewDescriptor::default());
+        let bindings = self.bindings.get(&self.gpu);
         for slot in &mut self.slots {
             slot.bind = create_bind_group(
                 self.gpu.device(),
-                &self.bind_layout,
+                &bindings.bind_layout,
                 &globals_binding(&slot.buf),
                 &view,
-                &self.samplers,
+                &bindings.samplers,
             );
         }
-        self.atlas_epoch = u64::MAX;
     }
 
     fn write_atlas_rect(&self, [x, y, w, h]: [u32; 4], rgba: &[u8], offset: u64, stride: u32) {
         self.gpu.queue().write_texture(
             wgpu::TexelCopyTextureInfo {
-                texture: &self.atlas_tex,
+                texture: self
+                    .atlas_tex
+                    .as_ref()
+                    .expect("atlas initialized for upload"),
                 mip_level: 0,
                 origin: wgpu::Origin3d { x, y, z: 0 },
                 aspect: wgpu::TextureAspect::All,
@@ -2074,15 +2225,27 @@ impl Renderer {
             }
         };
         let frags = self.fragment_bytes.len() / self.uniform_align as usize;
+        let bindings = self.bindings.get(&self.gpu);
         let kit = SlotKit {
             device: self.gpu.device(),
             mapped: self.gpu.0.mapped_frames,
-            layout: &self.bind_layout,
-            frag_layout: &self.fragment_bind_layout,
-            atlas: &self.atlas_tex,
-            samplers: &self.samplers,
+            layout: &bindings.bind_layout,
+            frag_layout: &bindings.fragment_bind_layout,
+            atlas: self
+                .atlas_tex
+                .as_ref()
+                .expect("atlas initialized before drawing"),
+            samplers: &bindings.samplers,
             align: self.uniform_align,
         };
+        if self.slots.is_empty() {
+            let minimum = if kit.mapped { 1024 } else { 4096 };
+            self.slots.push(FrameSlot::new(
+                &kit,
+                minimum.max(need.next_power_of_two()),
+                16.max(frags.next_power_of_two()),
+            ));
+        }
         let grown = |slot: &FrameSlot| {
             FrameSlot::new(
                 &kit,
@@ -2315,7 +2478,7 @@ impl Renderer {
                 self.draw_primitives(pass, dl, at..g.begin, parent, prep);
             }
             if let Some(bind) = &pictures[g.tex()] {
-                pass.set_pipeline(&self.pipeline);
+                pass.set_pipeline(&self.quad_pipelines().general);
                 pass.set_bind_group(0, bind, &[]);
                 pass.draw(0..6, g.end..g.end + 1);
             }
@@ -2427,8 +2590,9 @@ impl Renderer {
         dl: &DisplayList,
         range: std::ops::Range<u32>,
     ) {
-        let Some(specialized) = &self.specialized else {
-            pass.set_pipeline(&self.pipeline);
+        let quads = self.quad_pipelines();
+        let Some(specialized) = &quads.specialized else {
+            pass.set_pipeline(&quads.general);
             let packed = self.visibility.range(range);
             if !packed.is_empty() {
                 pass.draw(0..6, packed);
@@ -2443,7 +2607,7 @@ impl Renderer {
             pass.set_pipeline(match kind {
                 batches::Pipeline::Solid => &specialized[0],
                 batches::Pipeline::Mask => &specialized[1],
-                batches::Pipeline::General => &self.pipeline,
+                batches::Pipeline::General => &quads.general,
             });
             pass.draw(0..6, packed);
         });
@@ -2491,7 +2655,7 @@ impl Renderer {
                 if let Some(&Some(index)) = prep.texture_binds.get(slot) {
                     // Changing only the image leaves the texture pipeline active.
                     if texture_until != Some(i) {
-                        pass.set_pipeline(&self.pipeline);
+                        pass.set_pipeline(&self.quad_pipelines().general);
                     }
                     pass.set_bind_group(0, &prep.image_groups[index], &[]);
                     on_quads = false;
@@ -2622,12 +2786,13 @@ impl Renderer {
         let surface_view = frame
             .texture
             .create_view(&wgpu::TextureViewDescriptor::default());
-        let label = self.frame_label();
+        let mut storage = [0; 64];
+        let label = self.frame_label(&mut storage);
         let mut encoder =
             self.gpu
                 .device()
                 .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                    label: Some(label.as_deref().unwrap_or("kui")),
+                    label: Some(label.unwrap_or("kui")),
                 });
         self.draw(&mut encoder, dl, &prep, &surface_view);
         self.submit(encoder.finish());
@@ -3058,12 +3223,13 @@ impl Renderer {
                         usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
                         mapped_at_creation: false,
                     });
+                    let bindings = self.bindings.get(&self.gpu);
                     let bind = create_bind_group(
                         device,
-                        &self.bind_layout,
+                        &bindings.bind_layout,
                         &globals_buf.as_entire_buffer_binding(),
                         &texture.view,
-                        &self.samplers,
+                        &bindings.samplers,
                     );
                     self.texture_binds.insert(
                         id,
@@ -3104,8 +3270,12 @@ impl Renderer {
         for (draw, source) in dl.fragments.iter().zip(&dl.fragment_sources) {
             let id = draw.id.to_ffi();
             fragment_pipelines.entry(id).or_insert_with(|| {
-                self.gpu
-                    .fragment_pipeline(id, source, self.config.format, &self.fragment_layouts)
+                self.gpu.fragment_pipeline(
+                    id,
+                    source,
+                    self.config.format,
+                    &self.bindings.get(&self.gpu).fragment_layouts,
+                )
             });
         }
         #[cfg(test)]
@@ -3168,14 +3338,15 @@ impl Renderer {
             [None, None]
         } else {
             let frame = &self.slots[self.slot];
+            let bindings = self.bindings.get(&self.gpu);
             [0, 1].map(|t| {
                 self.group_targets.view(t).map(|view| {
                     create_bind_group(
                         self.gpu.device(),
-                        &self.bind_layout,
+                        &bindings.bind_layout,
                         &globals_binding(&frame.buf),
                         view,
-                        &self.samplers,
+                        &bindings.samplers,
                     )
                 })
             })
@@ -3194,12 +3365,13 @@ impl Renderer {
         let end = dl.quads.len() as u32;
         let mut start = 0u32;
         let mut next = 0usize;
-        let frame_label = self.frame_label();
+        let mut storage = [0; 64];
+        let frame_label = self.frame_label(&mut storage);
         loop {
             let stop = self.blurs.get(next).map_or(end, |b| b.quad);
             {
                 let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                    label: Some(frame_label.as_deref().unwrap_or("kui")),
+                    label: Some(frame_label.unwrap_or("kui")),
                     color_attachments: &[Some(wgpu::RenderPassColorAttachment {
                         view: target,
                         depth_slice: None,
@@ -3286,7 +3458,11 @@ impl Renderer {
     /// and kui's frame, rather than calling the queue directly.
     pub fn submit(&mut self, commands: wgpu::CommandBuffer) {
         let mapped = self.gpu.0.mapped_frames;
-        let slot = &self.slots[self.slot];
+        let Some(slot) = self.slots.get(self.slot) else {
+            // The host can submit commands before recording any UI.
+            self.gpu.queue().submit([commands]);
+            return;
+        };
         if mapped {
             slot.ready
                 .store(false, std::sync::atomic::Ordering::Relaxed);
@@ -3887,6 +4063,34 @@ impl std::fmt::Write for FaultLine {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn labels_fit_the_full_id_range() {
+        let mut buf = [0; 64];
+        assert_eq!(
+            super::format_label(&mut buf, u64::MAX, u64::MAX),
+            "kui.window.18446744073709551615.frame.18446744073709551615"
+        );
+        assert_eq!(super::format_label(&mut buf, 1, 0), "kui.window.1.frame.0");
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn private_metal_runner_only_omits_unused_indirect_pipelines() {
+        use wgpu::InstanceFlags as Flags;
+        let mut desc = wgpu::InstanceDescriptor::new_without_display_handle();
+        desc.backends = wgpu::Backends::METAL;
+        desc.flags = Flags::DEBUG | Flags::VALIDATION_INDIRECT_CALL;
+        super::Renderer::direct_draws_only(&mut desc);
+        assert_eq!(desc.flags, Flags::DEBUG);
+        desc.flags = Flags::VALIDATION | Flags::VALIDATION_INDIRECT_CALL;
+        super::Renderer::direct_draws_only(&mut desc);
+        assert!(desc.flags.contains(Flags::VALIDATION_INDIRECT_CALL));
+        desc.backends = wgpu::Backends::VULKAN;
+        desc.flags = Flags::VALIDATION_INDIRECT_CALL;
+        super::Renderer::direct_draws_only(&mut desc);
+        assert!(desc.flags.contains(Flags::VALIDATION_INDIRECT_CALL));
+    }
+
     use super::*;
 
     fn test_gpu() -> Option<Gpu> {
@@ -3895,6 +4099,31 @@ mod tests {
             Err(e) if std::env::var_os("KUI_REQUIRE_GPU").is_some() => panic!("required GPU: {e}"),
             Err(_) => None,
         }
+    }
+
+    #[test]
+    fn first_capture_builds_deferred_wgpu_resources_once() {
+        let Some(gpu) = test_gpu() else { return };
+        let mut renderer = Renderer::windowless(&gpu, wgpu::TextureFormat::Rgba8Unorm).unwrap();
+        // Windowless renderers are eager. Return to the state a direct
+        // Metal window has before its first fallback or capture.
+        assert!(renderer.quads.take().is_some());
+        assert!(renderer.bindings.0.take().is_some());
+        renderer.atlas_tex = None;
+        let mut core = kui_core::Core::new();
+        let mut ui = core.frame(kui_core::Size::new(16., 16.), 1.);
+        ui.leaf(
+            kui_core::NodeSpec::column()
+                .fill()
+                .bg(kui_core::Color::WHITE),
+        );
+        ui.finish();
+        let (dl, atlas) = core.drawn();
+        let first = renderer.capture(dl, atlas).unwrap();
+        assert!(first.rgba.iter().all(|&byte| byte == 255));
+        let layout = renderer.bindings.0.get().unwrap().bind_layout.clone();
+        assert_eq!(renderer.capture(dl, atlas).unwrap(), first);
+        assert_eq!(renderer.bindings.0.get().unwrap().bind_layout, layout);
     }
 
     #[test]

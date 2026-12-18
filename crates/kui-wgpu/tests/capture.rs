@@ -915,3 +915,34 @@ fn image_uniforms_follow_the_surface_and_the_fragment_clock() {
         assert_eq!(&c.rgba[12 * 4..13 * 4], &[0, 255, 0, 255]);
     }
 }
+
+#[test]
+fn nearest_image_sampling_does_not_depend_on_atlas_growth() {
+    use kui_core::{DisplayList, Quad, QuadKind, Rect, atlas::GlyphAtlas};
+    let Some(gpu) = gpu() else { return };
+    let mut renderer = Renderer::windowless(&gpu, wgpu::TextureFormat::Rgba8Unorm).unwrap();
+    // Two texels squeezed into one pixel. Its center is on the boundary
+    // at x=4. The nearest rule is floor in texel space, regardless of page size.
+    let mut dl = DisplayList {
+        viewport: Size::new(1., 1.),
+        scale: 1.,
+        ..Default::default()
+    };
+    dl.quads.push(Quad {
+        kind: QuadKind::Image,
+        color: Color::WHITE,
+        rect: Rect::new(0., 0., 1., 1.),
+        uv: [3, 0, 2, 1],
+        clip: 0,
+        radius: [0.; 4],
+        blur: 0.,
+        border_w: 1.,
+        border_color: Color::WHITE,
+    });
+    for size in [256, 384, 512] {
+        let mut atlas = GlyphAtlas::with_size(size);
+        atlas.pixels[12..20].copy_from_slice(&[255, 0, 0, 255, 0, 255, 0, 255]);
+        let image = renderer.capture(&dl, &atlas).unwrap();
+        assert_eq!(&image.rgba[..3], &[0, 255, 0], "page {size}");
+    }
+}

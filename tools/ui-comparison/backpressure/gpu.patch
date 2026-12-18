@@ -1,0 +1,54 @@
+--- a/crates/kui-native/src/acquire.rs
++++ b/crates/kui-native/src/acquire.rs
+@@ -156,11 +156,15 @@
+                     objc2::rc::autoreleasepool(|_| layer.0.nextDrawable().map(Drawable))
+                 }
+                 while next_request(&requests, &answer, std::time::Duration::from_millis(25)) {
++                    unsafe extern "C" { fn CACurrentMediaTime() -> f64; }
++                    let time = unsafe { CACurrentMediaTime() };
+                     let value = acquire(&worker_layer);
++                    let end = unsafe { CACurrentMediaTime() };
+                     let notify = {
+                         let mut slot = answer.lock().unwrap();
+                         slot.complete(value)
+                     };
++                    eprintln!("acquire {} {} {}", time, end, notify as u8);
+                     if notify && proxy.send_event(UserEvent::DrawableReady(window)).is_err() {
+                         break;
+                     }
+--- a/crates/kui-native/src/pacer.rs
++++ b/crates/kui-native/src/pacer.rs
+@@ -192,6 +192,8 @@
+             #[unsafe(method(tick:))]
+             fn tick(&self, link: &CADisplayLink) {
+                 let s = self.ivars();
++                unsafe extern "C" { fn CACurrentMediaTime() -> f64; }
++                eprintln!("tick {} {} {}", unsafe { CACurrentMediaTime() }, link.timestamp(), link.targetTimestamp());
+                 match s.beat.tick() {
+                     Tick::Draw => s.window.request_redraw(),
+                     Tick::Wait => {}
+--- a/crates/kui-wgpu/src/metal.rs
++++ b/crates/kui-wgpu/src/metal.rs
+@@ -97,6 +97,22 @@
+                 .encode(&self.gpu, &command, &raw, pass, atlas, self.clear_color)
+                 .is_some()
+             {
++                use objc2_metal::MTLDrawable;
++                unsafe extern "C" { fn CACurrentMediaTime() -> f64; }
++                let time = unsafe { CACurrentMediaTime() };
++                let b = block2::RcBlock::new(move |d: std::ptr::NonNull<objc2::runtime::ProtocolObject<dyn MTLDrawable>>| {
++                    let t:f64 = unsafe { objc2::msg_send![d.as_ref(), presentedTime] };
++                    eprintln!("screen {} {} {}", time, t, unsafe{ CACurrentMediaTime() });
++                });
++                unsafe {drawable.addPresentedHandler(block2::RcBlock::as_ptr(&b))};
++                let gpu = block2::RcBlock::new(move |cmd: std::ptr::NonNull<objc2::runtime::ProtocolObject<dyn MTLCommandBuffer>>| {
++                    let c = unsafe { cmd.as_ref() };
++                    let (start,end,kernel_start,kernel_end): (f64,f64,f64,f64) = unsafe {
++                        (objc2::msg_send![c, GPUStartTime], objc2::msg_send![c, GPUEndTime], objc2::msg_send![c, kernelStartTime], objc2::msg_send![c, kernelEndTime])
++                    };
++                    eprintln!("gpu {} {} {} {} {} {}", time, start, end, kernel_start, kernel_end, unsafe { CACurrentMediaTime() });
++                });
++                unsafe { command.addCompletedHandler(block2::RcBlock::as_ptr(&gpu)) };
+                 command.presentDrawable(objc2::runtime::ProtocolObject::from_ref(drawable));
+                 command.commit();
+                 // The independent wgpu mirror may have missed this update.

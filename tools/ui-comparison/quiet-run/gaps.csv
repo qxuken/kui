@@ -1,0 +1,4 @@
+scene,build,trial,frame_index,present_interval_ms,delay_ms,submit_interval_ms,submit_interval_next_ms,submit_interval_two_later_ms
+repeat,before,2,97,16.6666,39.5716,9.0799,8.2772,16.2452
+repeat,gpui,0,324,16.6665,40.1456,8.3767,8.9368,15.9235
+text,gpui,0,171,16.6667,38.6281,9.0545,7.5105,15.5387

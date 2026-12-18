@@ -1,0 +1,23 @@
+<!doctype html>
+<meta charset="utf-8">
+<body style="margin:0">
+<canvas style="width:500px;height:500px"></canvas>
+<script>
+const canvas = document.querySelector('canvas')
+canvas.width = canvas.height = 500 * devicePixelRatio
+const ctx = canvas.getContext('2d')
+ctx.scale(devicePixelRatio, devicePixelRatio)
+let n = 0
+function render() {
+  for (let y = 0; y < 100; y++) {
+    for (let x = 0; x < 100; x++) {
+      ctx.fillStyle = `rgb(${(x+y+n)%128+64},132,174)`
+      ctx.fillRect(x*5,y*5,5,5)
+    }
+  }
+  n++
+  requestAnimationFrame(render)
+  console.log('sample ' + Math.round(performance.now()*1000))
+}
+render()
+</script>

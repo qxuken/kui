@@ -87,6 +87,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
+## Frame pacing on macOS
+
+Set `KUI_OVERLAP_FRAME=1` to let the display link start the next view
+during continuous animation while a worker waits for a Metal drawable.
+The runner holds one prepared display list until it can submit or newer
+input supersedes it. This tightens callback intervals but can increase
+CPU per update. By default the runner waits for the drawable. Idle
+windows use the same path in either mode.
+
 ## Where it fits
 
 | Crate | What it is |
