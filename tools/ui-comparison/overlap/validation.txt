@@ -1,0 +1,31 @@
+SMOKE {} 271 120 0.1924365
+SMOKE {'KUI_NATIVE_METAL': '0'} 271 120 0.38366801
+SMOKE {'KUI_OVERLAP_FRAME': '0'} 271 120 0.221521505
+SMOKE {'KUI_ACQUIRE_THREAD': '0'} 271 120 0.392020525
+WAKE wake 50 146.0 191
+invalidated_pending_frame
+invalidated_pending_frame
+invalidated_pending_frame
+invalidated_pending_frame
+invalidated_pending_frame
+invalidated_pending_frame
+invalidated_pending_frame
+invalidated_pending_frame
+invalidated_pending_frame
+invalidated_pending_frame
+invalidated_pending_frame
+invalidated_pending_frame
+invalidated_pending_frame
+invalidated_pending_frame
+invalidated_pending_frame
+invalidated_pending_frame
+invalidated_pending_frame
+invalidated_pending_frame
+invalidated_pending_frame
+invalidated_pending_frame
+invalidated_pending_frame
+invalidated_pending_frame
+invalidated_pending_frame
+invalidated_pending_frame
+invalidated_pending_frame
+WAKE delayed 50 6050.5 12412

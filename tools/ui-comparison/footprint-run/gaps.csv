@@ -1,0 +1,11 @@
+scene,build,trial,frame_index,present_interval_ms,delay_ms,submit_interval_ms,submit_interval_next_ms,submit_interval_two_later_ms
+repeat,before,0,222,16.6667,40.2275,8.3262,9.0239,16.1725
+repeat,before,0,342,16.6667,40.0965,8.4802,8.8469,15.8478
+repeat,before,1,183,16.6671,39.9947,8.5811,8.8677,15.9343
+repeat,gpui,0,357,16.6665,40.2624,8.4541,8.7689,
+repeat,gpui,1,187,16.6667,40.3688,8.4098,8.957,16.0081
+repeat,gpui,2,226,16.6668,40.1332,8.6223,8.6759,16.0668
+repeat,kui,2,219,16.6666,40.3838,8.3478,9.0081,16.037
+text,before,2,90,16.6693,40.0605,8.2945,9.0218,16.1493
+text,gpui,1,242,16.6681,39.9258,8.339,8.3695,16.0923
+text,gpui,1,303,16.667,40.6503,8.3075,9.6307,16.412

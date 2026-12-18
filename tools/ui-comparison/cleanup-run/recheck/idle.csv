@@ -1,0 +1,4 @@
+Scene,App,Runs,First view ms,Footprint MiB,RSS MiB,CPU %,Updates/s,CPU ms/update,p50 ms,p95 ms,Intervals >12.5 ms %,Peak MiB,Kernel ms/update,Million instructions/update,First view min,First view max
+idle,after,12,138.26,37.07,92.32,0.088,0.0,0.0,0.0,0.0,0.0,145.335,0.0,0.0,126.19,168.47
+idle,before,12,139.265,36.905,92.375,0.074,0.0,0.0,0.0,0.0,0.0,145.185,0.0,0.0,123.94,160.97
+idle,gpui,12,146.835,38.7,92.37,0.074,0.0,0.0,0.0,0.0,0.0,146.97,0.0,0.0,131.02,171.33

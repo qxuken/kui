@@ -1,0 +1,1463 @@
+diff --git a/crates/kui-core/Cargo.toml b/crates/kui-core/Cargo.toml
+index bb2cb34..ce65445 100644
+--- a/crates/kui-core/Cargo.toml
++++ b/crates/kui-core/Cargo.toml
+@@ -49,6 +49,8 @@ usvg = { version = "0.46", default-features = false, optional = true }
+ resvg = { version = "0.46", default-features = false, optional = true }
+ 
+ [features]
++# Translate the stock quad shader on the host for direct Metal submission.
++metal-shaders = ["naga/msl-out"]
+ default = ["devtools", "svg"]
+ # The devtools panel the core draws into any app's frame when asked
+ # (`Core::set_devtools`, `KUI_DEVTOOLS=1`; docs/adr/0024). On by default so
+diff --git a/crates/kui-core/build.rs b/crates/kui-core/build.rs
+index d437268..2b02196 100644
+--- a/crates/kui-core/build.rs
++++ b/crates/kui-core/build.rs
+@@ -4,7 +4,18 @@
+ #[path = "src/fragment/shader.rs"]
+ mod shader;
+ 
++#[cfg(feature = "metal-shaders")]
++#[path = "src/gpu/metal.rs"]
++mod metal;
++#[cfg(feature = "metal-shaders")]
++#[path = "src/gpu/preprocess.rs"]
++mod preprocess;
++
+ fn main() {
++    #[cfg(feature = "metal-shaders")]
++    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("macos") {
++        metal::generate();
++    }
+     println!("cargo:rerun-if-changed=build.rs");
+     println!("cargo:rerun-if-changed=src/fragment/shader.rs");
+     for builtin in shader::Builtin::ALL {
+diff --git a/crates/kui-core/src/gpu/metal.rs b/crates/kui-core/src/gpu/metal.rs
+new file mode 100644
+index 0000000..0b4ffb6
+--- /dev/null
++++ b/crates/kui-core/src/gpu/metal.rs
+@@ -0,0 +1,109 @@
++//! Build-time translation of the same quad shader used by wgpu. No
++//! Metal SDK or host GPU is required, including on cross builds.
++use naga::back::msl;
++use std::fmt::Write;
++
++pub(super) fn generate() {
++    println!("cargo:rerun-if-changed=src/gpu/metal.rs");
++    println!("cargo:rerun-if-changed=src/gpu/preprocess.rs");
++    println!("cargo:rerun-if-changed=src/gpu/shader.wgsl");
++    let mut out = String::from("match (dual, plain) {");
++    for dual in [false, true] {
++        for plain in [false, true] {
++            let shader = translate(dual, plain);
++            writeln!(out, "({dual}, {plain}) => {shader:?},").unwrap();
++        }
++    }
++    out.push('}');
++    let path = std::path::PathBuf::from(std::env::var_os("OUT_DIR").unwrap());
++    std::fs::write(path.join("quads_msl.rs"), out).unwrap();
++}
++
++fn translate(dual: bool, plain: bool) -> (String, String, String) {
++    // Translate the exact stock quad shader, including dual-source
++    // coverage. Resolve KUI_KIND to its default (general) variant.
++    let mut shader = super::preprocess::preprocess(include_str!("shader.wgsl"), dual);
++    if plain {
++        shader = shader.replace(
++            "const KUI_PLAIN: bool = false;",
++            "const KUI_PLAIN: bool = true;",
++        );
++    }
++    let module = naga::front::wgsl::parse_str(&shader).unwrap();
++    let info = naga::valid::Validator::new(
++        naga::valid::ValidationFlags::all(),
++        naga::valid::Capabilities::all(),
++    )
++    .validate(&module)
++    .unwrap();
++    let (module, info) = naga::back::pipeline_constants::process_overrides(
++        &module,
++        &info,
++        None,
++        &Default::default(),
++    )
++    .unwrap();
++    let resources = msl::EntryPointResources {
++        resources: [
++            msl::BindTarget {
++                buffer: Some(0),
++                ..Default::default()
++            },
++            msl::BindTarget {
++                texture: Some(0),
++                ..Default::default()
++            },
++            msl::BindTarget {
++                sampler: Some(msl::BindSamplerTarget::Resource(0)),
++                ..Default::default()
++            },
++            msl::BindTarget {
++                sampler: Some(msl::BindSamplerTarget::Resource(1)),
++                ..Default::default()
++            },
++        ]
++        .into_iter()
++        .enumerate()
++        .map(|(binding, target)| {
++            (
++                naga::ResourceBinding {
++                    group: 0,
++                    binding: binding as u32,
++                },
++                target,
++            )
++        })
++        .collect(),
++        ..Default::default()
++    };
++    let options = msl::Options {
++        lang_version: (2, 1),
++        fake_missing_bindings: false,
++        per_entry_point_map: [
++            ("vs_main".into(), resources.clone()),
++            ("fs_main".into(), resources),
++        ]
++        .into(),
++        ..Default::default()
++    };
++    let (source, names) = msl::write_string(
++        &module,
++        &info,
++        &options,
++        &msl::PipelineOptions {
++            vertex_pulling_transform: false,
++            ..Default::default()
++        },
++    )
++    .unwrap();
++
++    let entry_name = |entry: &str| {
++        let i = module
++            .entry_points
++            .iter()
++            .position(|ep| ep.name == entry)
++            .unwrap();
++        names.entry_point_names[i].as_ref().unwrap().clone()
++    };
++    (source, entry_name("vs_main"), entry_name("fs_main"))
++}
+diff --git a/crates/kui-core/src/gpu/preprocess.rs b/crates/kui-core/src/gpu/preprocess.rs
+new file mode 100644
+index 0000000..e63c2ec
+--- /dev/null
++++ b/crates/kui-core/src/gpu/preprocess.rs
+@@ -0,0 +1,20 @@
++/// Picks the `//DUAL:` or `//SINGLE:` lines of the shader template.
++pub(super) fn preprocess(src: &str, dual: bool) -> String {
++    let (keep, drop) = if dual {
++        ("//DUAL:", "//SINGLE:")
++    } else {
++        ("//SINGLE:", "//DUAL:")
++    };
++    let mut out = String::with_capacity(src.len());
++    for line in src.lines() {
++        if let Some(rest) = line.strip_prefix(keep) {
++            out.push_str(rest);
++        } else if line.starts_with(drop) {
++            continue;
++        } else {
++            out.push_str(line);
++        }
++        out.push('\n');
++    }
++    out
++}
+diff --git a/crates/kui-core/src/gpu/shader.wgsl b/crates/kui-core/src/gpu/shader.wgsl
+index f8b711a..631b07d 100644
+--- a/crates/kui-core/src/gpu/shader.wgsl
++++ b/crates/kui-core/src/gpu/shader.wgsl
+@@ -5,6 +5,10 @@
+ //DUAL:enable dual_source_blending;
+ 
+ override KUI_KIND: i32 = -1;
++// Direct Metal can omit unused interpolants for passes without inner
++// clips, borders, segments, shadows or group pictures. Other renderers
++// always compile the full variant.
++const KUI_PLAIN: bool = false;
+ 
+ // Must stay byte for byte what `kui_core::fragment::PRELUDE` declares as
+ // `KuiGlobals`, because a fragment pipeline binds this same buffer at
+@@ -229,14 +233,16 @@ fn shade(in: VsOut) -> Shaded {
+     // are turned on screen, so a square one is ramped over `AA` as a
+     // rounded one is, or it stairs (backlog RG155).
+     let q = in.pre;
+-    if all(in.inner_radii <= vec4<f32>(0.0)) {
+-        let ih = in.inner.zw * 0.5;
+-        let iq = abs(q - (in.inner.xy + ih)) - ih;
+-        inside *= 1.0 - smoothstep(-AA, AA, max(iq.x, iq.y));
+-    } else {
+-        let ih = in.inner.zw * 0.5;
+-        let id = sd_rounded_box(q - (in.inner.xy + ih), ih, in.inner_radii);
+-        inside *= 1.0 - smoothstep(-AA, AA, id);
++    if !KUI_PLAIN {
++        if all(in.inner_radii <= vec4<f32>(0.0)) {
++            let ih = in.inner.zw * 0.5;
++            let iq = abs(q - (in.inner.xy + ih)) - ih;
++            inside *= 1.0 - smoothstep(-AA, AA, max(iq.x, iq.y));
++        } else {
++            let ih = in.inner.zw * 0.5;
++            let id = sd_rounded_box(q - (in.inner.xy + ih), ih, in.inner_radii);
++            inside *= 1.0 - smoothstep(-AA, AA, id);
++        }
+     }
+ 
+     var kind = u32(in.params.z + 0.5);
+@@ -274,7 +280,7 @@ fn shade(in: VsOut) -> Shaded {
+         return Shaded(in.color.rgb, mask * in.color.a * inside);
+     }
+ 
+-    if kind == 8u {
++    if !KUI_PLAIN && kind == 8u {
+         // A group's picture (ADR 0056): the texels its pass drew, found
+         // `seg.xy` from this pixel's place in the frame. They are
+         // premultiplied (drawn over nothing), so straightened here for
+@@ -284,7 +290,7 @@ fn shade(in: VsOut) -> Shaded {
+         return Shaded(rgb, vec3<f32>(t.a * in.color.a * inside));
+     }
+ 
+-    if kind == 6u {
++    if !KUI_PLAIN && kind == 6u {
+         // A round-capped stroke between two endpoints, in the quad's own
+         // space (the framebuffer's when nothing turns): the capsule SDF
+         // against the fragment's position before the turn, half the stroke
+@@ -300,7 +306,7 @@ fn shade(in: VsOut) -> Shaded {
+     // share the SDF so radius rounds their corners too.
+     let half = in.size * 0.5;
+ 
+-    if kind == 5u {
++    if !KUI_PLAIN && kind == 5u {
+         // Drop shadow: the quad is the shadow's shape inflated by `blur`
+         // on every side, so inset by the same amount to get the shape back
+         // and ramp the edge over the blur. A linear-ish ramp, not a true
+@@ -343,7 +349,7 @@ fn shade(in: VsOut) -> Shaded {
+ 
+     var rgba = in.color;
+     let bw = in.params.y;
+-    if bw > 0.0 {
++    if !KUI_PLAIN && bw > 0.0 {
+         let border_mix = 1.0 - smoothstep(-bw - AA, -bw + AA, d);
+         rgba = mix(in.border_color, in.color, border_mix);
+         // Border-only nodes (transparent fill) still show their outline.
+diff --git a/crates/kui-core/src/gpu.rs b/crates/kui-core/src/gpu.rs
+index 29a3005..01c069c 100644
+--- a/crates/kui-core/src/gpu.rs
++++ b/crates/kui-core/src/gpu.rs
+@@ -103,25 +103,15 @@ pub fn shader(dual: bool) -> String {
+     preprocess(SHADER_TEMPLATE, dual)
+ }
+ 
+-/// Picks the `//DUAL:` or `//SINGLE:` lines of the shader template.
+-fn preprocess(src: &str, dual: bool) -> String {
+-    let (keep, drop) = if dual {
+-        ("//DUAL:", "//SINGLE:")
+-    } else {
+-        ("//SINGLE:", "//DUAL:")
+-    };
+-    let mut out = String::with_capacity(src.len());
+-    for line in src.lines() {
+-        if let Some(rest) = line.strip_prefix(keep) {
+-            out.push_str(rest);
+-        } else if line.starts_with(drop) {
+-            continue;
+-        } else {
+-            out.push_str(line);
+-        }
+-        out.push('\n');
+-    }
+-    out
++mod preprocess;
++use preprocess::preprocess;
++
++/// The Metal translation and entry point names of the stock quad shader.
++/// Generated by the host even for cross builds. Private to kui-wgpu.
++#[cfg(all(feature = "metal-shaders", target_os = "macos"))]
++#[doc(hidden)]
++pub fn metal_shader(dual: bool, plain: bool) -> (&'static str, &'static str, &'static str) {
++    include!(concat!(env!("OUT_DIR"), "/quads_msl.rs"))
+ }
+ 
+ /// The clip is resolved out of the frame's table here rather than read off
+diff --git a/crates/kui-core/src/text.rs b/crates/kui-core/src/text.rs
+index cc3a7ad..0bb83e4 100644
+--- a/crates/kui-core/src/text.rs
++++ b/crates/kui-core/src/text.rs
+@@ -1518,7 +1518,7 @@ fn first_installed<'a>(db: &cosmic_text::fontdb::Database, list: &[&'a str]) ->
+ /// over the same database: the ids stay.
+ pub(crate) fn font_system_over(
+     locale: String,
+-    db: cosmic_text::fontdb::Database,
++    db: std::sync::Arc<cosmic_text::fontdb::Database>,
+     first: &[String],
+     fallback: Option<std::sync::Arc<dyn FontFallback>>,
+ ) -> FontSystem {
+@@ -1647,7 +1647,7 @@ impl FontFallback for cosmic_text::PlatformFallback {
+ /// shaping state.
+ pub struct FontCatalog {
+     pub(crate) locale: String,
+-    pub(crate) db: cosmic_text::fontdb::Database,
++    pub(crate) db: std::sync::Arc<cosmic_text::fontdb::Database>,
+     faces: std::sync::OnceLock<SharedFaces>,
+     pub(crate) last_resort: bool,
+     pub(crate) preferences: [&'static [&'static str]; 3],
+@@ -1710,7 +1710,7 @@ impl FontCatalog {
+         }
+         Self {
+             locale,
+-            db,
++            db: std::sync::Arc::new(db),
+             faces: std::sync::OnceLock::new(),
+             last_resort,
+             preferences,
+@@ -1832,7 +1832,7 @@ pub(crate) fn pin_default_families(
+ #[cfg(test)]
+ fn font_system_with(locale: String, db: cosmic_text::fontdb::Database) -> FontSystem {
+     let system = FontCatalog::from_db(locale, db);
+-    FontSystem::new_with_locale_and_db(system.locale, system.db)
++    FontSystem::new_with_locale_and_db(system.locale, std::sync::Arc::unwrap_or_clone(system.db))
+ }
+ 
+ /// Whether the shaper can say how wide a face's glyphs are:
+@@ -6532,6 +6532,23 @@ mod no_system_fonts {
+     use cosmic_text::Family;
+     use cosmic_text::fontdb::Database;
+ 
++    #[test]
++    fn catalogs_share_faces_until_a_session_mutates_the_database() {
++        let mut db = Database::new();
++        let bytes = std::sync::Arc::new(crate::stock_face::build(&crate::stock_face::Face::LIGA));
++        db.load_font_source(fontdb::Source::SharedFile("installed.ttf".into(), bytes));
++        let catalog = std::sync::Arc::new(FontCatalog::from_db("en-US".into(), db));
++        let session = crate::Session::with_font_catalog(catalog.clone());
++        let id = catalog.db.faces().next().unwrap().id;
++        let mut state = session.state();
++        let fonts = &mut state.fonts;
++        assert!(fonts.get_font(id, fontdb::Weight::NORMAL).is_some());
++        assert!(std::ptr::eq(fonts.db(), &*catalog.db));
++        fonts.db_mut().remove_face(id);
++        assert!(fonts.db().face(id).is_none());
++        assert!(catalog.db.face(id).is_some());
++    }
++
+     #[test]
+     fn a_catalog_defers_the_file_index_until_a_reload() {
+         let mut db = Database::new();
+@@ -6541,7 +6558,7 @@ mod no_system_fonts {
+         assert!(catalog.same_faces(&catalog));
+         assert!(catalog.faces.get().is_none());
+ 
+-        let fresh = FontCatalog::from_db("en-US".into(), catalog.db.clone());
++        let fresh = FontCatalog::from_db("en-US".into(), (*catalog.db).clone());
+         assert!(catalog.same_faces(&fresh));
+         assert!(catalog.contains_face(fresh.db.faces().next().unwrap()));
+         assert_eq!(catalog.faces.get().unwrap().len(), 1);
+@@ -6553,7 +6570,10 @@ mod no_system_fonts {
+         assert!(system.last_resort);
+         let families: Vec<String> = system.db.faces().map(|f| f.families[0].0.clone()).collect();
+         assert_eq!(families, [LAST_RESORT_FAMILY]);
+-        let mut fs = FontSystem::new_with_locale_and_db(system.locale, system.db);
++        let mut fs = FontSystem::new_with_locale_and_db(
++            system.locale,
++            std::sync::Arc::unwrap_or_clone(system.db),
++        );
+         for family in [Family::SansSerif, Family::Serif, Family::Monospace] {
+             let mut buffer = Buffer::new(&mut fs, Metrics::new(14.0, 21.0));
+             buffer.set_text(
+@@ -6607,6 +6627,20 @@ mod label_edits {
+         b
+     }
+ 
++    #[test]
++    fn fresh_short_words_store_only_their_glyphs_on_cache_miss_and_hit() {
++        let mut fs = fonts();
++        for _ in 0..2 {
++            let label = shape(&mut fs, "A B");
++            let words = &label.lines[0].shape_opt().unwrap().spans[0].words;
++            assert_eq!(words.len(), 3);
++            for word in words {
++                assert_eq!(word.glyphs.len(), 1);
++                assert_eq!(word.glyphs.capacity(), 1);
++            }
++        }
++    }
++
+     #[test]
+     fn changing_a_word_matches_full_shaping_even_when_a_ligature_changes() {
+         let mut fs = fonts();
+diff --git a/crates/kui-core/vendor/cosmic-text/README.md b/crates/kui-core/vendor/cosmic-text/README.md
+index c9a95e6..14968c6 100644
+--- a/crates/kui-core/vendor/cosmic-text/README.md
++++ b/crates/kui-core/vendor/cosmic-text/README.md
+@@ -16,6 +16,13 @@ Monospace fallback yields its preferred face before preparing the
+ remaining candidates and resumes their existing order if shaping needs them.
+ Additional edits satisfy the workspace's lint checks.
+ 
++The font system shares the host’s validated database through an `Arc`.
++The first session edit or mapping of an unprepared file takes a private
++copy, preserving face IDs while keeping other sessions unchanged. Reading
++shared or in-memory fonts keeps the database shared. A fresh shape run
++reserves its measured glyph count so each single space occupies one glyph
++slot. Appending further runs to a word still grows its buffer geometrically.
++
+ The workspace uses HarfRust 0.12 and Skrifa 0.44 so shaping, metrics, and
+ Swash 0.2.10's rasterizer share read-fonts 0.41. The shaping call uses
+ `ShapeOptions` with the existing cached plan and the run's font features;
+diff --git a/crates/kui-core/vendor/cosmic-text/src/font/system.rs b/crates/kui-core/vendor/cosmic-text/src/font/system.rs
+index 84e1f9b..b2414f0 100644
+--- a/crates/kui-core/vendor/cosmic-text/src/font/system.rs
++++ b/crates/kui-core/vendor/cosmic-text/src/font/system.rs
+@@ -1,5 +1,6 @@
+ // Modified for kui to embed this source as a private module.
+ // Modified for kui to cache variable-weight ranges and check them on demand.
++// Modified for kui to share a validated catalog until a session edits it.
+ use crate::cosmic_text::{Attrs, Font, FontMatchAttrs, HashMap, ShapeBuffer};
+ use alloc::boxed::Box;
+ use alloc::collections::BTreeSet;
+@@ -127,7 +128,7 @@ pub struct FontSystem {
+     locale: String,
+ 
+     /// The underlying font database.
+-    db: fontdb::Database,
++    db: Arc<fontdb::Database>,
+ 
+     /// Cache for loaded fonts from the database.
+     font_cache: HashMap<(fontdb::ID, fontdb::Weight), Option<Arc<Font>>>,
+@@ -177,9 +178,10 @@ impl FontSystem {
+     /// Create a new [`FontSystem`] with a pre-specified locale, font database and font fallback list.
+     pub fn new_with_locale_and_db_and_fallback(
+         locale: String,
+-        db: fontdb::Database,
++        db: impl Into<Arc<fontdb::Database>>,
+         impl_fallback: impl Fallback + 'static,
+     ) -> Self {
++        let db = db.into();
+         let mut monospace_font_ids = db
+             .faces()
+             .filter(|face_info| {
+@@ -248,7 +250,7 @@ impl FontSystem {
+     }
+ 
+     /// Get the database.
+-    pub const fn db(&self) -> &fontdb::Database {
++    pub fn db(&self) -> &fontdb::Database {
+         &self.db
+     }
+ 
+@@ -256,11 +258,11 @@ impl FontSystem {
+     pub fn db_mut(&mut self) -> &mut fontdb::Database {
+         self.font_matches_cache.clear();
+         self.font_weight_ranges.clear();
+-        &mut self.db
++        Arc::make_mut(&mut self.db)
+     }
+ 
+     /// Consume this [`FontSystem`] and return the locale and database.
+-    pub fn into_locale_and_db(self) -> (String, fontdb::Database) {
++    pub fn into_locale_and_db(self) -> (String, Arc<fontdb::Database>) {
+         (self.locale, self.db)
+     }
+ 
+@@ -269,8 +271,12 @@ impl FontSystem {
+         self.font_cache
+             .entry((id, weight))
+             .or_insert_with(|| {
+-                unsafe {
+-                    self.db.make_shared_face_data(id);
++                // Prepared catalogs already contain shared or binary sources.
++                // Only a file from an unprepared database needs to be mapped.
++                if matches!(self.db.face(id)?.source, fontdb::Source::File(_)) {
++                    unsafe {
++                        Arc::make_mut(&mut self.db).make_shared_face_data(id);
++                    }
+                 }
+                 if let Some(font) = Font::new(&self.db, id, weight) {
+                     Some(Arc::new(font))
+diff --git a/crates/kui-core/vendor/cosmic-text/src/shape.rs b/crates/kui-core/vendor/cosmic-text/src/shape.rs
+index 4793a19..e15ba01 100644
+--- a/crates/kui-core/vendor/cosmic-text/src/shape.rs
++++ b/crates/kui-core/vendor/cosmic-text/src/shape.rs
+@@ -208,7 +208,7 @@ fn shape_fallback(
+     let glyph_positions = glyph_buffer.glyph_positions();
+ 
+     let mut missing = Vec::new();
+-    glyphs.reserve(glyph_infos.len());
++    reserve_run(glyphs, glyph_infos.len());
+     let glyph_start = glyphs.len();
+     for (info, pos) in glyph_infos.iter().zip(glyph_positions.iter()) {
+         let start_glyph = start_run + info.cluster as usize;
+@@ -418,6 +418,17 @@ fn shape_run(
+     font_system.shape_buffer.scripts = scripts;
+ }
+ 
++// Short runs, especially one-glyph spaces, each own a glyph vector.
++// On the first fill we know the exact count. Keep geometric growth on
++// later appends to the same word (e.g. multiple attribute spans).
++fn reserve_run(glyphs: &mut Vec<ShapeGlyph>, count: usize) {
++    if glyphs.capacity() == 0 {
++        glyphs.reserve_exact(count);
++    } else {
++        glyphs.reserve(count);
++    }
++}
++
+ fn shape_run_cached(
+     glyphs: &mut Vec<ShapeGlyph>,
+     font_system: &mut FontSystem,
+@@ -454,7 +465,7 @@ fn shape_run_cached(
+         }
+     }
+     if let Some(cache_glyphs) = font_system.shape_run_cache.get(&key) {
+-        glyphs.reserve(cache_glyphs.len());
++        reserve_run(glyphs, cache_glyphs.len());
+         for mut glyph in cache_glyphs.iter().cloned() {
+             // Adjust glyph start and end to match run position
+             glyph.start += start_run;
+@@ -476,6 +487,7 @@ fn shape_run_cached(
+         end_run,
+         span_rtl,
+     );
++    reserve_run(glyphs, cache_glyphs.len());
+     glyphs.extend_from_slice(&cache_glyphs);
+     for glyph in cache_glyphs.iter_mut() {
+         // Adjust glyph start and end to remove run position
+diff --git a/crates/kui-native/src/acquire.rs b/crates/kui-native/src/acquire.rs
+index b5c32a7..999faa9 100644
+--- a/crates/kui-native/src/acquire.rs
++++ b/crates/kui-native/src/acquire.rs
+@@ -17,9 +17,41 @@ unsafe impl Send for Layer {}
+ 
+ pub(crate) struct Acquire {
+     ready: Arc<Mutex<Slot<Drawable>>>,
+-    ask: mpsc::SyncSender<()>,
++    ask: mpsc::SyncSender<Request>,
+     layer: Retained<CAMetalLayer>,
++    buffers: Buffers,
+ }
++
++enum Request {
++    Now,
++    Spare,
++}
++
++/// An idle window needs its front buffer and one to draw into. Allow
++/// the extra queued frame only while animation is asking for the next
++/// vsync. A launcher requesting a single queued frame always keeps two.
++struct Buffers {
++    triple: bool,
++    animating: bool,
++}
++
++impl Buffers {
++    fn desired(&self) -> usize {
++        if self.triple && self.animating { 3 } else { 2 }
++    }
++
++    /// A new cap takes effect at the next acquisition. On the way
++    /// down fetch immediately to retire the third surface. A window
++    /// that opened idle can wait until the last present settles.
++    fn present(&mut self, animating: bool) -> (Option<usize>, bool) {
++        let previous = self.desired();
++        self.animating = animating;
++        let desired = self.desired();
++        let change = (previous != desired).then_some(desired);
++        (change, animating || change.is_some())
++    }
++}
++
+ struct Slot<T> {
+     // A completed attempt can time out. Keep that outcome for the runner.
+     outcome: Option<Option<T>>,
+@@ -61,6 +93,37 @@ impl<T> Slot<T> {
+         self.outcome.take()
+     }
+ }
++// A present can still own its old surface for a refresh or two. Give
++// Core Animation time to retire it before prefetching the spare. This is
++// a one-shot wait on the worker, interruptible by any real redraw.
++fn next_request<T>(
++    requests: &mpsc::Receiver<Request>,
++    slot: &Mutex<Slot<T>>,
++    delay: std::time::Duration,
++) -> bool {
++    while let Ok(request) = requests.recv() {
++        if matches!(request, Request::Now) {
++            return true;
++        }
++        loop {
++            match requests.recv_timeout(delay) {
++                Ok(Request::Now) => return true,
++                Ok(Request::Spare) => continue,
++                Err(mpsc::RecvTimeoutError::Disconnected) => return false,
++                Err(mpsc::RecvTimeoutError::Timeout) => {
++                    // A concurrent redraw may already own the slot and
++                    // have queued Now between the timeout and the lock.
++                    if slot.lock().unwrap().request() {
++                        return true;
++                    }
++                    break;
++                }
++            }
++        }
++    }
++    false
++}
++
+ impl Acquire {
+     pub(crate) fn new(
+         renderer: &kui_wgpu::Renderer,
+@@ -70,7 +133,8 @@ impl Acquire {
+         let layer = renderer.metal_layer()?;
+         layer.setAllowsNextDrawableTimeout(true);
+         let worker_layer = Layer(layer.clone());
+-        let (ask, requests) = mpsc::sync_channel(1);
++        // At most one delayed spare and one immediate request.
++        let (ask, requests) = mpsc::sync_channel(2);
+         let ready = Arc::new(Mutex::new(Slot::default()));
+         let answer = ready.clone();
+         let window = window.id();
+@@ -91,7 +155,7 @@ impl Acquire {
+                 fn acquire(layer: &Layer) -> Option<Drawable> {
+                     objc2::rc::autoreleasepool(|_| layer.0.nextDrawable().map(Drawable))
+                 }
+-                while requests.recv().is_ok() {
++                while next_request(&requests, &answer, std::time::Duration::from_millis(25)) {
+                     let value = acquire(&worker_layer);
+                     let notify = {
+                         let mut slot = answer.lock().unwrap();
+@@ -103,17 +167,47 @@ impl Acquire {
+                 }
+             })
+             .ok()?;
+-        let this = Self { ready, ask, layer };
++        let this = Self {
++            ready,
++            ask,
++            layer,
++            buffers: Buffers {
++                triple: renderer.frame_latency() > 1,
++                animating: false,
++            },
++        };
+         this.request();
+         Some(this)
+     }
++    pub(crate) fn presented(&mut self, animating: bool) {
++        let (count, prefetch) = self.buffers.present(animating);
++        if let Some(count) = count {
++            self.layer.setMaximumDrawableCount(count);
++        }
++        if prefetch {
++            self.request();
++        } else {
++            self.configure();
++            let _ = self.ask.try_send(Request::Spare);
++        }
++    }
++
++    fn configure(&self) {
++        // Surface reconfiguration restores the full drawable count.
++        // Keep the active path free of an extra layer query.
++        if !self.buffers.animating && self.layer.maximumDrawableCount() != 2 {
++            self.layer.setMaximumDrawableCount(2);
++        }
++        // wgpu reconfiguration resets this property. Restore bounded
++        // acquisition on the UI thread before each new request.
++        self.layer.setAllowsNextDrawableTimeout(true);
++    }
++
+     pub(crate) fn request(&self) {
+         let mut slot = self.ready.lock().unwrap();
+         if slot.request() {
+-            // wgpu reconfiguration resets this property. Restore bounded
+-            // acquisition on the UI thread before each new request.
+-            self.layer.setAllowsNextDrawableTimeout(true);
+-            if self.ask.try_send(()).is_err() {
++            self.configure();
++            if self.ask.try_send(Request::Now).is_err() {
+                 slot.pending = false;
+             }
+         }
+@@ -141,7 +235,55 @@ impl Acquire {
+ 
+ #[cfg(test)]
+ mod tests {
+-    use super::Slot;
++    use super::{Buffers, Slot};
++
++    #[test]
++    fn delayed_spare_reserves_once_and_yields_to_requested_draws() {
++        use super::{Mutex, Request, mpsc, next_request};
++        use std::time::Duration;
++        let (send, recv) = mpsc::sync_channel(2);
++        let slot = Mutex::new(Slot::default());
++        send.send(Request::Spare).unwrap();
++        assert!(next_request(&recv, &slot, Duration::ZERO));
++        assert!(!slot.lock().unwrap().request());
++        assert!(!slot.lock().unwrap().complete(Some(1)));
++        assert_eq!(slot.lock().unwrap().take(), Some(Some(1)));
++        send.send(Request::Spare).unwrap();
++        assert!(slot.lock().unwrap().request());
++        send.send(Request::Now).unwrap();
++        assert!(next_request(&recv, &slot, Duration::from_secs(1)));
++        assert!(recv.try_recv().is_err());
++        send.send(Request::Spare).unwrap();
++        drop(send);
++        assert!(!next_request(&recv, &slot, Duration::from_secs(1)));
++    }
++
++    #[test]
++    fn an_idle_layer_only_fetches_immediately_to_retire_a_third_surface() {
++        let mut buffers = Buffers {
++            triple: true,
++            animating: false,
++        };
++        assert_eq!(buffers.desired(), 2);
++        assert_eq!(buffers.present(false), (None, false));
++        for _ in 0..2 {
++            assert_eq!(buffers.present(true), (Some(3), true));
++            assert_eq!(buffers.present(true), (None, true));
++            assert_eq!(buffers.present(false), (Some(2), true));
++            assert_eq!(buffers.present(false), (None, false));
++        }
++    }
++
++    #[test]
++    fn a_single_queued_frame_never_uses_a_third_surface() {
++        let mut buffers = Buffers {
++            triple: false,
++            animating: false,
++        };
++        assert_eq!(buffers.present(true), (None, true));
++        assert_eq!(buffers.desired(), 2);
++        assert_eq!(buffers.present(false), (None, false));
++    }
+ 
+     #[test]
+     fn a_timeout_is_an_admitted_attempt() {
+diff --git a/crates/kui-native/src/gui.rs b/crates/kui-native/src/gui.rs
+index b712000..d77c1ce 100644
+--- a/crates/kui-native/src/gui.rs
++++ b/crates/kui-native/src/gui.rs
+@@ -2450,6 +2450,8 @@ impl DynShell<'_> {
+         // the device warm (`AUDIO_IDLE_CLOSE`).
+         self.audio_touch = t0;
+         let completes = input_completes(&ev);
++        #[cfg(target_os = "macos")]
++        self.panes[i].pacer.prepare_input();
+         let here = self.panes[i].id;
+         self.stamp_clock();
+         let pane = &mut self.panes[i];
+@@ -2939,8 +2941,11 @@ impl DynShell<'_> {
+         match drawn {
+             Some(Ok(report)) => {
+                 wait_ms = report.vsync_wait_ms;
+-                pane.pacer
+-                    .presented(std::time::Instant::now(), (size.width, size.height));
++                pane.pacer.presented(
++                    std::time::Instant::now(),
++                    (size.width, size.height),
++                    cfg!(target_os = "macos") && pane.core.animating(),
++                );
+                 pane.retry.presented();
+                 pane.surface_tries = 0;
+                 pane.awaits_device = false;
+@@ -3004,7 +3009,7 @@ impl DynShell<'_> {
+                 // what asks while the surface skips (a waker, the host) is
+                 // held for the display, or its fallback, instead of drawn
+                 // at once into another skip (backlog RG98).
+-                pane.pacer.presented(now, (size.width, size.height));
++                pane.pacer.presented(now, (size.width, size.height), true);
+             }
+             // The device is gone (a driver update, a GPU reset), or a
+             // frame ago it was and no new one could be opened: open one.
+diff --git a/crates/kui-native/src/pacer.rs b/crates/kui-native/src/pacer.rs
+index 458ba64..5456bd5 100644
+--- a/crates/kui-native/src/pacer.rs
++++ b/crates/kui-native/src/pacer.rs
+@@ -488,12 +488,21 @@ impl Pacer {
+         self.held_since.is_some()
+     }
+ 
+-    /// A frame reached the surface, at this size.
+-    pub(crate) fn presented(&mut self, now: Instant, size: (u32, u32)) {
+-        #[cfg(target_os = "macos")]
++    /// Start acquisition alongside input processing or a scheduled
++    /// wake. A window opened idle does not reserve the next drawable.
++    #[cfg(target_os = "macos")]
++    pub(crate) fn prepare_input(&self) {
+         if let Some(acquire) = &self.acquire {
+             acquire.request();
+         }
++    }
++
++    /// A frame reached the surface, at this size.
++    pub(crate) fn presented(&mut self, now: Instant, size: (u32, u32), _animating: bool) {
++        #[cfg(target_os = "macos")]
++        if let Some(acquire) = &mut self.acquire {
++            acquire.presented(_animating);
++        }
+         self.last_present = Some(now);
+         self.last_size = size;
+     }
+@@ -675,7 +684,7 @@ mod tests {
+             held_since: None,
+         };
+         let t0 = Instant::now();
+-        p.presented(t0, (800, 600));
++        p.presented(t0, (800, 600), false);
+         assert!(p.admit(t0 + Duration::from_millis(4), (800, 600)));
+         assert!(p.overdue(t0 + Duration::from_secs(1)).is_none());
+     }
+diff --git a/crates/kui-native/src/pane.rs b/crates/kui-native/src/pane.rs
+index b3929b8..534b4c3 100644
+--- a/crates/kui-native/src/pane.rs
++++ b/crates/kui-native/src/pane.rs
+@@ -703,6 +703,12 @@ impl Pane {
+     /// reasons the frame is handed (`Core::frame_cause`).
+     pub(crate) fn redraw_for(&self, why: FrameCause) {
+         self.cause.note(why);
++        #[cfg(target_os = "macos")]
++        if why
++            .intersects(FrameCause::WAKE | FrameCause::CARET | FrameCause::KEY | FrameCause::BUTTON)
++        {
++            self.pacer.prepare_input();
++        }
+         self.window.request_redraw();
+     }
+ 
+diff --git a/crates/kui-native/src/system/fonts/source.rs b/crates/kui-native/src/system/fonts/source.rs
+index e1b1715..b77cb2d 100644
+--- a/crates/kui-native/src/system/fonts/source.rs
++++ b/crates/kui-native/src/system/fonts/source.rs
+@@ -1,4 +1,4 @@
+-use super::{Mapping, Revision, Snapshots};
++use super::{FontBytes, Revision, Snapshots};
+ use std::collections::VecDeque;
+ use std::path::PathBuf;
+ use std::sync::atomic::{AtomicU8, Ordering};
+@@ -12,7 +12,9 @@ struct State {
+     path: PathBuf,
+     indices: Vec<u32>,
+     revision: Option<Revision>,
+-    mapping: OnceLock<Option<Mapping>>,
++    // Revision and face indices are checked on load. Keep only the
++    // bytes here. Even an unopened file reserves space for this cell.
++    mapping: OnceLock<Option<FontBytes>>,
+     priority: AtomicU8,
+ }
+ 
+@@ -80,17 +82,19 @@ impl AsRef<[u8]> for Source {
+             .mapping
+             .wait()
+             .as_ref()
+-            .map_or(&[], |mapping| mapping.bytes.as_ref().as_ref())
++            .map_or(&[], |bytes| bytes.as_ref().as_ref())
+     }
+ }
+ 
+ impl State {
+     fn load(&self, snapshots: &mut Snapshots) {
+         self.mapping.get_or_init(|| {
+-            super::map(&self.path, &self.indices, snapshots).filter(|mapping| {
+-                (self.revision.is_none() || mapping.revision == self.revision)
+-                    && mapping.measurable == self.indices
+-            })
++            super::map(&self.path, &self.indices, snapshots)
++                .filter(|mapping| {
++                    (self.revision.is_none() || mapping.revision == self.revision)
++                        && mapping.measurable == self.indices
++                })
++                .map(|mapping| mapping.bytes)
+         });
+     }
+ }
+diff --git a/crates/kui-wgpu/Cargo.toml b/crates/kui-wgpu/Cargo.toml
+index 23deb56..75b3e94 100644
+--- a/crates/kui-wgpu/Cargo.toml
++++ b/crates/kui-wgpu/Cargo.toml
+@@ -24,6 +24,7 @@ kui-core = { path = "../kui-core", version = "0.1.0-alpha.91", default-features
+ web-time = "1.1"
+ 
+ [target.'cfg(target_os = "macos")'.dependencies]
++kui-core = { workspace = true, features = ["metal-shaders"] }
+ objc2 = "0.6"
+ block2 = "0.6"
+ objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSString"] }
+diff --git a/crates/kui-wgpu/README.md b/crates/kui-wgpu/README.md
+index d04407c..288025c 100644
+--- a/crates/kui-wgpu/README.md
++++ b/crates/kui-wgpu/README.md
+@@ -6,14 +6,21 @@ On the wgpu Metal path, long runs of solids or mask glyphs use specialized pipel
+ Short mixed runs use the general pipeline to limit draw calls.
+ 
+ On unified-memory Macs, `render_metal_drawable` can encode and present a
+-single pass directly on the renderer's Metal queue. It translates the same
+-WGSL shader, writes instances into up to three reusable shared buffers and
+-uploads the changed atlas region when the previous reader has finished.
+-The native path uses the general shader for the entire pass. It requires a
+-Kui-owned device with mapped frames and an atlas of at most 1024 × 1024.
++single pass directly on the renderer's Metal queue. It requires a Kui-owned
++device with mapped frames and an atlas of at most 1024 × 1024. It writes
++instances into up to three reusable shared buffers and uploads the changed
++atlas region when the previous reader has finished.
++
++The build translates the same WGSL into Metal source for two kinds of
++pass. The simpler shader handles borderless fills, glyphs and atlas images
++with ordinary clips. A border, a transformed or nested inner clip, a
++segment or a shadow selects the general shader for the whole pass. The
++device compiles each pipeline on first use.
++
+ Custom fragments, separate image textures, backgrounds supplied by the
+-runner, group compositing and backdrop effects use wgpu. Its pipelines are
+-compiled on first use in these windows. Set `KUI_NATIVE_METAL=0` before
++runner, group compositing and backdrop effects use wgpu. Direct Metal
++windows defer the wgpu shader, pipelines, atlas texture and frame buffers
++until a fallback or capture needs them. Set `KUI_NATIVE_METAL=0` before
+ opening a window to use wgpu throughout.
+ 
+ kui splits a UI into a model that lays out and paints into a display list (`kui-core`), a renderer that puts that list on screen (this crate) and a runner that owns the window and the event loop (`kui-native`, the one most apps use). Reach for `kui-wgpu` directly when you are writing your own runner: you already have a window, or an event loop, that `kui-native` does not fit. A `Renderer` owns one window's swapchain and a GPU copy of the core's glyph atlas; several windows share one device through `Gpu`.
+diff --git a/crates/kui-wgpu/src/lib.rs b/crates/kui-wgpu/src/lib.rs
+index 547f4ad..9fbf31a 100644
+--- a/crates/kui-wgpu/src/lib.rs
++++ b/crates/kui-wgpu/src/lib.rs
+@@ -855,7 +855,7 @@ impl Gpu {
+                 label: Some("kui.fragment"),
+                 layout: Some(&layouts.pipeline),
+                 vertex: wgpu::VertexState {
+-                    module: &layouts.vertex,
++                    module: layouts.vertex(self),
+                     entry_point: Some("vs_main"),
+                     compilation_options: Default::default(),
+                     buffers: &[Some(instance_buffer_layout(&INSTANCE_ATTRS))],
+@@ -897,10 +897,22 @@ impl Gpu {
+ /// vertex stage, and the layout that puts the globals at group 0 and the
+ /// parameters at group 1.
+ struct FragmentLayouts {
+-    vertex: wgpu::ShaderModule,
++    vertex: std::sync::OnceLock<wgpu::ShaderModule>,
+     pipeline: wgpu::PipelineLayout,
+ }
+ 
++impl FragmentLayouts {
++    fn vertex(&self, gpu: &Gpu) -> &wgpu::ShaderModule {
++        self.vertex.get_or_init(|| {
++            gpu.device()
++                .create_shader_module(wgpu::ShaderModuleDescriptor {
++                    label: Some("kui"),
++                    source: wgpu::ShaderSource::Wgsl(preprocess_shader(gpu.dual_source()).into()),
++                })
++        })
++    }
++}
++
+ /// The instance attributes both pipelines read; one array so the vertex
+ /// layout cannot differ between them.
+ const INSTANCE_ATTRS: [wgpu::VertexAttribute; 13] = wgpu::vertex_attr_array![
+@@ -1019,7 +1031,7 @@ pub struct Renderer {
+     image_globals_since: u64,
+     #[cfg(test)]
+     image_work: ImageWork,
+-    atlas_tex: wgpu::Texture,
++    atlas_tex: Option<wgpu::Texture>,
+     atlas_size: u32,
+     atlas_epoch: u64,
+     /// The atlas's `rev` the texture holds, for a renderer that does not
+@@ -1548,8 +1560,8 @@ impl Renderer {
+         Ok(Self::assemble(gpu.clone(), None, config))
+     }
+ 
+-    /// Everything but the surface: the pipelines for `config.format`, the
+-    /// atlas, the samplers and the first frame slot.
++    /// A direct Metal window defers wgpu's stock shader, atlas and frame
++    /// slots until the first fallback or capture.
+     fn assemble(
+         gpu: Gpu,
+         surface: Option<wgpu::Surface<'static>>,
+@@ -1557,10 +1569,6 @@ impl Renderer {
+     ) -> Self {
+         let device = gpu.device();
+         let dual_source = gpu.dual_source();
+-        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+-            label: Some("kui"),
+-            source: wgpu::ShaderSource::Wgsl(preprocess_shader(dual_source).into()),
+-        });
+         // Dual source: the shader outputs premultiplied color and a
+         // per-channel coverage; out = src + dst * (1 - coverage). For
+         // ordinary quads every channel's coverage equals alpha, which is
+@@ -1631,7 +1639,6 @@ impl Renderer {
+             || (gpu.adapter().get_info().backend == wgpu::Backend::Metal
+                 && specialization.as_deref() != Ok("0"));
+         let atlas_size = kui_core::atlas::ATLAS_SIZE;
+-        let atlas_tex = create_atlas_texture(device, atlas_size);
+         let samplers = Samplers {
+             linear: device.create_sampler(&wgpu::SamplerDescriptor {
+                 label: Some("kui.linear"),
+@@ -1649,9 +1656,8 @@ impl Renderer {
+ 
+         // Fragments: one uniform slot per draw in the frame slot, picked by
+         // dynamic offset, and the layout their pipelines are built
+-        // against. All of it is built whether or not a frame ever draws
+-        // one — a bind group layout and sixteen slots, not a pipeline,
+-        // which is the part that costs and is built on first sight.
++        // against. Each frame slot reserves room for at least sixteen
++        // parameters. Pipelines are built on first use.
+         let fragment_bind_layout =
+             device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                 label: Some("kui.fragment.params"),
+@@ -1670,7 +1676,7 @@ impl Renderer {
+                 }],
+             });
+         let fragment_layouts = FragmentLayouts {
+-            vertex: shader,
++            vertex: Default::default(),
+             pipeline: device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                 label: Some("kui.fragment"),
+                 bind_group_layouts: &[Some(&bind_layout), Some(&fragment_bind_layout)],
+@@ -1684,22 +1690,7 @@ impl Renderer {
+         // reporting the smaller 64 — which DX12 does — then gave 64-byte slots
+         // and a validation error on the frame's second fragment.
+         let uniform_align = device.limits().min_uniform_buffer_offset_alignment;
+-        let slot = FrameSlot::new(
+-            &SlotKit {
+-                device,
+-                mapped: gpu.0.mapped_frames,
+-                layout: &bind_layout,
+-                frag_layout: &fragment_bind_layout,
+-                atlas: &atlas_tex,
+-                samplers: &samplers,
+-                align: uniform_align,
+-            },
+-            // A ring may hold several; each grows to what its frames need.
+-            if gpu.0.mapped_frames { 1024 } else { 4096 },
+-            16,
+-        );
+-
+-        let renderer = Self {
++        let mut renderer = Self {
+             #[cfg(target_os = "macos")]
+             metal_submit: (surface.is_some()
+                 && gpu.0.owned_metal
+@@ -1714,7 +1705,7 @@ impl Renderer {
+             blend,
+             specialize,
+             quads: std::sync::OnceLock::new(),
+-            slots: vec![slot],
++            slots: Vec::new(),
+             slot: 0,
+             recording: None,
+             bind_layout,
+@@ -1726,7 +1717,7 @@ impl Renderer {
+             image_globals_since: 1,
+             #[cfg(test)]
+             image_work: ImageWork::default(),
+-            atlas_tex,
++            atlas_tex: None,
+             atlas_size,
+             atlas_epoch: u64::MAX,
+             atlas_rev: 0,
+@@ -1755,12 +1746,13 @@ impl Renderer {
+             group_targets: groups::Targets::default(),
+             blurs: Vec::new(),
+         };
+-        // Direct submissions need only their Metal pipeline. Avoid compiling
+-        // the wgpu variants until this window actually takes the fallback.
++        // The wgpu paths upload to their atlas before drawing. A direct
++        // submission has its own texture and never needs this mirror.
+         #[cfg(target_os = "macos")]
+         if renderer.metal_submit.is_some() {
+             return renderer;
+         }
++        renderer.ensure_atlas_size(atlas_size);
+         renderer.quad_pipelines();
+         renderer
+     }
+@@ -1771,7 +1763,7 @@ impl Renderer {
+                 quad_pipeline(
+                     self.gpu.device(),
+                     &self.quad_layout,
+-                    &self.fragment_layouts.vertex,
++                    self.fragment_layouts.vertex(&self.gpu),
+                     self.config.format,
+                     self.blend,
+                     kind,
+@@ -2042,14 +2034,18 @@ impl Renderer {
+     }
+ 
+     fn ensure_atlas_size(&mut self, size: u32) {
+-        if size == self.atlas_size {
++        if size == self.atlas_size && self.atlas_tex.is_some() {
+             return;
+         }
+         self.atlas_size = size;
+-        self.atlas_tex = create_atlas_texture(self.gpu.device(), size);
+-        let view = self
++        let atlas = self
+             .atlas_tex
+-            .create_view(&wgpu::TextureViewDescriptor::default());
++            .insert(create_atlas_texture(self.gpu.device(), size));
++        self.atlas_epoch = u64::MAX;
++        if self.slots.is_empty() {
++            return;
++        }
++        let view = atlas.create_view(&wgpu::TextureViewDescriptor::default());
+         for slot in &mut self.slots {
+             slot.bind = create_bind_group(
+                 self.gpu.device(),
+@@ -2059,13 +2055,15 @@ impl Renderer {
+                 &self.samplers,
+             );
+         }
+-        self.atlas_epoch = u64::MAX;
+     }
+ 
+     fn write_atlas_rect(&self, [x, y, w, h]: [u32; 4], rgba: &[u8], offset: u64, stride: u32) {
+         self.gpu.queue().write_texture(
+             wgpu::TexelCopyTextureInfo {
+-                texture: &self.atlas_tex,
++                texture: self
++                    .atlas_tex
++                    .as_ref()
++                    .expect("atlas initialized for upload"),
+                 mip_level: 0,
+                 origin: wgpu::Origin3d { x, y, z: 0 },
+                 aspect: wgpu::TextureAspect::All,
+@@ -2134,10 +2132,21 @@ impl Renderer {
+             mapped: self.gpu.0.mapped_frames,
+             layout: &self.bind_layout,
+             frag_layout: &self.fragment_bind_layout,
+-            atlas: &self.atlas_tex,
++            atlas: self
++                .atlas_tex
++                .as_ref()
++                .expect("atlas initialized before drawing"),
+             samplers: &self.samplers,
+             align: self.uniform_align,
+         };
++        if self.slots.is_empty() {
++            let minimum = if kit.mapped { 1024 } else { 4096 };
++            self.slots.push(FrameSlot::new(
++                &kit,
++                minimum.max(need.next_power_of_two()),
++                16.max(frags.next_power_of_two()),
++            ));
++        }
+         let grown = |slot: &FrameSlot| {
+             FrameSlot::new(
+                 &kit,
+@@ -3342,7 +3351,11 @@ impl Renderer {
+     /// and kui's frame, rather than calling the queue directly.
+     pub fn submit(&mut self, commands: wgpu::CommandBuffer) {
+         let mapped = self.gpu.0.mapped_frames;
+-        let slot = &self.slots[self.slot];
++        let Some(slot) = self.slots.get(self.slot) else {
++            // The host can submit commands before recording any UI.
++            self.gpu.queue().submit([commands]);
++            return;
++        };
+         if mapped {
+             slot.ready
+                 .store(false, std::sync::atomic::Ordering::Relaxed);
+diff --git a/crates/kui-wgpu/src/metal/submit.rs b/crates/kui-wgpu/src/metal/submit.rs
+index 3cfe3c7..70d2fb0 100644
+--- a/crates/kui-wgpu/src/metal/submit.rs
++++ b/crates/kui-wgpu/src/metal/submit.rs
+@@ -11,7 +11,6 @@ use std::sync::{
+     Arc,
+     atomic::{AtomicBool, Ordering},
+ };
+-use wgpu::naga::{self, back::msl};
+ 
+ type Device = ProtocolObject<dyn MTLDevice>;
+ type Command = ProtocolObject<dyn MTLCommandBuffer>;
+@@ -24,91 +23,19 @@ struct Pipeline {
+ }
+ 
+ impl Pipeline {
+-    fn new(device: &Device, format: MTLPixelFormat, dual: bool) -> Option<Self> {
++    fn new(device: &Device, format: MTLPixelFormat, dual: bool, plain: bool) -> Option<Self> {
+         if !objc2::available!(macos = 10.15) || !device.hasUnifiedMemory() {
+             return None;
+         }
+-        // Translate the exact stock quad shader, including dual-source
+-        // coverage. Resolve KUI_KIND to its default (general) variant.
+-        let module = naga::front::wgsl::parse_str(&preprocess_shader(dual)).ok()?;
+-        let info = naga::valid::Validator::new(
+-            naga::valid::ValidationFlags::all(),
+-            naga::valid::Capabilities::all(),
+-        )
+-        .validate(&module)
+-        .ok()?;
+-        let (module, info) = naga::back::pipeline_constants::process_overrides(
+-            &module,
+-            &info,
+-            None,
+-            &Default::default(),
+-        )
+-        .ok()?;
+-        let resources = msl::EntryPointResources {
+-            resources: [
+-                msl::BindTarget {
+-                    buffer: Some(0),
+-                    ..Default::default()
+-                },
+-                msl::BindTarget {
+-                    texture: Some(0),
+-                    ..Default::default()
+-                },
+-                msl::BindTarget {
+-                    sampler: Some(msl::BindSamplerTarget::Resource(0)),
+-                    ..Default::default()
+-                },
+-                msl::BindTarget {
+-                    sampler: Some(msl::BindSamplerTarget::Resource(1)),
+-                    ..Default::default()
+-                },
+-            ]
+-            .into_iter()
+-            .enumerate()
+-            .map(|(binding, target)| {
+-                (
+-                    naga::ResourceBinding {
+-                        group: 0,
+-                        binding: binding as u32,
+-                    },
+-                    target,
+-                )
+-            })
+-            .collect(),
+-            ..Default::default()
+-        };
+-        let options = msl::Options {
+-            lang_version: (2, 1),
+-            fake_missing_bindings: false,
+-            per_entry_point_map: [
+-                ("vs_main".into(), resources.clone()),
+-                ("fs_main".into(), resources),
+-            ]
+-            .into(),
+-            ..Default::default()
+-        };
+-        let (source, names) = msl::write_string(
+-            &module,
+-            &info,
+-            &options,
+-            &msl::PipelineOptions {
+-                vertex_pulling_transform: false,
+-                ..Default::default()
+-            },
+-        )
+-        .ok()?;
++        let (source, vertex_name, fragment_name) = kui_core::gpu::metal_shader(dual, plain);
+         let library = device
+-            .newLibraryWithSource_options_error(&NSString::from_str(&source), None)
++            .newLibraryWithSource_options_error(&NSString::from_str(source), None)
+             .ok()?;
+-        let function = |entry: &str| {
+-            let i = module.entry_points.iter().position(|ep| ep.name == entry)?;
+-            library.newFunctionWithName(&NSString::from_str(
+-                names.entry_point_names[i].as_ref().ok()?,
+-            ))
+-        };
++        let vertex_function = library.newFunctionWithName(&NSString::from_str(vertex_name))?;
++        let fragment_function = library.newFunctionWithName(&NSString::from_str(fragment_name))?;
+         let pipeline = MTLRenderPipelineDescriptor::new();
+-        pipeline.setVertexFunction(Some(&*function("vs_main")?));
+-        pipeline.setFragmentFunction(Some(&*function("fs_main")?));
++        pipeline.setVertexFunction(Some(&vertex_function));
++        pipeline.setFragmentFunction(Some(&fragment_function));
+         let vertex = MTLVertexDescriptor::new();
+         // SAFETY: vertex stream 1 and attributes 0..=12 are valid Metal slots.
+         let layout = unsafe { vertex.layouts().objectAtIndexedSubscript(1) };
+@@ -187,7 +114,8 @@ struct Page {
+ 
+ #[derive(Default)]
+ pub(crate) struct Submit {
+-    pipeline: Option<Pipeline>,
++    general: Option<Pipeline>,
++    plain: Option<Pipeline>,
+     slots: Vec<Slot>,
+     page: Option<Page>,
+ }
+@@ -198,24 +126,42 @@ pub(crate) struct Submit {
+ unsafe impl Send for Submit {}
+ unsafe impl Sync for Submit {}
+ 
++// A single walk establishes both direct submission eligibility and the
++// shader variant. Never mix the decision with another frame's display list.
++pub(super) struct Pass<'a> {
++    dl: &'a DisplayList,
++    plain: bool,
++}
++
+ impl Submit {
+-    pub(super) fn accepts(&self, dl: &DisplayList) -> bool {
+-        dl.dropped_textures.is_empty()
+-            && dl.dropped_fragments.is_empty()
+-            && dl.textures.is_empty()
+-            && dl.fragments.is_empty()
+-            && dl.quads.iter().all(|q| {
+-                matches!(
+-                    q.kind,
+-                    QuadKind::Solid
+-                        | QuadKind::GlyphMask
+-                        | QuadKind::GlyphColor
+-                        | QuadKind::GlyphSubpixel
+-                        | QuadKind::Image
+-                        | QuadKind::Segment
+-                        | QuadKind::Shadow
+-                )
+-            })
++    pub(super) fn pass(dl: &DisplayList) -> Option<Pass<'_>> {
++        if !dl.dropped_textures.is_empty()
++            || !dl.dropped_fragments.is_empty()
++            || !dl.textures.is_empty()
++            || !dl.fragments.is_empty()
++        {
++            return None;
++        }
++        // Omitting unused interpolants avoids a 4 MiB allocation on M3.
++        let none = kui_core::display::Clip::NONE;
++        let scaled = none.inner.scaled(dl.scale);
++        let mut plain = dl.clips.iter().all(|clip| {
++            !clip.turned()
++                && (clip.inner == none.inner || clip.inner == scaled)
++                && clip.inner_radius == none.inner_radius
++        });
++        for q in &dl.quads {
++            match q.kind {
++                QuadKind::Solid => plain &= q.border_w <= 0.,
++                QuadKind::GlyphMask
++                | QuadKind::GlyphColor
++                | QuadKind::GlyphSubpixel
++                | QuadKind::Image => {}
++                QuadKind::Shadow | QuadKind::Segment => plain = false,
++                _ => return None,
++            }
++        }
++        Some(Pass { dl, plain })
+     }
+ 
+     pub(crate) fn reset(&mut self) {
+@@ -292,18 +238,11 @@ impl Submit {
+         gpu: &Gpu,
+         command: &Command,
+         target: &Texture,
+-        dl: &DisplayList,
++        Pass { dl, plain }: Pass<'_>,
+         atlas: &GlyphAtlas,
+         clear: wgpu::Color,
+     ) -> Option<()> {
+         let device = target.device();
+-        if self.pipeline.is_none() {
+-            self.pipeline = Some(Pipeline::new(
+-                &device,
+-                target.pixelFormat(),
+-                gpu.dual_source(),
+-            )?);
+-        }
+         let size = dl
+             .quads
+             .len()
+@@ -318,7 +257,20 @@ impl Submit {
+             return None;
+         }
+         self.sync_atlas(&device, atlas)?;
+-        let pipeline = self.pipeline.as_ref()?;
++        let variant = if plain {
++            &mut self.plain
++        } else {
++            &mut self.general
++        };
++        if variant.is_none() {
++            *variant = Some(Pipeline::new(
++                &device,
++                target.pixelFormat(),
++                gpu.dual_source(),
++                plain,
++            )?);
++        }
++        let pipeline = variant.as_ref()?;
+         let page = &self.page.as_ref()?.texture;
+         let capacity = self.slots.get(slot).map_or(0, |s| s.buffer.length());
+         if capacity < size || (capacity > 1024 * 1024 && size < capacity / 4) {
+@@ -466,7 +418,7 @@ mod tests {
+                     .size(155., 53.)
+                     .bg(Color::hex(0x193087ba))
+                     .radius(5.)
+-                    .border(1., Color::hex(0x4567a8ff)),
++                    .border(if i % 2 == 0 { 0. } else { 1. }, Color::hex(0x4567a8ff)),
+                 |ui| {
+                     ui.text(
+                         text,
+@@ -477,7 +429,8 @@ mod tests {
+             );
+             ui.finish();
+             let (dl, atlas) = core.output();
+-            assert!(submit.accepts(dl));
++            let pass = Submit::pass(dl).unwrap();
++            assert_eq!(pass.plain, i % 2 == 0);
+             assert!(
+                 dl.quads
+                     .iter()
+@@ -495,7 +448,7 @@ mod tests {
+                 .commandBuffer()
+                 .unwrap();
+             submit
+-                .encode(&gpu, &command, &target, dl, atlas, reference.clear_color)
++                .encode(&gpu, &command, &target, pass, atlas, reference.clear_color)
+                 .unwrap();
+             command.commit();
+             command.waitUntilCompleted();
+@@ -536,7 +489,9 @@ mod tests {
+                 .as_raw()
+                 .commandBuffer()
+                 .unwrap();
+-            let encoded = submit.encode(&gpu, &command, &target, dl, atlas, reference.clear_color);
++            let pass = Submit::pass(dl).unwrap();
++            let encoded =
++                submit.encode(&gpu, &command, &target, pass, atlas, reference.clear_color);
+             assert_eq!(encoded.is_some(), i < MAX_SLOTS);
+             if encoded.is_some() {
+                 if i > 0 {
+@@ -569,6 +524,6 @@ mod tests {
+         let mut ui = core.frame(Size::new(32., 32.), 1.);
+         ui.leaf(NodeSpec::column().size(16., 16.).backdrop_blur(3.));
+         ui.finish();
+-        assert!(!submit.accepts(core.output().0));
++        assert!(Submit::pass(core.output().0).is_none());
+     }
+ }
+diff --git a/crates/kui-wgpu/src/metal.rs b/crates/kui-wgpu/src/metal.rs
+index 65b0f63..8fdf285 100644
+--- a/crates/kui-wgpu/src/metal.rs
++++ b/crates/kui-wgpu/src/metal.rs
+@@ -81,7 +81,7 @@ impl Renderer {
+         let label = self.frame_label();
+         if let Some(native) = &mut self.metal_submit
+             && self.ground.is_none()
+-            && native.accepts(dl)
++            && let Some(pass) = Submit::pass(dl)
+         {
+             let queue = unsafe { self.gpu.queue().as_hal::<wgpu::hal::api::Metal>() }
+                 .ok_or(RenderError::DeviceLost)?;
+@@ -94,7 +94,7 @@ impl Renderer {
+                 command.setLabel(Some(&objc2_foundation::NSString::from_str(name)));
+             }
+             if native
+-                .encode(&self.gpu, &command, &raw, dl, atlas, self.clear_color)
++                .encode(&self.gpu, &command, &raw, pass, atlas, self.clear_color)
+                 .is_some()
+             {
+                 command.presentDrawable(objc2::runtime::ProtocolObject::from_ref(drawable));

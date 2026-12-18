@@ -1,0 +1,48 @@
+--- a/crates/kui-core/src/session.rs
++++ b/crates/kui-core/src/session.rs
+@@ -105,6 +105,7 @@
+ 
+ impl SessionState {
+     fn with_fonts(fonts: FontSystem, system: Arc<crate::text::FontCatalog>) -> Self {
++        let eager = std::env::var_os("CENSUS_EAGER").is_some().then(||system.db.faces().filter(|face|system.tracks_source(&face.source)).map(|face|face.id).collect());
+         let id = SessionId::next();
+         Self {
+             id,
+@@ -119,7 +120,7 @@
+             svg_resolver: None,
+             perf_host: Default::default(),
+             platform: crate::rules::Platform::Other,
+-            system_face_ids: None,
++            system_face_ids: eager,
+             images_rev: 0,
+             dropped: Dropped::default(),
+             windows: WindowRegistry::new(),
+--- a/crates/kui-native/src/system/fonts.rs
++++ b/crates/kui-native/src/system/fonts.rs
+@@ -410,13 +410,14 @@
+     files_per_worker: usize,
+     visit: impl Fn(&FontFile<'_>, &mut Snapshots) -> Option<T> + Sync,
+ ) -> HashMap<Arc<Path>, T> {
++    let owned = std::env::var_os("CENSUS_OWNED").is_some();
+     let mut groups = HashMap::new();
+     for face in db.faces() {
+         if let Source::File(path) = &face.source {
+             let file = groups.entry(path).or_insert_with(|| FontFile {
+                 path: Arc::from(path.as_path()),
+                 representative_face: face.id,
+-                indices: Cow::Borrowed(std::slice::from_ref(&face.index)),
++                indices: if owned {Cow::Owned(Vec::new())} else {Cow::Borrowed(std::slice::from_ref(&face.index))},
+             });
+             if !file.indices.contains(&face.index) {
+                 file.indices.to_mut().push(face.index);
+--- a/tools/ui-comparison/kui/examples/catalog.rs
++++ b/tools/ui-comparison/kui/examples/catalog.rs
+@@ -49,6 +49,8 @@
+     // are a sample, and can vary if a worker is still active.
+     std::thread::sleep(std::time::Duration::from_millis(20));
+     let after = snapshot();
++    println!("ready");
++    std::thread::sleep(std::time::Duration::from_secs(10));
+     let [live, small, bytes, requests] = std::array::from_fn(|i| after[i] - before[i]);
+     let mut core = kui_native::system::core_in(&session);
+     let families = core.system_font_families().len();

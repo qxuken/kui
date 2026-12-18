@@ -1,0 +1,7 @@
+scene,build,intervals,p95_ms,p99_ms,max_ms,over_12.5_ms,over_12.5_ms_pct
+grid,after,2150,9.042,9.455,16.967,4,0.186
+grid,before,2151,9.035,9.455,17.219,4,0.186
+grid,gpui,2155,8.364,8.403,8.598,0,0.0
+monitor,after,2153,9.039,9.234,16.075,3,0.139
+monitor,before,2153,9.031,9.195,16.205,2,0.093
+monitor,gpui,2155,8.666,9.05,9.494,0,0.0

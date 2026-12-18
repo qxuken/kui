@@ -1,0 +1,5 @@
+scene,build,callbacks,positive_time,delay_median_ms,present_p95_ms,over_12_5_ms
+repeat,before,360,360,31.881,8.334,0
+repeat,after,360,360,32.223,8.334,0
+text,after,359,359,32.026,8.334,1
+text,before,360,360,31.628,8.334,0

@@ -1,0 +1,4 @@
+{"name": "gpui-no-font-kit", "clean": 43.07, "relink": [0.874, 0.854, 0.847], "bytes": 10708208}
+{"name": "iced", "clean": 26.2, "relink": [1.494, 1.529, 1.486], "bytes": 10733872}
+{"name": "egui", "clean": 32.888, "relink": [0.619, 0.631, 0.618], "bytes": 14743152}
+{"name": "kui", "clean": 51.961, "relink": [1.156, 1.198, 1.145], "bytes": 17999456}

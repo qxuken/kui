@@ -1,0 +1,22 @@
+mode,pages,vmmap_resident,validated,symbol_group,linked_kib,validated_kib
+kui,814,360,360,data or metadata,2930.1,754.1
+kui,814,360,360,kui-core,2035.1,1409.4
+kui,814,360,360,kui-native,682.2,433.6
+kui,814,360,360,naga,1227.8,140.3
+kui,814,360,360,other code,3432.4,1038.1
+kui,814,360,360,text,973.0,715.4
+kui,814,360,360,wgpu,1508.1,1050.8
+kui,814,360,360,window,235.3,218.3
+eager,814,436,436,data or metadata,2930.1,946.1
+eager,814,436,436,kui-core,2035.1,1409.4
+eager,814,436,436,kui-native,682.2,442.5
+eager,814,436,436,naga,1227.8,1088.5
+eager,814,436,436,other code,3432.4,1082.7
+eager,814,436,436,text,973.0,715.4
+eager,814,436,436,wgpu,1508.1,1072.5
+eager,814,436,436,window,235.3,219.0
+gpui,465,173,173,data or metadata,2010.7,458.7
+gpui,465,173,173,gpui,1637.3,1401.4
+gpui,465,173,173,other code,2537.6,818.4
+gpui,465,173,173,text,1198.9,37.6
+gpui,465,173,173,window,55.5,51.9

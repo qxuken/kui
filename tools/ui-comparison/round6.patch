@@ -1,0 +1,780 @@
+diff --git a/crates/kui-core/build.rs b/crates/kui-core/build.rs
+index 2b02196..96062dd 100644
+--- a/crates/kui-core/build.rs
++++ b/crates/kui-core/build.rs
+@@ -13,6 +13,10 @@ mod preprocess;
+ 
+ fn main() {
+     #[cfg(feature = "metal-shaders")]
++    #[expect(
++        clippy::disallowed_methods,
++        reason = "Cargo supplies the cross-build target to build scripts"
++    )]
+     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("macos") {
+         metal::generate();
+     }
+diff --git a/crates/kui-core/src/gpu/metal.rs b/crates/kui-core/src/gpu/metal.rs
+index 0b4ffb6..0eab8ea 100644
+--- a/crates/kui-core/src/gpu/metal.rs
++++ b/crates/kui-core/src/gpu/metal.rs
+@@ -3,6 +3,10 @@
+ use naga::back::msl;
+ use std::fmt::Write;
+ 
++#[expect(
++    clippy::disallowed_methods,
++    reason = "The build script writes generated shaders into Cargo’s OUT_DIR"
++)]
+ pub(super) fn generate() {
+     println!("cargo:rerun-if-changed=src/gpu/metal.rs");
+     println!("cargo:rerun-if-changed=src/gpu/preprocess.rs");
+@@ -28,6 +32,13 @@ fn translate(dual: bool, plain: bool) -> (String, String, String) {
+             "const KUI_PLAIN: bool = false;",
+             "const KUI_PLAIN: bool = true;",
+         );
++        // Plain passes have identity transforms and no inner clip. Drop
++        // both the trailing vertex inputs and their uses before translation.
++        // Other shader consumers see ordinary WGSL comments.
++        while let Some(start) = shader.find("//BEGIN_FULL") {
++            let end = shader[start..].find("//END_FULL").unwrap();
++            shader.replace_range(start..start + end + "//END_FULL".len(), "");
++        }
+     }
+     let module = naga::front::wgsl::parse_str(&shader).unwrap();
+     let info = naga::valid::Validator::new(
+diff --git a/crates/kui-core/src/gpu/shader.wgsl b/crates/kui-core/src/gpu/shader.wgsl
+index 631b07d..d39c8b2 100644
+--- a/crates/kui-core/src/gpu/shader.wgsl
++++ b/crates/kui-core/src/gpu/shader.wgsl
+@@ -51,6 +51,7 @@ struct Instance {
+     @location(7) radii: vec4<f32>,
+     // radii of the clip itself, same order; all zero = a plain rect clip
+     @location(8) clip_radii: vec4<f32>,
++    //BEGIN_FULL
+     // the turn every quad of its clip entry is drawn through (ADR 0043):
+     // angle in radians (clockwise, y down), scale, tx, ty — the identity
+     // (0, 1, 0, 0) on a frame that turns nothing
+@@ -63,6 +64,7 @@ struct Instance {
+     // scaleY): sx, sy, shear, unused - p becomes (sx·x + shear·y, sy·y);
+     // the identity (1, 1, 0, 0) on a frame that stretches nothing
+     @location(12) stretch: vec4<f32>,
++    //END_FULL
+ };
+ 
+ struct VsOut {
+@@ -121,6 +123,7 @@ fn vs_main(@builtin(vertex_index) vi: u32, inst: Instance) -> VsOut {
+     // nothing pays nine multiplies a vertex and no divergence. `pre` keeps
+     // the corner before the turn.
+     let pre = px;
++    //BEGIN_FULL
+     let xs = vec2<f32>(cos(inst.xform.x), sin(inst.xform.x));
+     let st = vec2<f32>(
+         pre.x * inst.stretch.x + pre.y * inst.stretch.z,
+@@ -128,6 +131,7 @@ fn vs_main(@builtin(vertex_index) vi: u32, inst: Instance) -> VsOut {
+     );
+     let sp = st * inst.xform.y;
+     px = vec2<f32>(sp.x * xs.x - sp.y * xs.y, sp.x * xs.y + sp.y * xs.x) + inst.xform.zw;
++    //END_FULL
+     let ndc = vec2<f32>(
+         px.x / globals.viewport.x * 2.0 - 1.0,
+         1.0 - px.y / globals.viewport.y * 2.0,
+@@ -146,8 +150,10 @@ fn vs_main(@builtin(vertex_index) vi: u32, inst: Instance) -> VsOut {
+     out.clip_radii = inst.clip_radii;
+     out.seg = inst.uv;
+     out.pre = pre;
++    //BEGIN_FULL
+     out.inner = inst.inner;
+     out.inner_radii = inst.inner_radii;
++    //END_FULL
+     out.screen = px;
+     return out;
+ }
+diff --git a/crates/kui-core/src/layout.rs b/crates/kui-core/src/layout.rs
+index f7d9297..41deb3c 100644
+--- a/crates/kui-core/src/layout.rs
++++ b/crates/kui-core/src/layout.rs
+@@ -1369,6 +1369,11 @@ fn distribute_axis(
+     if (tree.any_size_rule || tree.any_min_column) && tree.specs[i as usize].rules_ref().is_some() {
+         rules_step(tree, i, axis);
+     }
++    // Rules above can change the leaf itself. The rest of this pass
++    // only sizes children.
++    if tree.first_child[i as usize] == NIL {
++        return;
++    }
+     let spec = tree.specs[i as usize].layout;
+     let (own, pad) = match axis {
+         AxisSel::Width => (tree.size[i as usize].w, spec.padding.x()),
+@@ -2236,6 +2241,14 @@ fn positions(
+         if tree.parent[i] == NIL {
+             tree.pos[i] = Vec2::ZERO;
+         }
++        // The parent has placed a leaf. An empty scroll container still
++        // needs to resolve its offset and publish its content bounds.
++        if tree.first_child[i] == NIL
++            && !tree.specs[i].layout.scroll_x
++            && !tree.specs[i].layout.scroll_y
++        {
++            continue;
++        }
+         let spec = tree.specs[i].layout;
+         let origin = tree.pos[i];
+         let size = tree.size[i];
+@@ -3225,6 +3238,21 @@ mod tests {
+         );
+     }
+ 
++    #[test]
++    fn empty_scroll_containers_still_resolve_geometry_and_offset() {
++        let viewport = Size::new(100.0, 80.0);
++        for spec in [NodeSpec::row().scroll_x(), NodeSpec::column().scroll_y()] {
++            let mut t = T::new(spec.fill());
++            let mut scroll = ScrollStore::default();
++            scroll.set(Key::ROOT, Vec2::new(200.0, 300.0));
++            compute(&mut t.tree, &mut StubText, &mut scroll, viewport, 1.0);
++            let geometry = scroll.geometry(Key::ROOT).unwrap();
++            assert_eq!(geometry.rect, Rect::new(0.0, 0.0, 100.0, 80.0));
++            assert_eq!(geometry.content, Size::default());
++            assert_eq!(scroll.offset(Key::ROOT), Vec2::ZERO);
++        }
++    }
++
+     #[test]
+     fn scroll_axis_skips_shrink() {
+         let mut t = T::new(
+diff --git a/crates/kui-core/src/text.rs b/crates/kui-core/src/text.rs
+index 3697f1e..495fca8 100644
+--- a/crates/kui-core/src/text.rs
++++ b/crates/kui-core/src/text.rs
+@@ -4150,18 +4150,13 @@ fn emit_entry(
+         // its line — a `.` starts lower than the `0` after it — so it is
+         // skipped, not stopped at (backlog RG164). Horizontally clipped
+         // glyphs (an unwrapped line) are dropped too.
+-        out.extend(
+-            entry
+-                .glyphs
+-                .iter()
+-                .take_while(|g| oy + g.line_y <= vis.y + vis.h)
+-                .filter(|g| {
+-                    oy + g.y + g.h >= vis.y
+-                        && oy + g.y <= vis.y + vis.h
+-                        && ox + g.x < vis.x + vis.w
+-                        && ox + g.x + g.w > vis.x
+-                })
+-                .map(|g| Quad {
++        for g in entry
++            .glyphs
++            .iter()
++            .take_while(|g| oy + g.line_y <= vis.y + vis.h)
++        {
++            if inside(g.x, g.y, g.w, g.h) {
++                out.push(Quad {
+                     rect: Rect::new(ox + g.x, oy + g.y, g.w, g.h),
+                     color: g.color.unwrap_or(color),
+                     border_color: Color::TRANSPARENT,
+@@ -4171,8 +4166,9 @@ fn emit_entry(
+                     kind: g.kind,
+                     clip: clip_id,
+                     uv: g.uv,
+-                }),
+-        );
++                });
++            }
++        }
+         for d in entry
+             .deco
+             .iter()
+diff --git a/crates/kui-core/vendor/cosmic-text/README.md b/crates/kui-core/vendor/cosmic-text/README.md
+index 14968c6..22ae85a 100644
+--- a/crates/kui-core/vendor/cosmic-text/README.md
++++ b/crates/kui-core/vendor/cosmic-text/README.md
+@@ -36,6 +36,11 @@ The shape-run cache also includes the run's direction. This fixes FZ14
+ and FZ18, where neutral text shaped right to left could be reused in a
+ left-to-right paragraph, including another window sharing the session.
+ 
++For uniformly styled words of up to 15 UTF-8 bytes, the run cache groups
++entries by their full default attributes. Each word keeps its bytes, byte
++length and writing direction inline in a 16-byte key. Words with attribute
++spans and longer words use the original key. Both maps age together.
++
+ For nonempty lines consisting entirely of printable ASCII (0x20–0x7e),
+ the automatic paragraph direction and all embedding levels resolve to
+ left-to-right at level zero. `src/shape.rs` builds that single span directly,
+diff --git a/crates/kui-core/vendor/cosmic-text/src/shape_run_cache.rs b/crates/kui-core/vendor/cosmic-text/src/shape_run_cache.rs
+index 774f38d..56fbbce 100644
+--- a/crates/kui-core/vendor/cosmic-text/src/shape_run_cache.rs
++++ b/crates/kui-core/vendor/cosmic-text/src/shape_run_cache.rs
+@@ -15,6 +15,27 @@ pub struct ShapeRunKey {
+     pub rtl: bool,
+ }
+ 
++// Short, uniformly styled words share the style part of their key.
++// Include the byte length (embedded NULs matter) and direction, so a
++// word lookup is lossless even for mixed scripts. Longer runs and
++// words with spans keep the full key.
++#[derive(Clone, Copy, Hash, PartialEq, Eq)]
++struct Word([u8; 16]);
++
++impl ShapeRunKey {
++    fn word(&self) -> Option<Word> {
++        if !self.attrs_spans.is_empty() || self.text.len() > 15 {
++            return None;
++        }
++        let mut bytes = [0; 16];
++        bytes[..self.text.len()].copy_from_slice(self.text.as_bytes());
++        bytes[15] = self.text.len() as u8 | (u8::from(self.rtl) << 7);
++        Some(Word(bytes))
++    }
++}
++
++type Runs<K> = HashMap<K, (u64, Vec<ShapeGlyph>)>;
++
+ // Kui caches whole layouts. Keep short words across layouts, but only
+ // the most recent long run. Adjacent caret queries often share that run,
+ // while typing would otherwise retain a full glyph array for each prefix.
+@@ -32,7 +53,8 @@ pub struct ShapeRunCache {
+     lookup_text: String,
+     lookup_spans: Vec<(Range<usize>, AttrsOwned)>,
+     age: u64,
+-    cache: HashMap<ShapeRunKey, (u64, Vec<ShapeGlyph>)>,
++    words: HashMap<AttrsOwned, Runs<Word>>,
++    cache: Runs<ShapeRunKey>,
+ }
+ 
+ impl ShapeRunCache {
+@@ -71,10 +93,13 @@ impl ShapeRunCache {
+                 .filter(|(k, _)| k == key)
+                 .map(|(_, glyphs)| glyphs);
+         }
+-        self.cache.get_mut(key).map(|(age, glyphs)| {
+-            *age = self.age;
+-            &*glyphs
+-        })
++        let (age, glyphs) = if let Some(word) = key.word() {
++            self.words.get_mut(&key.default_attrs)?.get_mut(&word)?
++        } else {
++            self.cache.get_mut(key)?
++        };
++        *age = self.age;
++        Some(glyphs)
+     }
+ 
+     /// On a long-run miss recycle the previous allocation. Short runs
+@@ -91,7 +116,15 @@ impl ShapeRunCache {
+ 
+     /// Keep a short word in this age or replace the recent long run.
+     pub fn insert(&mut self, key: ShapeRunKey, glyphs: Vec<ShapeGlyph>) {
+-        if key.text.len() <= SHORT_RUN_BYTES {
++        if let Some(word) = key.word() {
++            self.words
++                .entry(key.default_attrs)
++                .or_default()
++                .insert(word, (self.age, glyphs));
++            // Neither part of the stored key needs the lookup string.
++            self.lookup_text = key.text;
++            self.lookup_text.clear();
++        } else if key.text.len() <= SHORT_RUN_BYTES {
+             self.cache.insert(key, (self.age, glyphs));
+         } else if glyphs.capacity() <= MAX_RECENT_GLYPHS {
+             self.recent = Some((key, glyphs));
+@@ -101,6 +134,10 @@ impl ShapeRunCache {
+     /// Remove anything in the cache with an age older than `keep_ages`
+     pub fn trim(&mut self, keep_ages: u64) {
+         self.recent = None;
++        self.words.retain(|_, words| {
++            words.retain(|_, (age, _)| *age + keep_ages >= self.age);
++            !words.is_empty()
++        });
+         self.cache
+             .retain(|_key, (age, _glyphs)| *age + keep_ages >= self.age);
+         // Increase age
+@@ -113,3 +150,49 @@ impl core::fmt::Debug for ShapeRunCache {
+         f.debug_tuple("ShapeRunCache").finish()
+     }
+ }
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use crate::cosmic_text::Attrs;
++
++    #[test]
++    fn inline_words_preserve_complete_keys_and_age_independently() {
++        let key = ShapeRunKey {
++            text: "ab".into(),
++            default_attrs: AttrsOwned::new(&Attrs::new()),
++            attrs_spans: Vec::new(),
++            rtl: false,
++        };
++        let mut cache = ShapeRunCache::default();
++        cache.insert(key.clone(), Vec::new());
++        let mut other = key.clone();
++        other.text.push('\0');
++        assert!(cache.get(&other).is_none());
++        other = key.clone();
++        other.rtl = true;
++        assert!(cache.get(&other).is_none());
++        cache.insert(other.clone(), Vec::new());
++        cache.trim(0);
++        assert!(cache.get(&key).is_some());
++        cache.trim(0);
++        assert!(cache.get(&other).is_none());
++        assert!(cache.get(&key).is_some());
++        other = key.clone();
++        other.default_attrs.metadata = 42;
++        assert!(cache.get(&other).is_none());
++        other = key.clone();
++        other.attrs_spans.push((0..1, key.default_attrs.clone()));
++        assert!(cache.get(&other).is_none());
++        cache.insert(other.clone(), Vec::new());
++        assert!(cache.get(&other).is_some());
++        other = key;
++        other.text = "字".repeat(5);
++        assert!(other.word().is_some());
++        other.text.push('x');
++        assert!(other.word().is_none());
++        cache.trim(0);
++        cache.trim(0);
++        assert!(cache.words.is_empty());
++    }
++}
+diff --git a/crates/kui-native/src/system/fonts/source.rs b/crates/kui-native/src/system/fonts/source.rs
+index 98aa79e..4ff4c12 100644
+--- a/crates/kui-native/src/system/fonts/source.rs
++++ b/crates/kui-native/src/system/fonts/source.rs
+@@ -2,15 +2,30 @@ use super::{FontBytes, Revision, Snapshots};
+ use std::collections::VecDeque;
+ use std::path::Path;
+ use std::sync::atomic::{AtomicU8, Ordering};
+-use std::sync::{Arc, OnceLock, mpsc};
++use std::sync::{Arc, OnceLock, Weak, mpsc};
+ 
+-pub(super) struct Source {
+-    state: Arc<State>,
++// Most font files contain just one face. Keep its index in the space
++// otherwise occupied by a collection's boxed slice.
++enum Indices {
++    One(u32),
++    Collection(Box<[u32]>),
+ }
+ 
+-struct State {
++impl AsRef<[u32]> for Indices {
++    fn as_ref(&self) -> &[u32] {
++        match self {
++            Self::One(index) => std::slice::from_ref(index),
++            Self::Collection(indices) => indices,
++        }
++    }
++}
++
++pub(super) struct Source {
++    // fontdb asks for bytes through &self. Keep a weak handle so we
++    // can hand the worker a strong reference without a second Arc.
++    handle: Weak<Self>,
+     path: Arc<Path>,
+-    indices: Box<[u32]>,
++    indices: Indices,
+     revision: Option<Revision>,
+     // Revision and face indices are checked on load. Keep only the
+     // bytes here. Even an unopened file reserves space for this cell.
+@@ -19,77 +34,79 @@ struct State {
+ }
+ 
+ impl Source {
+-    pub(super) fn new(path: Arc<Path>, indices: Vec<u32>, revision: Option<Revision>) -> Self {
+-        Self {
+-            state: Arc::new(State {
+-                path,
+-                indices: indices.into_boxed_slice(),
+-                revision,
+-                mapping: OnceLock::new(),
+-                priority: AtomicU8::new(2),
+-            }),
+-        }
++    pub(super) fn new(path: Arc<Path>, indices: Vec<u32>, revision: Option<Revision>) -> Arc<Self> {
++        let indices = match *indices {
++            [index] => Indices::One(index),
++            _ => Indices::Collection(indices.into_boxed_slice()),
++        };
++        Arc::new_cyclic(|handle| Self {
++            handle: handle.clone(),
++            path,
++            indices,
++            revision,
++            mapping: OnceLock::new(),
++            priority: AtomicU8::new(2),
++        })
+     }
+ 
+     pub(super) fn can_reuse(&self, revision: Option<&Revision>, indices: &[u32]) -> bool {
+         revision.is_some()
+-            && self.state.revision.as_ref() == revision
+-            && self.state.indices.as_ref() == indices
++            && self.revision.as_ref() == revision
++            && self.indices.as_ref() == indices
+             && !self.failed()
+     }
+ 
+     pub(super) fn contains_index(&self, index: u32) -> bool {
+-        self.state.indices.contains(&index)
++        self.indices.as_ref().contains(&index)
+     }
+ 
+     fn failed(&self) -> bool {
+-        matches!(self.state.mapping.get(), Some(None))
++        matches!(self.mapping.get(), Some(None))
+     }
+ 
+     #[cfg(test)]
+     pub(super) fn prepared(&self) -> bool {
+-        self.state.mapping.get().is_some_and(Option::is_some)
++        self.mapping.get().is_some_and(Option::is_some)
+     }
+ 
+     pub(super) fn request(&self, urgent: bool) {
+-        if self.state.mapping.get().is_some() {
++        if self.mapping.get().is_some() {
+             return;
+         }
+         let priority = u8::from(!urgent);
+-        if self.state.priority.fetch_min(priority, Ordering::Relaxed) <= priority {
++        if self.priority.fetch_min(priority, Ordering::Relaxed) <= priority {
+             return;
+         }
+         if let Some(sender) = requests() {
+             let _ = sender.send(Request {
+-                source: self.state.clone(),
++                source: self.handle.upgrade().expect("font source is alive"),
+                 urgent,
+             });
+         } else {
+-            self.state.load(&mut Snapshots::default());
++            self.load(&mut Snapshots::default());
+         }
+     }
+ 
+     pub(super) fn prepare(&self) -> bool {
+         self.request(true);
+-        self.state.mapping.wait().is_some()
++        self.mapping.wait().is_some()
+     }
+ }
+ 
+ impl AsRef<[u8]> for Source {
+     fn as_ref(&self) -> &[u8] {
+         self.prepare();
+-        self.state
+-            .mapping
++        self.mapping
+             .wait()
+             .as_ref()
+             .map_or(&[], |bytes| bytes.as_ref().as_ref())
+     }
+ }
+ 
+-impl State {
++impl Source {
+     fn load(&self, snapshots: &mut Snapshots) {
+         self.mapping.get_or_init(|| {
+-            super::map(&self.path, &self.indices, snapshots)
++            super::map(&self.path, self.indices.as_ref(), snapshots)
+                 .filter(|mapping| {
+                     (self.revision.is_none() || mapping.revision == self.revision)
+                         && mapping.measurable == self.indices.as_ref()
+@@ -100,7 +117,7 @@ impl State {
+ }
+ 
+ struct Request {
+-    source: Arc<State>,
++    source: Arc<Source>,
+     urgent: bool,
+ }
+ 
+@@ -152,6 +169,15 @@ mod tests {
+     use super::*;
+     use std::io::Write;
+ 
++    #[test]
++    fn source_preserves_single_and_collection_face_indices() {
++        for indices in [vec![3], vec![0, 2, 4]] {
++            let source = Source::new(Path::new("font").into(), indices.clone(), None);
++            assert_eq!(source.indices.as_ref(), indices);
++            assert!(!source.contains_index(1));
++        }
++    }
++
+     #[test]
+     fn snapshots_wait_for_a_request_and_survive_source_truncation() {
+         let bytes = include_bytes!("../../../../kui-cli/assets/fonts/NotoSans-Regular.ttf");
+@@ -159,10 +185,10 @@ mod tests {
+         file.write_all(bytes).unwrap();
+         let source = Source::new(file.path().into(), vec![0], Revision::read(file.as_file()));
+         assert!(!source.prepared());
+-        assert_eq!(source.as_ref(), bytes);
++        assert_eq!(source.as_ref().as_ref(), bytes);
+         assert!(source.prepared());
+         file.as_file().set_len(0).unwrap();
+-        assert_eq!(source.as_ref(), bytes);
++        assert_eq!(source.as_ref().as_ref(), bytes);
+     }
+ 
+     #[test]
+@@ -172,22 +198,22 @@ mod tests {
+         let (sender, receiver) = mpsc::channel();
+         sender
+             .send(Request {
+-                source: low.state.clone(),
++                source: low.clone(),
+                 urgent: false,
+             })
+             .unwrap();
+         sender
+             .send(Request {
+-                source: high.state.clone(),
++                source: high.clone(),
+                 urgent: true,
+             })
+             .unwrap();
+         let mut pending = VecDeque::new();
+         let next = next_request(&mut pending, &receiver).unwrap();
+-        assert!(Arc::ptr_eq(&next.source, &high.state));
++        assert!(Arc::ptr_eq(&next.source, &high));
+         assert!(Arc::ptr_eq(
+             &next_request(&mut pending, &receiver).unwrap().source,
+-            &low.state
++            &low
+         ));
+     }
+ 
+@@ -195,10 +221,10 @@ mod tests {
+     fn cancelled_requests_release_waiters() {
+         let source = Source::new(Path::new("missing").into(), vec![0], None);
+         drop(Request {
+-            source: source.state.clone(),
++            source: source.clone(),
+             urgent: true,
+         });
+-        assert!(source.state.mapping.wait().is_none());
++        assert!(source.mapping.wait().is_none());
+     }
+ 
+     #[test]
+@@ -210,7 +236,7 @@ mod tests {
+         .unwrap();
+         let source = Source::new(file.path().into(), vec![0], Revision::read(file.as_file()));
+         file.as_file().set_len(0).unwrap();
+-        assert!(source.as_ref().is_empty());
++        assert!(source.as_ref().as_ref().is_empty());
+         assert!(source.failed());
+     }
+ }
+diff --git a/crates/kui-native/src/system/fonts.rs b/crates/kui-native/src/system/fonts.rs
+index e88ad82..42f50b4 100644
+--- a/crates/kui-native/src/system/fonts.rs
++++ b/crates/kui-native/src/system/fonts.rs
+@@ -89,11 +89,7 @@ fn install_sources(db: &mut Database, previous: &Sources) -> Sources {
+         {
+             return Some(source.clone());
+         }
+-        Some(Arc::new(source::Source::new(
+-            file.path.clone(),
+-            indices,
+-            revision,
+-        )))
++        Some(source::Source::new(file.path.clone(), indices, revision))
+     });
+     let mut faces = Vec::with_capacity(db.len());
+     let mut invalid = Vec::new();
+diff --git a/crates/kui-wgpu/README.md b/crates/kui-wgpu/README.md
+index 288025c..00a5248 100644
+--- a/crates/kui-wgpu/README.md
++++ b/crates/kui-wgpu/README.md
+@@ -13,9 +13,12 @@ atlas region when the previous reader has finished.
+ 
+ The build translates the same WGSL into Metal source for two kinds of
+ pass. The simpler shader handles borderless fills, glyphs and atlas images
+-with ordinary clips. A border, a transformed or nested inner clip, a
+-segment or a shadow selects the general shader for the whole pass. The
+-device compiles each pipeline on first use.
++with ordinary clips. It consumes the first 128 bytes of each quad record
++and omits the identity transform, stretch and inner clip. A border, a
++transformed or nested inner clip, a segment or a shadow selects the full
++192-byte record and general shader for the whole pass. The device compiles
++each pipeline on first use. Each reusable buffer has its own completion
++handler to signal when the GPU has finished reading it.
+ 
+ Custom fragments, separate image textures, backgrounds supplied by the
+ runner, group compositing and backdrop effects use wgpu. Direct Metal
+diff --git a/crates/kui-wgpu/src/metal/submit.rs b/crates/kui-wgpu/src/metal/submit.rs
+index 70d2fb0..15b34a8 100644
+--- a/crates/kui-wgpu/src/metal/submit.rs
++++ b/crates/kui-wgpu/src/metal/submit.rs
+@@ -6,6 +6,7 @@ use kui_core::gpu::{INSTANCE_ATTRIBUTES, INSTANCE_STRIDE};
+ use objc2::runtime::ProtocolObject;
+ use objc2_foundation::NSString;
+ use objc2_metal::*;
++use std::mem::MaybeUninit;
+ use std::ptr::NonNull;
+ use std::sync::{
+     Arc,
+@@ -40,11 +41,14 @@ impl Pipeline {
+         // SAFETY: vertex stream 1 and attributes 0..=12 are valid Metal slots.
+         let layout = unsafe { vertex.layouts().objectAtIndexedSubscript(1) };
+         unsafe {
+-            layout.setStride(INSTANCE_STRIDE);
++            layout.setStride(stride(plain));
+             layout.setStepFunction(MTLVertexStepFunction::PerInstance);
+             layout.setStepRate(1);
+         }
+         for (index, count, offset) in INSTANCE_ATTRIBUTES {
++            if offset >= stride(plain) {
++                continue;
++            }
+             let attr = unsafe { vertex.attributes().objectAtIndexedSubscript(index as usize) };
+             unsafe {
+                 attr.setBufferIndex(1);
+@@ -100,9 +104,51 @@ const MAX_SHARED_SIDE: usize = 1024;
+ const OFFSET: usize = 256;
+ const _: () = assert!(size_of::<Globals>() <= OFFSET && size_of::<Instance>() == INSTANCE_STRIDE);
+ 
++// The plain Metal vertex input ends just before the transform. Keep
++// using the common packer so atlas, clip and kind encoding stay identical.
++const PLAIN_STRIDE: usize = std::mem::offset_of!(Instance, xform);
++fn stride(plain: bool) -> usize {
++    if plain { PLAIN_STRIDE } else { INSTANCE_STRIDE }
++}
++
++// SAFETY: dst must be writable for N bytes per quad, exclusively.
++unsafe fn pack<const N: usize>(dl: &DisplayList, dst: *mut u8) {
++    // SAFETY: each record has byte alignment, initialized by the loop.
++    let records = unsafe {
++        std::slice::from_raw_parts_mut(dst.cast::<MaybeUninit<[u8; N]>>(), dl.quads.len())
++    };
++    for (dst, q) in records.iter_mut().zip(&dl.quads) {
++        let instance = instance_of(q, &dl.clips, &dl.textures);
++        dst.write(bytemuck::bytes_of(&instance)[..N].try_into().unwrap());
++    }
++}
++
+ struct Slot {
+     buffer: Retained<ProtocolObject<dyn MTLBuffer>>,
+     ready: Arc<AtomicBool>,
++    completed: RcBlock<dyn Fn(NonNull<Command>)>,
++}
++
++impl Slot {
++    fn new(buffer: Retained<ProtocolObject<dyn MTLBuffer>>, gpu: &Gpu) -> Self {
++        // One immutable completion block per slot. Its last action releases
++        // the slot for reuse. Metal retains it even if the renderer exits.
++        let ready = Arc::new(AtomicBool::new(true));
++        let signal = ready.clone();
++        let lost = gpu.0.lost.clone();
++        let completed = RcBlock::new(move |cmd: NonNull<Command>| {
++            // SAFETY: Metal supplies the completed command for this call.
++            if unsafe { cmd.as_ref() }.status() == MTLCommandBufferStatus::Error {
++                lost.store(true, Ordering::Release);
++            }
++            signal.store(true, Ordering::Release);
++        });
++        Self {
++            buffer,
++            ready,
++            completed,
++        }
++    }
+ }
+ 
+ struct Page {
+@@ -120,7 +166,8 @@ pub(crate) struct Submit {
+     page: Option<Page>,
+ }
+ 
+-// SAFETY: these are retained, thread-independent Metal resources, never
++// SAFETY: completion blocks capture only thread-safe atomic flags.
++// The remaining fields are thread-independent Metal resources, never
+ // command encoders or CAMetalDrawables. Only exclusive access can encode
+ // or write, and completion flags fence all CPU writes against GPU reads.
+ unsafe impl Send for Submit {}
+@@ -246,7 +293,7 @@ impl Submit {
+         let size = dl
+             .quads
+             .len()
+-            .checked_mul(INSTANCE_STRIDE)?
++            .checked_mul(stride(plain))?
+             .checked_add(OFFSET)?;
+         let slot = self
+             .slots
+@@ -280,10 +327,7 @@ impl Submit {
+             }
+             let buffer = device
+                 .newBufferWithLength_options(length, MTLResourceOptions::StorageModeShared)?;
+-            let fresh = Slot {
+-                buffer,
+-                ready: Arc::new(AtomicBool::new(true)),
+-            };
++            let fresh = Slot::new(buffer, gpu);
+             if slot == self.slots.len() {
+                 self.slots.push(fresh);
+             } else {
+@@ -303,10 +347,10 @@ impl Submit {
+         // any earlier command. Globals fit the header, instances follow.
+         unsafe {
+             ptr.cast::<Globals>().write_unaligned(globals);
+-            let dst = ptr.add(OFFSET).cast::<Instance>();
+-            for (i, q) in dl.quads.iter().enumerate() {
+-                dst.add(i)
+-                    .write_unaligned(instance_of(q, &dl.clips, &dl.textures));
++            if plain {
++                pack::<PLAIN_STRIDE>(dl, ptr.add(OFFSET));
++            } else {
++                pack::<INSTANCE_STRIDE>(dl, ptr.add(OFFSET));
+             }
+         }
+         let pass = MTLRenderPassDescriptor::new();
+@@ -343,18 +387,9 @@ impl Submit {
+         }
+         encoder.endEncoding();
+         slot.ready.store(false, Ordering::Release);
+-        let ready = slot.ready.clone();
+-        let lost = gpu.0.lost.clone();
+-        let completed = RcBlock::new(move |cmd: NonNull<Command>| {
+-            // SAFETY: Metal supplies the completed command for this call.
+-            if unsafe { cmd.as_ref() }.status() == MTLCommandBufferStatus::Error {
+-                lost.store(true, Ordering::Release);
+-            }
+-            ready.store(true, Ordering::Release);
+-        });
+         // SAFETY: Metal copies the block. Its only captures are shared
+         // atomics that outlive the command, including on renderer drop.
+-        unsafe { command.addCompletedHandler(RcBlock::as_ptr(&completed)) };
++        unsafe { command.addCompletedHandler(RcBlock::as_ptr(&slot.completed)) };
+         Some(())
+     }
+ }
+@@ -364,6 +399,25 @@ mod tests {
+     use super::*;
+     use kui_core::{Color, Core, NodeSpec, Size, TextStyle};
+ 
++    #[test]
++    fn compact_records_require_identity_and_no_inner_clip() {
++        let mut dl = DisplayList::default();
++        let none = kui_core::display::Clip::NONE;
++        dl.clips.push(none);
++        assert!(Submit::pass(&dl).unwrap().plain);
++        dl.clips[0].transform.sx = 2.;
++        assert!(!Submit::pass(&dl).unwrap().plain);
++        dl.clips[0] = none;
++        dl.clips[0].transform.angle = 0.25;
++        assert!(!Submit::pass(&dl).unwrap().plain);
++        dl.clips[0] = none;
++        dl.clips[0].inner = kui_core::Rect::new(1., 2., 12., 14.);
++        assert!(!Submit::pass(&dl).unwrap().plain);
++        dl.clips[0] = none;
++        dl.clips[0].inner_radius = [4.; 4];
++        assert!(!Submit::pass(&dl).unwrap().plain);
++    }
++
+     #[test]
+     fn metal_single_pass_matches_wgpu_after_atlas_edits() {
+         let gpu = match pollster::block_on(Gpu::windowless()) {

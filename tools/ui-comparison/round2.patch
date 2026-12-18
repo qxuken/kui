@@ -1,0 +1,604 @@
+--- a/crates/kui-core/src/gpu.rs
++++ b/crates/kui-core/src/gpu.rs
+@@ -127,8 +127,11 @@
+ /// The clip is resolved out of the frame's table here rather than read off
+ /// the quad: it rides as an index (`kui_core::ClipId`) so the display list
+ /// carries it once per distinct clip instead of once per quad.
++// Inline across the renderer crate boundary so the packer can write the
++// 192-byte result directly into its destination, once per quad.
++#[inline(always)]
+ pub fn instance_of(q: &Quad, clips: &[Clip], textures: &[crate::display::TextureDraw]) -> Instance {
+-    let clip = clips.get(q.clip as usize).copied().unwrap_or(Clip::NONE);
++    let clip = clips.get(q.clip as usize).unwrap_or(&Clip::NONE);
+     let kind = match q.kind {
+         QuadKind::Solid => 0.0,
+         QuadKind::GlyphMask => 1.0,
+--- a/crates/kui-core/src/text.rs
++++ b/crates/kui-core/src/text.rs
+@@ -342,7 +342,9 @@
+ #[derive(Default)]
+ struct LabelMisses {
+     last: u64,
+-    keys: [u64; 8],
++    // Keep the current frame and the preceding one, which the host can
++    // still query. Repeated values graduate to the ordinary cache.
++    keys: [u64; 2],
+     count: usize,
+ }
+ 
+@@ -360,7 +362,7 @@
+     }
+ }
+ 
+-/// Only the backing stores survive an edit. Layout validity, access data,
++/// A recycled label can also retain unchanged shaped words. Layout validity, access data,
+ /// frame claims and atlas stamps are initialized afresh in `CachedText::new`.
+ struct RunStorage {
+     buffer: Buffer,
+@@ -2160,6 +2162,11 @@
+         let history = &mut self.label_misses[slot];
+         let key = history.push(self.frame_no, incoming)?;
+         let age = history.keys.len() as u64;
++        // Short text undergoing caret queries also passes through here.
++        // Let the longer caret history control recycling for those rows.
++        if self.caret_rows.recent.contains(&Some(key)) {
++            return None;
++        }
+         let old = self.run(key)?;
+         // A lookup from any other slot or measurement since the original
+         // miss promotes that layout to the ordinary LRU cache.
+@@ -2193,8 +2200,8 @@
+                 None
+             }
+         }) {
+-            // Both set_text and set_rich_text_ranges invalidate and refill
+-            // every line. The shaper drains its old layout glyph vectors.
++            // Every layout is invalidated. A plain label can retain its
++            // unchanged words. The shaper drains old layout glyph vectors.
+             buffer.lines = old.buffer.lines;
+             old.glyphs.clear();
+             old.deco.clear();
+@@ -2313,17 +2320,21 @@
+             // At the family's regular (or its bold, F150), as a span or a
+             // cell is: a family with no 400 face asked at 400 falls back
+             // to another family (F100).
+-            storage.buffer.set_text(
+-                &one_paragraph(content),
+-                &res.weights_of(style.family).apply(
+-                    Attrs::new()
+-                        .family(res.family_of(style.family))
+-                        .font_features(cosmic_features(&style.features)),
+-                    style.bold,
+-                ),
+-                Shaping::Advanced,
+-                None,
++            let attrs = res.weights_of(style.family).apply(
++                Attrs::new()
++                    .family(res.family_of(style.family))
++                    .font_features(cosmic_features(&style.features)),
++                style.bold,
+             );
++            let updated = match &mut storage.buffer.lines[..] {
++                [line] if label => line.try_update_label(fs, content, &attrs),
++                _ => false,
++            };
++            if !updated {
++                storage
++                    .buffer
++                    .set_text(&one_paragraph(content), &attrs, Shaping::Advanced, None);
++            }
+             storage.span_deco.reserve_exact(1);
+             storage.span_deco.push(SpanDeco::of_style(style));
+             let entry = CachedText::new(storage, content.to_string(), style, fs, frame_no);
+@@ -6550,5 +6561,70 @@
+                 .faces()
+                 .all(|f| f.families[0].0 != LAST_RESORT_FAMILY)
+         );
++    }
++}
++
++#[cfg(test)]
++mod label_edits {
++    use super::*;
++
++    fn fonts() -> FontSystem {
++        let mut db = cosmic_text::fontdb::Database::new();
++        db.load_font_data(crate::stock_face::build(&crate::stock_face::Face::LIGA));
++        font_system_with("en-US".into(), db)
++    }
++
++    fn shape(fs: &mut FontSystem, text: &str) -> Buffer {
++        let mut b = Buffer::new_empty(Metrics::new(14., 18.));
++        b.set_text(text, &Attrs::new(), Shaping::Advanced, None);
++        b.shape_until_scroll(fs, false);
++        b
+     }
++
++    #[test]
++    fn changing_a_word_matches_full_shaping_even_when_a_ligature_changes() {
++        let mut fs = fonts();
++        let mut edited = shape(&mut fs, "file  090 jobs");
++        for text in [
++            "fall  090 jobs",
++            "fine  090 jobs",
++            "fine  100 jobs",
++            "fine  100 done",
++        ] {
++            assert!(edited.lines[0].try_update_label(&mut fs, text, &Attrs::new()));
++            assert!(edited.lines[0].layout_opt().is_none());
++            let mut full = shape(&mut fs, text);
++            for width in [None, Some(51.), Some(11.)] {
++                let layout = |b: &mut Buffer, fs: &mut FontSystem| {
++                    b.set_size(width, None);
++                    b.shape_until_scroll(fs, false);
++                    format!("{:?}", b.lines[0].layout_opt().unwrap())
++                };
++                assert_eq!(layout(&mut edited, &mut fs), layout(&mut full, &mut fs));
++            }
++        }
++    }
++
++    #[test]
++    fn invalid_label_edits_leave_the_original_shape_intact() {
++        let mut fs = fonts();
++        for (old, new) in [
++            ("A  2", "B  3"),
++            ("A  2", "A  B"),
++            ("A  2", "A  23"),
++            ("A  2", "A -2"),
++            ("A\t2", "A\t3"),
++            ("é 2", "é 3"),
++            ("אב 2", "אב 3"),
++        ] {
++            let mut b = shape(&mut fs, old);
++            let line = &mut b.lines[0];
++            assert!(!line.try_update_label(&mut fs, new, &Attrs::new()));
++            assert_eq!(line.text(), old);
++            assert!(line.layout_opt().is_some());
++        }
++        let mut b = shape(&mut fs, "A  2");
++        let bold = Attrs::new().weight(cosmic_text::Weight::BOLD);
++        assert!(!b.lines[0].try_update_label(&mut fs, "A  3", &bold));
++    }
+ }
+--- a/crates/kui-core/tests/text_budget.rs
++++ b/crates/kui-core/tests/text_budget.rs
+@@ -470,8 +470,11 @@
+     assert!(live().saturating_sub(warm) < 8 << 20);
+     let charge = core.text_cache_bytes();
+     let entries = core.text_cache_len();
+-    assert!(entries <= 20 * 8);
+-    for n in (192..200).rev() {
++    assert!(
++        entries <= 20 * 2,
++        "{entries} layouts for 20 changing labels"
++    );
++    for n in (198..200).rev() {
+         frame(&mut core, n);
+         assert_eq!(core.text_cache_bytes(), charge);
+         assert_eq!(core.text_cache_len(), entries);
+@@ -480,6 +483,27 @@
+     // chance in the normal cache, even after a long stream.
+     assert_eq!(frame(&mut core, 0), first);
+     assert!(core.text_cache_len() > entries);
++}
++
++#[test]
++fn short_labels_with_caret_queries_keep_the_undo_window() {
++    let _guard = serial();
++    let mut core = Core::new();
++    let style = TextStyle::new(14.).mono().nowrap();
++    let frame = |core: &mut Core, n| {
++        let mut ui = core.frame(Size::new(480., 80.), 1.);
++        let text = format!("input {n:03}");
++        ui.text(&text, style);
++        let caret = ui.caret_in_text(&text, &style, None, text.len()).unwrap();
++        ui.finish();
++        caret
++    };
++    let seen: Vec<_> = (0..20).map(|n| frame(&mut core, n)).collect();
++    assert_eq!(core.text_cache_len(), 4);
++    for n in (16..20).rev() {
++        assert_eq!(frame(&mut core, n), seen[n]);
++        assert_eq!(core.text_cache_len(), 4);
++    }
+ }
+ 
+ #[test]
+--- a/crates/kui-core/vendor/cosmic-text/README.md
++++ b/crates/kui-core/vendor/cosmic-text/README.md
+@@ -38,6 +38,13 @@
+ without attribute spans skips the compatibility scan, and cache keys clone
+ the defaults stored in `src/attrs.rs` directly.
+ 
++For a plain recycled label, `BufferLine::try_update_label` in
++`src/buffer_line.rs` can keep unchanged words of an existing printable
++ASCII shape. The edit must fit inside one word and preserve byte length,
++line-break classes, punctuation and shaping attributes. The shaper rebuilds
++the entire changed word, including any ligatures and font fallback. Layout
++and painting are recomputed. Other edits follow the ordinary full-line path.
++
+ The source is a private module of kui-core and ships inside its package.
+ The unpublished `kui-cosmic-text-tests` workspace package in
+ `crates/kui-cosmic-text-tests` compiles the same source for upstream tests and
+--- a/crates/kui-core/vendor/cosmic-text/src/buffer_line.rs
++++ b/crates/kui-core/vendor/cosmic-text/src/buffer_line.rs
+@@ -71,6 +71,76 @@
+     /// Get current text
+     pub fn text(&self) -> &str {
+         &self.text
++    }
++
++    /// Update one word of a previously shaped plain label. Printable ASCII
++    /// is a single LTR span. Replacing digits with digits or letters with
++    /// letters keeps the Unicode line-break classes, whitespace and pairs
++    /// of punctuation used for ligature probing unchanged. Thus every word
++    /// keeps its exact byte range. Rebuild the entire changed word for
++    /// kerning, ligatures and fallback, and always recompute the layout.
++    pub(crate) fn try_update_label(
++        &mut self,
++        fs: &mut FontSystem,
++        text: &str,
++        attrs: &Attrs,
++    ) -> bool {
++        let Some(shape) = self.shape_opt.get_mut() else {
++            return false;
++        };
++        let [span] = &mut shape.spans[..] else {
++            return false;
++        };
++        if text.len() != self.text.len()
++            || self.shaping != Shaping::Advanced
++            || self.ending != LineEnding::None
++            || self.align.is_some()
++            || !self.attrs_list.spans.is_empty()
++            || self.attrs_list.defaults() != *attrs
++            || attrs.text_decoration.has_decoration()
++        {
++            return false;
++        }
++        let mut first = text.len();
++        let mut end = 0;
++        for (i, (a, b)) in self.text.bytes().zip(text.bytes()).enumerate() {
++            if a != b {
++                if !(a.is_ascii_digit() && b.is_ascii_digit()
++                    || a.is_ascii_alphabetic() && b.is_ascii_alphabetic())
++                {
++                    return false;
++                }
++                first = first.min(i);
++                end = i + 1;
++            } else if !(b' '..=b'~').contains(&a) {
++                return false;
++            }
++        }
++        if end == 0 {
++            return false;
++        }
++        for word in &mut span.words {
++            let (Some(left), Some(right)) = (word.glyphs.first(), word.glyphs.last()) else {
++                return false;
++            };
++            if left.start <= first && end <= right.end {
++                word.build(
++                    fs,
++                    text,
++                    &self.attrs_list,
++                    left.start..right.end,
++                    span.level,
++                    false,
++                    self.shaping,
++                );
++                self.text.clear();
++                self.text.push_str(text);
++                self.metadata = None;
++                self.reset_layout();
++                return true;
++            }
++        }
++        false
+     }
+ 
+     /// Set text and attributes list
+--- a/crates/kui-native/Cargo.toml
++++ b/crates/kui-native/Cargo.toml
+@@ -272,6 +272,10 @@
+     "NSGeometry",
+     # The display link's run loop and mode (`mod pacer`).
+     "NSRunLoop",
++    # Observe AppKit display changes (pane::displays).
++    "NSNotification",
++    "NSOperation",
++    "block2",
+     "NSObjCRuntime",
+     # The application menu's rows take the process's name (backlog F152).
+     "NSProcessInfo",
+--- a/crates/kui-native/src/gui.rs
++++ b/crates/kui-native/src/gui.rs
+@@ -4042,7 +4042,7 @@
+             // apart instead of on the loop's next turn (`mod retry`).
+             if pane.animates_now() && !pane.pacer.holding() {
+                 match pane.retry.animation_waits(now) {
+-                    None => pane.redraw_for(FrameCause::OWED),
++                    None => pane.request_animation(now),
+                     Some(at) => deadline = Some(deadline.map_or(at, |d| d.min(at))),
+                 }
+             }
+--- a/crates/kui-native/src/pacer.rs
++++ b/crates/kui-native/src/pacer.rs
+@@ -141,6 +141,17 @@
+             self.wanted.set(true);
+         }
+         draws
++    }
++
++    /// An animation can go straight onto the link unless a tick is
++    /// already available. Leave such a tick for the ordinary redraw.
++    fn hold_animation(&self) -> bool {
++        if self.fired.get() || self.missed.get() {
++            return false;
++        }
++        self.idle.set(0);
++        self.wanted.set(true);
++        true
+     }
+ 
+     /// A held frame given up on: the redraw that draws it anyway is the
+@@ -271,7 +282,9 @@
+         }
+ 
+         pub(super) fn run(&self) {
+-            self.link.setPaused(false);
++            if self.link.isPaused() {
++                self.link.setPaused(false);
++            }
+         }
+     }
+ 
+@@ -384,6 +397,24 @@
+         }
+         let _ = (now, size);
+         self.held_since = None;
++        true
++    }
++
++    /// An animation redraw during a run would only arm the link. Do
++    /// that here, avoiding a second turn of the AppKit loop per frame.
++    /// A resize or a tick already in hand still draws through winit.
++    #[cfg(target_os = "macos")]
++    pub(crate) fn hold_animation(&mut self, now: Instant, size: (u32, u32)) -> bool {
++        let Some(link) = &self.link else { return false };
++        // The ordinary redraw sets up the acquire worker when needed.
++        if self.acquire.is_none()
++            || !in_run(self.last_present, self.last_size, now, size)
++            || !link.state().beat.hold_animation()
++        {
++            return false;
++        }
++        self.held_since = Some(now);
++        link.run();
+         true
+     }
+ 
+@@ -564,6 +595,21 @@
+         assert!(!b.admit(true), "and the next of the run is held again");
+     }
+ 
++    #[test]
++    fn animation_arms_once_and_preserves_an_available_tick() {
++        let b = Beat::default();
++        assert!(b.hold_animation());
++        assert_eq!(b.tick(), Tick::Draw);
++        assert!(!b.hold_animation(), "a redraw is on its way");
++        assert!(b.admit(true));
++        assert_eq!(b.tick(), Tick::Wait);
++        assert!(!b.hold_animation(), "this vsync is still available");
++        assert!(b.admit(true));
++        assert!(b.hold_animation());
++        b.give_up();
++        assert!(b.admit(true), "the overdue redraw draws");
++    }
++
+     /// Linked against the macOS 27 SDK, AppKit hands over an event in the
+     /// tick's turn of the run loop, just ahead of it, and the redraw the
+     /// event asks for comes after the tick has found nothing held. That
+--- a/crates/kui-native/src/pane.rs
++++ b/crates/kui-native/src/pane.rs
+@@ -6,7 +6,113 @@
+ 
+ use super::*;
+ use winit::keyboard::PhysicalKey;
++
++/// winit's display queries cross into Core Graphics. In particular, a
++/// variable refresh display can need a temporary CVDisplayLink just to
++/// obtain the nominal rate. Reuse a window's reading until AppKit reports
++/// a new display configuration or a window crossing between screens.
++#[cfg(target_os = "macos")]
++mod displays {
++    use super::*;
++    use std::sync::{
++        Once,
++        atomic::{AtomicU64, Ordering},
++    };
++
++    fn generation() -> u64 {
++        static GENERATION: AtomicU64 = AtomicU64::new(1);
++        static INSTALL: Once = Once::new();
++        INSTALL.call_once(|| {
++            use objc2_app_kit::{
++                NSApplicationDidChangeScreenParametersNotification,
++                NSWindowDidChangeBackingPropertiesNotification,
++                NSWindowDidChangeScreenNotification,
++            };
++            use objc2_foundation::{NSNotification, NSNotificationCenter};
++
++            let center = NSNotificationCenter::defaultCenter();
++            let changed = block2::RcBlock::new(|_: std::ptr::NonNull<NSNotification>| {
++                GENERATION.fetch_add(1, Ordering::Relaxed);
++            });
++            // SAFETY: no object or queue restriction. The notification
++            // center keeps this observer for the process lifetime and
++            // its callback touches only a static atomic on any thread.
++            unsafe {
++                for name in [
++                    NSApplicationDidChangeScreenParametersNotification,
++                    NSWindowDidChangeScreenNotification,
++                    NSWindowDidChangeBackingPropertiesNotification,
++                ] {
++                    let _ = center.addObserverForName_object_queue_usingBlock(
++                        Some(name),
++                        None,
++                        None,
++                        &changed,
++                    );
++                }
++            }
++        });
++        GENERATION.load(Ordering::Relaxed)
++    }
++
++    #[derive(Default)]
++    pub(crate) struct Reading {
++        generation: u64,
++        hz: Option<f32>,
++        names: Vec<String>,
++    }
++
++    impl Reading {
++        fn update(&mut self, generation: u64, query: impl FnOnce() -> (Option<f32>, Vec<String>)) {
++            if self.generation != generation {
++                (self.hz, self.names) = query();
++                // A just-opened or unplugged screen may have no reading.
++                // Retry next frame even if no further notification comes.
++                if self.hz.is_some() && !self.names.is_empty() {
++                    self.generation = generation;
++                }
++            }
++        }
++
++        pub(super) fn sync(&mut self, window: &Window, core: &mut Core) {
++            self.update(generation(), || (refresh_hz(window), display_names(window)));
++            core.env.refresh_hz = self.hz;
++            if core.display_names != self.names {
++                core.display_names.clone_from(&self.names);
++            }
++        }
++    }
+ 
++    #[test]
++    fn refresh_displays_on_screen_changes_and_retry_incomplete_queries() {
++        let mut reading = Reading::default();
++        reading.update(1, || (Some(60.), vec!["A".into()]));
++        reading.update(1, || panic!("unchanged display"));
++        reading.update(2, || (None, vec!["B".into()]));
++        assert_eq!(reading.hz, None);
++        reading.update(2, || (Some(120.), Vec::new()));
++        reading.update(2, || (Some(120.), vec!["B".into()]));
++        reading.update(2, || panic!("already read the new display"));
++        assert_eq!(reading.hz, Some(120.));
++        assert_eq!(reading.names, ["B"]);
++    }
++}
++
++fn refresh_hz(window: &Window) -> Option<f32> {
++    window
++        .current_monitor()
++        .and_then(|m| m.refresh_rate_millihertz())
++        .map(|mhz| mhz as f32 / 1000.0)
++}
++
++fn display_names(window: &Window) -> Vec<String> {
++    window
++        .available_monitors()
++        .enumerate()
++        .map(|(i, m)| m.name().unwrap_or_else(|| format!("Display {}", i + 1)))
++        .collect()
++}
++
+ /// Everything about a pane the driver owns and the app only reads: the
+ /// display's refresh rate, the four OS settings, whether assistive
+ /// technology is listening, and what kind of window this is.
+@@ -42,20 +148,18 @@
+             pane.core.set_platform_titlebar_h(Some(r.h));
+         }
+     }
+-    // Per-frame so it self-corrects when the window moves to another
+-    // monitor.
+-    pane.core.env.refresh_hz = window
+-        .current_monitor()
+-        .and_then(|m| m.refresh_rate_millihertz())
+-        .map(|mhz| mhz as f32 / 1000.0);
++    #[cfg(target_os = "macos")]
++    pane.displays.sync(window, &mut pane.core);
++    #[cfg(not(target_os = "macos"))]
++    {
++        pane.core.env.refresh_hz = refresh_hz(window);
++        pane.core.display_names = display_names(window);
++    }
+     // All four settings are event-driven rather than re-asked here: the
+     // appearance arrives on `ThemeChanged` (and is read once when the
+     // window is created), the other three were asked of the OS in `mod
+-    // system_env`. Unlike the refresh rate above there is nothing for a
+-    // per-frame read to self-correct against — a window does not drift
+-    // into another appearance the way it drifts onto another monitor —
+-    // and taking focus back re-asks both, which covers a change the
+-    // platform did not report.
++    // system_env`. Taking focus back re-asks both, which covers a
++    // change the platform did not report.
+     pane.core.env.system = system_reading(
+         pane.appearance,
+         system,
+@@ -81,11 +185,6 @@
+         native_controls: pane.native_controls,
+         backdrop: pane.backdrop,
+     };
+-    pane.core.display_names = window
+-        .available_monitors()
+-        .enumerate()
+-        .map(|(i, m)| m.name().unwrap_or_else(|| format!("Display {}", i + 1)))
+-        .collect();
+     // One device per app, so every pane reads the same state; per-frame
+     // because the driver opens it off-thread and closes it when idle, and
+     // both of those happen between frames.
+@@ -304,6 +403,8 @@
+     /// platform whose custom chrome keeps controls of the OS's over the
+     /// content. `None` in fullscreen, everywhere else, and under native chrome.
+     pub(crate) native_controls: Option<Rect>,
++    #[cfg(target_os = "macos")]
++    pub(super) displays: displays::Reading,
+     /// The main window only: the minimum inner size last handed to the
+     /// OS — the launcher's, plus what a docked devtools pane takes
+     /// (`Core::devtools_inset`), re-applied when either changes.
+@@ -606,6 +707,21 @@
+         self.pacer.reset_acquire();
+     }
+ 
++    /// A continuing animation can wait for the display link directly.
++    /// Other frames take the usual redraw path, including during resize.
++    pub(crate) fn request_animation(&mut self, _now: std::time::Instant) {
++        self.cause.note(FrameCause::OWED);
++        #[cfg(target_os = "macos")]
++        {
++            let px = self.window.inner_size();
++            self.pacer.refresh_rate(self.core.env.refresh_hz);
++            if self.pacer.hold_animation(_now, (px.width, px.height)) {
++                return;
++            }
++        }
++        self.window.request_redraw();
++    }
++
+     /// Whether a redraw draws now or waits for the display (`mod pacer`).
+     pub(crate) fn admit_frame(
+         &mut self,
+--- a/crates/kui-native/src/windows.rs
++++ b/crates/kui-native/src/windows.rs
+@@ -552,6 +552,8 @@
+             }),
+             _backdrop_keep: applied.keep,
+             native_controls,
++            #[cfg(target_os = "macos")]
++            displays: Default::default(),
+             applied_min: None,
+             anchor: config.anchor,
+             // A popup opened on top (see above); everything else opens Normal.

@@ -1,0 +1,916 @@
+diff --git a/crates/kui-core/src/atlas.rs b/crates/kui-core/src/atlas.rs
+index b11ac612..97fc0d19 100644
+--- a/crates/kui-core/src/atlas.rs
++++ b/crates/kui-core/src/atlas.rs
+@@ -9,7 +9,9 @@ use rustc_hash::{FxHashMap, FxHashSet};
+ 
+ use crate::resources::ImageId;
+ 
+-pub const ATLAS_SIZE: u32 = 1024;
++/// One MiB of RGBA for the first page and its renderer-side mirror.
++/// Larger working sets grow during emission, before the first upload.
++pub const ATLAS_SIZE: u32 = 512;
+ /// The atlas doubles up to this when content (typically images) won't fit.
+ pub const MAX_ATLAS_SIZE: u32 = 4096;
+ 
+@@ -455,7 +457,10 @@ impl GlyphAtlas {
+     fn extend_to(&mut self, size: u32) {
+         let old = self.size as usize;
+         let mut pixels = vec![0; (size * size * 4) as usize];
+-        for (row, src) in self.pixels.chunks_exact(old * 4).enumerate() {
++        // An image can grow a nearly empty page several times. Avoid
++        // faulting in the untouched rows just to copy zeroes.
++        let used = self.next_shelf_y as usize * old * 4;
++        for (row, src) in self.pixels[..used].chunks_exact(old * 4).enumerate() {
+             let at = row * size as usize * 4;
+             pixels[at..at + old * 4].copy_from_slice(src);
+         }
+@@ -932,6 +937,25 @@ mod tests {
+         }
+     }
+ 
++    #[test]
++    fn a_small_window_keeps_one_mib_of_glyphs_without_turnover() {
++        let mut atlas = GlyphAtlas::new();
++        let initial = atlas.epoch;
++        // The printable ASCII set at four subpixel positions, with
++        // room for each 20 × 26 glyph and its sampling gutter.
++        for _ in 0..3 {
++            atlas.begin_frame();
++            for key in 0..95 * 4 {
++                atlas
++                    .get_or_insert(fake_key(key), || Some(raster(20, 26)))
++                    .unwrap();
++            }
++            atlas.end_frame();
++            assert_eq!(atlas.epoch, initial);
++            assert!(atlas.pixels.len() <= 1 << 20);
++        }
++    }
++
+     #[test]
+     fn slots_stay_in_bounds_and_do_not_overlap() {
+         let mut atlas = GlyphAtlas::with_size(256);
+diff --git a/crates/kui-core/src/text.rs b/crates/kui-core/src/text.rs
+index 5f5aed67..05e00f37 100644
+--- a/crates/kui-core/src/text.rs
++++ b/crates/kui-core/src/text.rs
+@@ -336,6 +336,30 @@ impl CaretRows {
+     }
+ }
+ 
++/// Consecutive misses in one display slot suggest a changing label. Keep
++/// a short history of layouts, then recycle their storage. The slot is
++/// only a hint for eviction. Lookups still use the complete text key.
++#[derive(Default)]
++struct LabelMisses {
++    last: u64,
++    keys: [u64; 8],
++    count: usize,
++}
++
++impl LabelMisses {
++    fn push(&mut self, frame: u64, key: u64) -> Option<u64> {
++        if self.last.checked_add(1) != Some(frame) {
++            self.count = 0;
++        }
++        self.last = frame;
++        let oldest = self.keys[0];
++        self.keys.rotate_left(1);
++        self.keys[self.keys.len() - 1] = key;
++        self.count = (self.count + 1).min(self.keys.len() + 1);
++        (self.count > self.keys.len()).then_some(oldest)
++    }
++}
++
+ /// Only the backing stores survive an edit. Layout validity, access data,
+ /// frame claims and atlas stamps are initialized afresh in `CachedText::new`.
+ struct RunStorage {
+@@ -1432,6 +1456,9 @@ pub struct TextSystem {
+     /// is salted (`LONG_SALT`) and its chunks are runs beside it.
+     entries: FxHashMap<u64, Entry>,
+     caret_rows: CaretRows,
++    label_misses: Vec<LabelMisses>,
++    recycled_labels: Vec<u64>,
++    recycled_bytes: usize,
+     /// The sum of the entries' `bytes`, kept exact against inserts and
+     /// removals so a frame inside its budget costs one comparison.
+     bytes: usize,
+@@ -1856,6 +1883,9 @@ impl TextSystem {
+             joins: Vec::new(),
+             entries: FxHashMap::default(),
+             caret_rows: CaretRows::default(),
++            label_misses: Vec::new(),
++            recycled_labels: Vec::new(),
++            recycled_bytes: 0,
+             bytes: 0,
+             budget: DEFAULT_TEXT_CACHE_BYTES,
+             frame: Kept::default(),
+@@ -1947,6 +1977,12 @@ impl TextSystem {
+     /// entries whatever order the map iterated.
+     fn evict_to_budget(&mut self, fs: &mut FontSystem) {
+         if self.bytes <= self.budget {
++            // Reusing layouts can prevent budget evictions indefinitely.
++            // Age the word cache at the same rate an evicting stream would.
++            if self.recycled_bytes > self.budget / EVICT_TO_DENOMINATOR {
++                fs.shape_run_cache.trim(0);
++                self.recycled_bytes = 0;
++            }
+             return;
+         }
+         let floor = self.budget / EVICT_TO_DENOMINATOR * EVICT_TO_NUMERATOR;
+@@ -1978,6 +2014,7 @@ impl TextSystem {
+         // whatever happens here; only a line edited afterwards shapes its
+         // words again, once.
+         fs.shape_run_cache.trim(0);
++        self.recycled_bytes = 0;
+     }
+ 
+     /// Starts a frame. `keep_prev` retains the list just finished so the
+@@ -2050,6 +2087,9 @@ impl TextSystem {
+     pub(crate) fn forget_shaped(&mut self) {
+         self.entries.clear();
+         self.caret_rows = CaretRows::default();
++        self.label_misses.clear();
++        self.recycled_labels.clear();
++        self.recycled_bytes = 0;
+         self.bytes = 0;
+     }
+ 
+@@ -2087,9 +2127,72 @@ impl TextSystem {
+         Some(row)
+     }
+ 
+-    fn run_storage(&mut self, key: u64, content: &str, style: &TextStyle) -> RunStorage {
++    fn take_label(
++        &mut self,
++        incoming: u64,
++        content: &str,
++        style: &TextStyle,
++    ) -> Option<CachedText> {
++        let slot = self.frame.len();
++        // Bound the history independently of document length. Longer text
++        // and multiline edits have different storage and reuse patterns.
++        if slot >= 1024
++            || content.len() > 256
++            || style.initial_letter >= 2
++            || has_line_break(content)
++        {
++            return None;
++        }
++        // Remember evicted keys in a bounded, direct-mapped history. On
++        // revisiting a value (a repeating animation, or scrolling back),
++        // admit it to the ordinary cache and break the streak of misses.
++        // Leave undo/redo decisions to the caret history too.
++        const HISTORY: usize = 4096;
++        if self.recycled_labels.get(incoming as usize % HISTORY) == Some(&incoming)
++            || self.caret_rows.recycled.contains(&incoming)
++        {
++            return None;
++        }
++        if slot >= self.label_misses.len() {
++            self.label_misses
++                .resize_with(slot + 1, LabelMisses::default);
++        }
++        let history = &mut self.label_misses[slot];
++        let key = history.push(self.frame_no, incoming)?;
++        let age = history.keys.len() as u64;
++        let old = self.run(key)?;
++        // A lookup from any other slot or measurement since the original
++        // miss promotes that layout to the ordinary LRU cache.
++        if self.frame_no.checked_sub(age) != Some(old.last_used)
++            || !nearby_edit(&old.content, content)
++        {
++            return None;
++        }
++        let Entry::Run(row) = self.entries.remove(&key)? else {
++            unreachable!("checked above")
++        };
++        self.bytes -= row.bytes;
++        self.recycled_labels.resize(HISTORY, 0);
++        self.recycled_labels[key as usize % HISTORY] = key;
++        self.recycled_bytes += row.bytes;
++        Some(row)
++    }
++
++    fn run_storage(
++        &mut self,
++        key: u64,
++        content: &str,
++        style: &TextStyle,
++        label: bool,
++    ) -> RunStorage {
+         let mut buffer = new_buffer(style, self.scale);
+-        if let Some(mut old) = self.take_caret_row(key, content, style) {
++        if let Some(mut old) = self.take_caret_row(key, content, style).or_else(|| {
++            if label {
++                self.take_label(key, content, style)
++            } else {
++                None
++            }
++        }) {
+             // Both set_text and set_rich_text_ranges invalidate and refill
+             // every line. The shaper drains its old layout glyph vectors.
+             buffer.lines = old.buffer.lines;
+@@ -2190,7 +2293,7 @@ impl TextSystem {
+         fs: &mut FontSystem,
+     ) -> u64 {
+         let key = Self::style_key(content, style, self.scale);
+-        self.intern_keyed(key, content, style, res, fs)
++        self.intern_keyed(key, content, style, res, fs, false)
+     }
+ 
+     /// [`Self::intern`] under a key already computed.
+@@ -2201,11 +2304,12 @@ impl TextSystem {
+         style: &TextStyle,
+         res: &Resources,
+         fs: &mut FontSystem,
++        label: bool,
+     ) -> u64 {
+         let frame_no = self.frame_no;
+         if !self.entries.contains_key(&key) {
+             self.shaped += 1;
+-            let mut storage = self.run_storage(key, content, style);
++            let mut storage = self.run_storage(key, content, style, label);
+             // At the family's regular (or its bold, F150), as a span or a
+             // cell is: a family with no 400 face asked at 400 falls back
+             // to another family (F100).
+@@ -2367,11 +2471,12 @@ impl TextSystem {
+     ) -> TextId {
+         // The one place the long/short decision is made: the entry's
+         // variant carries it from here.
+-        let key = self.intern_any(content, style, res, fs);
+         let key = if could_be_long(content.len(), style) {
++            let key = self.intern_any(content, style, res, fs);
+             self.claim_long(key)
+         } else {
+-            key
++            let key = Self::style_key(content, style, self.scale);
++            self.intern_keyed(key, content, style, res, fs, true)
+         };
+         self.frame.push(FrameText {
+             cache_key: key,
+@@ -2446,7 +2551,7 @@ impl TextSystem {
+             return key;
+         }
+         if has_line_break(content) || content.len() < LONG_LINE_BYTES && has_rtl(content) {
+-            self.intern_keyed(key, content, style, res, fs)
++            self.intern_keyed(key, content, style, res, fs, false)
+         } else {
+             self.build_long(long_key, content.to_string(), Vec::new(), style, res, fs)
+         }
+@@ -3072,7 +3177,7 @@ impl TextSystem {
+             // with a face of its own is shaped in it, at its weights.
+             // one_paragraph preserves byte offsets, including at span boundaries.
+             let mut end = 0;
+-            let mut storage = self.run_storage(key, &content, base);
++            let mut storage = self.run_storage(key, &content, base, false);
+             storage.buffer.set_rich_text_ranges(
+                 &one_paragraph(&content),
+                 spans.iter().enumerate().map(|(i, s)| {
+diff --git a/crates/kui-core/tests/text_budget.rs b/crates/kui-core/tests/text_budget.rs
+index ef6fdadc..6f6c65cd 100644
+--- a/crates/kui-core/tests/text_budget.rs
++++ b/crates/kui-core/tests/text_budget.rs
+@@ -446,3 +446,59 @@ fn returning_to_an_older_edit_keeps_the_redo_path_hot() {
+     let bytes = REQUESTED_BYTES.load(Ordering::Relaxed) - before;
+     assert!(bytes < 8_192, "{bytes} bytes for redo");
+ }
++
++#[test]
++fn changing_labels_reuse_storage_without_losing_recent_layouts() {
++    let _guard = serial();
++    let mut core = Core::new();
++    let frame = |core: &mut Core, n: usize| {
++        let mut ui = core.frame(Size::new(800., 500.), 2.);
++        ui.configure_root(NodeSpec::column().fill());
++        for row in 0..20 {
++            let label = format!("Upload {row:02} — processed {n:06} records");
++            ui.text_in(NodeSpec::row().height(20.), &label, TextStyle::new(14.));
++        }
++        ui.finish();
++        core.output().0.quads.len()
++    };
++    let first = frame(&mut core, 0);
++    assert!(first > 0);
++    let warm = live();
++    for n in 1..200 {
++        assert!(frame(&mut core, n) > 0);
++    }
++    assert!(live().saturating_sub(warm) < 8 << 20);
++    let charge = core.text_cache_bytes();
++    let entries = core.text_cache_len();
++    assert!(entries <= 20 * 8);
++    for n in (192..200).rev() {
++        frame(&mut core, n);
++        assert_eq!(core.text_cache_bytes(), charge);
++        assert_eq!(core.text_cache_len(), entries);
++    }
++    // An unseen value revisited after the short history gets another
++    // chance in the normal cache, even after a long stream.
++    assert_eq!(frame(&mut core, 0), first);
++    assert!(core.text_cache_len() > entries);
++}
++
++#[test]
++fn cyclic_labels_longer_than_the_recent_history_stay_hot() {
++    let _guard = serial();
++    let mut core = Core::new();
++    let mut cycle = || {
++        for n in 0..12 {
++            let mut ui = core.frame(Size::new(480., 80.), 1.);
++            ui.configure_root(NodeSpec::column().fill());
++            ui.text(&format!("Animation phase {n:02}"), TextStyle::new(14.));
++            ui.finish();
++        }
++    };
++    cycle();
++    cycle();
++    let before = REQUESTED_BYTES.load(Ordering::Relaxed);
++    cycle();
++    let bytes = REQUESTED_BYTES.load(Ordering::Relaxed) - before;
++    assert_eq!(core.text_cache_len(), 12);
++    assert!(bytes < 8_192, "{bytes} bytes replaying a cycle");
++}
+diff --git a/crates/kui-core/vendor/cosmic-text/README.md b/crates/kui-core/vendor/cosmic-text/README.md
+index 6911f6ec..3fea1f4c 100644
+--- a/crates/kui-core/vendor/cosmic-text/README.md
++++ b/crates/kui-core/vendor/cosmic-text/README.md
+@@ -29,6 +29,15 @@ The shape-run cache also includes the run's direction. This fixes FZ14
+ and FZ18, where neutral text shaped right to left could be reused in a
+ left-to-right paragraph, including another window sharing the session.
+ 
++For nonempty lines consisting entirely of printable ASCII (0x20–0x7e),
++the automatic paragraph direction and all embedding levels resolve to
++left-to-right at level zero. `src/shape.rs` builds that single span directly,
++skipping Unicode property lookup, level arrays and tab adjustment. Controls,
++tabs and non-ASCII text still take the full bidi path. Both paths use the
++same word breaks, font selection, shaping and layout. A plain ASCII word
++without attribute spans skips the compatibility scan, and cache keys clone
++the defaults stored in `src/attrs.rs` directly.
++
+ The source is a private module of kui-core and ships inside its package.
+ The unpublished `kui-cosmic-text-tests` workspace package in
+ `crates/kui-cosmic-text-tests` compiles the same source for upstream tests and
+diff --git a/crates/kui-core/vendor/cosmic-text/src/attrs.rs b/crates/kui-core/vendor/cosmic-text/src/attrs.rs
+index 279ece28..e518c0f8 100644
+--- a/crates/kui-core/vendor/cosmic-text/src/attrs.rs
++++ b/crates/kui-core/vendor/cosmic-text/src/attrs.rs
+@@ -495,7 +495,7 @@ impl AttrsOwned {
+ //TODO: have this clean up the spans when changes are made
+ #[derive(Debug, Clone, Eq, PartialEq)]
+ pub struct AttrsList {
+-    defaults: AttrsOwned,
++    pub(super) defaults: AttrsOwned,
+     pub(crate) spans: RangeMap<usize, AttrsOwned>,
+ }
+ 
+diff --git a/crates/kui-core/vendor/cosmic-text/src/shape.rs b/crates/kui-core/vendor/cosmic-text/src/shape.rs
+index 9a2fee33..4793a19a 100644
+--- a/crates/kui-core/vendor/cosmic-text/src/shape.rs
++++ b/crates/kui-core/vendor/cosmic-text/src/shape.rs
+@@ -427,14 +427,14 @@ fn shape_run_cached(
+     end_run: usize,
+     span_rtl: bool,
+ ) {
+-    use crate::cosmic_text::{AttrsOwned, ShapeRunKey};
++    use crate::cosmic_text::ShapeRunKey;
+ 
+     let run_range = start_run..end_run;
+     let mut key = ShapeRunKey {
+         text: font_system
+             .shape_run_cache
+             .lookup_text(&line[run_range.clone()]),
+-        default_attrs: AttrsOwned::new(&attrs_list.defaults()),
++        default_attrs: attrs_list.defaults.clone(),
+         attrs_spans: Vec::new(),
+         rtl: span_rtl,
+     };
+@@ -831,14 +831,17 @@ impl ShapeWord {
+         let is_simple_ascii =
+             word.is_ascii() && !word.chars().any(|c| c.is_ascii_control() && c != '\t');
+ 
+-        if is_simple_ascii && !word.is_empty() && {
+-            let attrs_start = attrs_list.get_span(word_range.start);
+-            attrs_list.spans_iter().all(|(other_range, other_attrs)| {
+-                word_range.end <= other_range.start
+-                    || other_range.end <= word_range.start
+-                    || attrs_start.compatible(&other_attrs.as_attrs())
++        if is_simple_ascii
++            && !word.is_empty()
++            && (attrs_list.spans.is_empty() || {
++                let attrs_start = attrs_list.get_span(word_range.start);
++                attrs_list.spans_iter().all(|(other_range, other_attrs)| {
++                    word_range.end <= other_range.start
++                        || other_range.end <= word_range.start
++                        || attrs_start.compatible(&other_attrs.as_attrs())
++                })
+             })
+-        } {
++        {
+             shaping.run(
+                 &mut glyphs,
+                 font_system,
+@@ -1370,83 +1373,104 @@ impl ShapeLine {
+         cached_spans.clear();
+         cached_spans.extend(spans.drain(..).rev());
+ 
+-        let bidi = unicode_bidi::BidiInfo::new(line, None);
+-        let rtl = if bidi.paragraphs.is_empty() {
++        // Printable ASCII in an automatically directed paragraph always
++        // resolves to a single level-zero run. Skip the Unicode property
++        // table and level arrays. Keep the ordinary word segmentation,
++        // shaping, fallback and attribute handling, even on this path.
++        let rtl = if !line.is_empty() && line.bytes().all(|b| (b' '..=b'~').contains(&b)) {
++            let mut span = cached_spans.pop().unwrap_or_else(ShapeSpan::empty);
++            span.build(
++                font_system,
++                line,
++                attrs_list,
++                0..line.len(),
++                false,
++                unicode_bidi::Level::ltr(),
++                shaping,
++            );
++            spans.push(span);
+             false
+         } else {
+-            bidi.paragraphs[0].level.is_rtl()
+-        };
++            let bidi = unicode_bidi::BidiInfo::new(line, None);
++            let rtl = if bidi.paragraphs.is_empty() {
++                false
++            } else {
++                bidi.paragraphs[0].level.is_rtl()
++            };
+ 
+-        log::trace!("Line {}: '{}'", if rtl { "RTL" } else { "LTR" }, line);
++            log::trace!("Line {}: '{}'", if rtl { "RTL" } else { "LTR" }, line);
+ 
+-        for para_info in &bidi.paragraphs {
+-            let line_rtl = para_info.level.is_rtl();
+-            assert_eq!(line_rtl, rtl);
++            for para_info in &bidi.paragraphs {
++                let line_rtl = para_info.level.is_rtl();
++                assert_eq!(line_rtl, rtl);
+ 
+-            let line_range = para_info.range.clone();
+-            let levels = Self::adjust_levels(&unicode_bidi::Paragraph::new(&bidi, para_info));
++                let line_range = para_info.range.clone();
++                let levels = Self::adjust_levels(&unicode_bidi::Paragraph::new(&bidi, para_info));
+ 
+-            // Find consecutive level runs. We use this to create Spans.
+-            // Each span is a set of characters with equal levels.
+-            let mut start = line_range.start;
+-            let mut run_level = levels[start];
+-            // Most paragraphs have one level run. Grow on level changes
+-            // instead of retaining a ShapeSpan for every UTF-8 byte.
+-            if spans.capacity() == 0 {
+-                spans.reserve_exact(1);
+-            }
++                // Find consecutive level runs. We use this to create Spans.
++                // Each span is a set of characters with equal levels.
++                let mut start = line_range.start;
++                let mut run_level = levels[start];
++                // Most paragraphs have one level run. Grow on level changes
++                // instead of retaining a ShapeSpan for every UTF-8 byte.
++                if spans.capacity() == 0 {
++                    spans.reserve_exact(1);
++                }
+ 
+-            for (i, &new_level) in levels
+-                .iter()
+-                .enumerate()
+-                .take(line_range.end)
+-                .skip(start + 1)
+-            {
+-                if new_level != run_level {
+-                    // End of the previous run, start of a new one.
+-                    let mut span = cached_spans.pop().unwrap_or_else(ShapeSpan::empty);
+-                    span.build(
+-                        font_system,
+-                        line,
+-                        attrs_list,
+-                        start..i,
+-                        line_rtl,
+-                        run_level,
+-                        shaping,
+-                    );
+-                    spans.push(span);
+-                    start = i;
+-                    run_level = new_level;
++                for (i, &new_level) in levels
++                    .iter()
++                    .enumerate()
++                    .take(line_range.end)
++                    .skip(start + 1)
++                {
++                    if new_level != run_level {
++                        // End of the previous run, start of a new one.
++                        let mut span = cached_spans.pop().unwrap_or_else(ShapeSpan::empty);
++                        span.build(
++                            font_system,
++                            line,
++                            attrs_list,
++                            start..i,
++                            line_rtl,
++                            run_level,
++                            shaping,
++                        );
++                        spans.push(span);
++                        start = i;
++                        run_level = new_level;
++                    }
+                 }
++                let mut span = cached_spans.pop().unwrap_or_else(ShapeSpan::empty);
++                span.build(
++                    font_system,
++                    line,
++                    attrs_list,
++                    start..line_range.end,
++                    line_rtl,
++                    run_level,
++                    shaping,
++                );
++                spans.push(span);
+             }
+-            let mut span = cached_spans.pop().unwrap_or_else(ShapeSpan::empty);
+-            span.build(
+-                font_system,
+-                line,
+-                attrs_list,
+-                start..line_range.end,
+-                line_rtl,
+-                run_level,
+-                shaping,
+-            );
+-            spans.push(span);
+-        }
+ 
+-        // Adjust for tabs
+-        let mut x = 0.0;
+-        for span in &mut spans {
+-            for word in &mut span.words {
+-                for glyph in &mut word.glyphs {
+-                    if line.get(glyph.start..glyph.end) == Some("\t") {
+-                        // Tabs are shaped as spaces, so they will always have the x_advance of a space.
+-                        let tab_x_advance = f32::from(tab_width) * glyph.x_advance;
+-                        let tab_stop = (math::floorf(x / tab_x_advance) + 1.0) * tab_x_advance;
+-                        glyph.x_advance = tab_stop - x;
++            // Adjust for tabs
++            let mut x = 0.0;
++            for span in &mut spans {
++                for word in &mut span.words {
++                    for glyph in &mut word.glyphs {
++                        if line.get(glyph.start..glyph.end) == Some("\t") {
++                            // Tabs are shaped as spaces, so they will always have the x_advance of a space.
++                            let tab_x_advance = f32::from(tab_width) * glyph.x_advance;
++                            let tab_stop = (math::floorf(x / tab_x_advance) + 1.0) * tab_x_advance;
++                            glyph.x_advance = tab_stop - x;
++                        }
++                        x += glyph.x_advance;
+                     }
+-                    x += glyph.x_advance;
+                 }
+             }
+-        }
++
++            rtl
++        };
+ 
+         self.rtl = rtl;
+         self.spans = spans;
+diff --git a/crates/kui-native/src/acquire.rs b/crates/kui-native/src/acquire.rs
+index 95cc7db4..b5c32a7d 100644
+--- a/crates/kui-native/src/acquire.rs
++++ b/crates/kui-native/src/acquire.rs
+@@ -51,6 +51,11 @@ impl<T> Slot<T> {
+     fn ready(&self) -> bool {
+         self.outcome.is_some()
+     }
++    fn has_drawable(&self) -> bool {
++        // A timeout is a completed attempt for retries. It cannot
++        // justify drawing the first frame ahead of the event loop.
++        matches!(self.outcome, Some(Some(_)))
++    }
+     fn take(&mut self) -> Option<Option<T>> {
+         self.waiting = false;
+         self.outcome.take()
+@@ -126,6 +131,9 @@ impl Acquire {
+     pub(crate) fn ready(&self) -> bool {
+         self.ready.lock().unwrap().ready()
+     }
++    pub(crate) fn has_drawable(&self) -> bool {
++        self.ready.lock().unwrap().has_drawable()
++    }
+     pub(crate) fn take(&self) -> Option<Drawable> {
+         self.ready.lock().unwrap().take().flatten()
+     }
+@@ -142,6 +150,7 @@ mod tests {
+         slot.waiting = true;
+         assert!(slot.complete(None), "wake the frame waiting on the worker");
+         assert!(slot.ready(), "consume the timeout as a skipped frame");
++        assert!(!slot.has_drawable(), "never draw early on a timeout");
+         assert_eq!(slot.take(), Some(None));
+         assert!(!slot.ready());
+         assert!(slot.request(), "the runner can schedule a new attempt");
+@@ -151,13 +160,19 @@ mod tests {
+     fn prefetch_is_bounded_and_does_not_wake_an_idle_window() {
+         let mut slot = Slot::default();
+         assert!(slot.request());
++        assert!(!slot.has_drawable(), "pending draws follow the event loop");
+         assert!(!slot.request(), "only one acquisition in flight");
+         assert!(
+             !slot.complete(Some(1)),
+             "idle prefetch never requests a frame"
+         );
+         assert!(!slot.request(), "one ready drawable is enough");
++        assert!(slot.has_drawable(), "a completed prefetch can draw early");
+         assert_eq!(slot.take(), Some(Some(1)));
++        assert!(
++            !slot.has_drawable(),
++            "consuming the drawable clears readiness"
++        );
+         assert!(slot.request());
+     }
+ 
+diff --git a/crates/kui-native/src/gui.rs b/crates/kui-native/src/gui.rs
+index 8928fc79..d4173004 100644
+--- a/crates/kui-native/src/gui.rs
++++ b/crates/kui-native/src/gui.rs
+@@ -1050,7 +1050,7 @@ impl Launcher {
+     /// that has used [`Launcher::open`] opens again rather than calling
+     /// `run`.
+     pub fn run<A: App>(self, app: A) -> Result<(), Box<dyn std::error::Error>> {
+-        let event_loop = run_loop()?;
++        let event_loop = run_loop(self.core.is_none())?;
+         run_shell(event_loop, self.shell(app))
+     }
+ 
+@@ -1062,7 +1062,7 @@ impl Launcher {
+     /// in turn: a runner whose main window has closed parks the loop, and
+     /// the next `open` on the thread takes it back.
+     pub fn open<A: App>(self, app: A) -> Result<PumpRunner<A>, Box<dyn std::error::Error>> {
+-        let event_loop = take_event_loop()?;
++        let event_loop = take_event_loop(self.core.is_none())?;
+         let mut shell = self.shell(app);
+         let state = PumpState::open(event_loop, &mut *shell);
+         let mut runner = PumpRunner {
+@@ -1085,7 +1085,9 @@ impl Launcher {
+ /// winit's loop *running* (it never exits it — see `PARKED_LOOP`), and
+ /// `run_app` on a running loop is a `debug_assert` in winit's macOS path.
+ /// `run` is the one-shot runner; a process that has pumped opens again.
+-fn run_loop() -> Result<EventLoop<access_bridge::UserEvent>, Box<dyn std::error::Error>> {
++fn run_loop(
++    needs_fonts: bool,
++) -> Result<EventLoop<access_bridge::UserEvent>, Box<dyn std::error::Error>> {
+     if PARKED_LOOP.with(|p| p.borrow().is_some()) {
+         return Err(
+             "kui: `run` cannot follow a pumped runner in this process — a loop \
+@@ -1093,7 +1095,29 @@ fn run_loop() -> Result<EventLoop<access_bridge::UserEvent>, Box<dyn std::error:
+                 .into(),
+         );
+     }
+-    Ok(EventLoop::<access_bridge::UserEvent>::with_user_event().build()?)
++    Ok(new_event_loop(needs_fonts)?)
++}
++
++/// On macOS, winit's first NSApplication setup takes longer than scanning
++/// the installed fonts. Start the process-wide catalog while AppKit works
++/// on the main thread. A caller supplying its own core may use a completely
++/// different font set, and a parked loop skips this path altogether.
++fn new_event_loop(
++    _needs_fonts: bool,
++) -> Result<EventLoop<access_bridge::UserEvent>, winit::error::EventLoopError> {
++    let build = || EventLoop::<access_bridge::UserEvent>::with_user_event().build();
++    #[cfg(target_os = "macos")]
++    if _needs_fonts {
++        return std::thread::scope(|scope| {
++            // If spawning fails, new_session still prepares the catalog
++            // synchronously. The scope joins even when loop creation fails.
++            let _ = std::thread::Builder::new()
++                .name("kui-font-catalog".into())
++                .spawn_scoped(scope, system::warm_font_catalog);
++            build()
++        });
++    }
++    build()
+ }
+ 
+ /// `Launcher::run` past the one generic step: compiled here, once.
+@@ -1192,11 +1216,13 @@ thread_local! {
+ /// The parked loop if an earlier runner left one, else a new one — which
+ /// winit allows once per process. For `open` only: `run` builds its own
+ /// (above), since a parked loop is a running one.
+-fn take_event_loop() -> Result<EventLoop<access_bridge::UserEvent>, winit::error::EventLoopError> {
++fn take_event_loop(
++    needs_fonts: bool,
++) -> Result<EventLoop<access_bridge::UserEvent>, winit::error::EventLoopError> {
+     if let Some(parked) = PARKED_LOOP.with(|p| p.borrow_mut().take()) {
+         return Ok(parked);
+     }
+-    EventLoop::<access_bridge::UserEvent>::with_user_event().build()
++    new_event_loop(needs_fonts)
+ }
+ 
+ /// Whether this input is one whose own visible effect is finished, so the
+@@ -3314,6 +3340,14 @@ impl ApplicationHandler<access_bridge::UserEvent> for DynShell<'_> {
+         );
+         self.panes[0].applied_title = self.title.clone();
+         self.panes[0].applied_min = self.min_size;
++        // AppKit can take another turn to deliver the first redraw. Only
++        // the standalone main window prefetches a drawable in push_pane.
++        // The regular redraw path still owns admission, effects and exit.
++        #[cfg(target_os = "macos")]
++        if self.panes[0].pacer.first_drawable_ready() && !macos_open::pending() {
++            let id = self.panes[0].window.id();
++            self.window_event(event_loop, id, WinitWindowEvent::RedrawRequested);
++        }
+     }
+ 
+     fn window_event(
+diff --git a/crates/kui-native/src/pacer.rs b/crates/kui-native/src/pacer.rs
+index 6df019df..f736afeb 100644
+--- a/crates/kui-native/src/pacer.rs
++++ b/crates/kui-native/src/pacer.rs
+@@ -402,18 +402,33 @@ impl Pacer {
+         renderer: Option<&kui_wgpu::Renderer>,
+         window: &std::sync::Arc<winit::window::Window>,
+         proxy: Option<&winit::event_loop::EventLoopProxy<crate::gui::access_bridge::UserEvent>>,
++    ) {
++        if self.last_present.is_some()
++            && let Some(renderer) = renderer
++        {
++            self.prefetch(renderer, window, proxy);
++        }
++    }
++
++    #[cfg(target_os = "macos")]
++    pub(crate) fn prefetch(
++        &mut self,
++        renderer: &kui_wgpu::Renderer,
++        window: &std::sync::Arc<winit::window::Window>,
++        proxy: Option<&winit::event_loop::EventLoopProxy<crate::gui::access_bridge::UserEvent>>,
+     ) {
+         if self.acquire.is_none()
+             && self.link.is_some()
+-            && self.last_present.is_some()
+             && std::env::var("KUI_ACQUIRE_THREAD").map_or(true, |value| value != "0")
+         {
+-            self.acquire = renderer
+-                .zip(proxy)
+-                .and_then(|(r, p)| acquire::Acquire::new(r, window, p.clone()));
++            self.acquire = proxy.and_then(|p| acquire::Acquire::new(renderer, window, p.clone()));
+         }
+     }
+     #[cfg(target_os = "macos")]
++    pub(crate) fn first_drawable_ready(&self) -> bool {
++        self.last_present.is_none() && self.acquire.as_ref().is_some_and(|a| a.has_drawable())
++    }
++    #[cfg(target_os = "macos")]
+     pub(crate) fn drawable(&mut self) -> (Option<Option<acquire::Drawable>>, Option<Instant>) {
+         (
+             self.acquire.as_ref().map(|a| a.take()),
+diff --git a/crates/kui-native/src/system.rs b/crates/kui-native/src/system.rs
+index 8e23ff92..c228aadc 100644
+--- a/crates/kui-native/src/system.rs
++++ b/crates/kui-native/src/system.rs
+@@ -35,6 +35,13 @@ pub use perf::configure_recording;
+ /// The runner's own binary, when this process is the kui runner.
+ static RUNNER: OnceLock<PathBuf> = OnceLock::new();
+ 
++/// Performs only the thread-safe part of opening a session. The catalog
++/// cache serializes this with concurrent sessions and font rescans.
++#[cfg(all(feature = "gui", target_os = "macos"))]
++pub(crate) fn warm_font_catalog() {
++    fonts::catalog();
++}
++
+ /// Creates a session with the host's installed fonts. Join it with
+ /// [`kui_core::Core::new_in`] to share resources across windows.
+ pub fn new_session() -> kui_core::Session {
+diff --git a/crates/kui-native/src/windows.rs b/crates/kui-native/src/windows.rs
+index 3fba9dbb..4a99b6f6 100644
+--- a/crates/kui-native/src/windows.rs
++++ b/crates/kui-native/src/windows.rs
+@@ -463,6 +463,15 @@ impl DynShell<'_> {
+         if chrome == Chrome::Custom && config.kind != WindowKind::Popup {
+             core.set_platform_titlebar_h(self.titlebar.strip_h());
+         }
++        // Start one drawable while AppKit installs the window hooks. The
++        // main window can then submit its first frame before returning
++        // from resumed, without ever waiting on Metal on this thread.
++        #[allow(unused_mut)]
++        let mut pacer = crate::gui::pacer::Pacer::new(&window, !self.pumped);
++        #[cfg(target_os = "macos")]
++        if id == WindowId::MAIN && !self.pumped && !self.deferred_events && !macos_open::pending() {
++            pacer.prefetch(&renderer, &window, self.proxy.as_ref());
++        }
+         let access = self
+             .proxy
+             .clone()
+@@ -525,7 +534,6 @@ impl DynShell<'_> {
+         if let Some(r) = native_controls {
+             core.set_platform_titlebar_h(Some(r.h));
+         }
+-        let pacer = crate::gui::pacer::Pacer::new(&window, !self.pumped);
+         self.panes.push(Pane {
+             id,
+             kind: config.kind,
+diff --git a/crates/kui-wgpu/src/lib.rs b/crates/kui-wgpu/src/lib.rs
+index 9b1b160f..de82f1db 100644
+--- a/crates/kui-wgpu/src/lib.rs
++++ b/crates/kui-wgpu/src/lib.rs
+@@ -179,6 +179,10 @@ struct GpuInner {
+     /// Whether a frame's instances and globals are written into mapped
+     /// buffers rather than copied in by `write_buffer` ([`FrameSlot`]).
+     mapped_frames: bool,
++    /// Only devices opened here can compile on worker threads. A host
++    /// may rely on a validation scope local to the calling thread.
++    #[cfg(target_os = "macos")]
++    parallel_pipelines: bool,
+     /// One pipeline per registered fragment per surface format, built the
+     /// first time a frame draws it (about 0.2 ms, paid once) and shared by
+     /// every window on this device, dropped when a frame's list says the
+@@ -442,6 +446,8 @@ impl Gpu {
+             alpha: !cfg!(windows),
+             dual_source: features.contains(wgpu::Features::DUAL_SOURCE_BLENDING),
+             mapped_frames,
++            #[cfg(target_os = "macos")]
++            parallel_pipelines: false,
+             fragment_pipelines: Default::default(),
+             textures: Default::default(),
+             texture_epoch: Default::default(),
+@@ -569,6 +575,8 @@ impl Gpu {
+             }
+         });
+         Ok(Self(std::sync::Arc::new(GpuInner {
++            #[cfg(target_os = "macos")]
++            parallel_pipelines: adapter.get_info().backend == wgpu::Backend::Metal,
+             instance,
+             adapter,
+             device,
+@@ -1612,17 +1620,19 @@ impl Renderer {
+             immediate_size: 0,
+         });
+ 
+-        let pipeline = quad_pipeline(device, &pipeline_layout, &shader, format, blend, -1);
+         let specialization = std::env::var("KUI_SPECIALIZE");
+         let specialize = specialization.as_deref() == Ok("1")
+             || (gpu.adapter().get_info().backend == wgpu::Backend::Metal
+                 && specialization.as_deref() != Ok("0"));
+-        let specialized = specialize.then(|| {
+-            [
+-                quad_pipeline(device, &pipeline_layout, &shader, format, blend, 0),
+-                quad_pipeline(device, &pipeline_layout, &shader, format, blend, 1),
+-            ]
+-        });
++        let build = |kind| quad_pipeline(device, &pipeline_layout, &shader, format, blend, kind);
++        let pipelines = || {
++            #[cfg(target_os = "macos")]
++            if specialize && gpu.0.parallel_pipelines {
++                return metal::compile_pipelines(build);
++            }
++            (build(-1), specialize.then(|| [build(0), build(1)]))
++        };
++        let (pipeline, specialized) = pipelines();
+ 
+         let atlas_size = kui_core::atlas::ATLAS_SIZE;
+         let atlas_tex = create_atlas_texture(device, atlas_size);
+diff --git a/crates/kui-wgpu/src/metal.rs b/crates/kui-wgpu/src/metal.rs
+index 56040a3e..3089d1a7 100644
+--- a/crates/kui-wgpu/src/metal.rs
++++ b/crates/kui-wgpu/src/metal.rs
+@@ -4,6 +4,32 @@ use objc2::rc::Retained;
+ use objc2_metal::{MTLCommandBuffer, MTLCommandQueue, MTLResource, MTLTexture, MTLTextureType};
+ use objc2_quartz_core::{CAMetalDrawable, CAMetalLayer};
+ 
++/// The three variants use the same immutable shader and layout. Compile
++/// the general path here while Metal works on the solid and mask paths.
++/// Join before drawing so the first frame uses the same pipeline as later
++/// frames, even on a cold shader cache.
++pub(super) fn compile_pipelines(
++    build: impl Fn(i32) -> wgpu::RenderPipeline + Sync,
++) -> (wgpu::RenderPipeline, Option<[wgpu::RenderPipeline; 2]>) {
++    std::thread::scope(|scope| {
++        let workers = [0, 1].map(|kind| {
++            let build = &build;
++            std::thread::Builder::new()
++                .name(format!("kui pipeline {kind}"))
++                .spawn_scoped(scope, move || build(kind))
++                .map_err(|_| kind)
++        });
++        let general = build(-1);
++        let specialized = workers.map(|worker| match worker {
++            Ok(thread) => thread
++                .join()
++                .unwrap_or_else(|err| std::panic::resume_unwind(err)),
++            Err(kind) => build(kind),
++        });
++        (general, Some(specialized))
++    })
++}
++
+ impl Renderer {
+     /// The configured Metal surface layer, if this renderer owns one.
+     pub fn metal_layer(&self) -> Option<Retained<CAMetalLayer>> {

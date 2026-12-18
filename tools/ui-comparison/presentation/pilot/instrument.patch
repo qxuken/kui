@@ -1,0 +1,39 @@
+--- a/crates/kui-native/src/acquire.rs
++++ b/crates/kui-native/src/acquire.rs
+@@ -177,9 +177,13 @@
+                 }
+                 while next_request(&requests, &answer, std::time::Duration::from_millis(25)) {
++                    unsafe extern "C" { fn CACurrentMediaTime() -> f64; }
++                    let time = unsafe { CACurrentMediaTime() };
+                     let value = acquire(&worker_layer);
++                    let end = unsafe { CACurrentMediaTime() };
+                     let notify = {
+                         let mut slot = answer.lock().unwrap();
+                         slot.complete(value)
+                     };
++                    eprintln!("acquire {} {} {}", time, end, notify as u8);
+                     if notify && proxy.send_event(UserEvent::DrawableReady(window)).is_err() {
+                         break;
+--- a/crates/kui-native/src/pacer.rs
++++ b/crates/kui-native/src/pacer.rs
+@@ -211,3 +211,5 @@
+             fn tick(&self, link: &CADisplayLink) {
+                 let s = self.ivars();
++                unsafe extern "C" { fn CACurrentMediaTime() -> f64; }
++                eprintln!("tick {} {} {}", unsafe { CACurrentMediaTime() }, link.timestamp(), link.targetTimestamp());
+                 match s.beat.tick() {
+--- a/crates/kui-wgpu/src/metal.rs
++++ b/crates/kui-wgpu/src/metal.rs
+@@ -98,4 +98,12 @@
+                 .is_some()
+             {
++                use objc2_metal::MTLDrawable;
++                unsafe extern "C" { fn CACurrentMediaTime() -> f64; }
++                let time = unsafe { CACurrentMediaTime() };
++                let b = block2::RcBlock::new(move |d: std::ptr::NonNull<objc2::runtime::ProtocolObject<dyn MTLDrawable>>| {
++                    let t:f64 = unsafe { objc2::msg_send![d.as_ref(), presentedTime] };
++                    eprintln!("screen {} {} {}", time, t, unsafe{ CACurrentMediaTime() });
++                });
++                unsafe {drawable.addPresentedHandler(block2::RcBlock::as_ptr(&b))};
+                 command.presentDrawable(objc2::runtime::ProtocolObject::from_ref(drawable));
+                 command.commit();

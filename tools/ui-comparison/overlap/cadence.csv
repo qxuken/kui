@@ -1,0 +1,7 @@
+scene,build,intervals,p95_ms,p99_ms,max_ms,over_12.5_ms,over_12.5_ms_pct
+repeat,after,501,8.378,8.408,16.681,2,0.399
+repeat,before,504,9.057,9.182,9.308,0,0.0
+repeat,gpui,503,8.372,8.405,8.448,0,0.0
+text,after,502,8.432,8.493,8.571,0,0.0
+text,before,503,8.938,9.18,9.592,0,0.0
+text,gpui,503,8.39,8.411,8.448,0,0.0

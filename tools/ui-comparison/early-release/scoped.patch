@@ -1,0 +1,24 @@
+diff --git a/crates/kui-native/src/gui.rs b/crates/kui-native/src/gui.rs
+--- a/crates/kui-native/src/gui.rs
++++ b/crates/kui-native/src/gui.rs
+@@ -2933,11 +2933,18 @@
+                 let Some(drawable) = attempt else {
+                     return Err(kui_wgpu::RenderError::Skip);
+                 };
+-                // SAFETY: acquired from this renderer's own surface layer.
+-                return unsafe { r.render_metal_drawable(dl, atlas, &drawable.0) };
++                // Drain temporary Metal references before the worker asks
++                // for the next surface. The command buffer retains its
++                // resources until the GPU has finished with them.
++                return objc2::rc::autoreleasepool(|_| {
++                    // SAFETY: acquired from this renderer's own surface layer.
++                    unsafe { r.render_metal_drawable(dl, atlas, &drawable.0) }
++                });
+             }
+             r.render(dl, atlas)
+         });
++        #[cfg(target_os = "macos")]
++        drop(drawable);
+         match drawn {
+             Some(Ok(report)) => {
+                 wait_ms = report.vsync_wait_ms;

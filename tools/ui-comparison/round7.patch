@@ -1,0 +1,660 @@
+diff --git a/crates/kui-core/README.md b/crates/kui-core/README.md
+index 23c83c9..44f3d94 100644
+--- a/crates/kui-core/README.md
++++ b/crates/kui-core/README.md
+@@ -37,7 +37,10 @@ The text shaper is embedded as a private module. Custom font hosts use
+ `text::FontCatalog`, `text::FontLoader`, and `fontdb` metadata.
+ `FontCatalog::from_platform_database` supplies the current platform's
+ fallback lists. A host can implement `text::FontFallback` to supply its
+-own lists. `GlyphAtlas::get_or_insert` and the shaper-taking `EditStore`
++own lists. A native loader that owns file paths can use
++`FontCatalog::from_platform_sources` with reloadable `fontdb::Source::Binary`
++faces. Keep one shared backing per source revision and reuse it on unchanged
++scans. A collection's face index distinguishes faces with the same backing. `GlyphAtlas::get_or_insert` and the shaper-taking `EditStore`
+ methods (`set_text`, `replace_all`, `replace_selection`, and
+ `delete_selection`) are internal. Apps use Core's text and editor methods.
+ 
+diff --git a/crates/kui-core/src/session.rs b/crates/kui-core/src/session.rs
+index 234665a..9536e9d 100644
+--- a/crates/kui-core/src/session.rs
++++ b/crates/kui-core/src/session.rs
+@@ -106,7 +106,7 @@ impl SessionState {
+         let system_face_ids = system
+             .db
+             .faces()
+-            .filter(|face| matches!(face.source, cosmic_text::fontdb::Source::SharedFile(..)))
++            .filter(|face| system.tracks_source(&face.source))
+             .map(|face| face.id)
+             .collect();
+         let id = SessionId::next();
+diff --git a/crates/kui-core/src/text.rs b/crates/kui-core/src/text.rs
+index 495fca8..16a134a 100644
+--- a/crates/kui-core/src/text.rs
++++ b/crates/kui-core/src/text.rs
+@@ -1614,7 +1614,13 @@ impl cosmic_text::Fallback for AppFallback {
+ }
+ 
+ type SharedFontBytes = std::sync::Arc<dyn AsRef<[u8]> + Send + Sync>;
+-type SharedFaces = rustc_hash::FxHashMap<(std::path::PathBuf, u32), SharedFontBytes>;
++#[derive(PartialEq, Eq, Hash)]
++enum FontSourceKey {
++    File(std::path::PathBuf),
++    // The value in SharedFaces retains the allocation for this key's lifetime.
++    Backing(usize),
++}
++type SharedFaces = FxHashMap<(FontSourceKey, u32), SharedFontBytes>;
+ 
+ /// Host-supplied family lists for fallback selection.
+ pub trait FontFallback: Send + Sync {
+@@ -1650,6 +1656,7 @@ pub struct FontCatalog {
+     pub(crate) locale: String,
+     pub(crate) db: std::sync::Arc<cosmic_text::fontdb::Database>,
+     faces: std::sync::OnceLock<SharedFaces>,
++    reload_binary: bool,
+     pub(crate) last_resort: bool,
+     pub(crate) preferences: [&'static [&'static str]; 3],
+     pub(crate) fallback: Option<std::sync::Arc<dyn FontFallback>>,
+@@ -1713,6 +1720,7 @@ impl FontCatalog {
+             locale,
+             db: std::sync::Arc::new(db),
+             faces: std::sync::OnceLock::new(),
++            reload_binary: false,
+             last_resort,
+             preferences,
+             fallback,
+@@ -1734,18 +1742,50 @@ impl FontCatalog {
+         )
+     }
+ 
++    /// Like [`Self::from_platform_database`], with reloadable `Binary`
++    /// sources. The host owns their paths and must reuse the same Arc
++    /// only for an unchanged source. A collection shares one Arc across
++    /// face indices. A fallback generated for an empty scan stays local.
++    pub fn from_platform_sources(
++        locale: String,
++        db: fontdb::Database,
++        preferences: [&'static [&'static str]; 3],
++    ) -> Self {
++        let mut catalog = Self::from_platform_database(locale, db, preferences);
++        catalog.reload_binary = !catalog.last_resort;
++        catalog
++    }
++
++    pub(crate) fn tracks_source(&self, source: &fontdb::Source) -> bool {
++        matches!(source, fontdb::Source::SharedFile(..))
++            || (self.reload_binary && matches!(source, fontdb::Source::Binary(_)))
++    }
++
++    fn face_key<'a>(
++        &self,
++        face: &'a fontdb::FaceInfo,
++    ) -> Option<((FontSourceKey, u32), &'a SharedFontBytes)> {
++        if self.reload_binary
++            && let fontdb::Source::Binary(bytes) = &face.source
++        {
++            let addr = std::sync::Arc::as_ptr(bytes).addr();
++            return Some(((FontSourceKey::Backing(addr), face.index), bytes));
++        }
++        shared_face(face).map(|((path, index), bytes)| ((FontSourceKey::File(path), index), bytes))
++    }
++
+     // Only a system font reload needs a second index of all paths and revisions.
+     fn face_lookup(&self) -> &SharedFaces {
+         self.faces.get_or_init(|| {
+             self.db
+                 .faces()
+-                .filter_map(|face| shared_face(face).map(|(key, bytes)| (key, bytes.clone())))
++                .filter_map(|face| self.face_key(face).map(|(key, bytes)| (key, bytes.clone())))
+                 .collect()
+         })
+     }
+ 
+     pub(crate) fn contains_face(&self, face: &cosmic_text::fontdb::FaceInfo) -> bool {
+-        shared_face(face).is_some_and(|(key, bytes)| {
++        self.face_key(face).is_some_and(|(key, bytes)| {
+             self.face_lookup()
+                 .get(&key)
+                 .is_some_and(|other| std::sync::Arc::ptr_eq(bytes, other))
+diff --git a/crates/kui-native/src/gui.rs b/crates/kui-native/src/gui.rs
+index d77c1ce..434e407 100644
+--- a/crates/kui-native/src/gui.rs
++++ b/crates/kui-native/src/gui.rs
+@@ -2274,6 +2274,24 @@ impl DynShell<'_> {
+         kui_wgpu::GpuOptions::transparent(self.backdrop.is_translucent())
+     }
+ 
++    async fn open_renderer(
++        window: Arc<winit::window::Window>,
++        width: u32,
++        height: u32,
++        options: kui_wgpu::GpuOptions,
++    ) -> Result<kui_wgpu::Renderer, Box<dyn std::error::Error>> {
++        #[cfg(target_os = "macos")]
++        // SAFETY: the shell owns every renderer sharing this GPU, including
++        // popups and replacement surfaces. Only kui-wgpu records commands
++        // (direct draws, including fallback passes). Apps supply display
++        // lists and fragment source, never encoders or indirect arguments.
++        unsafe {
++            kui_wgpu::Renderer::new_for_native_runner(window, width, height, options).await
++        }
++        #[cfg(not(target_os = "macos"))]
++        kui_wgpu::Renderer::new_with(window, width, height, options).await
++    }
++
+     /// Main inner size in logical px plus the scale factor; the launcher's
+     /// requested size until the window exists.
+     fn window_size(&self) -> (Size, f32) {
+@@ -3174,7 +3192,7 @@ impl DynShell<'_> {
+         for pane in &mut self.panes {
+             let px = pane.window.inner_size();
+             let made = match &gpu {
+-                None => pollster::block_on(kui_wgpu::Renderer::new_with(
++                None => pollster::block_on(Self::open_renderer(
+                     pane.window.clone(),
+                     px.width,
+                     px.height,
+@@ -3304,7 +3322,7 @@ impl ApplicationHandler<access_bridge::UserEvent> for DynShell<'_> {
+         self.icon.set_on(&window);
+         self.icon.show_in_dock();
+         let px = window.inner_size();
+-        let renderer = pollster::block_on(kui_wgpu::Renderer::new_with(
++        let renderer = pollster::block_on(Self::open_renderer(
+             window.clone(),
+             px.width,
+             px.height,
+diff --git a/crates/kui-native/src/system/fonts/source.rs b/crates/kui-native/src/system/fonts/source.rs
+index 4ff4c12..f531121 100644
+--- a/crates/kui-native/src/system/fonts/source.rs
++++ b/crates/kui-native/src/system/fonts/source.rs
+@@ -49,6 +49,10 @@ impl Source {
+         })
+     }
+ 
++    pub(super) fn path(&self) -> &Path {
++        &self.path
++    }
++
+     pub(super) fn can_reuse(&self, revision: Option<&Revision>, indices: &[u32]) -> bool {
+         revision.is_some()
+             && self.revision.as_ref() == revision
+diff --git a/crates/kui-native/src/system/fonts/startup_tests.rs b/crates/kui-native/src/system/fonts/startup_tests.rs
+index f3ef9b3..fbc4cc7 100644
+--- a/crates/kui-native/src/system/fonts/startup_tests.rs
++++ b/crates/kui-native/src/system/fonts/startup_tests.rs
+@@ -77,7 +77,7 @@ fn a_rescan_can_find_another_face_in_the_same_collection() {
+     let mut partial = db.clone();
+     let second = partial.faces().find(|f| f.index == 1).unwrap().id;
+     partial.remove_face(second);
+-    let first = super::prepare_catalog("en-US".into(), partial, &Default::default());
++    let first = super::prepare_catalog("en-US".into(), partial, &[]);
+     let next = super::prepare_catalog("en-US".into(), db, &first.sources);
+     let session = Session::with_font_catalog(first.fonts);
+     let mut core = Core::new_in(&session);
+@@ -110,12 +110,45 @@ fn preparing_file_faces_preserves_order_around_invalid_and_in_memory_faces() {
+     db.load_font_file(&last).unwrap();
+     assert_eq!(db.len(), 4);
+ 
+-    super::install_sources(&mut db, &Default::default());
++    let sources = super::install_sources(&mut db, &[]);
+     let faces: Vec<_> = db.faces().collect();
+     let names: Vec<_> = faces.iter().map(|f| f.families[0].0.as_str()).collect();
+     assert_eq!(names, ["Kui First", "Kui Middle", "Kui Last"]);
+     assert_eq!(faces[0].index, 1);
+-    assert!(matches!(&faces[0].source, Source::SharedFile(p, _) if p == &path));
++    let first: super::FontBytes = sources[path.as_path()].clone();
++    let end: super::FontBytes = sources[last.as_path()].clone();
++    assert!(
++        matches!(&faces[0].source, Source::Binary(bytes) if std::sync::Arc::ptr_eq(bytes, &first))
++    );
+     assert!(matches!(faces[1].source, Source::Binary(_)));
+-    assert!(matches!(&faces[2].source, Source::SharedFile(p, _) if p == &last));
++    assert!(
++        matches!(&faces[2].source, Source::Binary(bytes) if std::sync::Arc::ptr_eq(bytes, &end))
++    );
++}
++
++#[test]
++fn a_changed_collection_replaces_its_faces_and_keeps_app_fonts() {
++    let dir = tempfile::tempdir().unwrap();
++    let path = dir.path().join("collection.ttc");
++    let read = |names: [&str; 2], previous: &[std::sync::Arc<super::source::Source>]| {
++        let bytes = collection(names.map(|name| font_face(name, 400, false, false)));
++        std::fs::write(&path, bytes).unwrap();
++        let mut db = fontdb::Database::new();
++        db.load_font_file(&path).unwrap();
++        super::prepare_catalog("en-US".into(), db, previous)
++    };
++    let old = read(["Kui Former", "Kui Other"], &[]);
++    let mut core = Core::new_in(&Session::with_font_catalog(old.fonts));
++    let bundled = core
++        .add_font_data(font_face("Kui App", 400, false, false))
++        .unwrap();
++    let new = read(["Kui Replacement", "Kui Alternate"], &old.sources);
++    assert_eq!(core.apply_font_catalog(new.fonts.clone()), 4);
++    assert_eq!(core.apply_font_catalog(new.fonts), 0);
++    assert!(core.add_system_font("Kui Former").is_none());
++    assert!(core.add_system_font("Kui Other").is_none());
++    assert!(core.add_system_font("Kui Replacement").is_some());
++    assert!(core.add_system_font("Kui Alternate").is_some());
++    assert_eq!(core.font_family(bundled), Some("Kui App"));
++    assert!(core.add_system_font("Kui App").is_some());
+ }
+diff --git a/crates/kui-native/src/system/fonts.rs b/crates/kui-native/src/system/fonts.rs
+index 42f50b4..5e23385 100644
+--- a/crates/kui-native/src/system/fonts.rs
++++ b/crates/kui-native/src/system/fonts.rs
+@@ -42,20 +42,19 @@ type Sources = HashMap<Arc<Path>, Arc<source::Source>>;
+ 
+ struct Scan {
+     fonts: Arc<FontCatalog>,
+-    sources: Sources,
++    // Only a rescan needs a path index. Keep the source references between
++    // scans, including the existing path when a source was reused.
++    sources: Box<[Arc<source::Source>]>,
+ }
+ 
+ static CATALOG: Mutex<Option<Scan>> = Mutex::new(None);
+ 
+ pub(super) fn catalog() -> Arc<FontCatalog> {
+     let mut cached = CATALOG.lock().unwrap_or_else(|e| e.into_inner());
+-    cached
+-        .get_or_insert_with(|| scan(&HashMap::new()))
+-        .fonts
+-        .clone()
++    cached.get_or_insert_with(|| scan(&[])).fonts.clone()
+ }
+ 
+-fn scan(previous: &Sources) -> Scan {
++fn scan(previous: &[Arc<source::Source>]) -> Scan {
+     let locale = sys_locale::get_locale().unwrap_or_else(|| "en-US".into());
+     let mut db = Database::new();
+     db.load_system_fonts();
+@@ -65,15 +64,19 @@ fn scan(previous: &Sources) -> Scan {
+     prepare_catalog(locale, db, previous)
+ }
+ 
+-fn prepare_catalog(locale: String, mut db: Database, previous: &Sources) -> Scan {
++fn prepare_catalog(locale: String, mut db: Database, previous: &[Arc<source::Source>]) -> Scan {
+     let sources = install_sources(&mut db, previous);
+-    let fonts = Arc::new(FontCatalog::from_platform_database(locale, db, FAMILIES));
+-    Scan { fonts, sources }
++    let fonts = Arc::new(FontCatalog::from_platform_sources(locale, db, FAMILIES));
++    Scan {
++        fonts,
++        sources: sources.into_values().collect(),
++    }
+ }
+ 
+-fn install_sources(db: &mut Database, previous: &Sources) -> Sources {
++fn install_sources(db: &mut Database, previous: &[Arc<source::Source>]) -> Sources {
+     use fontdb::{Family, Query};
+ 
++    let previous: HashMap<_, _> = previous.iter().map(|s| (s.path(), s)).collect();
+     // Catalog work only reads the metadata and checks face metrics.
+     let sources = by_file(db, CATALOG_FILES_PER_WORKER, |file, _| {
+         // Font collections have one source for many faces. Read the
+@@ -84,7 +87,7 @@ fn install_sources(db: &mut Database, previous: &Sources) -> Sources {
+         let revision = std::fs::metadata(&file.path)
+             .ok()
+             .and_then(Revision::from_metadata);
+-        if let Some(source) = previous.get(&file.path)
++        if let Some(source) = previous.get(file.path.as_ref()).copied()
+             && source.can_reuse(revision.as_ref(), &indices)
+         {
+             return Some(source.clone());
+@@ -153,14 +156,22 @@ fn install_sources(db: &mut Database, previous: &Sources) -> Sources {
+     // a second database of every installed family at startup. Discard
+     // failed faces only afterwards, so they leave no holes to fill.
+     for id in faces {
+-        let mut face = db.face(id).unwrap().clone();
+-        if let Source::File(path) = face.source {
++        let face = db.face(id).unwrap();
++        if let Source::File(path) = &face.source {
+             if !usable {
+                 invalid.push(id);
+                 continue;
+             }
+             let source = sources[path.as_path()].clone();
+-            face.source = Source::SharedFile(path, source);
++            // The deferred source owns the file path and is reused only
++            // for the same path, revision and set of validated indices.
++            // Keep a reference here, without another path for each face.
++            let face = FaceInfo {
++                source: Source::Binary(source),
++                families: face.families.clone(),
++                post_script_name: face.post_script_name.clone(),
++                ..*face
++            };
+             db.remove_face(id);
+             db.push_face_info(face);
+         }
+@@ -487,7 +498,7 @@ impl FontLoader for Loader {
+         let mut cached = CATALOG.lock().unwrap_or_else(|e| e.into_inner());
+         let fresh = match cached.as_ref() {
+             Some(previous) => scan(&previous.sources),
+-            None => scan(&HashMap::new()),
++            None => scan(&[]),
+         };
+         let fonts = fresh.fonts.clone();
+         *cached = Some(fresh);
+@@ -499,6 +510,12 @@ impl FontLoader for Loader {
+ mod tests {
+     use std::io::Write;
+ 
++    impl super::Scan {
++        fn source(&self, path: &std::path::Path) -> &std::sync::Arc<super::source::Source> {
++            self.sources.iter().find(|s| s.path() == path).unwrap()
++        }
++    }
++
+     #[cfg(unix)]
+     #[test]
+     fn completed_snapshot_packs_keep_old_mappings_and_release_the_writer() {
+@@ -532,12 +549,12 @@ mod tests {
+         let mut db = fontdb::Database::new();
+         db.load_font_file(&regular).unwrap();
+         db.load_font_file(&bold).unwrap();
+-        let scan = super::prepare_catalog("en-US".into(), db, &Default::default());
+-        let session = kui_core::Session::with_font_catalog(scan.fonts);
++        let scan = super::prepare_catalog("en-US".into(), db, &[]);
++        let session = kui_core::Session::with_font_catalog(scan.fonts.clone());
+         let mut core = kui_core::Core::new_in(&session);
+-        assert!(scan.sources[regular.as_path()].prepared());
++        assert!(scan.source(&regular).prepared());
+         assert!(
+-            !scan.sources[bold.as_path()].prepared(),
++            !scan.source(&bold).prepared(),
+             "startup copied an unrequested font file"
+         );
+         assert_eq!(core.system_font_families(), ["Noto Sans"]);
+@@ -546,18 +563,18 @@ mod tests {
+         ui.text("The first regular label", kui_core::TextStyle::new(18.0));
+         ui.finish();
+         assert!(
+-            !scan.sources[bold.as_path()].prepared(),
++            !scan.source(&bold).prepared(),
+             "matching a regular label loaded an unrelated weight"
+         );
+ 
+         let font = core.add_system_font("Noto Sans").unwrap();
+         assert!(
+-            !scan.sources[bold.as_path()].prepared(),
++            !scan.source(&bold).prepared(),
+             "registering a regular face loaded an unrequested weight"
+         );
+         let style = kui_core::TextStyle::new(18.0).font(font).bold();
+         let measured = core.measure_text("Bold is ready on its first use", &style, None);
+-        assert!(scan.sources[bold.as_path()].prepared());
++        assert!(scan.source(&bold).prepared());
+         std::fs::OpenOptions::new()
+             .write(true)
+             .open(&bold)
+@@ -579,11 +596,11 @@ mod tests {
+         .unwrap();
+         let mut db = fontdb::Database::new();
+         db.load_font_file(file.path()).unwrap();
+-        let first = super::prepare_catalog("en-US".into(), db.clone(), &Default::default());
++        let first = super::prepare_catalog("en-US".into(), db.clone(), &[]);
+         let next = super::prepare_catalog("en-US".into(), db, &first.sources);
+         assert!(std::sync::Arc::ptr_eq(
+-            &first.sources[file.path()],
+-            &next.sources[file.path()]
++            first.source(file.path()),
++            next.source(file.path())
+         ));
+         let session = kui_core::Session::with_font_catalog(first.fonts);
+         let mut core = kui_core::Core::new_in(&session);
+diff --git a/crates/kui-wgpu/README.md b/crates/kui-wgpu/README.md
+index 00a5248..15c91cf 100644
+--- a/crates/kui-wgpu/README.md
++++ b/crates/kui-wgpu/README.md
+@@ -26,6 +26,14 @@ windows defer the wgpu shader, pipelines, atlas texture and frame buffers
+ until a fallback or capture needs them. Set `KUI_NATIVE_METAL=0` before
+ opening a window to use wgpu throughout.
+ 
++The private macOS runner only encodes direct draws, including on the wgpu
++fallback path. When using Metal alone outside validation runs, it skips
++creating wgpu's indirect command validation pipelines. Set
++`WGPU_VALIDATION_INDIRECT_CALL=1` to restore eager setup. Public GPU and
++renderer constructors retain wgpu's settings. Before adding indirect
++commands or exposing the runner's device to application code, switch the
++runner back to the ordinary renderer constructor.
++
+ kui splits a UI into a model that lays out and paints into a display list (`kui-core`), a renderer that puts that list on screen (this crate) and a runner that owns the window and the event loop (`kui-native`, the one most apps use). Reach for `kui-wgpu` directly when you are writing your own runner: you already have a window, or an event loop, that `kui-native` does not fit. A `Renderer` owns one window's swapchain and a GPU copy of the core's glyph atlas; several windows share one device through `Gpu`.
+ 
+ ## Install
+diff --git a/crates/kui-wgpu/src/lib.rs b/crates/kui-wgpu/src/lib.rs
+index 9fbf31a..c7ac3a0 100644
+--- a/crates/kui-wgpu/src/lib.rs
++++ b/crates/kui-wgpu/src/lib.rs
+@@ -236,6 +236,17 @@ impl ImageTexture {
+     }
+ }
+ 
++// Keep the profiler's window/frame correlation without allocating a
++// temporary String for each encoder and render pass. Two u64 values
++// need at most 40 decimal digits, plus the 18 bytes of punctuation/text.
++fn format_label(storage: &mut [u8; 64], window: u64, frame: u64) -> &str {
++    use std::io::Write;
++    let mut remaining = &mut storage[..];
++    write!(remaining, "kui.window.{window}.frame.{frame}").unwrap();
++    let used = 64 - remaining.len();
++    std::str::from_utf8(&storage[..used]).unwrap()
++}
++
+ /// How a [`Gpu`] is opened: what its surfaces must be able to do, decided
+ /// before the first one exists because some of it is the instance's.
+ #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+@@ -334,22 +345,25 @@ impl Gpu {
+         target: impl Into<wgpu::SurfaceTarget<'static>>,
+         options: GpuOptions,
+     ) -> Result<(Self, wgpu::Surface<'static>), Box<dyn std::error::Error>> {
+-        Self::with_surface(target.into(), options, |gpu, surface| async {
+-            Ok((gpu, surface))
+-        })
++        Self::with_surface(
++            target.into(),
++            options,
++            Self::instance_descriptor(options),
++            |gpu, surface| async { Ok((gpu, surface)) },
++        )
+         .await
+     }
+ 
+     async fn with_surface<T, F>(
+         target: wgpu::SurfaceTarget<'static>,
+         options: GpuOptions,
++        desc: wgpu::InstanceDescriptor,
+         finish: impl Fn(Self, wgpu::Surface<'static>) -> F,
+     ) -> Result<T, Box<dyn std::error::Error>>
+     where
+         F: Future<Output = Result<T, Box<dyn std::error::Error>>>,
+     {
+         report_faults();
+-        let desc = Self::instance_descriptor(options);
+         let try_backend = |desc, target| {
+             let finish = &finish;
+             async move {
+@@ -1342,7 +1356,62 @@ impl Renderer {
+         height: u32,
+         options: GpuOptions,
+     ) -> Result<Self, Box<dyn std::error::Error>> {
+-        Gpu::with_surface(target.into(), options, |gpu, surface| {
++        Self::open_window(
++            target.into(),
++            width,
++            height,
++            options,
++            Gpu::instance_descriptor(options),
++        )
++        .await
++    }
++
++    /// The private macOS runner never records indirect draws or dispatches.
++    /// Skip building wgpu's otherwise unused indirect-validation pipelines.
++    ///
++    /// # Safety
++    /// Only use the resulting device inside the runner. No indirect command
++    /// may be encoded on it, including through a clone or a second window.
++    /// Never expose this renderer, device or queue to application code.
++    #[cfg(target_os = "macos")]
++    #[doc(hidden)]
++    pub async unsafe fn new_for_native_runner(
++        target: impl Into<wgpu::SurfaceTarget<'static>>,
++        width: u32,
++        height: u32,
++        options: GpuOptions,
++    ) -> Result<Self, Box<dyn std::error::Error>> {
++        let mut desc = Gpu::instance_descriptor(options);
++        if std::env::var_os("WGPU_VALIDATION_INDIRECT_CALL").is_none() {
++            Self::direct_draws_only(&mut desc);
++        }
++        Self::open_window(target.into(), width, height, options, desc).await
++    }
++
++    #[cfg(target_os = "macos")]
++    fn direct_draws_only(desc: &mut wgpu::InstanceDescriptor) {
++        // Preserve validation runs and any alternate backend configuration.
++        if !desc
++            .flags
++            .intersects(wgpu::InstanceFlags::VALIDATION | wgpu::InstanceFlags::GPU_BASED_VALIDATION)
++            && desc
++                .backends
++                .intersection(wgpu::Instance::enabled_backend_features())
++                == wgpu::Backends::METAL
++        {
++            desc.flags
++                .remove(wgpu::InstanceFlags::VALIDATION_INDIRECT_CALL);
++        }
++    }
++
++    async fn open_window(
++        target: wgpu::SurfaceTarget<'static>,
++        width: u32,
++        height: u32,
++        options: GpuOptions,
++        desc: wgpu::InstanceDescriptor,
++    ) -> Result<Self, Box<dyn std::error::Error>> {
++        Gpu::with_surface(target, options, desc, |gpu, surface| {
+             Self::for_surface(gpu, surface, width, height, options.transparent)
+         })
+         .await
+@@ -1432,9 +1501,9 @@ impl Renderer {
+         self.frame_label = Some((window, frame));
+     }
+ 
+-    fn frame_label(&self) -> Option<String> {
++    fn frame_label<'a>(&self, storage: &'a mut [u8; 64]) -> Option<&'a str> {
+         self.frame_label
+-            .map(|(window, frame)| format!("kui.window.{window}.frame.{frame}"))
++            .map(|(window, frame)| format_label(storage, window, frame))
+     }
+ 
+     /// The device this renderer draws with, to open another window on.
+@@ -2687,12 +2756,13 @@ impl Renderer {
+         let surface_view = frame
+             .texture
+             .create_view(&wgpu::TextureViewDescriptor::default());
+-        let label = self.frame_label();
++        let mut storage = [0; 64];
++        let label = self.frame_label(&mut storage);
+         let mut encoder =
+             self.gpu
+                 .device()
+                 .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+-                    label: Some(label.as_deref().unwrap_or("kui")),
++                    label: Some(label.unwrap_or("kui")),
+                 });
+         self.draw(&mut encoder, dl, &prep, &surface_view);
+         self.submit(encoder.finish());
+@@ -3259,12 +3329,13 @@ impl Renderer {
+         let end = dl.quads.len() as u32;
+         let mut start = 0u32;
+         let mut next = 0usize;
+-        let frame_label = self.frame_label();
++        let mut storage = [0; 64];
++        let frame_label = self.frame_label(&mut storage);
+         loop {
+             let stop = self.blurs.get(next).map_or(end, |b| b.quad);
+             {
+                 let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+-                    label: Some(frame_label.as_deref().unwrap_or("kui")),
++                    label: Some(frame_label.unwrap_or("kui")),
+                     color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                         view: target,
+                         depth_slice: None,
+@@ -3956,6 +4027,34 @@ impl std::fmt::Write for FaultLine {
+ 
+ #[cfg(test)]
+ mod tests {
++    #[test]
++    fn labels_fit_the_full_id_range() {
++        let mut buf = [0; 64];
++        assert_eq!(
++            super::format_label(&mut buf, u64::MAX, u64::MAX),
++            "kui.window.18446744073709551615.frame.18446744073709551615"
++        );
++        assert_eq!(super::format_label(&mut buf, 1, 0), "kui.window.1.frame.0");
++    }
++
++    #[cfg(target_os = "macos")]
++    #[test]
++    fn private_metal_runner_only_omits_unused_indirect_pipelines() {
++        use wgpu::InstanceFlags as Flags;
++        let mut desc = wgpu::InstanceDescriptor::new_without_display_handle();
++        desc.backends = wgpu::Backends::METAL;
++        desc.flags = Flags::DEBUG | Flags::VALIDATION_INDIRECT_CALL;
++        super::Renderer::direct_draws_only(&mut desc);
++        assert_eq!(desc.flags, Flags::DEBUG);
++        desc.flags = Flags::VALIDATION | Flags::VALIDATION_INDIRECT_CALL;
++        super::Renderer::direct_draws_only(&mut desc);
++        assert!(desc.flags.contains(Flags::VALIDATION_INDIRECT_CALL));
++        desc.backends = wgpu::Backends::VULKAN;
++        desc.flags = Flags::VALIDATION_INDIRECT_CALL;
++        super::Renderer::direct_draws_only(&mut desc);
++        assert!(desc.flags.contains(Flags::VALIDATION_INDIRECT_CALL));
++    }
++
+     use super::*;
+ 
+     fn test_gpu() -> Option<Gpu> {
+diff --git a/crates/kui-wgpu/src/metal.rs b/crates/kui-wgpu/src/metal.rs
+index 8fdf285..e6d6bff 100644
+--- a/crates/kui-wgpu/src/metal.rs
++++ b/crates/kui-wgpu/src/metal.rs
+@@ -78,7 +78,8 @@ impl Renderer {
+         if size.width != self.config.width || size.height != self.config.height {
+             return Err(RenderError::Reconfigure);
+         }
+-        let label = self.frame_label();
++        let mut storage = [0; 64];
++        let label = self.frame_label(&mut storage);
+         if let Some(native) = &mut self.metal_submit
+             && self.ground.is_none()
+             && let Some(pass) = Submit::pass(dl)
+@@ -90,7 +91,7 @@ impl Renderer {
+                 .commandBuffer()
+                 .ok_or(RenderError::DeviceLost)?;
+             drop(queue);
+-            if let Some(name) = label.as_deref() {
++            if let Some(name) = label {
+                 command.setLabel(Some(&objc2_foundation::NSString::from_str(name)));
+             }
+             if native
+@@ -146,12 +147,10 @@ impl Renderer {
+         atlas.mark_uploaded();
+         let prep = self.prepare(dl);
+         let view = texture.create_view(&Default::default());
+-        let mut encoder =
+-            self.gpu
+-                .device()
+-                .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+-                    label: label.as_deref(),
+-                });
++        let mut encoder = self
++            .gpu
++            .device()
++            .create_command_encoder(&wgpu::CommandEncoderDescriptor { label });
+         self.draw(&mut encoder, dl, &prep, &view);
+         self.submit(encoder.finish());
+         // SAFETY: the rendering work has been committed on this same queue.

@@ -1,0 +1,292 @@
+--- a/crates/kui-native/src/acquire.rs
++++ b/crates/kui-native/src/acquire.rs
+@@ -22,6 +22,15 @@
+     buffers: Buffers,
+ }
+ 
++/// The display link can transfer a tick to an outstanding request without
++/// retaining the window, the event proxy, or a second drawable.
++pub(super) struct Pending(Arc<Mutex<Slot<Drawable>>>);
++impl Pending {
++    pub(super) fn defer(&self) -> bool {
++        self.0.lock().unwrap().defer()
++    }
++}
++
+ enum Request {
+     Now,
+     Spare,
+@@ -75,6 +84,14 @@
+         self.pending = true;
+         true
+     }
++    // Check and subscribe under the same lock as completion. Otherwise a
++    // drawable could arrive between the check and the wake request.
++    fn defer(&mut self) -> bool {
++        if self.pending {
++            self.waiting = true;
++        }
++        self.pending
++    }
+     fn complete(&mut self, drawable: Option<T>) -> bool {
+         self.outcome = Some(drawable);
+         self.pending = false;
+@@ -125,6 +142,9 @@
+ }
+ 
+ impl Acquire {
++    pub(super) fn pending(&self) -> Pending {
++        Pending(self.ready.clone())
++    }
+     pub(crate) fn new(
+         renderer: &kui_wgpu::Renderer,
+         window: &Arc<Window>,
+@@ -286,6 +306,23 @@
+     }
+ 
+     #[test]
++    fn a_display_tick_defers_only_to_an_outstanding_acquisition() {
++        let mut slot = Slot::default();
++        assert!(!slot.defer(), "the redraw must start acquisition");
++        assert!(slot.request());
++        assert!(!slot.complete(Some(1)), "no tick since the request");
++        assert!(!slot.defer(), "the redraw can already draw");
++        assert_eq!(slot.take(), Some(Some(1)));
++
++        assert!(slot.request());
++        assert!(slot.defer());
++        assert!(slot.complete(Some(2)), "the worker owes one wake");
++        assert_eq!(slot.take(), Some(Some(2)));
++        assert!(slot.request());
++        assert!(!slot.complete(Some(3)), "no wake for a consumed tick");
++    }
++
++    #[test]
+     fn a_timeout_is_an_admitted_attempt() {
+         let mut slot = Slot::<u8>::default();
+         assert!(slot.request());
+--- a/crates/kui-native/src/pacer.rs
++++ b/crates/kui-native/src/pacer.rs
+@@ -96,11 +96,28 @@
+     /// frame asked for is that vsync's (backlog RG170).
+     missed: Cell<bool>,
+     idle: Cell<u32>,
++    /// The link or a winit redraw found the drawable outstanding. Both
++    /// paths keep the same deadline until the frame is consumed or reset.
++    #[cfg(target_os = "macos")]
++    drawable_since: Cell<Option<Instant>>,
+ }
+ 
+ #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+ impl Beat {
+     #[cfg(target_os = "macos")]
++    fn wait_for_drawable(&self, now: Instant) -> Instant {
++        let since = self.drawable_since.get().unwrap_or(now);
++        self.drawable_since.set(Some(since));
++        since
++    }
++
++    #[cfg(target_os = "macos")]
++    fn drawable_deadline(&self, now: Instant) -> Option<(Instant, bool)> {
++        let at = self.drawable_since.get()? + ACQUIRE_MAX;
++        Some((at, now >= at))
++    }
++
++    #[cfg(target_os = "macos")]
+     fn answered(&self) {
+         self.wanted.set(false);
+         self.fired.set(false);
+@@ -178,6 +195,7 @@
+     /// What the link's target reads and writes, on the main thread.
+     pub(super) struct State {
+         pub(super) beat: Beat,
++        pub(super) pending: std::cell::RefCell<Option<super::acquire::Pending>>,
+         window: Arc<Window>,
+     }
+ 
+@@ -193,7 +211,15 @@
+             fn tick(&self, link: &CADisplayLink) {
+                 let s = self.ivars();
+                 match s.beat.tick() {
+-                    Tick::Draw => s.window.request_redraw(),
++                    Tick::Draw => {
++                        // Avoid a redraw solely to discover that nextDrawable
++                        // is still blocked. The worker wakes the same frame.
++                        if s.pending.borrow().as_ref().is_some_and(|p| p.defer()) {
++                            s.beat.wait_for_drawable(super::Instant::now());
++                        } else {
++                            s.window.request_redraw();
++                        }
++                    },
+                     Tick::Wait => {}
+                     Tick::Pause => link.setPaused(true),
+                 }
+@@ -228,6 +254,7 @@
+             }
+             let target = Target::alloc(mtm).set_ivars(State {
+                 beat: Beat::default(),
++                pending: Default::default(),
+                 window: window.clone(),
+             });
+             let target: Retained<Target> = unsafe { msg_send![super(target), init] };
+@@ -316,8 +343,6 @@
+     #[cfg(target_os = "macos")]
+     acquire: Option<acquire::Acquire>,
+     #[cfg(target_os = "macos")]
+-    drawable_due: Option<Instant>,
+-    #[cfg(target_os = "macos")]
+     link: Option<link::Link>,
+     last_present: Option<Instant>,
+     /// The surface size the last present had, physical px.
+@@ -346,8 +371,6 @@
+             #[cfg(target_os = "macos")]
+             acquire: None,
+             #[cfg(target_os = "macos")]
+-            drawable_due: None,
+-            #[cfg(target_os = "macos")]
+             link: if wanted {
+                 link::Link::new(window)
+             } else {
+@@ -371,29 +394,24 @@
+         #[cfg(target_os = "macos")]
+         if let Some(link) = &self.link {
+             let running = in_run(self.last_present, self.last_size, now, size);
+-            let draws = link.state().beat.admit(running);
++            let beat = &link.state().beat;
++            let draws = beat.admit(running);
+             if running {
+                 link.run();
+             }
+-            if !draws && self.drawable_due.is_none() {
++            if !draws && beat.drawable_since.get().is_none() {
+                 self.held_since.get_or_insert(now);
+                 return false;
+             }
+-        }
+-        #[cfg(target_os = "macos")]
+-        if let Some(acquire) = &self.acquire {
+-            if !acquire.admit() {
+-                let since = *self.drawable_due.get_or_insert(now);
+-                if now < since + ACQUIRE_MAX {
++            if let Some(acquire) = &self.acquire {
++                if !acquire.admit() && now < beat.wait_for_drawable(now) + ACQUIRE_MAX {
+                     self.held_since.get_or_insert(now);
+                     return false;
+                 }
++                if beat.drawable_since.get().is_some() {
++                    beat.answered();
++                }
+             }
+-            if self.drawable_due.is_some()
+-                && let Some(link) = &self.link
+-            {
+-                link.state().beat.answered();
+-            }
+         }
+         let _ = (now, size);
+         self.held_since = None;
+@@ -449,10 +467,11 @@
+         proxy: Option<&winit::event_loop::EventLoopProxy<crate::gui::access_bridge::UserEvent>>,
+     ) {
+         if self.acquire.is_none()
+-            && self.link.is_some()
++            && let Some(link) = &self.link
+             && std::env::var("KUI_ACQUIRE_THREAD").map_or(true, |value| value != "0")
+         {
+             self.acquire = proxy.and_then(|p| acquire::Acquire::new(renderer, window, p.clone()));
++            *link.state().pending.borrow_mut() = self.acquire.as_ref().map(|a| a.pending());
+         }
+     }
+     #[cfg(target_os = "macos")]
+@@ -463,18 +482,26 @@
+     pub(crate) fn drawable(&mut self) -> (Option<Option<acquire::Drawable>>, Option<Instant>) {
+         (
+             self.acquire.as_ref().map(|a| a.take()),
+-            self.drawable_due.take(),
++            self.link
++                .as_ref()
++                .and_then(|link| link.state().beat.drawable_since.take()),
+         )
+     }
+     #[cfg(target_os = "macos")]
+     pub(crate) fn drawable_ready(&self) -> bool {
+-        self.drawable_due.is_some() && self.acquire.as_ref().is_some_and(|a| a.ready())
++        self.link
++            .as_ref()
++            .is_some_and(|link| link.state().beat.drawable_since.get().is_some())
++            && self.acquire.as_ref().is_some_and(|a| a.ready())
+     }
+     #[cfg(target_os = "macos")]
+     pub(crate) fn reset_acquire(&mut self) {
+         self.acquire = None;
+-        if self.drawable_due.take().is_some() {
+-            self.held_since = None;
++        if let Some(link) = &self.link {
++            *link.state().pending.borrow_mut() = None;
++            if link.state().beat.drawable_since.take().is_some() {
++                self.held_since = None;
++            }
+         }
+     }
+ 
+@@ -513,9 +540,10 @@
+         // The worker normally wakes the runner. If Metal did not return,
+         // admit one skipped frame and let the surface retry policy run.
+         #[cfg(target_os = "macos")]
+-        if let Some(since) = self.drawable_due {
+-            let at = since + ACQUIRE_MAX;
+-            return Some((at, now >= at));
++        if let Some(link) = &self.link
++            && let Some(deadline) = link.state().beat.drawable_deadline(now)
++        {
++            return Some(deadline);
+         }
+         let since = self.held_since?;
+         let at = since + HELD_MAX;
+@@ -562,8 +590,6 @@
+             #[cfg(target_os = "macos")]
+             acquire: None,
+             #[cfg(target_os = "macos")]
+-            drawable_due: None,
+-            #[cfg(target_os = "macos")]
+             link: None,
+             last_present: Some(t0),
+             last_size: (800, 600),
+@@ -582,13 +608,22 @@
+ 
+         #[cfg(target_os = "macos")]
+         {
+-            p.held_since = Some(t0);
+-            p.drawable_due = Some(t0);
++            let beat = Beat::default();
++            assert_eq!(beat.wait_for_drawable(t0), t0);
+             let limit = t0 + ACQUIRE_MAX;
+-            assert_eq!(p.overdue(t0 + HELD_MAX), Some((limit, false)));
+-            assert_eq!(p.overdue(limit), Some((limit, true)));
+-            p.reset_acquire();
+-            assert_eq!(p.overdue(limit), None, "occlusion clears the worker wait");
++            assert_eq!(
++                beat.wait_for_drawable(t0 + HELD_MAX),
++                t0,
++                "a second redraw cannot extend the wait"
++            );
++            assert_eq!(beat.drawable_deadline(t0 + HELD_MAX), Some((limit, false)));
++            assert_eq!(beat.drawable_deadline(limit), Some((limit, true)));
++            assert_eq!(beat.drawable_since.take(), Some(t0));
++            assert_eq!(
++                beat.drawable_deadline(limit),
++                None,
++                "consumption clears the worker wait"
++            );
+         }
+     }
+ 
+@@ -676,8 +711,6 @@
+             #[cfg(target_os = "macos")]
+             acquire: None,
+             #[cfg(target_os = "macos")]
+-            drawable_due: None,
+-            #[cfg(target_os = "macos")]
+             link: None,
+             last_present: None,
+             last_size: (0, 0),
