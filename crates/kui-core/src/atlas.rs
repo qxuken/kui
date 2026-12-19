@@ -9,8 +9,10 @@ use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::resources::ImageId;
 
-pub const ATLAS_SIZE: u32 = 1024;
-/// The atlas doubles up to this when content (typically images) won't fit.
+/// 256 KiB of RGBA for each of the first page and its renderer-side mirror.
+/// Larger working sets grow during emission, before the first upload.
+pub const ATLAS_SIZE: u32 = 256;
+/// The atlas grows up to this when content (typically images) won't fit.
 pub const MAX_ATLAS_SIZE: u32 = 4096;
 
 #[derive(Clone, Copy, Debug)]
@@ -84,7 +86,7 @@ impl Prev {
 /// frame is never moved or overwritten before that frame is presented:
 /// the quads already emitted, the text templates built and the cell
 /// tables filled all carry its texel rect, and nothing walks them again.
-/// So a page that fills mid-frame is *extended* — doubled with its
+/// So a page that fills mid-frame is *extended* — enlarged with its
 /// pixels kept where they are, which leaves every texel rect valid, since
 /// `uv` is in texels and the renderer divides by the page's size at draw
 /// time — and the reset that reclaims it waits for the next
@@ -275,14 +277,14 @@ impl GlyphAtlas {
     /// A set that turns
     /// over a little each frame, a list scrolling through fonts, fills
     /// the page every so often, and the rows foresee it, so the frame
-    /// that would have extended the page mid-emit — a page four times
+    /// that would have extended the page mid-emit — a page up to four times
     /// the size, its rows copied, a texture made and uploaded twice —
     /// begins on an empty one instead. A fill it does not foresee still
     /// extends.
     ///
     /// A page that needs emptying within two frames of the last time is
     /// too small for its set and the rate it turns over at, and grows
-    /// instead: an extension is kept, and a page about to fill doubles
+    /// instead: an extension is kept, and a page about to fill grows
     /// with its slots in place. That is F83's thrash, a set between one
     /// page and two, measured by what the page does rather than by which
     /// glyphs come back; a fill long after the last empties it.
@@ -318,7 +320,7 @@ impl GlyphAtlas {
         } else if extended {
             self.reset_to(self.base, true);
         } else if filling && thrash && self.size < MAX_ATLAS_SIZE {
-            self.extend_to((self.size * 2).min(MAX_ATLAS_SIZE));
+            self.extend_to(self.next_size(false));
             self.base = self.size;
         } else if filling {
             self.reset_to(self.base, true);
@@ -448,14 +450,17 @@ impl GlyphAtlas {
         self.held = 0;
     }
 
-    /// Doubles the page with every slot kept where it is: the rows copy
+    /// Enlarges the page with every slot kept where it is: the rows copy
     /// into the top-left of the bigger page, the shelves run on into the
     /// new width and new ones open below. Nothing handed out is
     /// invalidated, so it is safe mid-frame.
     fn extend_to(&mut self, size: u32) {
         let old = self.size as usize;
         let mut pixels = vec![0; (size * size * 4) as usize];
-        for (row, src) in self.pixels.chunks_exact(old * 4).enumerate() {
+        // An image can grow a nearly empty page several times. Avoid
+        // faulting in the untouched rows just to copy zeroes.
+        let used = self.next_shelf_y as usize * old * 4;
+        for (row, src) in self.pixels[..used].chunks_exact(old * 4).enumerate() {
             let at = row * size as usize * 4;
             pixels[at..at + old * 4].copy_from_slice(src);
         }
@@ -486,6 +491,25 @@ impl GlyphAtlas {
         pos
     }
 
+    // For a well-packed mix of sizes, a 384 page more than doubles
+    // the area and saves 448 KiB on each side of the upload. Skip that
+    // step for fragmented pages (over a quarter wasted), uniform runs
+    // such as fixed cells, large images and rapidly turning pages.
+    fn next_size(&self, allow_intermediate: bool) -> u32 {
+        const MIDDLE: u32 = ATLAS_SIZE + ATLAS_SIZE / 2;
+        if allow_intermediate
+            && self.size == ATLAS_SIZE
+            && self.placed >= u64::from(ATLAS_SIZE * ATLAS_SIZE * 3 / 4)
+            && self.shelves.windows(2).any(|pair| pair[0].h != pair[1].h)
+        {
+            MIDDLE
+        } else if self.size == MIDDLE {
+            ATLAS_SIZE * 2
+        } else {
+            (self.size * 2).min(MAX_ATLAS_SIZE)
+        }
+    }
+
     fn make_room(&mut self, w: u32, h: u32) -> Option<(u32, u32)> {
         if let Some(pos) = self.alloc(w, h) {
             return Some(pos);
@@ -494,7 +518,7 @@ impl GlyphAtlas {
             return None; // no page holds it: nothing to make room for
         }
         loop {
-            let bigger = (self.size * 2).min(MAX_ATLAS_SIZE);
+            let bigger = self.next_size(w < ATLAS_SIZE && h < ATLAS_SIZE);
             if bigger == self.size {
                 // No room without dropping a slot this frame may have
                 // used. A page that began the frame empty would refuse
@@ -569,6 +593,13 @@ impl GlyphAtlas {
             [x0, y0, x1 - x0, y1 - y0]
         };
         self.dirty = true;
+    }
+
+    /// Height in texels of the allocated shelves, including padding. A
+    /// renderer mirroring only populated rows must still use the full row
+    /// stride and recheck the height when the atlas changes.
+    pub fn occupied_rows(&self) -> u32 {
+        self.next_shelf_y
     }
 
     /// What changed since the last upload, `[x, y, w, h]` in texels:
@@ -930,6 +961,83 @@ mod tests {
             subpixel: false,
             data: vec![0xff; (w * h * 4) as usize],
         }
+    }
+
+    #[test]
+    fn a_small_window_starts_with_a_quarter_mib_and_grows_once_for_four_bins() {
+        let mut atlas = GlyphAtlas::new();
+        let initial = atlas.epoch;
+        // One bin fits before growth. Adding the other three in the
+        // same frame should extend the page only once.
+        for frame in 0..3 {
+            atlas.begin_frame();
+            for key in 0..95 * 4 {
+                if frame == 0 && key == 95 {
+                    assert_eq!(atlas.pixels.len(), 256 * 1024);
+                    assert_eq!(atlas.epoch, initial);
+                }
+                atlas
+                    .get_or_insert(fake_key(key), || Some(raster(20, 26)))
+                    .unwrap();
+            }
+            atlas.end_frame();
+            assert_eq!(atlas.epoch, initial + 1);
+            assert!(atlas.pixels.len() <= 1 << 20);
+        }
+    }
+
+    #[test]
+    fn mixed_glyph_sizes_can_share_an_intermediate_page() {
+        let mut atlas = GlyphAtlas::new();
+        let mut slots = Vec::new();
+        atlas.begin_frame();
+        for i in 0..260 {
+            let h = if i % 2 == 0 { 15 } else { 23 };
+            let slot = atlas
+                .get_or_insert(fake_key(i), || Some(raster(15, h)))
+                .unwrap();
+            slots.push((slot.x, slot.y));
+        }
+        assert_eq!(atlas.size, 384);
+        assert_eq!(atlas.dirty_rect(), Some([0, 0, 384, 384]));
+        atlas.end_frame();
+        atlas.begin_frame();
+        assert_eq!(atlas.size, 384);
+        assert_eq!(
+            atlas.next_size(false),
+            512,
+            "turnover resumes the usual sizes"
+        );
+        for i in 260..540 {
+            atlas
+                .get_or_insert(fake_key(i), || Some(raster(15, 23)))
+                .unwrap();
+        }
+        assert_eq!(atlas.size, 512);
+        for (i, pos) in slots.into_iter().enumerate() {
+            let s = atlas
+                .get_or_insert(fake_key(i as u32), || panic!("cached"))
+                .unwrap();
+            assert_eq!((s.x, s.y), pos);
+            let offset = ((s.y * atlas.size + s.x) * 4) as usize;
+            assert_eq!(atlas.pixels[offset], 255);
+        }
+    }
+
+    #[test]
+    fn fragmented_shelves_skip_the_intermediate_page() {
+        let mut atlas = GlyphAtlas::new();
+        atlas.begin_frame();
+        // These heights open the same 16 and 24 texel shelves as above
+        // but leave seven rows unused per shelf.
+        for i in 0..260 {
+            let h = if i % 2 == 0 { 8 } else { 16 };
+            atlas
+                .get_or_insert(fake_key(i), || Some(raster(15, h)))
+                .unwrap();
+        }
+        assert_eq!(atlas.size, 512);
+        assert_eq!(atlas.epoch, 2);
     }
 
     #[test]

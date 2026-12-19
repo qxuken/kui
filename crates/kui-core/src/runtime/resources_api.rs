@@ -726,20 +726,33 @@ impl crate::session::SessionState {
         &mut self,
         fresh: std::sync::Arc<crate::text::FontCatalog>,
     ) -> usize {
+        if std::sync::Arc::ptr_eq(&self.system, &fresh) {
+            return 0;
+        }
         let old = std::mem::replace(&mut self.system, fresh.clone());
+        // Capture the original slot IDs before even a no-change rescan.
+        // An equivalent catalog can assign different IDs, and the session's
+        // own database may already include fonts registered by the app.
+        let system_face_ids = self.system_face_ids.get_or_insert_with(|| {
+            old.db
+                .faces()
+                .filter(|face| old.tracks_source(&face.source))
+                .map(|face| face.id)
+                .collect()
+        });
         if old.same_faces(&fresh) {
             return 0;
         }
         let db = self.fonts.db_mut();
         let leaving: Vec<_> = db
             .faces()
-            .filter(|face| self.system_face_ids.contains(&face.id) && !fresh.contains_face(face))
+            .filter(|face| system_face_ids.contains(&face.id) && !fresh.contains_face(face))
             .map(|face| face.id)
             .collect();
         let mut touched = families_of(db, &leaving);
         for &id in &leaving {
             db.remove_face(id);
-            self.system_face_ids.remove(&id);
+            system_face_ids.remove(&id);
         }
         let arrived: Vec<_> = fresh
             .db
@@ -747,7 +760,7 @@ impl crate::session::SessionState {
             .filter(|face| fresh.contains_face(face) && !old.contains_face(face))
             .map(|face| db.push_face_info(face.clone()))
             .collect();
-        self.system_face_ids.extend(arrived.iter().copied());
+        system_face_ids.extend(arrived.iter().copied());
         touched.extend(families_of(db, &arrived));
         if fresh.last_resort
             && !db.faces().any(|face| {
@@ -898,6 +911,37 @@ mod tests {
             framed(&mut core).is_empty(),
             "a scan that found nothing new is no event"
         );
+    }
+
+    #[test]
+    fn first_rescan_indexes_original_slots_even_if_the_same_faces_moved() {
+        use crate::text::FontCatalog;
+        use cosmic_text::fontdb::{Database, Source};
+        use std::sync::Arc;
+
+        let bytes = Arc::new(crate::testing::font_face("Kui Host", 400, false, false));
+        let source = Source::SharedFile("host.ttf".into(), bytes);
+        let catalog = |db| Arc::new(FontCatalog::from_db("en-US".into(), db));
+        let mut db = Database::new();
+        let original = db.load_font_source(source.clone())[0];
+        let initial = catalog(db);
+        let mut core = Core::new_in(&crate::Session::with_font_catalog(initial.clone()));
+        let app = core
+            .add_font_data(crate::testing::font_face("Kui App", 400, false, false))
+            .unwrap();
+        assert_eq!(core.apply_font_catalog(initial), 0);
+        assert!(core.session.state().system_face_ids.is_none());
+
+        let mut db = Database::new();
+        let temporary = db.load_font_source(source.clone())[0];
+        let moved = db.load_font_source(source)[0];
+        db.remove_face(temporary);
+        assert_ne!(moved, original);
+        assert_eq!(core.apply_font_catalog(catalog(db)), 0);
+        assert_eq!(core.apply_font_catalog(catalog(Database::new())), 1);
+        assert!(core.add_system_font("Kui Host").is_none());
+        assert_eq!(core.font_family(app), Some("Kui App"));
+        assert!(core.add_system_font("Kui App").is_some());
     }
 
     #[test]

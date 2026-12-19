@@ -495,7 +495,7 @@ impl AttrsOwned {
 //TODO: have this clean up the spans when changes are made
 #[derive(Debug, Clone, Eq, PartialEq)]
 pub struct AttrsList {
-    defaults: AttrsOwned,
+    pub(super) defaults: AttrsOwned,
     pub(crate) spans: RangeMap<usize, AttrsOwned>,
 }
 

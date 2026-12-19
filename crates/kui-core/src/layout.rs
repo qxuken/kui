@@ -1369,6 +1369,11 @@ fn distribute_axis(
     if (tree.any_size_rule || tree.any_min_column) && tree.specs[i as usize].rules_ref().is_some() {
         rules_step(tree, i, axis);
     }
+    // Rules above can change the leaf itself. The rest of this pass
+    // only sizes children.
+    if tree.first_child[i as usize] == NIL {
+        return;
+    }
     let spec = tree.specs[i as usize].layout;
     let (own, pad) = match axis {
         AxisSel::Width => (tree.size[i as usize].w, spec.padding.x()),
@@ -2235,6 +2240,14 @@ fn positions(
     for i in range {
         if tree.parent[i] == NIL {
             tree.pos[i] = Vec2::ZERO;
+        }
+        // The parent has placed a leaf. An empty scroll container still
+        // needs to resolve its offset and publish its content bounds.
+        if tree.first_child[i] == NIL
+            && !tree.specs[i].layout.scroll_x
+            && !tree.specs[i].layout.scroll_y
+        {
+            continue;
         }
         let spec = tree.specs[i].layout;
         let origin = tree.pos[i];
@@ -3223,6 +3236,21 @@ mod tests {
             40.0,
             "text overflows rather than clipping lines"
         );
+    }
+
+    #[test]
+    fn empty_scroll_containers_still_resolve_geometry_and_offset() {
+        let viewport = Size::new(100.0, 80.0);
+        for spec in [NodeSpec::row().scroll_x(), NodeSpec::column().scroll_y()] {
+            let mut t = T::new(spec.fill());
+            let mut scroll = ScrollStore::default();
+            scroll.set(Key::ROOT, Vec2::new(200.0, 300.0));
+            compute(&mut t.tree, &mut StubText, &mut scroll, viewport, 1.0);
+            let geometry = scroll.geometry(Key::ROOT).unwrap();
+            assert_eq!(geometry.rect, Rect::new(0.0, 0.0, 100.0, 80.0));
+            assert_eq!(geometry.content, Size::default());
+            assert_eq!(scroll.offset(Key::ROOT), Vec2::ZERO);
+        }
     }
 
     #[test]

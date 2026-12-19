@@ -73,6 +73,76 @@ impl BufferLine {
         &self.text
     }
 
+    /// Update one word of a previously shaped plain label. Printable ASCII
+    /// is a single LTR span. Replacing digits with digits or letters with
+    /// letters keeps the Unicode line-break classes, whitespace and pairs
+    /// of punctuation used for ligature probing unchanged. Thus every word
+    /// keeps its exact byte range. Rebuild the entire changed word for
+    /// kerning, ligatures and fallback, and always recompute the layout.
+    pub(crate) fn try_update_label(
+        &mut self,
+        fs: &mut FontSystem,
+        text: &str,
+        attrs: &Attrs,
+    ) -> bool {
+        let Some(shape) = self.shape_opt.get_mut() else {
+            return false;
+        };
+        let [span] = &mut shape.spans[..] else {
+            return false;
+        };
+        if text.len() != self.text.len()
+            || self.shaping != Shaping::Advanced
+            || self.ending != LineEnding::None
+            || self.align.is_some()
+            || !self.attrs_list.spans.is_empty()
+            || self.attrs_list.defaults() != *attrs
+            || attrs.text_decoration.has_decoration()
+        {
+            return false;
+        }
+        let mut first = text.len();
+        let mut end = 0;
+        for (i, (a, b)) in self.text.bytes().zip(text.bytes()).enumerate() {
+            if a != b {
+                if !(a.is_ascii_digit() && b.is_ascii_digit()
+                    || a.is_ascii_alphabetic() && b.is_ascii_alphabetic())
+                {
+                    return false;
+                }
+                first = first.min(i);
+                end = i + 1;
+            } else if !(b' '..=b'~').contains(&a) {
+                return false;
+            }
+        }
+        if end == 0 {
+            return false;
+        }
+        for word in &mut span.words {
+            let (Some(left), Some(right)) = (word.glyphs.first(), word.glyphs.last()) else {
+                return false;
+            };
+            if left.start <= first && end <= right.end {
+                word.build(
+                    fs,
+                    text,
+                    &self.attrs_list,
+                    left.start..right.end,
+                    span.level,
+                    false,
+                    self.shaping,
+                );
+                self.text.clear();
+                self.text.push_str(text);
+                self.metadata = None;
+                self.reset_layout();
+                return true;
+            }
+        }
+        false
+    }
+
     /// Set text and attributes list
     ///
     /// Will reset shape and layout if it differs from current text and attributes list.

@@ -474,9 +474,8 @@ pub struct Core {
     pub(crate) path_textures: crate::path::PathTextures,
     /// The `svg` elements' parsed documents, file stamps and rasters.
     pub(crate) svgs: svg_node::SvgCache,
-    /// Whether [`Core::output`] has been asked for since the frame was
-    /// built: what says its `dropped_textures` and `dropped_fragments`
-    /// reached a backend. A frame nobody read hands them to the next.
+    /// Whether a backend accepted this frame's output. Unread texture
+    /// and fragment drops must be carried into the next display list.
     output_read: bool,
     pub(crate) fragments: crate::fragment::FragmentList,
     /// The stock polygon fragment's handle, once a `polygon` node has
@@ -2406,6 +2405,22 @@ impl Core {
     pub fn output(&mut self) -> (&DisplayList, &mut GlyphAtlas) {
         self.output_read = true;
         (&self.display, &mut self.atlas)
+    }
+
+    /// Offer the frame to a renderer that can decline it, for example
+    /// when a drawable times out or its dimensions changed. A failed
+    /// attempt leaves unread texture and fragment drops for the next
+    /// frame. A previous successful read stays acknowledged.
+    ///
+    /// As with [`Self::output`], the renderer owns the atlas dirty flag.
+    /// Clear it only after uploading the corresponding changes.
+    pub fn try_output<T, E>(
+        &mut self,
+        render: impl FnOnce(&DisplayList, &mut GlyphAtlas) -> Result<T, E>,
+    ) -> Result<T, E> {
+        let result = render(&self.display, &mut self.atlas)?;
+        self.output_read = true;
+        Ok(result)
     }
 
     /// Presents a layout that occupies the top portion of a larger drawable

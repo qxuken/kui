@@ -446,3 +446,117 @@ fn returning_to_an_older_edit_keeps_the_redo_path_hot() {
     let bytes = REQUESTED_BYTES.load(Ordering::Relaxed) - before;
     assert!(bytes < 8_192, "{bytes} bytes for redo");
 }
+
+#[test]
+fn changing_labels_reuse_storage_without_losing_recent_layouts() {
+    let _guard = serial();
+    let mut core = Core::new();
+    let frame = |core: &mut Core, n: usize| {
+        let mut ui = core.frame(Size::new(800., 500.), 2.);
+        ui.configure_root(NodeSpec::column().fill());
+        for row in 0..20 {
+            let label = format!("Upload {row:02} — processed {n:06} records");
+            ui.text_in(NodeSpec::row().height(20.), &label, TextStyle::new(14.));
+        }
+        ui.finish();
+        core.output().0.quads.len()
+    };
+    let first = frame(&mut core, 0);
+    assert!(first > 0);
+    let warm = live();
+    for n in 1..200 {
+        assert!(frame(&mut core, n) > 0);
+    }
+    assert!(live().saturating_sub(warm) < 8 << 20);
+    let charge = core.text_cache_bytes();
+    let entries = core.text_cache_len();
+    assert!(
+        entries <= 20 * 2,
+        "{entries} layouts for 20 changing labels"
+    );
+    for n in (198..200).rev() {
+        frame(&mut core, n);
+        assert_eq!(core.text_cache_bytes(), charge);
+        assert_eq!(core.text_cache_len(), entries);
+    }
+    // An unseen value revisited after the short history gets another
+    // chance in the normal cache, even after a long stream.
+    assert_eq!(frame(&mut core, 0), first);
+    assert!(core.text_cache_len() > entries);
+}
+
+#[test]
+fn sampled_counters_reuse_layouts_across_pauses_and_digit_carries() {
+    let _guard = serial();
+    let mut core = Core::new();
+    let mut frame = |n: u32| {
+        let mut ui = core.frame(Size::new(480., 80.), 1.);
+        ui.configure_root(NodeSpec::column().fill());
+        ui.text(&format!("{}", 980 + n / 4), TextStyle::new(14.));
+        ui.text(&format!("Count {:06}", n / 3), TextStyle::new(14.));
+        ui.finish();
+        core.text_cache_len()
+    };
+    for n in 0..241 {
+        assert!(frame(n) <= 4, "frame {n}");
+    }
+    // Frame 240 changed both labels. The previous pair must still be hot.
+    assert_eq!(frame(239), 4);
+}
+
+#[test]
+fn independent_counters_can_pass_through_the_same_values() {
+    let _guard = serial();
+    let mut core = Core::new();
+    for n in 0..300 {
+        let mut ui = core.frame(Size::new(480., 80.), 1.);
+        ui.configure_root(NodeSpec::column().fill());
+        for offset in [0, 11, 22] {
+            ui.text(&format!("{}", 990 + offset + n / 2), TextStyle::new(14.));
+        }
+        ui.finish();
+        assert!(core.text_cache_len() <= 6, "frame {n}");
+    }
+}
+
+#[test]
+fn short_labels_with_caret_queries_keep_the_undo_window() {
+    let _guard = serial();
+    let mut core = Core::new();
+    let style = TextStyle::new(14.).mono().nowrap();
+    let frame = |core: &mut Core, n| {
+        let mut ui = core.frame(Size::new(480., 80.), 1.);
+        let text = format!("input {n:03}");
+        ui.text(&text, style);
+        let caret = ui.caret_in_text(&text, &style, None, text.len()).unwrap();
+        ui.finish();
+        caret
+    };
+    let seen: Vec<_> = (0..20).map(|n| frame(&mut core, n)).collect();
+    assert_eq!(core.text_cache_len(), 4);
+    for n in (16..20).rev() {
+        assert_eq!(frame(&mut core, n), seen[n]);
+        assert_eq!(core.text_cache_len(), 4);
+    }
+}
+
+#[test]
+fn cyclic_labels_longer_than_the_recent_history_stay_hot() {
+    let _guard = serial();
+    let mut core = Core::new();
+    let mut cycle = || {
+        for n in 0..12 {
+            let mut ui = core.frame(Size::new(480., 80.), 1.);
+            ui.configure_root(NodeSpec::column().fill());
+            ui.text(&format!("Animation phase {n:02}"), TextStyle::new(14.));
+            ui.finish();
+        }
+    };
+    cycle();
+    cycle();
+    let before = REQUESTED_BYTES.load(Ordering::Relaxed);
+    cycle();
+    let bytes = REQUESTED_BYTES.load(Ordering::Relaxed) - before;
+    assert_eq!(core.text_cache_len(), 12);
+    assert!(bytes < 8_192, "{bytes} bytes replaying a cycle");
+}

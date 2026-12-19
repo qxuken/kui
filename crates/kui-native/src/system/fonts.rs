@@ -1,5 +1,6 @@
 use fontdb::{Database, FaceInfo, Source};
 use kui_core::text::{FontCatalog, FontLoader};
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::fs::File;
 use std::io::{self, Read, Seek};
@@ -38,38 +39,45 @@ const FAMILIES: [&[&str]; 3] = [
     ],
 ];
 
+type Sources = HashMap<Arc<Path>, Arc<source::Source>>;
+
 struct Scan {
     fonts: Arc<FontCatalog>,
-    sources: HashMap<PathBuf, Arc<source::Source>>,
+    // Only a rescan needs a path index. Keep the source references between
+    // scans, including the existing path when a source was reused.
+    sources: Box<[Arc<source::Source>]>,
 }
 
 static CATALOG: Mutex<Option<Scan>> = Mutex::new(None);
 
 pub(super) fn catalog() -> Arc<FontCatalog> {
     let mut cached = CATALOG.lock().unwrap_or_else(|e| e.into_inner());
-    cached
-        .get_or_insert_with(|| scan(&HashMap::new()))
-        .fonts
-        .clone()
+    cached.get_or_insert_with(|| scan(&[])).fonts.clone()
 }
 
-fn scan(previous: &HashMap<PathBuf, Arc<source::Source>>) -> Scan {
+fn scan(previous: &[Arc<source::Source>]) -> Scan {
     let locale = sys_locale::get_locale().unwrap_or_else(|| "en-US".into());
     let mut db = Database::new();
     db.load_system_fonts();
     db.set_monospace_family("Noto Sans Mono");
     db.set_sans_serif_family("Open Sans");
     db.set_serif_family("DejaVu Serif");
-    prepare_catalog(locale, &db, previous)
+    prepare_catalog(locale, db, previous)
 }
 
-fn prepare_catalog(
-    locale: String,
-    db: &Database,
-    previous: &HashMap<PathBuf, Arc<source::Source>>,
-) -> Scan {
+fn prepare_catalog(locale: String, mut db: Database, previous: &[Arc<source::Source>]) -> Scan {
+    let sources = install_sources(&mut db, previous);
+    let fonts = Arc::new(FontCatalog::from_platform_sources(locale, db, FAMILIES));
+    Scan {
+        fonts,
+        sources: sources.into_values().collect(),
+    }
+}
+
+fn install_sources(db: &mut Database, previous: &[Arc<source::Source>]) -> Sources {
     use fontdb::{Family, Query};
 
+    let previous: HashMap<_, _> = previous.iter().map(|s| (s.path(), s)).collect();
     // Catalog work only reads the metadata and checks face metrics.
     let sources = by_file(db, CATALOG_FILES_PER_WORKER, |file, _| {
         // Font collections have one source for many faces. Read the
@@ -77,31 +85,33 @@ fn prepare_catalog(
         let indices = db.with_face_data(file.representative_face, |bytes, _| {
             measurable_indices(bytes, &file.indices)
         })??;
-        let revision = std::fs::metadata(file.path)
+        let revision = std::fs::metadata(&file.path)
             .ok()
             .and_then(Revision::from_metadata);
-        if let Some(source) = previous.get(file.path)
+        if let Some(source) = previous.get(file.path.as_ref()).copied()
             && source.can_reuse(revision.as_ref(), &indices)
         {
             return Some(source.clone());
         }
-        Some(Arc::new(source::Source::new(
-            file.path.to_owned(),
-            indices,
-            revision,
-        )))
+        Some(source::Source::new(file.path.clone(), indices, revision))
     });
-    let faces = db
-        .faces()
-        .filter(|face| match &face.source {
+    let mut faces = Vec::with_capacity(db.len());
+    let mut invalid = Vec::new();
+    for face in db.faces() {
+        let valid = match &face.source {
             Source::File(path) => sources
-                .get(path)
+                .get(path.as_path())
                 .is_some_and(|s| s.contains_index(face.index)),
             _ => db
                 .with_face_data(face.id, FontCatalog::can_measure)
                 .unwrap_or(false),
-        })
-        .collect::<Vec<_>>();
+        };
+        if valid {
+            faces.push(face.id);
+        } else {
+            invalid.push(face.id);
+        }
+    }
 
     // Keep a usable default resident even if another font is removed
     // before its first use. Remaining files are prepared on demand.
@@ -113,39 +123,15 @@ fn prepare_catalog(
     });
     let usable = preferred
         .into_iter()
-        .chain(faces.iter().map(|face| face.id))
+        .chain(faces.iter().copied())
         .any(|id| {
             db.face(id).is_some_and(|face| match &face.source {
-                Source::File(path) => sources.get(path).is_some_and(|source| source.prepare()),
+                Source::File(path) => sources
+                    .get(path.as_path())
+                    .is_some_and(|source| source.prepare()),
                 _ => true,
             })
         });
-    let mut prepared = Database::new();
-    for family in [
-        fontdb::Family::SansSerif,
-        fontdb::Family::Serif,
-        fontdb::Family::Monospace,
-    ] {
-        let name = db.family_name(&family);
-        match family {
-            fontdb::Family::SansSerif => prepared.set_sans_serif_family(name),
-            fontdb::Family::Serif => prepared.set_serif_family(name),
-            _ => prepared.set_monospace_family(name),
-        }
-    }
-    for face in faces {
-        let mut face = face.clone();
-        if let Source::File(path) = &face.source {
-            if !usable {
-                continue;
-            }
-            face.source = Source::SharedFile(path.clone(), sources[path].clone());
-        }
-        prepared.push_face_info(face);
-    }
-    let fonts = Arc::new(FontCatalog::from_platform_database(
-        locale, prepared, FAMILIES,
-    ));
     // A requested family can overtake these small default-family warmups.
     for family in [fontdb::Family::Serif, fontdb::Family::Monospace] {
         let names = if family == Family::Serif {
@@ -161,12 +147,40 @@ fn prepare_catalog(
         });
         if let Some(face) = id.and_then(|id| db.face(id))
             && let Source::File(path) = &face.source
-            && let Some(source) = sources.get(path)
+            && let Some(source) = sources.get(path.as_path())
         {
             source.request(false);
         }
     }
-    Scan { fonts, sources }
+    // fontdb stores faces in a slot map. Replacing one file face at a
+    // time reuses its own slot, preserving fallback order while avoiding
+    // a second database of every installed family at startup. Discard
+    // failed faces only afterwards, so they leave no holes to fill.
+    for id in faces {
+        let face = db.face(id).unwrap();
+        if let Source::File(path) = &face.source {
+            if !usable {
+                invalid.push(id);
+                continue;
+            }
+            let source = sources[path.as_path()].clone();
+            // The deferred source owns the file path and is reused only
+            // for the same path, revision and set of validated indices.
+            // Keep a reference here, without another path for each face.
+            let face = FaceInfo {
+                source: Source::Binary(source),
+                families: face.families.clone(),
+                post_script_name: face.post_script_name.clone(),
+                ..*face
+            };
+            db.remove_face(id);
+            db.push_face_info(face);
+        }
+    }
+    for id in invalid {
+        db.remove_face(id);
+    }
+    sources
 }
 
 type FontBytes = Arc<dyn AsRef<[u8]> + Send + Sync>;
@@ -382,9 +396,11 @@ fn map_snapshot(file: &File) -> Option<memmap2::Mmap> {
 }
 
 struct FontFile<'a> {
-    path: &'a Path,
+    path: Arc<Path>,
     representative_face: fontdb::ID,
-    indices: Vec<u32>,
+    // The database owns the common single-face index for the whole scan.
+    // Only a collection needs its own work list.
+    indices: Cow<'a, [u32]>,
 }
 
 // The scan order selects the default faces. Parallelize only the file
@@ -393,17 +409,17 @@ fn by_file<T: Send>(
     db: &Database,
     files_per_worker: usize,
     visit: impl Fn(&FontFile<'_>, &mut Snapshots) -> Option<T> + Sync,
-) -> HashMap<PathBuf, T> {
+) -> HashMap<Arc<Path>, T> {
     let mut groups = HashMap::new();
     for face in db.faces() {
         if let Source::File(path) = &face.source {
             let file = groups.entry(path).or_insert_with(|| FontFile {
-                path,
+                path: Arc::from(path.as_path()),
                 representative_face: face.id,
-                indices: Vec::new(),
+                indices: Cow::Borrowed(std::slice::from_ref(&face.index)),
             });
             if !file.indices.contains(&face.index) {
-                file.indices.push(face.index);
+                file.indices.to_mut().push(face.index);
             }
         }
     }
@@ -411,7 +427,7 @@ fn by_file<T: Send>(
         let mut snapshots = Snapshots::default();
         return groups
             .into_values()
-            .filter_map(|file| Some((file.path.to_owned(), visit(&file, &mut snapshots)?)))
+            .filter_map(|file| Some((file.path.clone(), visit(&file, &mut snapshots)?)))
             .collect();
     }
     // Bound concurrent opens and snapshot writers, including the caller.
@@ -426,7 +442,7 @@ fn by_file<T: Send>(
             .iter()
             .skip(lane)
             .step_by(workers)
-            .filter_map(|file| Some((file.path.to_owned(), visit(file, &mut snapshots)?)))
+            .filter_map(|file| Some((file.path.clone(), visit(file, &mut snapshots)?)))
             .collect::<Vec<_>>()
     };
     let mut results = HashMap::with_capacity(files.len());
@@ -464,13 +480,13 @@ impl FontLoader for Loader {
         db.load_fonts_dir(path);
         // Bundled files need private snapshots, much more work per file.
         let mappings = by_file(&db, BUNDLED_FILES_PER_WORKER, |file, snapshots| {
-            map(file.path, &file.indices, snapshots)
+            map(&file.path, &file.indices, snapshots)
         });
         db.faces()
             .filter_map(|face| {
                 let mut face = face.clone();
                 if let Source::File(path) = &face.source {
-                    let mapping = mappings.get(path)?;
+                    let mapping = mappings.get(path.as_path())?;
                     if !mapping.measurable.contains(&face.index) {
                         return None;
                     }
@@ -485,7 +501,7 @@ impl FontLoader for Loader {
         let mut cached = CATALOG.lock().unwrap_or_else(|e| e.into_inner());
         let fresh = match cached.as_ref() {
             Some(previous) => scan(&previous.sources),
-            None => scan(&HashMap::new()),
+            None => scan(&[]),
         };
         let fonts = fresh.fonts.clone();
         *cached = Some(fresh);
@@ -496,6 +512,12 @@ impl FontLoader for Loader {
 #[cfg(test)]
 mod tests {
     use std::io::Write;
+
+    impl super::Scan {
+        fn source(&self, path: &std::path::Path) -> &std::sync::Arc<super::source::Source> {
+            self.sources.iter().find(|s| s.path() == path).unwrap()
+        }
+    }
 
     #[cfg(unix)]
     #[test]
@@ -530,12 +552,12 @@ mod tests {
         let mut db = fontdb::Database::new();
         db.load_font_file(&regular).unwrap();
         db.load_font_file(&bold).unwrap();
-        let scan = super::prepare_catalog("en-US".into(), &db, &Default::default());
-        let session = kui_core::Session::with_font_catalog(scan.fonts);
+        let scan = super::prepare_catalog("en-US".into(), db, &[]);
+        let session = kui_core::Session::with_font_catalog(scan.fonts.clone());
         let mut core = kui_core::Core::new_in(&session);
-        assert!(scan.sources[&regular].prepared());
+        assert!(scan.source(&regular).prepared());
         assert!(
-            !scan.sources[&bold].prepared(),
+            !scan.source(&bold).prepared(),
             "startup copied an unrequested font file"
         );
         assert_eq!(core.system_font_families(), ["Noto Sans"]);
@@ -544,18 +566,18 @@ mod tests {
         ui.text("The first regular label", kui_core::TextStyle::new(18.0));
         ui.finish();
         assert!(
-            !scan.sources[&bold].prepared(),
+            !scan.source(&bold).prepared(),
             "matching a regular label loaded an unrelated weight"
         );
 
         let font = core.add_system_font("Noto Sans").unwrap();
         assert!(
-            !scan.sources[&bold].prepared(),
+            !scan.source(&bold).prepared(),
             "registering a regular face loaded an unrequested weight"
         );
         let style = kui_core::TextStyle::new(18.0).font(font).bold();
         let measured = core.measure_text("Bold is ready on its first use", &style, None);
-        assert!(scan.sources[&bold].prepared());
+        assert!(scan.source(&bold).prepared());
         std::fs::OpenOptions::new()
             .write(true)
             .open(&bold)
@@ -577,11 +599,11 @@ mod tests {
         .unwrap();
         let mut db = fontdb::Database::new();
         db.load_font_file(file.path()).unwrap();
-        let first = super::prepare_catalog("en-US".into(), &db, &Default::default());
-        let next = super::prepare_catalog("en-US".into(), &db, &first.sources);
+        let first = super::prepare_catalog("en-US".into(), db.clone(), &[]);
+        let next = super::prepare_catalog("en-US".into(), db, &first.sources);
         assert!(std::sync::Arc::ptr_eq(
-            &first.sources[file.path()],
-            &next.sources[file.path()]
+            first.source(file.path()),
+            next.source(file.path())
         ));
         let session = kui_core::Session::with_font_catalog(first.fonts);
         let mut core = kui_core::Core::new_in(&session);
