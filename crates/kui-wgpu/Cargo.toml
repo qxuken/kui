@@ -24,8 +24,10 @@ kui-core = { path = "../kui-core", version = "0.1.0-alpha.91", default-features 
 web-time = "1.1"
 
 [target.'cfg(target_os = "macos")'.dependencies]
+kui-metal.workspace = true
 objc2 = "0.6"
-objc2-metal = { version = "0.3", default-features = false, features = ["std", "MTLCommandBuffer", "MTLTexture", "MTLResource", "MTLDevice", "MTLDrawable"] }
+objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSString"] }
+objc2-metal = { version = "0.3", default-features = false, features = ["std", "MTLCommandBuffer", "MTLCommandQueue", "MTLTexture", "MTLResource", "MTLDevice", "MTLDrawable", "MTLRenderPass"] }
 objc2-quartz-core = { version = "0.3", default-features = false, features = ["std", "CALayer", "CAMetalLayer", "objc2-metal"] }
 
 # `Gpu::remove_device`: D3D12's own way to lose a device on purpose.

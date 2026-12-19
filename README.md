@@ -18,6 +18,7 @@ Try `kui run addons/kit/samples/presentations -- --presenter`.
 |---|---|---|
 | `kui-native` | The crate most apps use: a window (winit), the GPU renderer, the stock widgets and the `App` trait | [crates.io](https://crates.io/crates/kui-native) · [docs.rs](https://docs.rs/kui-native) |
 | `kui-core` | The bindable contract: the flat per-frame tree, the flex solver, the text stack (cosmic-text + a glyph atlas), events as data, resources, the quad display list | [crates.io](https://crates.io/crates/kui-core) · [docs.rs](https://docs.rs/kui-core) |
+| `kui-metal` | Single-pass Metal encoder for Apple GPUs on macOS | [Source](crates/kui-metal) |
 | `kui-wgpu` | The wgpu backend: one instanced pipeline (rounded rects, borders, glyphs), one draw call per frame | [crates.io](https://crates.io/crates/kui-wgpu) · [docs.rs](https://docs.rs/kui-wgpu) |
 | `kui-value` | Plain data on no kui core: `Value`, its JSON reader, the message conversions, Lua conversions behind `lua`; re-exported by `kui-core` | [crates.io](https://crates.io/crates/kui-value) · [docs.rs](https://docs.rs/kui-value) |
 | `kui-channel` | The data channel: named, typed columns one handle names, read from any thread, filtered, sorted and laid on lanes in Rust; re-exported by `kui-core` | [crates.io](https://crates.io/crates/kui-channel) · [docs.rs](https://docs.rs/kui-channel) |
