@@ -35,6 +35,13 @@ pub use perf::configure_recording;
 /// The runner's own binary, when this process is the kui runner.
 static RUNNER: OnceLock<PathBuf> = OnceLock::new();
 
+/// Performs only the thread-safe part of opening a session. The catalog
+/// cache serializes this with concurrent sessions and font rescans.
+#[cfg(all(feature = "gui", target_os = "macos"))]
+pub(crate) fn warm_font_catalog() {
+    fonts::catalog();
+}
+
 /// Creates a session with the host's installed fonts. Join it with
 /// [`kui_core::Core::new_in`] to share resources across windows.
 pub fn new_session() -> kui_core::Session {

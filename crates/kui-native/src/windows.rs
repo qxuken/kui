@@ -78,6 +78,8 @@ impl DynShell<'_> {
                 }
                 WindowCommand::ToggleMaximize(id) => {
                     if let Some(i) = self.pane_of(id) {
+                        #[cfg(target_os = "macos")]
+                        self.panes[i].displays.forget_zoom();
                         let w = &self.panes[i].window;
                         w.set_maximized(!w.is_maximized());
                     }
@@ -463,6 +465,15 @@ impl DynShell<'_> {
         if chrome == Chrome::Custom && config.kind != WindowKind::Popup {
             core.set_platform_titlebar_h(self.titlebar.strip_h());
         }
+        // Start one drawable while AppKit installs the window hooks. The
+        // main window can then submit its first frame before returning
+        // from resumed, without ever waiting on Metal on this thread.
+        #[allow(unused_mut)]
+        let mut pacer = crate::gui::pacer::Pacer::new(&window, !self.pumped);
+        #[cfg(target_os = "macos")]
+        if id == WindowId::MAIN && !self.pumped && !self.deferred_events && !macos_open::pending() {
+            pacer.prefetch(&renderer, &window, self.proxy.as_ref());
+        }
         let access = self
             .proxy
             .clone()
@@ -525,7 +536,6 @@ impl DynShell<'_> {
         if let Some(r) = native_controls {
             core.set_platform_titlebar_h(Some(r.h));
         }
-        let pacer = crate::gui::pacer::Pacer::new(&window, !self.pumped);
         self.panes.push(Pane {
             id,
             kind: config.kind,
@@ -544,6 +554,8 @@ impl DynShell<'_> {
             }),
             _backdrop_keep: applied.keep,
             native_controls,
+            #[cfg(target_os = "macos")]
+            displays: Default::default(),
             applied_min: None,
             anchor: config.anchor,
             // A popup opened on top (see above); everything else opens Normal.

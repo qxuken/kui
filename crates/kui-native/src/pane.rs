@@ -7,6 +7,172 @@
 use super::*;
 use winit::keyboard::PhysicalKey;
 
+/// winit's display queries cross into Core Graphics. In particular, a
+/// variable refresh display can need a temporary CVDisplayLink just to
+/// obtain the nominal rate. Reuse a window's reading until AppKit reports
+/// a new display configuration or a window crossing between screens.
+#[cfg(target_os = "macos")]
+mod displays {
+    use super::*;
+    use std::sync::{
+        Once,
+        atomic::{AtomicU64, Ordering},
+    };
+
+    fn generation() -> u64 {
+        static GENERATION: AtomicU64 = AtomicU64::new(1);
+        static INSTALL: Once = Once::new();
+        INSTALL.call_once(|| {
+            use objc2_app_kit::{
+                NSApplicationDidChangeScreenParametersNotification,
+                NSWindowDidChangeBackingPropertiesNotification,
+                NSWindowDidChangeScreenNotification,
+            };
+            use objc2_foundation::{NSNotification, NSNotificationCenter};
+
+            let center = NSNotificationCenter::defaultCenter();
+            let changed = block2::RcBlock::new(|_: std::ptr::NonNull<NSNotification>| {
+                GENERATION.fetch_add(1, Ordering::Relaxed);
+            });
+            // SAFETY: no object or queue restriction. The notification
+            // center keeps this observer for the process lifetime and
+            // its callback touches only a static atomic on any thread.
+            unsafe {
+                for name in [
+                    NSApplicationDidChangeScreenParametersNotification,
+                    NSWindowDidChangeScreenNotification,
+                    NSWindowDidChangeBackingPropertiesNotification,
+                ] {
+                    let _ = center.addObserverForName_object_queue_usingBlock(
+                        Some(name),
+                        None,
+                        None,
+                        &changed,
+                    );
+                }
+            }
+        });
+        GENERATION.load(Ordering::Relaxed)
+    }
+
+    #[derive(Default)]
+    pub(crate) struct Reading {
+        generation: u64,
+        hz: Option<f32>,
+        names: Vec<String>,
+        zoom: Option<(bool, bool)>,
+    }
+
+    impl Reading {
+        fn update(&mut self, generation: u64, query: impl FnOnce() -> (Option<f32>, Vec<String>)) {
+            if self.generation != generation {
+                self.forget_zoom();
+                (self.hz, self.names) = query();
+                // A just-opened or unplugged screen may have no reading.
+                // Retry next frame even if no further notification comes.
+                if self.hz.is_some() && !self.names.is_empty() {
+                    self.generation = generation;
+                }
+            }
+        }
+
+        pub(crate) fn forget_zoom(&mut self) {
+            self.zoom = None;
+        }
+
+        /// AppKit computes the standard frame on every isZoomed call.
+        /// A worker wake or animation by itself cannot change the geometry.
+        /// Movement, resize, display changes, focus, occlusion, constraints
+        /// and zoom commands invalidate the reading independently. Always
+        /// ask again on an OS redraw or a wake mixed with other events.
+        pub(super) fn maximized(
+            &mut self,
+            cause: FrameCause,
+            fullscreen: bool,
+            query: impl FnOnce() -> bool,
+        ) -> bool {
+            if matches!(cause, FrameCause::OWED | FrameCause::WAKE)
+                && let Some((previous, zoom)) = self.zoom
+                && previous == fullscreen
+            {
+                return zoom;
+            }
+            let zoom = query();
+            self.zoom = Some((fullscreen, zoom));
+            zoom
+        }
+
+        pub(super) fn sync(&mut self, window: &Window, core: &mut Core) {
+            self.update(generation(), || (refresh_hz(window), display_names(window)));
+            core.env.refresh_hz = self.hz;
+            if core.display_names != self.names {
+                core.display_names.clone_from(&self.names);
+            }
+        }
+    }
+
+    #[test]
+    fn a_wake_or_animation_alone_can_reuse_zoom() {
+        let mut reading = Reading::default();
+        reading.update(1, || (Some(60.), vec!["A".into()]));
+        assert!(reading.maximized(FrameCause::OWED, false, || true));
+        assert!(reading.maximized(FrameCause::OWED, false, || panic!("unchanged window")));
+        assert!(
+            !reading.maximized(FrameCause::OWED, true, || false),
+            "entered fullscreen"
+        );
+        assert!(
+            reading.maximized(FrameCause::OWED, false, || true),
+            "left fullscreen"
+        );
+        assert!(
+            !reading.maximized(FrameCause::NONE, false, || false),
+            "non-animation frame"
+        );
+        assert!(!reading.maximized(FrameCause::WAKE, false, || panic!("worker wake")));
+        assert!(reading.maximized(FrameCause::WAKE | FrameCause::RESIZE, false, || true));
+        reading.forget_zoom();
+        assert!(
+            !reading.maximized(FrameCause::WAKE, false, || false),
+            "changed geometry"
+        );
+        reading.update(2, || (Some(60.), vec!["B".into()]));
+        assert!(
+            reading.maximized(FrameCause::WAKE, false, || true),
+            "changed screen"
+        );
+    }
+
+    #[test]
+    fn refresh_displays_on_screen_changes_and_retry_incomplete_queries() {
+        let mut reading = Reading::default();
+        reading.update(1, || (Some(60.), vec!["A".into()]));
+        reading.update(1, || panic!("unchanged display"));
+        reading.update(2, || (None, vec!["B".into()]));
+        assert_eq!(reading.hz, None);
+        reading.update(2, || (Some(120.), Vec::new()));
+        reading.update(2, || (Some(120.), vec!["B".into()]));
+        reading.update(2, || panic!("already read the new display"));
+        assert_eq!(reading.hz, Some(120.));
+        assert_eq!(reading.names, ["B"]);
+    }
+}
+
+pub(super) fn refresh_hz(window: &Window) -> Option<f32> {
+    window
+        .current_monitor()
+        .and_then(|m| m.refresh_rate_millihertz())
+        .map(|mhz| mhz as f32 / 1000.0)
+}
+
+fn display_names(window: &Window) -> Vec<String> {
+    window
+        .available_monitors()
+        .enumerate()
+        .map(|(i, m)| m.name().unwrap_or_else(|| format!("Display {}", i + 1)))
+        .collect()
+}
+
 /// Everything about a pane the driver owns and the app only reads: the
 /// display's refresh rate, the four OS settings, whether assistive
 /// technology is listening, and what kind of window this is.
@@ -42,20 +208,18 @@ pub(crate) fn sync_env(
             pane.core.set_platform_titlebar_h(Some(r.h));
         }
     }
-    // Per-frame so it self-corrects when the window moves to another
-    // monitor.
-    pane.core.env.refresh_hz = window
-        .current_monitor()
-        .and_then(|m| m.refresh_rate_millihertz())
-        .map(|mhz| mhz as f32 / 1000.0);
+    #[cfg(target_os = "macos")]
+    pane.displays.sync(window, &mut pane.core);
+    #[cfg(not(target_os = "macos"))]
+    {
+        pane.core.env.refresh_hz = refresh_hz(window);
+        pane.core.display_names = display_names(window);
+    }
     // All four settings are event-driven rather than re-asked here: the
     // appearance arrives on `ThemeChanged` (and is read once when the
     // window is created), the other three were asked of the OS in `mod
-    // system_env`. Unlike the refresh rate above there is nothing for a
-    // per-frame read to self-correct against — a window does not drift
-    // into another appearance the way it drifts onto another monitor —
-    // and taking focus back re-asks both, which covers a change the
-    // platform did not report.
+    // system_env`. Taking focus back re-asks both, which covers a
+    // change the platform did not report.
     pane.core.env.system = system_reading(
         pane.appearance,
         system,
@@ -68,11 +232,18 @@ pub(crate) fn sync_env(
             .as_ref()
             .map_or(Assistive::Unknown, |b| b.assistive()),
     );
+    let fullscreen = window.fullscreen().is_some();
+    #[cfg(target_os = "macos")]
+    let maximized = pane
+        .displays
+        .maximized(pane.cause.noted.get(), fullscreen, || window.is_maximized());
+    #[cfg(not(target_os = "macos"))]
+    let maximized = window.is_maximized();
     pane.core.env.window = WindowEnv {
         id: pane.id,
         custom_chrome: chrome != Chrome::Native,
-        maximized: window.is_maximized(),
-        fullscreen: window.fullscreen().is_some(),
+        maximized,
+        fullscreen,
         // The runner's own record of the level it set — winit has no
         // getter, so a level the OS dropped afterwards is not seen (backlog
         // AR49) — and false on a platform without a level whatever was
@@ -81,11 +252,6 @@ pub(crate) fn sync_env(
         native_controls: pane.native_controls,
         backdrop: pane.backdrop,
     };
-    pane.core.display_names = window
-        .available_monitors()
-        .enumerate()
-        .map(|(i, m)| m.name().unwrap_or_else(|| format!("Display {}", i + 1)))
-        .collect();
     // One device per app, so every pane reads the same state; per-frame
     // because the driver opens it off-thread and closes it when idle, and
     // both of those happen between frames.
@@ -304,6 +470,8 @@ pub(crate) struct Pane {
     /// platform whose custom chrome keeps controls of the OS's over the
     /// content. `None` in fullscreen, everywhere else, and under native chrome.
     pub(crate) native_controls: Option<Rect>,
+    #[cfg(target_os = "macos")]
+    pub(super) displays: displays::Reading,
     /// The main window only: the minimum inner size last handed to the
     /// OS — the launcher's, plus what a docked devtools pane takes
     /// (`Core::devtools_inset`), re-applied when either changes.
@@ -485,6 +653,15 @@ fn ime_off_wanted(core: &Core, held: &[PhysicalKey]) -> bool {
 }
 
 impl Pane {
+    /// A host or event handler can replace the atlas (for example by
+    /// changing subpixel mode) before the next OS redraw. Never submit
+    /// the old quads with the new atlas if the worker wakes first.
+    pub(super) fn core_for_app(&mut self) -> &mut Core {
+        #[cfg(target_os = "macos")]
+        self.pacer.invalidate_prepared();
+        &mut self.core
+    }
+
     /// Whether this window's IME should be off now: the frame asked, a key
     /// pressed while it was off is still down (`ime_off_held`), or on macOS
     /// there is no focused caret to compose at. The last keeps AppKit from
@@ -546,6 +723,12 @@ impl Pane {
     /// reasons the frame is handed (`Core::frame_cause`).
     pub(crate) fn redraw_for(&self, why: FrameCause) {
         self.cause.note(why);
+        #[cfg(target_os = "macos")]
+        if why
+            .intersects(FrameCause::WAKE | FrameCause::CARET | FrameCause::KEY | FrameCause::BUTTON)
+        {
+            self.pacer.prepare_input();
+        }
         self.window.request_redraw();
     }
 
@@ -606,6 +789,21 @@ impl Pane {
         self.pacer.reset_acquire();
     }
 
+    /// A continuing animation can wait for the display link directly.
+    /// Other frames take the usual redraw path, including during resize.
+    pub(crate) fn request_animation(&mut self, _now: std::time::Instant) {
+        self.cause.note(FrameCause::OWED);
+        #[cfg(target_os = "macos")]
+        {
+            let px = self.window.inner_size();
+            self.pacer.refresh_rate(self.core.env.refresh_hz);
+            if self.pacer.hold_animation(_now, (px.width, px.height)) {
+                return;
+            }
+        }
+        self.window.request_redraw();
+    }
+
     /// Whether a redraw draws now or waits for the display (`mod pacer`).
     pub(crate) fn admit_frame(
         &mut self,
@@ -624,8 +822,11 @@ impl Pane {
 
     /// Inner size in logical px plus the scale factor.
     pub(crate) fn size(&self) -> (Size, f32) {
+        self.logical_size(self.window.inner_size())
+    }
+
+    pub(super) fn logical_size(&self, size: winit::dpi::PhysicalSize<u32>) -> (Size, f32) {
         let scale = self.window.scale_factor() as f32;
-        let size = self.window.inner_size();
         (
             Size::new(size.width as f32 / scale, size.height as f32 / scale),
             scale,
