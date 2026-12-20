@@ -556,6 +556,21 @@ impl GlyphAtlas {
         }
         // Open a new shelf, height quantized to reduce fragmentation.
         let shelf_h = ph.next_multiple_of(8);
+        // Before using the last row or growing the page, try the space
+        // beside the last thumbnail. Only the bottom shelf can grow down
+        // without moving a slot that an earlier quad already references.
+        if self.next_shelf_y + shelf_h >= self.size
+            && let Some(last) = self.shelves.last_mut()
+            && shelf_h > last.h
+            && last.y + shelf_h <= self.size
+            && last.cursor_x + pw <= self.size
+        {
+            let pos = (last.cursor_x, last.y);
+            last.cursor_x += pw;
+            last.h = shelf_h;
+            self.next_shelf_y = last.y + shelf_h;
+            return Some(pos);
+        }
         if self.next_shelf_y + shelf_h > self.size {
             return None;
         }
@@ -960,6 +975,26 @@ mod tests {
             color: false,
             subpixel: false,
             data: vec![0xff; (w * h * 4) as usize],
+        }
+    }
+
+    #[test]
+    fn growing_past_thumbnails_leaves_room_for_a_tall_image_and_text() {
+        for (height, expected_side) in [(700, 1024), (3679, 4096)] {
+            let mut atlas = GlyphAtlas::new();
+            atlas.begin_frame();
+            for (i, h) in [200, 200, 200, height].into_iter().enumerate() {
+                let rgba = vec![255; (200 * h * 4) as usize];
+                atlas
+                    .get_or_insert_image(ImageId::from_ffi(i as u64 + 1), 200, h, &rgba)
+                    .unwrap();
+            }
+            assert_eq!(atlas.size, expected_side);
+            assert!(
+                atlas
+                    .get_or_insert(fake_key(1), || Some(raster(20, 26)))
+                    .is_some()
+            );
         }
     }
 
