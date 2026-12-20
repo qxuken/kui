@@ -2274,6 +2274,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "kui-metal"
+version = "0.1.0-alpha.91"
+dependencies = [
+ "block2 0.6.2",
+ "bytemuck",
+ "kui-core",
+ "naga",
+ "objc2 0.6.5",
+ "objc2-foundation 0.3.2",
+ "objc2-metal 0.3.2",
+]
+
+[[package]]
 name = "kui-mobile-spike"
 version = "0.1.0"
 dependencies = [
@@ -2416,7 +2429,9 @@ version = "0.1.0-alpha.91"
 dependencies = [
  "bytemuck",
  "kui-core",
+ "kui-metal",
  "objc2 0.6.5",
+ "objc2-foundation 0.3.2",
  "objc2-metal 0.3.2",
  "objc2-quartz-core 0.3.2",
  "png 0.18.1",

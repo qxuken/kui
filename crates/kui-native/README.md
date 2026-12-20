@@ -87,6 +87,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
+## Frame pacing on macOS
+
+During continuous animation a worker requests the next Metal drawable
+while the display link paces redraws. The runner waits for both before
+building a view, so input cannot reach controls in a view still waiting
+for its drawable. Idle windows use two drawable buffers. Set
+`KUI_ACQUIRE_THREAD=0` to disable the worker.
+
 ## Where it fits
 
 | Crate | What it is |

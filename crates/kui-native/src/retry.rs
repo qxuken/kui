@@ -63,8 +63,6 @@ pub(crate) struct Retry {
     owed: Option<(u32, Instant)>,
     /// The platform said the window is covered.
     hidden: bool,
-    /// A frame has been presented, ever.
-    presented: bool,
     /// When the surface last skipped a frame.
     last_skip: Option<Instant>,
 }
@@ -75,21 +73,14 @@ impl Retry {
         Retry {
             owed: Some((RETRIES, now)),
             hidden: false,
-            presented: false,
             last_skip: None,
         }
-    }
-
-    /// Whether the window has ever presented a frame.
-    pub(crate) fn presented_once(&self) -> bool {
-        self.presented
     }
 
     /// A frame landed: nothing is owed, and an animation asks at the
     /// display's rate again.
     pub(crate) fn presented(&mut self) {
         self.owed = None;
-        self.presented = true;
         self.last_skip = None;
     }
 
@@ -164,7 +155,6 @@ mod tests {
         assert!(!asks(&mut r, t + RETRY / 2), "not before the retry");
         assert!(asks(&mut r, t + RETRY), "a retry later");
         r.presented();
-        assert!(r.presented_once());
         assert_eq!(r.poll(t + RETRY * 3), (false, None), "nothing owed");
     }
 

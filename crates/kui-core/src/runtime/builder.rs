@@ -941,6 +941,24 @@ impl Core {
         self.hints.push((self.stack.len(), key, tip));
     }
 
+    // A childless box can skip pushing and popping a scope. Use the
+    // ordinary scope when a tooltip or a departing child can add content,
+    // or when a slot is recording the open and close for replay.
+    pub(crate) fn leaf(&mut self, mut spec: NodeSpec) -> Key {
+        let key = self.auto_key();
+        if self.keeping()
+            || !self.rooms.is_empty()
+            || spec.access.as_deref().is_some_and(|a| a.tooltip)
+        {
+            self.open_with_key(key, spec);
+            self.close();
+        } else if !self.tree.is_empty() {
+            self.prepare_spec(key, &mut spec, None);
+            self.push_leaf(key, spec, NodeContent::Container);
+        }
+        key
+    }
+
     /// Pushes a leaf — a node that is never left open for children: a
     /// `cells` grid, an editor, an image, a stroke, a fill, a path — under
     /// the current node. The one door every leaf goes through, so a leaf

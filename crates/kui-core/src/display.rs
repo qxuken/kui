@@ -619,6 +619,22 @@ impl DisplayList {
             .unwrap_or(Clip::NONE)
     }
 
+    /// Whether the renderer can skip this quad at the final projection
+    /// size. Only untransformed solids are safe to reject by their rect.
+    /// Other kinds may bleed beyond it or delimit a pass.
+    #[inline]
+    pub fn outside_viewport(&self, q: &Quad) -> bool {
+        let r = q.rect;
+        q.kind == QuadKind::Solid
+            && r.w >= 0.
+            && r.h >= 0.
+            && (r.x >= self.viewport.w.max(1.)
+                || r.y >= self.viewport.h.max(1.)
+                || r.x + r.w <= 0.
+                || r.y + r.h <= 0.)
+            && !self.clip_of(q).turned()
+    }
+
     /// Interns a clip and returns its index. See [`intern_clip`].
     pub fn intern_clip(&mut self, clip: Clip) -> ClipId {
         intern_clip(&mut self.clips, clip)

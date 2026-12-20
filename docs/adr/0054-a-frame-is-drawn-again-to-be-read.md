@@ -107,6 +107,28 @@ no window opens in 12–28 ms. None of it is a reason not to.
      Odin; `kui.encodeImage` and the class `kui.AnimationEncoder` in Node;
      `GUEST` in Lua. New functions, no struct moved, so no ABI change.
 
+## Amendment on 2026-12-18 · macOS drawable submission
+
+Decision 2 has one exception. On a Kui-owned Apple GPU with unified
+memory, a window may submit an eligible single pass directly. Capture and host
+targets continue through wgpu. Both paths use the same display list,
+instance packer and WGSL source from `kui-core`. The macOS-only dependency
+`kui-metal` translates WGSL and encodes commands. Device ownership, queue
+submission, presentation and fallback stay in `kui-wgpu`.
+A compact Metal variant may omit fields
+only when the entire pass is independent of them. The pixel comparison
+in [the Metal tests](../../crates/kui-wgpu/src/metal/tests.rs) checks
+both variants against wgpu readback.
+
+A busy buffer pool, unsupported pass or atlas outside the direct path's
+limits sends that frame through wgpu. When one path consumes atlas edits,
+the other must refresh its mirror before applying incremental updates.
+A switch with no edits can reuse both mirrors.
+Capture leaves pending atlas edits and retirement notices for the window.
+If the native runner reads a frame but submission fails, it still calls
+`Renderer::retire_removed` to release textures and fragment pipelines on
+the shared device. That window may close before its next draw.
+
 ## Considered options
 
 - **Read the window's swapchain.** Configure the surface `COPY_SRC` and

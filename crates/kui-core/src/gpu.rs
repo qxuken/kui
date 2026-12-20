@@ -127,8 +127,11 @@ fn preprocess(src: &str, dual: bool) -> String {
 /// The clip is resolved out of the frame's table here rather than read off
 /// the quad: it rides as an index (`kui_core::ClipId`) so the display list
 /// carries it once per distinct clip instead of once per quad.
+// Inline across the renderer crate boundary so the packer can write the
+// 192-byte result directly into its destination, once per quad.
+#[inline(always)]
 pub fn instance_of(q: &Quad, clips: &[Clip], textures: &[crate::display::TextureDraw]) -> Instance {
-    let clip = clips.get(q.clip as usize).copied().unwrap_or(Clip::NONE);
+    let clip = clips.get(q.clip as usize).unwrap_or(&Clip::NONE);
     let kind = match q.kind {
         QuadKind::Solid => 0.0,
         QuadKind::GlyphMask => 1.0,

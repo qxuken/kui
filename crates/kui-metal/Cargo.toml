@@ -1,0 +1,33 @@
+[package]
+name = "kui-metal"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+keywords.workspace = true
+categories.workspace = true
+description = "Single-pass Metal encoder for Kui display lists on macOS"
+readme = "README.md"
+publish = ["crates-io"]
+
+[package.metadata.docs.rs]
+targets = ["aarch64-apple-darwin"]
+
+[build-dependencies]
+# Generate the four shader variants from the public renderer contract.
+kui-core.workspace = true
+naga = { workspace = true, features = ["msl-out"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+kui-core.workspace = true
+bytemuck.workspace = true
+objc2 = "0.6"
+block2 = "0.6"
+objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSString"] }
+objc2-metal = { version = "0.3", default-features = false, features = [
+    "std", "block2", "MTLBuffer", "MTLCommandBuffer", "MTLCommandEncoder", "MTLCommandQueue",
+    "MTLDevice", "MTLDrawable", "MTLLibrary", "MTLPixelFormat", "MTLRenderCommandEncoder",
+    "MTLRenderPass", "MTLRenderPipeline", "MTLResource", "MTLSampler", "MTLTexture",
+    "MTLTypes", "MTLVertexDescriptor",
+] }
