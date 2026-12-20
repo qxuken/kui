@@ -487,7 +487,6 @@ impl Tree {
             || l.min_w.as_calc().is_some()
             || l.min_h.as_calc().is_some();
         self.any_table |= spec.layout.is_table();
-        self.any_gradient |= spec.interact().gradient.is_some();
         self.any_baseline |= spec.layout.cross_align == crate::spec::Align::Baseline;
         self.any_text |= matches!(
             content,
@@ -497,6 +496,7 @@ impl Tree {
         // declares no interaction group is answered by one null check
         // instead of a read through the empty static (C15).
         if let Some(i) = spec.interact.as_deref() {
+            self.any_gradient |= i.gradient.is_some();
             self.any_selectable |= i.selectable;
             self.any_region |= i.focus_region;
             self.any_reveal |= i.reveal_on_hover;

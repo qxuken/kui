@@ -1459,9 +1459,7 @@ impl<'a> Ui<'a> {
     /// `with(spec, |_| {})` without the empty closure.
     #[inline]
     pub fn leaf(&mut self, spec: NodeSpec) -> Key {
-        let key = self.open(spec);
-        self.close();
-        key
+        self.core.leaf(spec)
     }
 
     /// [`Self::leaf`] under a label key.

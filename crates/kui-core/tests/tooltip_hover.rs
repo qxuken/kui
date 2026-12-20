@@ -51,6 +51,33 @@ fn at(core: &mut Core, p: Vec2, child: &dyn Fn(&mut kui_core::Ui<'_>)) -> Vec<Re
     hints(core)
 }
 
+#[test]
+fn childless_boxes_keep_their_keys_and_tooltips_without_an_explicit_scope() {
+    let build = |leaf: bool| {
+        let mut core = Core::new();
+        let mut keys = Vec::new();
+        for _ in 0..2 {
+            hover(&mut core, Vec2::new(30., 10.));
+            let mut ui = core.frame(VIEW, 1.);
+            ui.with(NodeSpec::row(), |ui| {
+                let box_spec = || NodeSpec::row().size(20., 20.);
+                for spec in [box_spec(), box_spec().tooltip("middle"), box_spec()] {
+                    keys.push(if leaf {
+                        ui.leaf(spec)
+                    } else {
+                        ui.with(spec, |_| {})
+                    });
+                }
+            });
+            ui.finish();
+        }
+        (keys, hints(&mut core))
+    };
+    let scoped = build(false);
+    assert_eq!(scoped.1.len(), 1);
+    assert_eq!(build(true), scoped);
+}
+
 /// A child with a `hover_bg` and one with an `on_click` each take the
 /// hover over themselves; the box's hint shows over them as it does over
 /// the box's background, and not outside the box.
