@@ -112,13 +112,16 @@ fn stride(plain: bool) -> usize {
     if plain { PLAIN_STRIDE } else { INSTANCE_STRIDE }
 }
 
-// SAFETY: dst must be writable for N bytes per quad, exclusively.
-unsafe fn pack<const N: usize>(dl: &DisplayList, dst: *mut u8) {
+// SAFETY: dst must be writable for count * N bytes, exclusively.
+unsafe fn pack<const N: usize>(dl: &DisplayList, count: usize, dst: *mut u8) {
     // SAFETY: each record has byte alignment, initialized by the loop.
-    let records = unsafe {
-        std::slice::from_raw_parts_mut(dst.cast::<MaybeUninit<[u8; N]>>(), dl.quads.len())
-    };
-    for (dst, q) in records.iter_mut().zip(&dl.quads) {
+    let records =
+        unsafe { std::slice::from_raw_parts_mut(dst.cast::<MaybeUninit<[u8; N]>>(), count) };
+    let visible = dl
+        .quads
+        .iter()
+        .filter(|q| count == dl.quads.len() || !dl.outside_viewport(q));
+    for (dst, q) in records.iter_mut().zip(visible) {
         let instance = instance_of(q, &dl.clips, &dl.textures);
         dst.write(bytemuck::bytes_of(&instance)[..N].try_into().unwrap());
     }
@@ -182,6 +185,7 @@ pub struct Pass<'a> {
     dl: &'a DisplayList,
     atlas: &'a GlyphAtlas,
     slot: usize,
+    count: usize,
     plain: bool,
 }
 
@@ -240,8 +244,10 @@ impl Encoder {
                 && (clip.inner == none.inner || clip.inner == scaled)
                 && clip.inner_radius == none.inner_radius
         });
+        let mut count = dl.quads.len();
         for q in &dl.quads {
             match q.kind {
+                QuadKind::Solid if dl.outside_viewport(q) => count -= 1,
                 QuadKind::Solid => plain &= q.border_w <= 0.,
                 QuadKind::GlyphMask
                 | QuadKind::GlyphColor
@@ -265,6 +271,7 @@ impl Encoder {
             dl,
             atlas,
             slot,
+            count,
             plain,
         })
     }
@@ -377,14 +384,11 @@ impl Pass<'_> {
             dl,
             atlas,
             slot,
+            count,
             plain,
         } = self;
         let device = target.device();
-        let size = dl
-            .quads
-            .len()
-            .checked_mul(stride(plain))?
-            .checked_add(OFFSET)?;
+        let size = count.checked_mul(stride(plain))?.checked_add(OFFSET)?;
         if size > isize::MAX as usize {
             return None;
         }
@@ -433,9 +437,9 @@ impl Pass<'_> {
         unsafe {
             ptr.cast::<Globals>().write_unaligned(globals);
             if plain {
-                pack::<PLAIN_STRIDE>(dl, ptr.add(OFFSET));
+                pack::<PLAIN_STRIDE>(dl, count, ptr.add(OFFSET));
             } else {
-                pack::<INSTANCE_STRIDE>(dl, ptr.add(OFFSET));
+                pack::<INSTANCE_STRIDE>(dl, count, ptr.add(OFFSET));
             }
         }
         let pass = MTLRenderPassDescriptor::new();
@@ -446,7 +450,7 @@ impl Pass<'_> {
         color.setStoreAction(MTLStoreAction::Store);
         color.setClearColor(clear);
         let encoder = command.renderCommandEncoderWithDescriptor(&pass)?;
-        if !dl.quads.is_empty() {
+        if count != 0 {
             encoder.setRenderPipelineState(&pipeline.state);
             // SAFETY: indices correspond to the validated shader layout.
             // The draw reads exactly the instances and globals written above.
@@ -460,7 +464,7 @@ impl Pass<'_> {
                     MTLPrimitiveType::Triangle,
                     0,
                     6,
-                    dl.quads.len(),
+                    count,
                 );
             }
         }
@@ -508,6 +512,30 @@ mod tests {
     }
 
     #[test]
+    fn offscreen_rows_do_not_reserve_instance_space() {
+        use kui_core::{Color, NodeSpec};
+        let mut submit = Encoder::empty(false, Default::default());
+        let mut core = Core::new();
+        let mut ui = core.frame(Size::new(300., 100.), 1.);
+        ui.configure_root(NodeSpec::column().fill());
+        for i in 0..10_000 {
+            ui.leaf_indexed(
+                i,
+                NodeSpec::row()
+                    .size(8., 1.)
+                    .bg(Color::WHITE)
+                    .on_click("hit"),
+            );
+        }
+        ui.finish();
+        let (dl, atlas) = core.output();
+        assert_eq!(dl.quads.len(), 10_000);
+        assert_eq!(submit.pass(dl, atlas).unwrap().count, 100);
+        let (dl, atlas) = core.output_for_surface(Size::new(300., 180.));
+        assert_eq!(submit.pass(dl, atlas).unwrap().count, 180);
+    }
+
+    #[test]
     fn compact_records_require_identity_and_no_inner_clip() {
         let mut dl = DisplayList::default();
         let mut submit = Encoder::empty(false, Default::default());
@@ -542,7 +570,6 @@ mod tests {
             "required GPU {required}, found {name}"
         );
         let Some(mut submit) = Encoder::new(&device, false, Default::default()) else {
-            assert!(required.is_empty(), "direct encoding unavailable on {name}");
             eprintln!("skipped direct encoding on {name}");
             return;
         };

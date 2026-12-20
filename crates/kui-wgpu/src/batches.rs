@@ -17,19 +17,7 @@ impl Visibility {
     }
 
     pub fn visit(&mut self, dl: &DisplayList, i: u32, q: &Quad) {
-        let r = q.rect;
-        // Projection uses the final list viewport, including output_for_surface.
-        // Only a solid's untransformed vertex rectangle is used here. Other
-        // kinds can bleed outside their boxes or represent pass boundaries.
-        if q.kind == QuadKind::Solid
-            && r.w >= 0.
-            && r.h >= 0.
-            && (r.x >= dl.viewport.w.max(1.)
-                || r.y >= dl.viewport.h.max(1.)
-                || r.x + r.w <= 0.
-                || r.y + r.h <= 0.)
-            && !dl.clip_of(q).turned()
-        {
+        if dl.outside_viewport(q) {
             if !self.filtered {
                 self.kept.extend(0..i);
                 self.filtered = true;
