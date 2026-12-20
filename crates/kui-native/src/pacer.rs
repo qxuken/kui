@@ -348,9 +348,9 @@ impl Pacer {
         let _ = (window, wanted);
         Pacer {
             #[cfg(target_os = "macos")]
-            // Starting on the tick tightens callback intervals but increases
-            // CPU per update. Keep this opt-in for timing-sensitive apps.
-            overlap: std::env::var("KUI_OVERLAP_FRAME").is_ok_and(|v| v.trim() == "1"),
+            // Keep drawable availability off the animation clock. A
+            // renderer that needs to wait before building can opt out.
+            overlap: std::env::var("KUI_OVERLAP_FRAME").map_or(true, |v| v.trim() != "0"),
             #[cfg(target_os = "macos")]
             link: if wanted {
                 link::Link::new(window)
