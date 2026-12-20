@@ -212,9 +212,6 @@ impl Acquire {
             }
         }
     }
-    pub(super) fn animating(&self) -> bool {
-        self.buffers.animating
-    }
 
     pub(crate) fn admit(&self) -> bool {
         let mut slot = self.ready.lock().unwrap();

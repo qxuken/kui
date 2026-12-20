@@ -735,33 +735,6 @@ fn a_frame_nobody_read_hands_its_drops_to_the_next() {
     assert!(core.output().0.dropped_textures.is_empty(), "read, so told");
 }
 
-#[test]
-fn failed_submissions_keep_pending_drops_until_one_succeeds() {
-    let mut core = Core::new();
-    show_big(&mut core);
-    let id = core.output().0.textures[0].id;
-    for _ in 0..2 {
-        frame(&mut core, |_| {});
-    }
-    for reason in ["drawable timeout", "resize"] {
-        let result = core.try_output(|dl, _| {
-            assert_eq!(dl.dropped_textures, [id]);
-            Err::<(), _>(reason)
-        });
-        assert_eq!(result, Err(reason));
-        frame(&mut core, |_| {});
-    }
-    core.try_output(|dl, _| {
-        assert_eq!(dl.dropped_textures, [id]);
-        Ok::<_, ()>(())
-    })
-    .unwrap();
-    // A second consumer cannot undo the successful handoff.
-    assert!(core.try_output(|_, _| Err::<(), _>(())).is_err());
-    frame(&mut core, |_| {});
-    assert!(core.drawn().0.dropped_textures.is_empty());
-}
-
 /// A host that draws the list itself asks for a `Texture` quad's pixels
 /// by its handle, and a path's own texture answers as an image's does.
 #[test]

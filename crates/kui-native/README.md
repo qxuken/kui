@@ -89,12 +89,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 ## Frame pacing on macOS
 
-During continuous animation the display link starts the next view while
-a worker acquires a Metal drawable. If the view finishes first, the runner
-holds one prepared display list until it can submit. New input can
-supersede that work. Set `KUI_OVERLAP_FRAME=0` to wait for the drawable
-before building the next view. Idle windows, resizes and hosts without
-a display link use the same path in either mode.
+During continuous animation a worker requests the next Metal drawable
+while the display link paces redraws. The runner waits for both before
+building a view, so input cannot reach controls in a view still waiting
+for its drawable. Idle windows use two drawable buffers. Set
+`KUI_ACQUIRE_THREAD=0` to disable the worker.
 
 ## Where it fits
 

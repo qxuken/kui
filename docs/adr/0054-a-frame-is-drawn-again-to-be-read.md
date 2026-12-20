@@ -125,8 +125,9 @@ limits sends that frame through wgpu. When one path consumes atlas edits,
 the other must refresh its mirror before applying incremental updates.
 A switch with no edits can reuse both mirrors.
 Capture leaves pending atlas edits and retirement notices for the window.
-The native runner uses `Core::try_output` so a failed submission carries
-texture and fragment removals forward to its next frame.
+If the native runner reads a frame but submission fails, it still calls
+`Renderer::retire_removed` to release textures and fragment pipelines on
+the shared device. That window may close before its next draw.
 
 ## Considered options
 

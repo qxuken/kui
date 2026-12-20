@@ -2943,6 +2943,24 @@ impl Renderer {
         self.capture_begin(dl, atlas)?.wait()
     }
 
+    /// Release textures and fragment pipelines removed by this display list.
+    /// Drawing normally processes these notices. A host that has already
+    /// read the output can also deliver them if presentation is skipped,
+    /// even if the window closes before its next frame. Repeating a
+    /// removal is harmless. In-flight commands retain their references.
+    pub fn retire_removed(&mut self, dl: &DisplayList) {
+        for id in &dl.dropped_textures {
+            self.texture_binds.remove(&id.to_ffi());
+            self.gpu.drop_image_texture(id.to_ffi());
+        }
+        // And the pipelines of removed fragments — built per handle
+        // and shared by every window, so one window's list carries the
+        // removal and this is the only eviction they get.
+        for id in &dl.dropped_fragments {
+            self.gpu.drop_fragment_pipelines(id.to_ffi());
+        }
+    }
+
     /// Keep only this drawing's resources on a dedicated capture device.
     /// Recorded packets mint fresh IDs and intermittent captures can miss
     /// a live renderer's drop notifications. In-flight commands retain
@@ -3159,21 +3177,7 @@ impl Renderer {
         }
         self.write_frame(dl, &globals);
 
-        // Texture-backed images: drop what the core
-        // removed, upload what moved, and give each one drawn this frame
-        // a group-0 bind group of its own with a globals copy whose
-        // `atlas_size` is the texture's. All skipped on a frame that
-        // draws none.
-        for id in &dl.dropped_textures {
-            self.texture_binds.remove(&id.to_ffi());
-            self.gpu.drop_image_texture(id.to_ffi());
-        }
-        // And the pipelines of removed fragments — built per handle
-        // and shared by every window, so one window's list carries the
-        // removal and this is the only eviction they get.
-        for id in &dl.dropped_fragments {
-            self.gpu.drop_fragment_pipelines(id.to_ffi());
-        }
+        self.retire_removed(dl);
         // A drop or replacement carried by another window can stale
         // local binds. Steady frames need no shared map lock.
         if self.image_frame == u64::MAX {
@@ -4366,6 +4370,36 @@ mod tests {
         assert!(dl.dropped_textures.is_empty());
         b.capture(dl, atlas).unwrap();
         assert!(b.texture_binds.is_empty());
+    }
+
+    #[test]
+    fn skipped_frame_retires_shared_resources_without_another_draw() {
+        let Some(gpu) = test_gpu() else { return };
+        let mut r = Renderer::windowless(&gpu, wgpu::TextureFormat::Rgba8Unorm).unwrap();
+        let mut core = kui_core::Core::new();
+        let id = core.resources.add_image(1, 1, vec![255; 4]);
+        assert!(core.update_image(id, 1, 1, vec![0; 4]));
+        let size = kui_core::Size::new(8., 8.);
+        let mut ui = core.frame(size, 1.);
+        ui.image(id, kui_core::NodeSpec::column().size(8., 8.));
+        ui.finish();
+        let (dl, atlas) = core.output();
+        r.capture(dl, atlas).unwrap();
+        assert_eq!(gpu.image_cache().len(), 1);
+
+        core.remove_image(id);
+        for _ in 0..4096 {
+            let other = core.resources.add_image(1, 1, vec![0; 4]);
+            assert!(core.update_image(other, 1, 1, vec![255; 4]));
+            core.remove_image(other);
+        }
+        core.frame(size, 1.).finish();
+        let (dl, _) = core.output();
+        assert_eq!(dl.dropped_textures.len(), 4097);
+        r.retire_removed(dl);
+        r.retire_removed(dl);
+        assert!(gpu.image_cache().is_empty());
+        assert!(r.texture_binds.is_empty());
     }
 
     #[test]

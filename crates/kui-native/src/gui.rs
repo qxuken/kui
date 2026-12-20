@@ -95,15 +95,6 @@ use winit::window::{CursorIcon, ResizeDirection, Window, WindowId as WinitWindow
 
 use crate::App;
 
-/// Metadata for the finished list in the pane's core. A continuing
-/// animation can finish its view before Metal returns a drawable.
-#[derive(Clone, Copy)]
-struct PreparedFrame {
-    view_ms: f32,
-    layout_ms: f32,
-    size: winit::dpi::PhysicalSize<u32>,
-}
-
 /// A handle into the event loop that any thread may hold; [`Waker::wake`]
 /// asks for a frame from wherever the app's data arrived. Cheap to clone,
 /// and harmless after the loop has ended (a wake nobody hears is dropped).
@@ -1518,13 +1509,13 @@ impl PumpState {
 
 impl DynShell<'_> {
     fn core_mut_of(&mut self, id: WindowId) -> Option<&mut Core> {
-        if id == WindowId::MAIN && self.panes.is_empty() {
-            return self.main_core.as_mut();
+        if id == WindowId::MAIN {
+            return Some(self.core_mut());
         }
         self.panes
             .iter_mut()
             .find(|p| p.id == id)
-            .map(Pane::core_for_app)
+            .map(|p| &mut p.core)
     }
 
     fn window_id(&mut self, name: &str) -> Option<WindowId> {
@@ -1674,8 +1665,7 @@ impl<A: App> PumpRunner<A> {
     /// so resources registered through it draw in all of them, and
     /// `Core::windows` on it lists them.
     pub fn core_mut(&mut self) -> &mut Core {
-        self.core_mut_of(WindowId::MAIN)
-            .expect("the main core exists until its pane takes it")
+        self.shell_mut().core_mut()
     }
 
     /// The core of the window `id` names, if that window is open; the main
@@ -2205,7 +2195,7 @@ fn window_core<'a>(
         .position(|p| p.id == id)
         .or_else(|| panes.iter().position(|p| p.id == WindowId::MAIN));
     match at {
-        Some(i) => Some(panes[i].core_for_app()),
+        Some(i) => Some(&mut panes[i].core),
         None => main_core.as_mut(),
     }
 }
@@ -2694,6 +2684,8 @@ impl DynShell<'_> {
             system,
             pinned_system,
             audio,
+            pretended_loss,
+            proxy,
             ..
         } = self;
         let pane = &mut panes[i];
@@ -2884,36 +2876,6 @@ impl DynShell<'_> {
             pane.core.finish_text_maintenance();
             return;
         }
-        let frame = PreparedFrame {
-            view_ms,
-            layout_ms,
-            size,
-        };
-        #[cfg(target_os = "macos")]
-        if pane.pacer.defer_submit(frame) {
-            // Capture and app effects belong to the view even if input
-            // supersedes it before presentation, just like a skipped frame.
-            Self::serve_captures(pane, self.proxy.as_ref());
-            return;
-        }
-        self.submit_prepared(i, frame, false);
-    }
-
-    fn submit_prepared(&mut self, i: usize, frame: PreparedFrame, resumed: bool) {
-        let PreparedFrame {
-            view_ms,
-            layout_ms,
-            size,
-        } = frame;
-        let Shell {
-            panes,
-            epoch,
-            pretended_loss,
-            proxy,
-            ..
-        } = self;
-        let pane = &mut panes[i];
-        let window = &pane.window;
         let t_render = std::time::Instant::now();
         // KUI_LOSE_DEVICE=SECS marks the device lost that long after
         // launch, once, to see the reopening below happen without a
@@ -2965,16 +2927,22 @@ impl DynShell<'_> {
         let drawn = pane.renderer.as_mut().map(|r| {
             r.label_frame(u64::from(pane.id.0), frame_number);
             r.clear_color = clear;
-            pane.core.try_output(|dl, atlas| {
-                #[cfg(target_os = "macos")]
-                if let Some(attempt) = drawable.as_ref() {
-                    let drawable = attempt.as_ref().ok_or(kui_wgpu::RenderError::Skip)?;
-                    // SAFETY: acquired from this renderer's own surface layer.
-                    return unsafe { r.render_metal_drawable(dl, atlas, &drawable.0) };
-                }
-                r.render(dl, atlas)
-            })
+            let (dl, atlas) = pane.core.output();
+            #[cfg(target_os = "macos")]
+            if let Some(attempt) = drawable.as_ref() {
+                let Some(drawable) = attempt else {
+                    return Err(kui_wgpu::RenderError::Skip);
+                };
+                // SAFETY: acquired from this renderer's own surface layer.
+                return unsafe { r.render_metal_drawable(dl, atlas, &drawable.0) };
+            }
+            r.render(dl, atlas)
         });
+        // A failed acquire may have skipped resource retirement. This
+        // window may close before another redraw on the shared device.
+        if let (Some(Err(_)), Some(renderer)) = (&drawn, &mut pane.renderer) {
+            renderer.retire_removed(pane.core.drawn().0);
+        }
         match drawn {
             Some(Ok(report)) => {
                 wait_ms = report.vsync_wait_ms;
@@ -2985,8 +2953,7 @@ impl DynShell<'_> {
                 );
                 pane.retry.presented();
                 // Only a successful submission counts toward KUI_SMOKE_FRAMES.
-                // This is shared by immediate and resumed frames. A skip,
-                // hidden redraw or device loss cannot satisfy the target.
+                // A skip, hidden redraw or device loss cannot satisfy the target.
                 if pane.id == WindowId::MAIN
                     && let Some(target) = self.smoke_frames
                 {
@@ -3060,8 +3027,8 @@ impl DynShell<'_> {
                 // held for the display, or its fallback, instead of drawn
                 // at once into another skip (backlog RG98).
                 // The retry deadline is independent of whether the app
-                // wants animation. An idle skip must not enable overlap
-                // or promote the window to three drawable buffers.
+                // wants animation. An idle skip must not promote the
+                // window to three drawable buffers.
                 pane.pacer
                     .presented(now, (size.width, size.height), animating);
             }
@@ -3071,9 +3038,7 @@ impl DynShell<'_> {
         }
         pane.awaits_device |= reopen;
         let render_ms = (t_render.elapsed().as_secs_f32() * 1e3 - wait_ms).max(0.0);
-        if !resumed {
-            Self::serve_captures(pane, proxy.as_ref());
-        }
+        Self::serve_captures(pane, proxy.as_ref());
 
         pane.core.push_frame_sample(FrameSample {
             input_ms: 0.0,
@@ -3425,15 +3390,6 @@ impl ApplicationHandler<access_bridge::UserEvent> for DynShell<'_> {
         event: WinitWindowEvent,
     ) {
         let Some(i) = self.pane_index(id) else { return };
-        #[cfg(target_os = "macos")]
-        if matches!(
-            event,
-            WinitWindowEvent::RedrawRequested
-                | WinitWindowEvent::Resized(_)
-                | WinitWindowEvent::ScaleFactorChanged { .. }
-        ) {
-            self.panes[i].pacer.invalidate_prepared();
-        }
         // The OS events no input comes of, in a recording (ADR 0058,
         // decision 5): what kept the loop awake without the app hearing.
         if i == 0 && self.panes[0].core.perf_measuring() {
@@ -3955,14 +3911,9 @@ impl ApplicationHandler<access_bridge::UserEvent> for DynShell<'_> {
             if let Some(i) = self.pane_index(window)
                 && self.panes[i].pacer.drawable_ready()
                 && !frame_waits_for_host(self.owed.get(), self.panes[i].deferred_frame)
+                && self.panes[i].admit_frame(self.proxy.as_ref())
             {
-                if let Some(frame) = self.panes[i].pacer.resume_prepared() {
-                    // App effects ran once when the view finished. A
-                    // worker wake only owes the actual submission.
-                    self.submit_prepared(i, frame, true);
-                } else if self.panes[i].admit_frame(self.proxy.as_ref()) {
-                    self.draw_admitted(event_loop, i);
-                }
+                self.draw_admitted(event_loop, i);
                 if self.exit_requested {
                     self.exit_main(event_loop);
                 }
