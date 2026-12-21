@@ -8,6 +8,7 @@ members = [
     "crates/kui-derive",
     "crates/kui-trace",
     "crates/kui-metal",
+    "crates/kui-dx11",
     "crates/kui-wgpu",
     "crates/kui-web",
     "crates/kui-web-lua",
@@ -59,6 +60,7 @@ kui-core = { path = "crates/kui-core", version = "0.1.0-alpha.91" }
 kui-derive = { path = "crates/kui-derive", version = "0.1.0-alpha.91" }
 kui-trace = { path = "crates/kui-trace", version = "0.1.0-alpha.91", default-features = false }
 kui-metal = { path = "crates/kui-metal", version = "0.1.0-alpha.91" }
+kui-dx11 = { path = "crates/kui-dx11", version = "0.1.0-alpha.91" }
 kui-wgpu = { path = "crates/kui-wgpu", version = "0.1.0-alpha.91" }
 kui-web = { path = "crates/kui-web", version = "0.1.0-alpha.91" }
 # Each host chooses between the system adapter and the full runner.
