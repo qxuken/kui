@@ -405,6 +405,18 @@ fn translate_tree(
         // No frame yet: a bare window, so the platform has a root.
         nodes.push((root, Node::new(AkRole::Window)));
     }
+    // The tree is flat. Scanning it for every node's children makes even
+    // a window of plain labels quadratic. Collect siblings in tree order
+    // and move each list into its parent, after any editor runs.
+    let mut by_parent = rustc_hash::FxHashMap::<Key, Vec<NodeId>>::default();
+    for child in &tree.nodes {
+        if let Some(parent) = child.parent {
+            by_parent
+                .entry(parent)
+                .or_default()
+                .push(NodeId(child.key.0));
+        }
+    }
     for n in &tree.nodes {
         let role = role_of(n);
         let mut node = Node::new(role);
@@ -445,7 +457,13 @@ fn translate_tree(
             }
             children = groups;
         }
-        children.extend(tree.children(n.key).map(|c| NodeId(c.key.0)));
+        if let Some(semantic) = by_parent.remove(&n.key) {
+            if children.is_empty() {
+                children = semantic;
+            } else {
+                children.extend(semantic);
+            }
+        }
         if n.key == root_key {
             // The standing announcements hang off the root, after
             // everything the view declared: a reader walking to the end
@@ -580,6 +598,47 @@ fn translate_tree(
 mod tests {
     use super::*;
     use kui_core::{Core, NodeSpec, Size, TextStyle};
+
+    #[test]
+    fn dense_labels_keep_sibling_order_and_publish_every_change() {
+        let mut core = Core::new();
+        let mut feed = Feed::new();
+        feed.activate();
+        for frame in 0..2 {
+            let mut ui = core.frame(Size::new(1280., 800.), 1.);
+            for row in 0..40 {
+                ui.with(NodeSpec::row().role(Role::Group).size(1280., 20.), |ui| {
+                    for col in 0..32 {
+                        ui.text(&format!("{frame}{row:02}{col:02}"), TextStyle::new(10.));
+                    }
+                });
+            }
+            ui.finish();
+            let mut update = None;
+            feed.publish_snapshot(core.access_snapshot(), 1., &[], |u| update = Some(u));
+            let update = update.expect("changing all labels must update the adapter");
+            let mut labels = update
+                .nodes
+                .iter()
+                .filter(|(_, n)| n.role() == AkRole::Label)
+                .map(|(_, n)| n.label().unwrap());
+            for row in 0..40 {
+                for col in 0..32 {
+                    assert_eq!(labels.next().unwrap(), format!("{frame}{row:02}{col:02}"));
+                }
+            }
+            assert!(labels.next().is_none());
+            if frame == 0 {
+                let tree = core.access_tree();
+                for (id, node) in &update.nodes {
+                    if !node.children().is_empty() {
+                        let expected = tree.children(Key(id.0)).map(|n| NodeId(n.key.0));
+                        assert!(node.children().iter().copied().eq(expected));
+                    }
+                }
+            }
+        }
+    }
 
     #[test]
     fn rtl_character_offsets_start_at_the_right_edge_and_end_at_the_newline() {
