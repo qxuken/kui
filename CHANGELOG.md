@@ -21,7 +21,44 @@ listed under both (backlog F61, from the alpha.12 field reports: the list
 is what the release knows it broke, and a fix it did not think of as one
 was the first bare bump to break an app in five releases).
 
-## 0.1.0-alpha.92 (unreleased)
+## 0.1.0-alpha.92 (2026-12-21)
+
+**What breaks.**
+
+- Windows apps using the default `kui-native` features now start on
+  Direct3D 11. Set `KUI_NATIVE_DX11=0` to start on wgpu. A single
+  animating window can queue a second frame under sustained load.
+  Use `.frame_latency(1)` to keep one frame in flight.
+- On Macs with Apple GPUs and unified memory, eligible frames now use
+  direct Metal encoding. Set `KUI_NATIVE_METAL=0` to use wgpu throughout.
+- `kui_core::atlas::ATLAS_SIZE` fell from 1024 to 256. Custom renderers
+  should use `GlyphAtlas::size` for the current texture dimensions.
+  A growing page can pass through 384, so sizes need not be powers of two.
+
+**What you can delete.**
+
+- Remove a hard-coded 1024 × 1024 initial allocation from a custom glyph
+  uploader. Allocate from the first page's dimensions and resize on growth.
+
+**What changed.**
+
+- The Windows runner moves the session to wgpu if Direct3D device
+  creation or rendering fails. In [warm-cache trials on an RTX 5080](https://github.com/qxuken/kui/blob/v0.1.0-alpha.92/docs/performance.md),
+  the median first desktop frame took 223 ms on D3D11 and 498 ms on
+  wgpu D3D12. Idle working sets were 53.6 and 98.3 MiB respectively.
+- On macOS the runner waits for a drawable before building the next view.
+  The new `kui-metal` crate handles single-pass frames. Captures, backdrop
+  effects and group compositing still use wgpu.
+- Changing labels reuse shaping work for unchanged words. Scrolling lists
+  release old text layouts sooner and keep recent rows for a reversal.
+  Accessibility updates index each node's children once per tree update.
+
+### Native verification
+
+On an Apple M3 Pro, all 59 windowed examples drew 120 frames each in
+both light and dark themes. The compiled macOS accessibility audit
+passed all 106 checks and the C suite passed all 11 checks. The Rust
+and Node suites passed 3,883 tests with 24 ignored.
 
 ## 0.1.0-alpha.91 (2026-12-16)
 
