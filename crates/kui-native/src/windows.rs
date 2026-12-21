@@ -15,6 +15,41 @@ pub(super) fn inherit_scroll_settings(core: &mut Core, host: &Core) {
 }
 
 impl DynShell<'_> {
+    pub(super) fn secondary_renderer(
+        &mut self,
+        id: WindowId,
+        window: &Arc<Window>,
+        backdrop: Backdrop,
+    ) -> Result<(Option<kui_wgpu::Renderer>, crate::gui::backdrop::Applied), ()> {
+        #[cfg(all(windows, feature = "dx11"))]
+        if let Some(device) = self.dx11.as_mut() {
+            if device.attach(id, window, backdrop.is_translucent()) {
+                return Ok((None, crate::gui::backdrop::apply(window, true, backdrop)));
+            }
+            self.dx11 = None;
+            self.reopen_device();
+        }
+        let gpu = self
+            .gpu
+            .as_ref()
+            .ok_or_else(|| eprintln!("kui: cannot open window {}: no device yet", id.0))?;
+        let px = window.inner_size();
+        let mut renderer = kui_wgpu::Renderer::new_in_with(
+            gpu,
+            window.clone(),
+            px.width,
+            px.height,
+            backdrop.is_translucent(),
+        )
+        .map_err(|e| eprintln!("kui: cannot open window {}: {e}", id.0))?;
+        renderer.set_frame_latency(
+            self.frame_latency
+                .unwrap_or(kui_wgpu::DEFAULT_FRAME_LATENCY),
+        );
+        let applied = crate::gui::backdrop::apply(window, renderer.transparent(), backdrop);
+        Ok((Some(renderer), applied))
+    }
+
     pub(super) fn pane_index(&self, id: WinitWindowId) -> Option<usize> {
         self.panes.iter().position(|p| p.window.id() == id)
     }
@@ -268,30 +303,10 @@ impl DynShell<'_> {
         if config.kind == WindowKind::Popup {
             macos_menu::exclude_from_windows_menu(&window);
         }
-        let Some(gpu) = self.gpu.clone() else {
-            eprintln!("kui: cannot open window {}: no device yet", id.0);
+        let Ok((renderer, applied)) = self.secondary_renderer(id, &window, backdrop) else {
             self.refuse_pane(event_loop, id);
             return;
         };
-        let px = window.inner_size();
-        let renderer = match kui_wgpu::Renderer::new_in_with(
-            &gpu,
-            window.clone(),
-            px.width,
-            px.height,
-            backdrop.is_translucent(),
-        ) {
-            Ok(mut r) => {
-                r.set_frame_latency(self.frame_latency);
-                r
-            }
-            Err(err) => {
-                eprintln!("kui: cannot open window {}: {err}", id.0);
-                self.refuse_pane(event_loop, id);
-                return;
-            }
-        };
-        let applied = crate::gui::backdrop::apply(&window, &renderer, backdrop);
         // Before it is shown: AppKit makes a window key on ordering it
         // front and on every press, and asks `canBecomeKeyWindow` first —
         // so a non-activating window answers NO (`macos_key`), and its
@@ -428,7 +443,7 @@ impl DynShell<'_> {
         chrome: Chrome,
         mut core: Core,
         window: Arc<Window>,
-        renderer: kui_wgpu::Renderer,
+        renderer: Option<kui_wgpu::Renderer>,
         applied: crate::gui::backdrop::Applied,
     ) {
         // macOS is the one platform whose own menu is worth the app's
@@ -471,8 +486,13 @@ impl DynShell<'_> {
         #[allow(unused_mut)]
         let mut pacer = crate::gui::pacer::Pacer::new(&window, !self.pumped);
         #[cfg(target_os = "macos")]
-        if id == WindowId::MAIN && !self.pumped && !self.deferred_events && !macos_open::pending() {
-            pacer.prefetch(&renderer, &window, self.proxy.as_ref());
+        if id == WindowId::MAIN
+            && !self.pumped
+            && !self.deferred_events
+            && !macos_open::pending()
+            && let Some(renderer) = renderer.as_ref()
+        {
+            pacer.prefetch(renderer, &window, self.proxy.as_ref());
         }
         let access = self
             .proxy
@@ -567,9 +587,10 @@ impl DynShell<'_> {
             level_supported: level_supported(&window),
             core,
             window,
-            renderer: Some(renderer),
+            renderer,
             surface_tries: 0,
             awaits_device: false,
+            pending_subpixel: None,
             applied_title: String::new(),
             modifiers: ModifiersState::empty(),
             modifier_keys_down: Vec::new(),
@@ -742,6 +763,10 @@ impl DynShell<'_> {
             macos_text_input::detach(&self.panes[i].window);
             macos_drop::detach(&self.panes[i].window);
             macos_key::release(&self.panes[i].window);
+        }
+        #[cfg(all(windows, feature = "dx11"))]
+        if let Some(device) = self.dx11.as_mut() {
+            device.detach(id);
         }
         self.panes.remove(i);
         self.extensions.forget_window(id);

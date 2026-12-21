@@ -16,6 +16,8 @@ mod dialogs;
 mod ground;
 mod headless;
 pub use headless::{HeadlessInput, HeadlessRunner};
+#[cfg(all(windows, feature = "dx11"))]
+mod dx11;
 mod icon;
 mod keys;
 /// A `Blur` backdrop asked of a Linux compositor.
@@ -363,7 +365,7 @@ pub fn app(title: &str) -> Launcher {
         icon: None,
         icon_resource: None,
         app_id: None,
-        frame_latency: kui_wgpu::DEFAULT_FRAME_LATENCY,
+        frame_latency: None,
         backdrop: Backdrop::Opaque,
         titlebar: Titlebar::Standard,
         platform: None,
@@ -413,7 +415,7 @@ pub struct Launcher {
     app_id: Option<String>,
     /// Frames queued ahead of the one on screen
     /// ([`Launcher::frame_latency`]).
-    frame_latency: u32,
+    frame_latency: Option<u32>,
     /// What shows through the app's windows ([`Launcher::backdrop`]).
     backdrop: Backdrop,
     /// How tall the macOS titlebar is under custom chrome
@@ -437,16 +439,21 @@ impl Launcher {
         self
     }
 
-    /// How many frames may be queued ahead of the one on screen, for every
-    /// window. Two by default ([`kui_wgpu::DEFAULT_FRAME_LATENCY`]), which
-    /// keeps every vsync fed at light load; one on Windows, where one
-    /// already does. On macOS 14+ frames are paced to the display, so the
-    /// second queued frame costs no latency; on Linux and under a pumped
-    /// runner it reaches the screen one vsync later. `KUI_FRAME_LATENCY`
-    /// overrides the value and `KUI_FRAME_PACING=0` turns the pacing off.
-    /// Values below one are one.
+    /// Limits how many frames each window can queue ahead of the one on screen.
+    ///
+    /// Windows defaults to one. A single DX11 window can temporarily queue a
+    /// second frame during sustained heavy animation. Set this to one to keep
+    /// the single-frame cap even under load.
+    ///
+    /// Other platforms default to two ([`kui_wgpu::DEFAULT_FRAME_LATENCY`]).
+    /// On macOS 14+ the runner paces frames to the display, so the second
+    /// queued frame costs no latency. On Linux and under a pumped runner it
+    /// reaches the screen one vsync later.
+    ///
+    /// Values below one are clamped to one. `KUI_FRAME_LATENCY` overrides
+    /// this setting and `KUI_FRAME_PACING=0` disables pacing.
     pub fn frame_latency(mut self, frames: u32) -> Self {
-        self.frame_latency = frames.max(1);
+        self.frame_latency = Some(frames.max(1));
         self
     }
 
@@ -896,7 +903,10 @@ impl Launcher {
             min_size: self.min_size,
             max_size: self.max_size,
             text_aa: self.text_aa,
-            frame_latency: wanted_frame_latency(self.frame_latency),
+            frame_latency: wanted_frame_latency(
+                self.frame_latency,
+                std::env::var("KUI_FRAME_LATENCY").ok().as_deref(),
+            ),
             backdrop: self.backdrop,
             titlebar: self.titlebar,
             diagnostics,
@@ -905,6 +915,8 @@ impl Launcher {
             session,
             main_core: Some(core),
             panes: Vec::new(),
+            #[cfg(all(windows, feature = "dx11"))]
+            dx11: None,
             gpu: None,
             reopened: None,
             reopen_owed: false,
@@ -1051,7 +1063,52 @@ impl Launcher {
     /// `run`.
     pub fn run<A: App>(self, app: A) -> Result<(), Box<dyn std::error::Error>> {
         let event_loop = run_loop(self.core.is_none())?;
-        run_shell(event_loop, self.shell(app))
+        event_loop.set_control_flow(ControlFlow::Wait);
+        #[cfg(windows)]
+        let options = kui_wgpu::GpuOptions::transparent(self.backdrop.is_translucent());
+        #[cfg(all(windows, feature = "dx11"))]
+        let native = dx11::enabled();
+        let attach = || {
+            let mut shell: Box<DynShell<'_>> = self.shell(app);
+            shell.attach(&event_loop);
+            shell
+        };
+        // Device discovery can take hundreds of milliseconds.
+        // Overlap it with font discovery and app setup. The window and
+        // swapchain still belong to the event thread.
+        #[cfg(windows)]
+        let shell = std::thread::scope(|scope| {
+            #[cfg(feature = "dx11")]
+            if native {
+                let worker = std::thread::Builder::new()
+                    .name("kui-dx11".into())
+                    .spawn_scoped(scope, kui_dx11::Renderer::new)
+                    .ok();
+                let mut shell = attach();
+                shell.dx11 = worker
+                    .and_then(|w| {
+                        w.join()
+                            .expect("kui-dx11 panicked")
+                            .map_err(|e| eprintln!("kui: D3D11 unavailable, using wgpu: {e}"))
+                            .ok()
+                    })
+                    .map(|r| dx11::Native::new(r, shell.frame_latency));
+                return shell;
+            }
+            let worker = std::thread::Builder::new()
+                .name("kui-device".into())
+                .spawn_scoped(scope, move || {
+                    // SAFETY: only the shell draws on this GPU, as in open_renderer.
+                    unsafe { kui_wgpu::Renderer::prepare_native_gpu(options) }
+                })
+                .ok();
+            let mut shell = attach();
+            shell.gpu = worker.and_then(|w| w.join().expect("kui-device panicked"));
+            shell
+        });
+        #[cfg(not(windows))]
+        let shell = attach();
+        run_shell(event_loop, shell)
     }
 
     /// Opens the window but keeps the event loop in the caller's hands: the
@@ -1125,8 +1182,6 @@ fn run_shell(
     event_loop: EventLoop<access_bridge::UserEvent>,
     mut shell: Box<DynShell<'_>>,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    event_loop.set_control_flow(ControlFlow::Wait);
-    shell.attach(&event_loop);
     event_loop.run_app(&mut Handler(&mut shell))?;
     match shell.startup_error.take() {
         Some(why) => Err(why.into()),
@@ -1412,6 +1467,12 @@ impl PumpState {
     ) -> PumpState {
         event_loop.set_control_flow(ControlFlow::Wait);
         shell.pumped = true;
+        #[cfg(all(windows, feature = "dx11"))]
+        if dx11::enabled() {
+            shell.dx11 = kui_dx11::Renderer::new()
+                .ok()
+                .map(|r| dx11::Native::new(r, shell.frame_latency));
+        }
         shell.attach(&event_loop);
         // A pump leaves AppKit's run loop between slices, which its
         // first-click resize on macOS 26 cannot take (backlog RG168).
@@ -1464,6 +1525,10 @@ impl PumpState {
         // still reads events, warnings and the tree off a runner that
         // has ended (`core_mut`), and the Node driver does so for the
         // pump that returned false.
+        #[cfg(all(windows, feature = "dx11"))]
+        {
+            shell.dx11 = None;
+        }
         let mut panes = std::mem::take(&mut shell.panes);
         // The facts the platform's text input reads are keyed by the
         // view's address, which the next window's view may get.
@@ -1839,12 +1904,10 @@ fn aa_under(wanted: TextAa, backdrop: Backdrop) -> TextAa {
 
 /// The frame latency asked for: `KUI_FRAME_LATENCY` if it is a positive
 /// number, for comparing without a rebuild, else the launcher's.
-fn wanted_frame_latency(launcher: u32) -> u32 {
-    std::env::var("KUI_FRAME_LATENCY")
-        .ok()
-        .and_then(|v| v.trim().parse::<u32>().ok())
+fn wanted_frame_latency(launcher: Option<u32>, env: Option<&str>) -> Option<u32> {
+    env.and_then(|v| v.trim().parse::<u32>().ok())
         .filter(|n| *n >= 1)
-        .unwrap_or(launcher)
+        .or(launcher)
 }
 
 /// The wheel feel `KUI_WHEEL` asks for, for comparing without a rebuild:
@@ -1994,7 +2057,7 @@ struct Shell<A: App + ?Sized> {
     text_aa: TextAa,
     /// What every renderer is configured with: `Launcher::frame_latency`
     /// under `KUI_FRAME_LATENCY`.
-    frame_latency: u32,
+    frame_latency: Option<u32>,
     /// What the app asked to show through its windows
     /// (`Launcher::backdrop`); what each window got is its pane's.
     backdrop: Backdrop,
@@ -2018,7 +2081,9 @@ struct Shell<A: App + ?Sized> {
     main_core: Option<Core>,
     /// The open windows, main first.
     panes: Vec<Pane>,
-    /// The device every window renders with, from the first renderer.
+    #[cfg(all(windows, feature = "dx11"))]
+    dx11: Option<Box<dx11::Native>>,
+    /// The device shared by the wgpu windows, from the first renderer.
     gpu: Option<kui_wgpu::Gpu>,
     /// When the device was last opened again after being lost
     /// (`reopen_device`), so a device that will not open is tried once a
@@ -2280,7 +2345,7 @@ impl DynShell<'_> {
         height: u32,
         options: kui_wgpu::GpuOptions,
     ) -> Result<kui_wgpu::Renderer, Box<dyn std::error::Error>> {
-        #[cfg(target_os = "macos")]
+        #[cfg(any(windows, target_os = "macos"))]
         // SAFETY: the shell owns every renderer sharing this GPU, including
         // popups and replacement surfaces. Only kui-wgpu records commands
         // (direct draws, including fallback passes). Apps supply display
@@ -2288,7 +2353,7 @@ impl DynShell<'_> {
         unsafe {
             kui_wgpu::Renderer::new_for_native_runner(window, width, height, options).await
         }
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(not(any(windows, target_os = "macos")))]
         kui_wgpu::Renderer::new_with(window, width, height, options).await
     }
 
@@ -2685,10 +2750,20 @@ impl DynShell<'_> {
             pinned_system,
             audio,
             pretended_loss,
-            proxy,
             ..
         } = self;
+        #[cfg(windows)]
+        let pace_animation = !self.pumped && panes.len() == 1;
         let pane = &mut panes[i];
+        let size = pane.window.inner_size();
+        #[cfg(windows)]
+        let seen = if seen && (size.width == 0 || size.height == 0) {
+            // A redraw can arrive before the matching WM_SIZE.
+            pane.went_dark();
+            false
+        } else {
+            seen
+        };
         // The wallpaper kui draws where the OS has no material, found and
         // read on a thread: an answer that there is none to draw, or none
         // that decodes, is said once, and the window is opaque from then
@@ -2705,12 +2780,21 @@ impl DynShell<'_> {
         let environment = pane.core.span_begin("native environment");
         sync_env(pane, system, *pinned_system, audio.env());
         pane.core.span_end(environment);
+        #[cfg(all(windows, feature = "dx11"))]
+        let animation = self
+            .dx11
+            .as_mut()
+            .map(|d| d.animation(pane, seen && pace_animation))
+            .unwrap_or_default();
+        #[cfg(all(windows, feature = "dx11"))]
+        let _locality = animation.prefer_local_cache();
+        #[cfg(all(windows, not(feature = "dx11")))]
+        let heavy = false;
         let window = &pane.window;
         // The core turns a changed viewport into a `resize` event, routed
         // with the rest of the pending events after this frame. Unseen,
         // the size the window last drew at: a minimized window is no size
         // at all on Windows, and the app would hear it as a resize.
-        let size = window.inner_size();
         let (viewport, scale) = if seen {
             let (viewport, scale) = pane.logical_size(size);
             pane.unseen.drew(viewport, scale);
@@ -2727,6 +2811,10 @@ impl DynShell<'_> {
             let start = std::time::Instant::now();
             app.before_frame(&mut pane.core);
             pane.core.stats.pending_input_ms += start.elapsed().as_secs_f32() * 1e3;
+        }
+        // before_frame may still capture the previous display list.
+        if let Some(on) = pane.pending_subpixel.take() {
+            pane.core.set_subpixel_text(on);
         }
         let t_view = std::time::Instant::now();
         // Why the runner asked, beside the input the core recorded: the
@@ -2869,22 +2957,28 @@ impl DynShell<'_> {
             );
         }
 
-        // Unseen: built, and nothing to draw it to. What it left for a
-        // backend — an atlas page, a texture dropped — rides on to the
-        // next frame that is drawn (`Core::output`).
+        // Retire shared resources even if this window never draws again.
+        // Reading via drawn() leaves atlas edits pending for presentation.
         if !seen {
+            #[cfg(all(windows, feature = "dx11"))]
+            if let Some(device) = self.dx11.as_mut() {
+                device.retire_removed(pane);
+            }
+            if let Some(r) = pane.renderer.as_mut() {
+                r.retire_removed(pane.core.drawn().0);
+            }
             pane.core.finish_text_maintenance();
+            #[cfg(windows)]
+            pane.publish_access();
             return;
         }
         let t_render = std::time::Instant::now();
         // KUI_LOSE_DEVICE=SECS marks the device lost that long after
         // launch, once, to see the reopening below happen without a
         // driver update to cause it.
-        if let Some(secs) = lose_device_at()
-            && !*pretended_loss
-            && epoch.elapsed().as_secs_f64() >= secs
-            && let Some(r) = pane.renderer.as_ref()
-        {
+        let lose = !*pretended_loss
+            && lose_device_at().is_some_and(|s| epoch.elapsed().as_secs_f64() >= s);
+        if lose && let Some(r) = pane.renderer.as_ref() {
             *pretended_loss = true;
             r.gpu().mark_lost();
         }
@@ -2899,21 +2993,17 @@ impl DynShell<'_> {
         // Over a backdrop the ground is nothing at all (backlog F126): what
         // the view paints is what covers the material, and a view that
         // paints no root background shows it whole.
-        let ground = pane.core.theme().bg;
-        // The wallpaper kui draws where the OS has no material: handed to
-        // the renderer once it has loaded, and the part behind the window
-        // set when the window moved.
-        if let (Some(g), Some(r)) = (pane.ground.as_mut(), pane.renderer.as_mut()) {
-            g.prepare(window, r);
-        }
-        let clear = if pane.backdrop.is_translucent() && pane.ground.is_none() {
-            kui_wgpu::wgpu::Color::TRANSPARENT
-        } else {
-            kui_wgpu::wgpu::Color {
-                r: ground.r as f64,
-                g: ground.g as f64,
-                b: ground.b as f64,
-                a: ground.a as f64,
+        let clear = |pane: &Pane| {
+            if pane.backdrop.is_translucent() && pane.ground.is_none() {
+                kui_wgpu::wgpu::Color::TRANSPARENT
+            } else {
+                let ground = pane.core.theme().bg;
+                kui_wgpu::wgpu::Color {
+                    r: ground.r as f64,
+                    g: ground.g as f64,
+                    b: ground.b as f64,
+                    a: ground.a as f64,
+                }
             }
         };
         let frame_number = pane.core.stats.total + 1;
@@ -2924,28 +3014,86 @@ impl DynShell<'_> {
         let (drawable, waited_since) = pane.pacer.drawable();
         #[cfg(not(target_os = "macos"))]
         let waited_since = None;
-        let drawn = pane.renderer.as_mut().map(|r| {
-            r.label_frame(u64::from(pane.id.0), frame_number);
-            r.clear_color = clear;
-            let (dl, atlas) = pane.core.output();
-            #[cfg(target_os = "macos")]
-            if let Some(attempt) = drawable.as_ref() {
-                let Some(drawable) = attempt else {
-                    return Err(kui_wgpu::RenderError::Skip);
-                };
-                // SAFETY: acquired from this renderer's own surface layer.
-                return unsafe { r.render_metal_drawable(dl, atlas, &drawable.0) };
+        #[cfg(all(windows, feature = "dx11"))]
+        let native = if let Some(device) = self.dx11.as_mut() {
+            *pretended_loss |= lose;
+            let report = if lose {
+                eprintln!("kui: simulating D3D11 device loss");
+                None
+            } else {
+                device
+                    .present(pane, clear(pane), animation)
+                    .map_err(|e| eprintln!("kui: D3D11 presentation failed: {e}"))
+                    .ok()
+            };
+            if report.is_none() {
+                // Release every flip swapchain before replacing the device.
+                // Submit this same display list through the new renderer.
+                self.dx11 = None;
+                self.reopen_device();
             }
-            r.render(dl, atlas)
+            report
+        } else {
+            None
+        };
+        #[cfg(all(windows, feature = "dx11"))]
+        let pane = &mut self.panes[i];
+        #[cfg(not(all(windows, feature = "dx11")))]
+        let native: Option<kui_wgpu::RenderReport> = None;
+        let drawn = native.map(Ok).or_else(|| {
+            // A replacement device may have a different alpha mode and
+            // needs a fresh upload even if DX11 consumed the last update.
+            let clear = clear(pane);
+            pane.renderer.as_mut().map(|r| {
+                if let Some(g) = pane.ground.as_mut() {
+                    g.prepare(&pane.window, r);
+                }
+                r.label_frame(u64::from(pane.id.0), frame_number);
+                r.clear_color = clear;
+                let (dl, atlas) = pane.core.output();
+                #[cfg(target_os = "macos")]
+                if let Some(attempt) = drawable.as_ref() {
+                    let Some(drawable) = attempt else {
+                        return Err(kui_wgpu::RenderError::Skip);
+                    };
+                    // SAFETY: acquired from this renderer's own surface layer.
+                    return unsafe { r.render_metal_drawable(dl, atlas, &drawable.0) };
+                }
+                r.render(dl, atlas)
+            })
         });
         // A failed acquire may have skipped resource retirement. This
         // window may close before another redraw on the shared device.
         if let (Some(Err(_)), Some(renderer)) = (&drawn, &mut pane.renderer) {
             renderer.retire_removed(pane.core.drawn().0);
         }
+        #[cfg(all(windows, feature = "dx11"))]
+        let heavy = self.dx11.is_some() && animation != dx11::Animation::Normal;
         match drawn {
             Some(Ok(report)) => {
                 wait_ms = report.vsync_wait_ms;
+                // Only wait early for a single continuously animating window.
+                // A second window or a host driving the pump may have work
+                // of its own before this window's next refresh.
+                #[cfg(windows)]
+                if pace_animation
+                    && pane.animates_now()
+                    && (heavy
+                        || pacer::animation_has_slack(
+                            &pane.core.stats,
+                            pane.core.env.frame_budget_ms(),
+                        ))
+                {
+                    let start = std::time::Instant::now();
+                    #[cfg(feature = "dx11")]
+                    if let Some(d) = self.dx11.as_mut() {
+                        d.wait(pane, animation);
+                    }
+                    if let Some(r) = pane.renderer.as_mut() {
+                        r.wait_for_animation();
+                    }
+                    wait_ms += start.elapsed().as_secs_f32() * 1e3;
+                }
                 pane.pacer.presented(
                     std::time::Instant::now(),
                     (size.width, size.height),
@@ -2969,11 +3117,11 @@ impl DynShell<'_> {
                 // A window kept off the screen until there was a frame of
                 // kui's to show, rather than the OS's empty surface.
                 if std::mem::take(&mut pane.cloaked) {
-                    menu_popup::cloak(window, false);
+                    menu_popup::cloak(&pane.window, false);
                     // DWM can refuse activation while the HWND is cloaked.
                     // Honor the opening edge once content is on screen.
                     if pane.activates && !pane.hidden_by_app {
-                        window.focus_window();
+                        pane.window.focus_window();
                     }
                 }
             }
@@ -3038,18 +3186,23 @@ impl DynShell<'_> {
         }
         pane.awaits_device |= reopen;
         let render_ms = (t_render.elapsed().as_secs_f32() * 1e3 - wait_ms).max(0.0);
-        Self::serve_captures(pane, proxy.as_ref());
+        Self::serve_captures(pane, self.proxy.as_ref());
 
         pane.core.push_frame_sample(FrameSample {
             input_ms: 0.0,
             view_ms,
             layout_ms,
             render_ms,
-            maintenance_ms: 0.0,
+            maintenance_ms: 0.,
             wait_ms,
         });
         let maintenance = std::time::Instant::now();
         pane.core.finish_text_maintenance();
+        // UI Automation can consume most of a refresh when thousands of
+        // labels change. Count publication in the same frame's CPU budget,
+        // after any display wait and before the next input sample.
+        #[cfg(windows)]
+        pane.publish_access();
         pane.core
             .stats
             .add_maintenance(maintenance.elapsed().as_secs_f32() * 1e3);
@@ -3080,6 +3233,7 @@ impl DynShell<'_> {
     /// declared applied and the events it made routed.
     fn after_frame(&mut self, event_loop: &ActiveEventLoop, here: WindowId) {
         let Some(i) = self.pane_of(here) else { return };
+        #[cfg(not(windows))]
         self.panes[i].publish_access();
         // Views can declare windows and window commands too
         // (ui.window, ui.window_command); apply them the same frame
@@ -3216,7 +3370,10 @@ impl DynShell<'_> {
             };
             match made {
                 Ok(mut r) => {
-                    r.set_frame_latency(self.frame_latency);
+                    r.set_frame_latency(
+                        self.frame_latency
+                            .unwrap_or(kui_wgpu::DEFAULT_FRAME_LATENCY),
+                    );
                     // The window keeps its backdrop where the new surface
                     // takes alpha too; one that will not any more leaves
                     // the window opaque, and says so.
@@ -3246,15 +3403,15 @@ impl DynShell<'_> {
         // The new device may be another adapter's, with or without the
         // per-channel blend LCD masks need: decided again, for every core,
         // or a core keeps rasterising masks the new pipeline cannot split.
-        // A changed decision empties each core's atlas (`set_subpixel_text`),
-        // which the fresh renderer was going to upload whole anyway.
+        // Changing AA clears the atlas. Keep it intact for same-frame
+        // replay and pending captures until the next view is built.
         if let Some(gpu) = &gpu {
             let wanted = aa_under(wanted_text_aa(self.text_aa), self.backdrop);
             let on = subpixel_on(wanted, gpu.dual_source());
             if on != self.subpixel {
                 self.subpixel = on;
                 for pane in &mut self.panes {
-                    pane.core.set_subpixel_text(on);
+                    pane.pending_subpixel = Some(on);
                 }
             }
         }
@@ -3330,27 +3487,68 @@ impl ApplicationHandler<access_bridge::UserEvent> for DynShell<'_> {
         self.icon.set_on(&window);
         self.icon.show_in_dock();
         let px = window.inner_size();
-        let renderer = pollster::block_on(Self::open_renderer(
-            window.clone(),
-            px.width,
-            px.height,
-            self.gpu_options(),
-        ));
-        let mut renderer = match renderer {
-            Ok(r) => r,
-            Err(e) => return self.fail_open(event_loop, format!("cannot draw in the window: {e}")),
+        #[cfg(all(windows, feature = "dx11"))]
+        let native = self
+            .dx11
+            .as_mut()
+            .is_some_and(|d| d.attach(WindowId::MAIN, &window, self.backdrop.is_translucent()));
+        #[cfg(not(all(windows, feature = "dx11")))]
+        let native = false;
+        let (renderer, backdrop, subpixel) = if native {
+            (None, backdrop::apply(&window, true, self.backdrop), true)
+        } else {
+            #[cfg(all(windows, feature = "dx11"))]
+            {
+                self.dx11 = None;
+            }
+            let options = self.gpu_options();
+            let open = || {
+                pollster::block_on(Self::open_renderer(
+                    window.clone(),
+                    px.width,
+                    px.height,
+                    options,
+                ))
+            };
+            // A preselected adapter may not support this surface. Drop it
+            // before retrying with the window as a hard requirement.
+            let renderer = match self.gpu.take() {
+                Some(gpu) => kui_wgpu::Renderer::new_in_with(
+                    &gpu,
+                    window.clone(),
+                    px.width,
+                    px.height,
+                    options.transparent,
+                )
+                .or_else(|_| {
+                    drop(gpu);
+                    open()
+                }),
+                None => open(),
+            };
+            let mut renderer = match renderer {
+                Ok(r) => r,
+                Err(e) => {
+                    return self.fail_open(event_loop, format!("cannot draw in the window: {e}"));
+                }
+            };
+            renderer.set_frame_latency(
+                self.frame_latency
+                    .unwrap_or(kui_wgpu::DEFAULT_FRAME_LATENCY),
+            );
+            // What shows through it, now that there is a surface to present
+            // with alpha (backlog F126); before it is shown.
+            let backdrop = backdrop::apply(&window, renderer.transparent(), self.backdrop);
+            self.gpu = Some(renderer.gpu().clone());
+            let subpixel = renderer.subpixel_text();
+            (Some(renderer), backdrop, subpixel)
         };
-        renderer.set_frame_latency(self.frame_latency);
-        // What shows through it, now that there is a surface to present
-        // with alpha (backlog F126); before it is shown.
-        let backdrop = backdrop::apply(&window, &renderer, self.backdrop);
         // Subpixel text only where the renderer blends per channel; the
         // env var wins over the builder for quick A/B comparisons.
         self.subpixel = subpixel_on(
             aa_under(wanted_text_aa(self.text_aa), self.backdrop),
-            renderer.subpixel_text(),
+            subpixel,
         );
-        self.gpu = Some(renderer.gpu().clone());
         let mut core = self
             .main_core
             .take()
@@ -3445,7 +3643,7 @@ impl ApplicationHandler<access_bridge::UserEvent> for DynShell<'_> {
                 if let Some(g) = pane.ground.as_mut() {
                     g.moved();
                 }
-                if pane.minimized() {
+                if pane.minimized() || cfg!(windows) && (size.width == 0 || size.height == 0) {
                     pane.went_dark();
                     pane.redraw_for(FrameCause::RESIZE);
                 } else if pane.cause.is_dark() && cfg!(target_os = "windows") {
@@ -4817,6 +5015,18 @@ mod tests {
             "given up, and said only the once"
         );
         assert_eq!(tries, u8::MAX);
+    }
+
+    #[test]
+    fn explicit_latency_is_distinct_from_the_adaptive_default() {
+        let auto = app("auto").frame_latency;
+        assert_eq!(wanted_frame_latency(auto, None), None);
+        assert_eq!(wanted_frame_latency(auto, Some("0")), None);
+        assert_eq!(wanted_frame_latency(auto, Some(" 1 ")), Some(1));
+        let fixed = app("fixed").frame_latency(1).frame_latency;
+        assert_eq!(wanted_frame_latency(fixed, None), Some(1));
+        assert_eq!(wanted_frame_latency(fixed, Some("2")), Some(2));
+        assert_eq!(app("min").frame_latency(0).frame_latency, Some(1));
     }
 
     /// Subpixel text follows the device it is drawn on (RG32): asked for

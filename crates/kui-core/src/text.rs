@@ -348,6 +348,17 @@ struct LabelMisses {
     count: usize,
 }
 
+/// A row moving through a virtual list is a hit in a different slot every
+/// frame. Once off screen it needs a shorter history than a stationary
+/// label. This is an eviction hint only, never a key for a layout lookup.
+#[derive(Clone, Copy, PartialEq)]
+enum LabelUse {
+    Ordinary,
+    Slot(u32),
+    Shifted(u32),
+    Moving,
+}
+
 impl LabelMisses {
     fn push(&mut self, frame: u64, key: u64) -> Option<(u64, u64)> {
         let replaced_at = self.last;
@@ -391,6 +402,7 @@ pub(crate) struct CachedText {
     /// The box can clip this layout at any width without moving glyphs.
     fixed_layout: bool,
     last_used: u64,
+    label_use: LabelUse,
     /// What this entry costs the budget (see `ENTRY_BASE_BYTES`).
     bytes: usize,
     /// Positioned glyph quads relative to the text origin, so steady-state
@@ -1460,6 +1472,7 @@ pub struct TextSystem {
     entries: FxHashMap<u64, Entry>,
     caret_rows: CaretRows,
     label_misses: Vec<LabelMisses>,
+    moving_labels: Vec<u64>,
     recycled_labels: Vec<u64>,
     recycled_bytes: usize,
     /// The sum of the entries' `bytes`, kept exact against inserts and
@@ -1938,6 +1951,7 @@ impl TextSystem {
             entries: FxHashMap::default(),
             caret_rows: CaretRows::default(),
             label_misses: Vec::new(),
+            moving_labels: Vec::new(),
             recycled_labels: Vec::new(),
             recycled_bytes: 0,
             bytes: 0,
@@ -2109,6 +2123,9 @@ impl TextSystem {
         if !std::mem::take(&mut self.maintenance_pending) {
             return;
         }
+        if !self.moving_labels.is_empty() && self.frame_no.is_multiple_of(8) {
+            self.trim_moving_labels(fs);
+        }
         if let Some(cutoff) = crate::retain::sweep_cutoff(self.frame_no) {
             let mut freed = 0usize;
             self.entries.retain(|_, e| {
@@ -2129,6 +2146,35 @@ impl TextSystem {
         self.evict_to_budget(fs);
     }
 
+    fn trim_moving_labels(&mut self, fs: &mut FontSystem) {
+        // Keep at least eight frames for a direction change. Look only at
+        // moving rows, even if a whole document is resident in the cache.
+        let cutoff = self.frame_no.saturating_sub(8);
+        let mut freed = 0;
+        self.moving_labels.retain(|key| {
+            let Some(Entry::Run(row)) = self.entries.get(key) else {
+                return false;
+            };
+            if row.label_use != LabelUse::Moving {
+                return false;
+            }
+            if row.last_used >= cutoff || self.caret_rows.recent.contains(&Some(*key)) {
+                return true;
+            }
+            freed += row.bytes;
+            self.entries.remove(key);
+            false
+        });
+        self.bytes -= freed;
+        self.recycled_bytes += freed;
+        // The word cache is shared with the shaper. Age it with the stream
+        // too, or its copies of old words outlive many screens of rows.
+        if freed != 0 && self.recycled_bytes >= 2 << 20 {
+            fs.shape_run_cache.trim(0);
+            self.recycled_bytes = 0;
+        }
+    }
+
     /// A frame built again from the last tree (backlog C138): the text
     /// list stays, since the tree's text nodes index it, and only where
     /// the runs are drawn starts over, as `begin_frame` starts it.
@@ -2142,6 +2188,7 @@ impl TextSystem {
         self.entries.clear();
         self.caret_rows = CaretRows::default();
         self.label_misses.clear();
+        self.moving_labels.clear();
         self.recycled_labels.clear();
         self.recycled_bytes = 0;
         self.bytes = 0;
@@ -2396,13 +2443,31 @@ impl TextSystem {
             }
             storage.span_deco.reserve_exact(1);
             storage.span_deco.push(SpanDeco::of_style(style));
-            let entry = CachedText::new(storage, content.to_string(), style, fs, frame_no);
+            let mut entry = CachedText::new(storage, content.to_string(), style, fs, frame_no);
+            if label && content.len() <= 256 && !has_line_break(content) {
+                entry.label_use = LabelUse::Slot(self.frame.len() as u32);
+            }
             self.insert(key, Entry::Run(entry));
         }
-        self.entries
-            .get_mut(&key)
-            .expect("just inserted")
-            .touch(frame_no);
+        let entry = self.entries.get_mut(&key).expect("just inserted");
+        if label
+            && let Entry::Run(row) = entry
+            && row.last_used < frame_no
+        {
+            let slot = self.frame.len() as u32;
+            row.label_use = match row.label_use {
+                // A revisit after a gap gets normal retention. One shift
+                // alone can be a new heading above a stationary document.
+                _ if row.last_used + 1 < frame_no => LabelUse::Ordinary,
+                LabelUse::Slot(s) if s != slot => LabelUse::Shifted(slot),
+                LabelUse::Shifted(s) if s != slot => {
+                    self.moving_labels.push(key);
+                    LabelUse::Moving
+                }
+                state => state,
+            };
+        }
+        entry.touch(frame_no);
         key
     }
 
@@ -5972,6 +6037,7 @@ impl CachedText {
             clamp_w: style.wrap == TextWrap::None || style.ellipsis,
             fixed_layout,
             last_used: frame_no,
+            label_use: LabelUse::Ordinary,
             glyphs: templates,
             deco,
             span_deco,
@@ -5998,6 +6064,7 @@ impl CachedText {
             clamp_w: self.clamp_w,
             fixed_layout: self.fixed_layout,
             last_used: frame_no,
+            label_use: LabelUse::Ordinary,
             bytes: self.bytes,
             glyphs: Vec::new(),
             deco: Vec::new(),

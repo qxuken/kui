@@ -62,7 +62,9 @@ kui-devtools.workspace = true
 spellkit = "0.5"
 
 [features]
-default = ["gui", "audio", "accesskit", "derive", "dialogs"]
+# Windows runners and captures try D3D11 first. Keep wgpu for recovery.
+dx11 = ["gui", "dep:kui-dx11"]
+default = ["gui", "dx11", "audio", "accesskit", "derive", "dialogs"]
 # The windowed runner and GPU-backed headless driver. Hosts that supply
 # their own loop and renderer can use `system` with default features off.
 gui = [
@@ -112,6 +114,7 @@ host-pass = ["accesskit", "kui-access/platform", "dep:bytemuck"]
 libc = "0.2"
 
 [target.'cfg(target_os = "windows")'.dependencies]
+kui-dx11 = { workspace = true, optional = true }
 windows = { version = "0.62", features = ["System_UserProfile", "Win32_Globalization"] }
 windows-sys = { version = "0.52", optional = true, features = [
     "Win32_Foundation",
@@ -119,6 +122,8 @@ windows-sys = { version = "0.52", optional = true, features = [
     "Win32_Graphics_Dwm",
     "Win32_Graphics_Gdi",
     "Win32_System_Console",
+    "Win32_System_SystemInformation",
+    "Win32_System_Threading",
     # The executable's own icon resource (`mod icon`, backlog RG41).
     "Win32_System_LibraryLoader",
     # A paste's markers (`mod clipboard`, backlog F84): the clipboard's
@@ -611,6 +616,11 @@ required-features = ["gui"]
 
 [[test]]
 name = "windows_activation"
+harness = false
+required-features = ["gui"]
+
+[[test]]
+name = "windows_pacing"
 harness = false
 required-features = ["gui"]
 

@@ -122,14 +122,10 @@ pub(crate) fn attrs(attrs: WindowAttributes, backdrop: Backdrop) -> WindowAttrib
 /// asked to present with alpha when `backdrop` lets anything through
 /// (`Renderer::new_in_with`) — and returns what came of it. Called once,
 /// before the window is shown.
-pub(crate) fn apply(
-    window: &Arc<Window>,
-    renderer: &kui_wgpu::Renderer,
-    backdrop: Backdrop,
-) -> Applied {
+pub(crate) fn apply(window: &Arc<Window>, transparent: bool, backdrop: Backdrop) -> Applied {
     match backdrop {
         Backdrop::Opaque => Applied::just(Backdrop::Opaque),
-        Backdrop::Transparent => Applied::just(if see_through(window, renderer) {
+        Backdrop::Transparent => Applied::just(if see_through(window, transparent) {
             Backdrop::Transparent
         } else {
             // Nothing the frame paints with alpha would reach the screen
@@ -137,21 +133,21 @@ pub(crate) fn apply(
             Backdrop::Opaque
         }),
         Backdrop::Blur | Backdrop::Tinted if emulate_forced() => Applied::emulated(),
-        Backdrop::Blur | Backdrop::Tinted => effect(window, renderer, backdrop),
+        Backdrop::Blur | Backdrop::Tinted => effect(window, transparent, backdrop),
     }
 }
 
 /// Whether the window's translucent pixels show what is behind it: the
 /// surface takes alpha, and on X11 a compositor runs.
-fn see_through(window: &Window, renderer: &kui_wgpu::Renderer) -> bool {
+fn see_through(window: &Window, transparent: bool) -> bool {
     #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     {
-        renderer.transparent() && crate::gui::linux_blur::composited(window)
+        transparent && crate::gui::linux_blur::composited(window)
     }
     #[cfg(any(target_os = "macos", target_os = "windows"))]
     {
         let _ = window;
-        renderer.transparent()
+        transparent
     }
 }
 
@@ -159,8 +155,8 @@ fn see_through(window: &Window, renderer: &kui_wgpu::Renderer) -> bool {
 /// kui draws (none can be read there, so the opaque window) where the
 /// window has no AppKit view to put one under.
 #[cfg(target_os = "macos")]
-fn effect(window: &Window, renderer: &kui_wgpu::Renderer, backdrop: Backdrop) -> Applied {
-    if renderer.transparent() && macos::install(window, backdrop) {
+fn effect(window: &Window, transparent: bool, backdrop: Backdrop) -> Applied {
+    if transparent && macos::install(window, backdrop) {
         Applied::just(backdrop)
     } else {
         Applied::emulated()
@@ -171,8 +167,8 @@ fn effect(window: &Window, renderer: &kui_wgpu::Renderer, backdrop: Backdrop) ->
 /// frame so it is behind all of it; a Windows that refuses the attribute
 /// (10, and 11 before 22H2) gets the wallpaper kui draws.
 #[cfg(target_os = "windows")]
-fn effect(window: &Window, renderer: &kui_wgpu::Renderer, backdrop: Backdrop) -> Applied {
-    if renderer.transparent() && windows::system_backdrop(window, backdrop) {
+fn effect(window: &Window, transparent: bool, backdrop: Backdrop) -> Applied {
+    if transparent && windows::system_backdrop(window, backdrop) {
         Applied::just(backdrop)
     } else {
         Applied::emulated()
@@ -182,9 +178,9 @@ fn effect(window: &Window, renderer: &kui_wgpu::Renderer, backdrop: Backdrop) ->
 /// Linux: `Blur` asked of the compositor where it can be; everything else
 /// the wallpaper kui draws, `Tinted`.
 #[cfg(not(any(target_os = "macos", target_os = "windows")))]
-fn effect(window: &Window, renderer: &kui_wgpu::Renderer, backdrop: Backdrop) -> Applied {
+fn effect(window: &Window, transparent: bool, backdrop: Backdrop) -> Applied {
     if backdrop == Backdrop::Blur
-        && see_through(window, renderer)
+        && see_through(window, transparent)
         && let Some(keep) = crate::gui::linux_blur::request(window)
     {
         return Applied {

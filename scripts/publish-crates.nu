@@ -28,7 +28,7 @@
 # kui-metal consumes the core shader contract and is used by kui-wgpu on macOS.
 # kui-web follows kui-wgpu, its optional WebGPU renderer.
 # kui-kit follows kui-lua, which loads its embedded extension.
-const CRATES = [kui-derive kui-value kui-channel kui-trace kui-core kui-access kui-metal kui-wgpu kui-web kui-native kui-lua kui-kit kui-ffi]
+const CRATES = [kui-derive kui-value kui-channel kui-trace kui-core kui-access kui-metal kui-wgpu kui-dx11 kui-web kui-native kui-lua kui-kit kui-ffi]
 
 const INDEX = {
     crates-io: "https://index.crates.io"

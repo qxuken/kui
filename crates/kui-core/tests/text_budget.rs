@@ -448,6 +448,68 @@ fn returning_to_an_older_edit_keeps_the_redo_path_hot() {
 }
 
 #[test]
+fn scrolling_keeps_the_visible_rows_and_a_short_return_path() {
+    let _guard = serial();
+    let mut core = Core::new();
+    let rows: Vec<_> = (0..480).map(|r| line(r, 42, 112)).collect();
+    let frame = |c: &mut Core, start: usize| {
+        let mut ui = c.frame(Size::new(1200., 720.), 1.);
+        ui.configure_root(NodeSpec::column().fill());
+        for row in &rows[start..start + 40] {
+            ui.text_in(NodeSpec::row().height(16.), row, TextStyle::new(12.));
+        }
+        ui.finish();
+        assert!(!c.output().0.quads.is_empty());
+    };
+    frame(&mut core, 0);
+    let base = live();
+    for start in 1..=400 {
+        frame(&mut core, start);
+    }
+    let cached = core.text_cache_len();
+    assert!((40..=64).contains(&cached), "{cached} layouts for 40 rows");
+    assert!(live().saturating_sub(base) < 4 << 20);
+    // A small reversal should not have to reshape any rows.
+    let before = REQUESTED_BYTES.load(Ordering::Relaxed);
+    for start in (394..400).rev() {
+        frame(&mut core, start);
+    }
+    let requested = REQUESTED_BYTES.load(Ordering::Relaxed) - before;
+    assert!(requested < 32 << 10, "{requested} bytes on reversal");
+}
+
+#[test]
+fn a_single_shift_and_revisited_rows_keep_the_normal_history() {
+    let _guard = serial();
+    let mut core = Core::new();
+    let frame = |c: &mut Core, content: &[&str]| {
+        let mut ui = c.frame(Size::new(520., 240.), 1.);
+        for text in content {
+            ui.text(text, TextStyle::new(12.));
+        }
+        ui.finish();
+    };
+    frame(&mut core, &["stationary", "returns", "scrolls away"]);
+    frame(
+        &mut core,
+        &["heading", "stationary", "returns", "scrolls away"],
+    );
+    frame(
+        &mut core,
+        &["heading", "stationary", "extra", "returns", "scrolls away"],
+    );
+    frame(&mut core, &[]);
+    frame(&mut core, &["returns"]);
+    for _ in 0..32 {
+        frame(&mut core, &[]);
+    }
+    // Only the row that kept moving and did not return should expire.
+    assert_eq!(core.text_cache_len(), 4);
+    frame(&mut core, &["heading", "stationary", "extra", "returns"]);
+    assert_eq!(core.text_cache_len(), 4);
+}
+
+#[test]
 fn changing_labels_reuse_storage_without_losing_recent_layouts() {
     let _guard = serial();
     let mut core = Core::new();

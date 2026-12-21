@@ -413,8 +413,10 @@ vsync wait) against the display's frame budget (`env.refresh_hz`, 120 Hz
 fallback), with a red cap on frames whose work exceeds it. The runner feeds
 `core.stats` and `core.env` automatically; all examples show it.
 
-Pacing: the surface keeps two frames queued ahead of the one on screen
-(`Launcher::frame_latency`, 2 by default; C47). On macOS that is triple
+By default, `Launcher::frame_latency` allows one frame ahead of the
+one on screen on Windows and two elsewhere (C47). Windows DX11 can
+temporarily allow a second frame under sustained load unless the app
+sets an explicit limit of one. On macOS the default is triple
 buffering, which gpui also uses, and every vsync gets a frame even when
 little is drawn. With one queued frame, a frame whose thread woke a
 little late at light load found no free drawable and missed its vsync:
@@ -428,9 +430,266 @@ with two queued unpaced. A frame drawn from idle, such as a keystroke into
 a still editor, is drawn at once. A Node window turns its loop from a
 timer and is not paced, so it pays the queued frame: `frameLatency: 1`
 trades back. `KUI_FRAME_LATENCY` and `KUI_FRAME_PACING=0` compare without a
-rebuild. On Windows one frame is queued (RG46): D3D12 waits on its
+rebuild. The Windows wgpu backend queues one frame (RG46). D3D12 waits on its
 frame-latency object, and one delivered every vsync of 240 Hz at 100 to
 10,000 boxes, so a second would be a vsync of latency for nothing.
+
+**Windows animation pacing (20 December 2026).** On D3D12, a single
+animating window driven by the native event loop can wait for the next
+swapchain signal just after presenting. Input that arrives during the
+wait can reach the next view. The renderer keeps the signal across
+resizes without holding a back buffer. It waits at acquisition as usual
+for idle frames, pumped or multi-window runners, and queues longer than
+one frame. It also keeps the usual overlap when any of the last eight
+frames spent at least two thirds of the refresh interval on work.
+`KUI_FRAME_PACING=0` leaves the wait to wgpu.
+
+On Windows 11, Ryzen 9 9950X3D and RTX 5080 at 240 Hz, three alternating
+release pairs against `c51ebc1f` used a 1500 × 1008 physical client.
+During a continuous 40-row log scroll, median time from posting a key
+to seeing its acknowledgement in DXGI desktop duplication fell from
+10.73 to 6.17 ms. The p95 fell from 12.40 to 8.09 ms. These are medians
+of the three runs and exclude physical keyboard and display delay. Each
+scene ran for 2.6 seconds with 300 ms discarded. With 40,000 animated
+boxes the desktop update rate held at 240/s rounded, with a p99 interval
+of 4.75 ms. Choosing smaller initial wgpu heaps for windowed D3D12
+devices reduced quiet-window private commit from 340 to 163 MiB.
+Working set held at 102 MiB. The interactive Windows regression test is
+`cargo test -p kui-native --test windows_pacing`.
+
+**Windows startup and idle memory.** The standalone runner starts the
+D3D12 device while the event thread prepares the font catalog and runs
+app setup. It still creates the window and swapchain on the event thread.
+If the device cannot present to that window, the runner retries adapter
+selection with the surface. A pumped runner opens the device with the
+surface from the start.
+
+On its private D3D12 device the runner requests 262,144 live non-sampler
+bindings. wgpu otherwise allocates a million descriptors up front. A
+cached texture binding uses two, shared across draws. The runner issues
+only direct draws, so it can also skip wgpu's indirect-validation
+pipelines. Validation builds and explicit `WGPU_VALIDATION_INDIRECT_CALL`
+settings keep their requested behavior. Host and windowless devices
+keep their ordinary limits and validation.
+
+On the desktop above, which also has an AMD integrated GPU, six more
+alternating release launches per build measured process creation to
+the first frame marker in DXGI desktop duplication. With warm caches
+and an otherwise quiet client, the median fell from 533 to 497 ms
+relative to the pacing change above. Private commit fell from 160 to
+136 MiB and working set from 99 to 98 MiB, sampled before any input.
+With 40 text rows, one extra draw during startup moved the working set
+by almost 3 MiB. After six key acknowledgements and a second idle,
+four launches per build measured 165 to 140 MiB of private commit and
+105.5 to 104.5 MiB resident. The larger remaining startup cost is
+adapter discovery. wgpu 30.0.2
+creates a device on every eligible D3D12 adapter to query capabilities,
+even when the first adapter is usable.
+
+**Default Windows D3D11 renderer (21 December 2026).** Windows now
+starts with [DX11](../crates/kui-dx11/README.md) and can recover on
+wgpu. Set `KUI_NATIVE_DX11=0` to start on wgpu. The first comparison,
+before the scrolling cache change below, ran DX11, wgpu D3D12 and
+GPUI 0.3.0 on the RTX 5080 at 240 Hz. Each fresh
+release process used a 1500 × 1008 client and warm caches. Launch and
+quiet memory figures are medians of six alternating launches per build.
+Memory covers the process working set and private commit, excluding VRAM.
+
+| Renderer | First desktop frame | Quiet working set | Private commit | 40k tiles, updates/s | Scroll key p50 | Scroll key p95 |
+|---|---:|---:|---:|---:|---:|---:|
+| Kui D3D11 | 223 ms | 53.6 MiB | 59.1 MiB | 239.94 | 3.60 ms | 5.76 ms |
+| Kui wgpu D3D12 | 498 ms | 98.3 MiB | 135.4 MiB | 240.00 | 6.38 ms | 8.27 ms |
+| GPUI | 319 ms | 52.7 MiB | 67.9 MiB | 6.28 | 5.91 ms | 7.86 ms |
+
+Each framework rebuilt its own tree of 40,000 individual tiles. The
+D3D11 grid had a 5.05 ms p99 interval and 10.37 ms median input latency.
+wgpu measured 4.87 and 9.68 ms respectively. At lower loads, the D3D11
+runner samples input later in each refresh. In three six-second runs
+scrolling 40 visible log rows, the desktop showed 239.40 updates/s
+with a 4.46 ms p99 interval on D3D11. wgpu and GPUI each showed
+239.99 updates/s with p99s of 4.47 and 4.72 ms. The table gives
+medians of run statistics. All 168 posted keys per renderer were seen
+in DXGI desktop duplication. These timings exclude hardware input
+and panel scanout.
+
+With 64 animated opacity groups containing text and custom fragments
+plus eight backdrop blurs, D3D11 sustained 238.91 updates/s at 3.52 ms
+median key latency, against 238.73 and 6.53 ms for wgpu. Across three
+fresh processes per case, the first blur took 2.54 ms from key callback
+to desktop and a child window reached its first view in 28.83 ms.
+The previous backend opened wgpu for these operations and took about
+483 and 455 ms. A first custom fragment with blur and opacity took
+14.63 ms, including shader compilation. Simulating device loss still
+cost about 436 ms to switch all windows to wgpu.
+
+In the [GPU parity test](../crates/kui-native/tests/windows_dx11.rs)
+the two Kui renderers produced identical RGBA values for 11,136,000
+pixels across 18 frames at 100%, 150% and 200% scale on this machine.
+The test permits a single level of channel rounding on other drivers.
+
+**Scrolling memory.** With only 40 virtual log rows visible, the core
+kept hundreds of shaped layouts. Each row moved through many display
+slots, so the changing-label heuristic left it in the general cache.
+It stayed below the 64 MiB budget and waited for the 240-frame sweep
+to discard entries unused for over 300 frames. A counting allocator
+showed a median 478 cached layouts and 20.2 MiB of live Rust allocations
+after warm-up. A separate 3 MiB cache experiment confirmed that keeping
+fewer old layouts removed most of the extra working set.
+
+The [text cache](../crates/kui-core/src/text.rs) now tracks short
+single-line labels that change slots at least twice across consecutive
+uses. It checks those rows every eight frames, retaining at least eight
+frames of history for a reversal. A row revisited after a gap while
+still cached returns to ordinary retention. Trimming the shaper's word
+cache as the rows retire bounds the memory held by old words. A second
+allocator run measured a median 52 layouts and 3.56 MiB live. The
+general budget stays at 64 MiB. The [regression tests](../crates/kui-core/tests/text_budget.rs)
+cover reversal, revisits and a header shifting stationary text.
+
+Three rotating-order six-second trials posted Windows wheel messages
+during animation. Each notch advanced the same virtual log by three
+extra lines, bypassing toolkit-specific scroll physics. All 1,007
+measured inputs had a matching marker in desktop duplication. The
+D3D11 build with the prior cache was included in each rotation.
+
+| Renderer | Wheel p50 | Wheel p95 | Updates/s | p99 interval | Working set | Private commit |
+|---|---:|---:|---:|---:|---:|---:|
+| Kui D3D11 | 3.48 ms | 5.77 ms | 239.21 | 4.53 ms | 61.66 MiB | 65.50 MiB |
+| Kui D3D11, prior cache | 3.47 ms | 5.81 ms | 239.37 | 4.58 ms | 80.85 MiB | 85.31 MiB |
+| GPUI | 6.11 ms | 7.90 ms | 239.99 | 4.54 ms | 58.78 MiB | 76.52 MiB |
+| Kui wgpu D3D12 | 6.24 ms | 7.96 ms | 240.00 | 4.54 ms | 106.23 MiB | 142.39 MiB |
+| egui 0.38.1 | 18.52 ms | 20.42 ms | 239.65 | 4.67 ms | 209.72 MiB | 425.02 MiB |
+| Iced 0.14.0 | 26.16 ms | 27.99 ms | 239.99 | 4.54 ms | 189.24 MiB | 236.31 MiB |
+
+Both D3D11 builds had 0.07% of observed intervals over 6.25 ms. The new
+default reached the desktop in 225 ms with a 53.60 MiB working set and
+59.06 MiB of private commit across four quiet launches.
+
+In four alternating ten-second trials per D3D11 build, median wheel
+latency went from 3.55 to 3.53 ms and the p99 frame interval from 4.47
+to 4.49 ms. One new-build trial had 42 intervals longer than 6.25 ms,
+including a 27 ms wait. CPU maintenance took under 0.08 ms around
+those gaps. The other three trials had one or two late intervals each.
+Two follow-up trials per build also had one or two late intervals each.
+Pooling all six trials per build, wheel p50 went from 3.66 to 3.49 ms,
+p95 from 5.71 to 5.64 ms and p99 frame interval from 4.89 to 4.66 ms.
+The new build recorded 49 late intervals out of 13,887, compared with
+7 out of 13,931 before.
+
+Of those 42 long desktop intervals, 21 skipped a frame marker. Desktop
+duplication reported two accumulated frames in each case. In 20 of the
+21, both application frame intervals stayed within 6.25 ms. Of the 21
+gaps between consecutive markers, 16 had a wait over 6.25 ms on an
+adjacent frame. The original run lacked per-present timestamps, so
+individual gaps cannot all be attributed.
+
+In a three-minute follow-up with benchmark logs buffered outside the
+app, one of 43,121 desktop intervals exceeded 6.25 ms. All 1,752 wheel
+inputs were observed. Wheel p50/p95 was 3.39/5.36 ms, p99 frame interval
+4.41 ms and median working set 62.41 MiB. At the gap, `Present` took
+0.03 ms and the DXGI frame-latency wait took 21.58 ms. A minimal Win32
+D3D11 app also had a long wait about three seconds after its first
+frame, even with capture off. In a separate gap the capture missed a
+marker that DXGI frame statistics recorded. Disabling the runner's
+pacing sleep left the long wait in place and raised wheel p50 from
+3.35 to 6.37 ms in 75-second trials.
+
+**Windows swapchain follow-up.** The trials above used an opaque HWND
+chain. GPUI 0.3.0 used three flip-sequential buffers, premultiplied
+DirectComposition, `Present(0)` and a separate `DwmFlush` thread. In
+two short scrolls GPUI had no late intervals. Disabling DirectComposition
+in GPUI produced a 7.89 or 8.10 ms gap about 0.88 s into each scroll.
+
+Changing just Kui's buffer count, flip mode or sync interval left the
+stall in place. With a DirectComposition visual, changing only the
+swapchain alpha mode from ignored to premultiplied cut the maximum
+slot waits from 14.14 and 21.57 ms to 3.75 and 3.99 ms. This comparison
+isolates a working configuration on this machine. It cannot identify
+what the driver or compositor did during a wait.
+
+Kui now prefers premultiplied composition for opaque windows too. It
+keeps two buffers, one waitable frame slot and normally uses `Present(1)`. Composition
+alone added about 0.27 ms from view start to desktop. Sampling input
+up to 0.3 ms later under light load recovered that time. The updated
+75-second trace had no intervals over 6.25 ms in 17,926 measured
+intervals. Its longest frame-slot wait was 3.84 ms. All 728 wheel
+inputs were observed, with p50/p95 of 3.30/5.31 ms, a 4.46 ms p99
+frame interval and a 62.43 MiB median working set.
+
+Two 12-second trials and one 60-second trial per release build used
+the same buffered desktop observer without the extra DXGI probes.
+The old build showed the early delay in all three runs. The updated
+build had one later gap of about 8.5 ms in each short run and none
+in the longer run. Both 60-second runs observed all 582 wheel inputs.
+
+| 60-second scroll | Wheel p50 / p95 | p99 interval | Longest gap | Working set | Private commit |
+|---|---:|---:|---:|---:|---:|
+| HWND | 3.41 / 5.59 ms | 4.39 ms | 12.84 ms | 62.06 MiB | 66.01 MiB |
+| Premultiplied composition | 3.37 / 5.36 ms | 4.46 ms | 4.77 ms | 62.27 MiB | 65.84 MiB |
+
+Over four alternating warm launches per build, median time to the
+first desktop marker was 227.04 and 227.05 ms respectively. Idle
+working sets were 53.82 and 53.90 MiB.
+
+**Adaptive DX11 pacing on a hybrid desktop.** Rendering on the Ryzen
+9950X3D's Radeon iGPU while the RTX 5080 drove the display exposed a
+different problem. During light scrolling at 240 Hz the slot wait and
+input delay repeatedly spanned two refreshes. The old runner built and
+delivered 120 fps. Using `Present(0)` without a display clock delivered
+240 fps but built about 358 fps.
+
+After three consecutive waits over 1.5 refresh periods, the runner
+waits for vertical blank on the output containing the window. Input
+and layout can then run before the swapchain slot is acquired. Only
+the frame paced by that display tick uses `Present(0)`. The usual
+single-window and light-work checks still apply. See the
+[DX11 scheduling rules](../crates/kui-dx11/README.md#selection-and-pacing).
+
+In a 60-second release run, Kui built 239.99 fps and Desktop Duplication
+observed 239.91 fps. Wheel post to desktop marker p50/p95 was
+6.80/8.61 ms, p99 interval 4.56 ms, working set 91.53 MiB and private
+commit 117.96 MiB. The last initial late marker arrived 61 ms into
+the run. After excluding the first 300 ms there were five late
+intervals out of 14,321 and all 580 wheel events reached a marker.
+These results measure a cross-adapter desktop. They don't establish
+latency on a monitor wired directly to the integrated GPU.
+
+**Dense text and heavy DX11 builds.** On the same hybrid desktop a
+frame changing 1,280 three-digit labels spent 3.35 ms publishing to
+an active Windows accessibility client. The runner had already stopped
+its timer. Indexing children by parent eliminates a full tree scan per
+node. Publication now counts as maintenance, and the display tick can
+precede that work while input is still pending. The adapter receives
+every changed label.
+
+Building 40,000 colored tiles instead exposed two other costs. Waiting
+for one slot could serialize the next build with the cross-adapter copy.
+On the 9950X3D, slow builds also correlated with UI thread migrations
+between caches. See the [scheduling rules](../crates/kui-dx11/README.md#selection-and-pacing)
+for when the runner allows a second outstanding present and when it
+requests a frame-scoped CPU set preference.
+
+The table compares the previous adaptive DX11 build with the updated
+one. Two release passes ran in opposite order at 240 Hz, with a
+1500 × 1008 window, 3.25 seconds per scene and the first 300 ms excluded.
+Latency measures a posted wheel message to the first matching desktop
+marker. The tile and label scenes acknowledge input while animating.
+
+| GPU | Scene | Desktop fps | Median latency, ms | p99 interval, ms |
+| --- | --- | ---: | ---: | ---: |
+| Radeon | 40k tiles | 120.0 → 240.0 | 20.45 → 10.44 | 8.84 → 4.52 |
+| RTX 5080 | 40k tiles | 208.9 → 239.3 | 11.61 → 6.51 | 8.88 → 4.57 |
+| Radeon | 1,280 labels | 180.4 → 240.0 | 8.57 → 8.71 | 9.36 → 4.59 |
+| RTX 5080 | 1,280 labels | 120.0 → 240.0 | 7.34 → 4.31 | 8.75 → 4.60 |
+
+On the RTX, four of 1,408 desktop intervals exceeded 6.25 ms for
+40k tiles, with no late app view starts. On the Radeon, the lighter
+1,000-tile scene still delivered only 233.6 fps for 240 built.
+Working set changed by at most 1.1 MiB across the paired suite.
+Private commit increased by 2.9 MiB on the Radeon 40k scene.
+With three fresh launches per build running only that scene, the
+Radeon went from 120.0 to 239.8 fps. Median working set went from
+104.8 to 104.9 MiB and private commit from 158.7 to 159.2 MiB.
 
 Editing latency (`cargo bench -p kui-core --bench editing`, divan since
 the alpha.60 pre-tag pass, so `KUI_BENCH=editing nu scripts/bench-check.nu`
