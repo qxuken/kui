@@ -203,11 +203,24 @@ impl Ground {
         window: &winit::window::Window,
         renderer: &mut kui_wgpu::Renderer,
     ) {
-        let Some(w) = &self.wallpaper else {
-            return;
-        };
-        if !self.uploaded {
+        let (upload, uv) = self.updates(window);
+        if let Some(w) = upload {
             renderer.set_ground(&w.rgba, w.width, w.height);
+        }
+        if let Some(uv) = uv {
+            renderer.set_ground_uv(uv);
+        }
+    }
+
+    pub(crate) fn updates(
+        &mut self,
+        window: &winit::window::Window,
+    ) -> (Option<&Wallpaper>, Option<[f32; 4]>) {
+        let Some(w) = &self.wallpaper else {
+            return (None, None);
+        };
+        let upload = (!self.uploaded).then_some(w.as_ref());
+        if !self.uploaded {
             self.uploaded = true;
             self.moved = true;
         }
@@ -222,13 +235,17 @@ impl Ground {
                 let (p, s) = (m.position(), m.size());
                 (p.x as f64, p.y as f64, s.width as f64, s.height as f64)
             });
-            renderer.set_ground_uv(uv(
-                (size.width as f64, size.height as f64),
-                position,
-                monitor,
-                (w.width, w.height),
-            ));
+            return (
+                upload,
+                Some(uv(
+                    (size.width as f64, size.height as f64),
+                    position,
+                    monitor,
+                    (w.width, w.height),
+                )),
+            );
         }
+        (upload, None)
     }
 }
 

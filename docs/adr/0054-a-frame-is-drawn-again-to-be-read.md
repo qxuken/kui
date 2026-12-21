@@ -109,7 +109,7 @@ no window opens in 12–28 ms. None of it is a reason not to.
 
 ## Amendment on 2026-12-18 · macOS drawable submission
 
-Decision 2 has one exception. On a Kui-owned Apple GPU with unified
+On a Kui-owned Apple GPU with unified
 memory, a window may submit an eligible single pass directly. Capture and host
 targets continue through wgpu. Both paths use the same display list,
 instance packer and WGSL source from `kui-core`. The macOS-only dependency
@@ -128,6 +128,31 @@ Capture leaves pending atlas edits and retirement notices for the window.
 If the native runner reads a frame but submission fails, it still calls
 `Renderer::retire_removed` to release textures and fragment pipelines on
 the shared device. That window may close before its next draw.
+
+## Amendment on 2026-12-21 · Windows D3D11 presentation
+
+With the default `kui-native/dx11` feature, Windows runners use
+[kui-dx11](../../crates/kui-dx11) for presentation. Each window has a
+swapchain and a glyph atlas on the session's device. Both opaque and
+translucent windows prefer a premultiplied DirectComposition visual.
+Opaque windows clear to full alpha. This avoids a multi-refresh wait
+seen during animation on both HWND chains and composition chains with
+ignored alpha. If a visual is unavailable, an opaque window can use an
+HWND chain. The runner releases the session's swapchains before
+reopening the windows on wgpu after a D3D11 failure.
+
+The two backends share the core's quad instances, WGSL, opacity-group
+packing and backdrop blur plans. D3D11 compiles registered fragments on
+first use. The [comparison test](../../crates/kui-native/tests/windows_dx11.rs)
+feeds the same lists and glyphs to each backend, including nested groups,
+blur and texture-backed fragments.
+
+Application captures and recordings use a separate windowless D3D11
+renderer, with wgpu as a fallback. The submitting thread queues a copy
+to a staging texture. The recording worker can wait and copy out the
+pixels independently of the presenting device. The capture context is
+serialized, and reading a frame leaves the atlas edits pending for its
+window.
 
 ## Considered options
 

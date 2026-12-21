@@ -1,4 +1,11 @@
-//! Frames started by the display, not by a free drawable.
+//! Pacing consecutive frames on macOS and Windows.
+//!
+//! On Windows the runner can move the DXGI swapchain wait from the
+//! middle of the next frame to just after this present. Input queued
+//! during the wait then reaches the next view. Keep the ordinary overlap
+//! when the view and renderer already use most of the refresh interval.
+//!
+//! ## macOS
 //!
 //! `Launcher::frame_latency` queued a second frame ahead of the one on screen, and every vsync
 //! got a frame. It cost a frame of latency while frames run back to back.
@@ -59,6 +66,37 @@ const RUN_GAP: Duration = Duration::from_millis(20);
 /// A frame held for the display longer than this is drawn anyway: the link
 /// stopped firing (the window left every screen, the display slept).
 const HELD_MAX: Duration = Duration::from_millis(50);
+
+/// Leave a third of a refresh interval for scheduling and GPU work.
+/// Require several light frames before moving the wait again so a load
+/// near the cutoff doesn't alternate between the two schedules.
+#[cfg(any(windows, test))]
+pub(crate) fn animation_has_slack(stats: &kui_core::FrameStats, budget_ms: f32) -> bool {
+    const RECENT: usize = 8;
+    stats.len() >= RECENT
+        && stats
+            .iter()
+            .skip(stats.len() - RECENT)
+            .all(|frame| frame.work() < budget_ms * (2.0 / 3.0))
+}
+
+/// After DXGI signals, let the event loop sample closer to the next
+/// presentation. The composition chain signals about 0.3 ms earlier on
+/// the 240 Hz scroll test. Reserve a quarter of the interval for GPU
+/// and compositor work plus twice the recent peak CPU work. Bound the
+/// delay on both fast and slow displays.
+#[cfg(all(windows, feature = "dx11"))]
+pub(super) fn input_delay_ms(stats: &kui_core::FrameStats, budget_ms: f32) -> f32 {
+    if stats.len() < 8 || !budget_ms.is_finite() || budget_ms <= 0.0 {
+        return 0.0;
+    }
+    let peak = stats
+        .iter()
+        .skip(stats.len() - 8)
+        .map(|f| f.work())
+        .fold(0.0, f32::max);
+    (budget_ms * 0.75 - 2.0 * peak).clamp(0., (budget_ms * 0.6).min(2.4))
+}
 
 /// A resize can reconfigure the Metal layer while the worker is acquiring
 /// and reset its timeout. Keep the runner bounded independently of Metal.
@@ -527,6 +565,61 @@ impl Pacer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(all(windows, feature = "dx11"))]
+    #[test]
+    fn late_sampling_is_bounded_and_stops_when_the_work_grows() {
+        use kui_core::{FrameSample, FrameStats};
+        let mut stats = FrameStats::default();
+        let light = FrameSample {
+            view_ms: 0.2,
+            wait_ms: 3.8,
+            ..Default::default()
+        };
+        for _ in 0..8 {
+            assert_eq!(input_delay_ms(&stats, 4.), 0.);
+            stats.push(light);
+        }
+        assert_eq!(input_delay_ms(&stats, 4.), 2.4);
+        assert_eq!(input_delay_ms(&stats, 16.), 2.4);
+        assert_eq!(input_delay_ms(&stats, 2.), 1.1);
+        stats.push(FrameSample {
+            view_ms: 1.9,
+            ..light
+        });
+        for _ in 0..8 {
+            assert_eq!(input_delay_ms(&stats, 4.), 0.);
+            stats.push(light);
+        }
+        assert_eq!(input_delay_ms(&stats, 4.), 2.4);
+    }
+
+    #[test]
+    fn animation_needs_sustained_slack_excluding_the_swapchain_wait() {
+        use kui_core::{FrameSample, FrameStats};
+        let mut stats = FrameStats::default();
+        let light = FrameSample {
+            view_ms: 0.5,
+            wait_ms: 3.5,
+            ..Default::default()
+        };
+        for _ in 0..130 {
+            stats.push(light);
+        }
+        assert!(animation_has_slack(&stats, 4.17));
+        stats.push(FrameSample {
+            view_ms: 1.0,
+            layout_ms: 1.3,
+            render_ms: 0.9,
+            ..Default::default()
+        });
+        assert!(animation_has_slack(&stats, 8.33));
+        for _ in 0..8 {
+            assert!(!animation_has_slack(&stats, 4.17));
+            stats.push(light);
+        }
+        assert!(animation_has_slack(&stats, 4.17));
+    }
 
     /// A frame right after the last present is part of a run; one from
     /// idle, one at a new size, and the first one ever are not.

@@ -1,11 +1,10 @@
-The windowed kui runner: a winit window and a wgpu renderer around
-`kui_core`, with the [`App`] trait an application implements.
+The native Kui runner puts a winit window around `kui_core`. Windows
+uses Direct3D 11 by default and falls back to wgpu if device creation
+or rendering fails. Set `KUI_NATIVE_DX11=0` to start on wgpu.
 
-kui is a Rust UI library whose view is a plain data tree rebuilt every
-frame. `kui_core` holds the model, the layout and the widgets, `kui_wgpu`
-draws them, and this crate puts a window around both; it is the crate
-most apps depend on. It re-exports all of kui-core, so `kui_native::`
-reaches everything, and adds the [`App`] trait, the [`app`] launcher
+Kui is a Rust UI library whose view is a plain data tree rebuilt every
+frame. This crate re-exports the model, layout and widgets from
+`kui_core` and adds the [`App`] trait, the [`app`] launcher
 builder, multiple windows, the clipboard, file dialogs, audio, AccessKit
 and a headless [`testing`] driver. `kui-derive` supplies
 `#[derive(Message)]`; kui-lua, kui-ffi and kui-node are bindings over the
@@ -123,6 +122,8 @@ which (`"main"` for the launcher's), and every event carries its window's
 
 - `gui` (default) enables the runner, renderer and headless driver.
   With default features off, use `system` to prepare a core for your own host.
+- `dx11` (default) enables Direct3D 11 on Windows. Use `gui` alone
+  with default features off for a wgpu-only Windows runner.
 - `image-codecs` is enabled by `gui` and can be used independently.
 - `audio` (default): plays sounds through kira and cpal. Off, audio
   commands are dropped and no audio library is linked (ALSA on Linux).

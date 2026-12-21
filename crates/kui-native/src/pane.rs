@@ -500,9 +500,8 @@ pub(crate) struct Pane {
     pub(crate) appearance: Appearance,
     pub(crate) core: Core,
     pub(crate) window: Arc<Window>,
-    /// What draws into the window — `None` while the device is gone (a
-    /// driver update, a GPU reset) and the next frame is to open a new
-    /// one (`Shell::reopen_device`).
+    /// The wgpu renderer. Absent while the shell presents via D3D11 and
+    /// during recovery from device loss (`Shell::reopen_device`).
     pub(crate) renderer: Option<kui_wgpu::Renderer>,
     /// Frames in a row the surface refused for being configured wrong,
     /// each answered by configuring it to the window's size again; past
@@ -516,6 +515,8 @@ pub(crate) struct Pane {
     /// Nothing it draws can land until then, so an animation in it does
     /// not ask for frames — the reopen asks when it has made one.
     pub(crate) awaits_device: bool,
+    /// Apply a replacement GPU's AA policy before building the next list.
+    pub(crate) pending_subpixel: Option<bool>,
     /// Last title actually set on the window; views declare per frame and
     /// we only touch the window on change.
     pub(crate) applied_title: String,

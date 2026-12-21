@@ -1,11 +1,11 @@
 # kui-native
 
-The windowed kui runner: a winit window and a wgpu renderer around kui-core,
-with the `App` trait an application implements.
+The native Kui runner puts a winit window and a GPU renderer around
+kui-core. Applications implement the `App` trait.
 
 kui is a Rust UI library whose view is a plain data tree rebuilt every
 frame. kui-native is the crate most apps depend on. It re-exports all of
-kui-core (the model, the layout, the widgets), draws through kui-wgpu, and
+kui-core (the model, the layout, the widgets) and
 adds the `App` trait, the `app(...)` launcher builder, multiple windows, the
 clipboard, file dialogs, audio, AccessKit and a headless `testing` driver
 that runs under plain `cargo test`.
@@ -16,12 +16,22 @@ that runs under plain `cargo test`.
 cargo add kui-native
 ```
 
-The default features enable `gui`, `audio`, `accesskit`, `derive`
+The default features enable `gui`, `dx11`, `audio`, `accesskit`, `derive`
 (`#[derive(Message)]`) and `dialogs`. An app can use `--no-default-features`
 with `gui` to choose the runner and enable those integrations individually.
 Hosts with their own renderer and loop can use `kui_native::system::new_core`
 with default features disabled. `image-codecs` enables the image encoders
 and decoders independently of the runner.
+
+Windows uses Direct3D 11 by default for standalone and pumped apps,
+captures and recordings. Device creation or rendering failures move the
+window session to wgpu. Set `KUI_NATIVE_DX11=0` to start on wgpu in the same
+build, or use `--no-default-features --features gui` to omit D3D11.
+Explicit wgpu backend and validation settings also select wgpu. The
+`dx11` dependency is Windows-only. Other platforms keep their renderers.
+By default, a single animating DX11 window can temporarily allow two
+outstanding presents for heavy frames. Call `.frame_latency(1)` on
+the launcher or set `KUI_FRAME_LATENCY=1` to keep the queue at one.
 
 `system::new_core` prepares the desktop font catalog and installs the native
 font, SVG, and recording adapters. `system::new_session` does the same for

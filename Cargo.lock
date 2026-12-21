@@ -2325,6 +2325,7 @@ dependencies = [
  "kui-access",
  "kui-core",
  "kui-devtools",
+ "kui-dx11",
  "kui-wgpu",
  "kui-winit",
  "libc",

@@ -3,7 +3,7 @@
 //! a window's core or a headless one alike.
 //!
 //! The frame is drawn again, from the core's display list, by a renderer
-//! of the process's own on a device with no window ([`kui_wgpu::Gpu::windowless`]),
+//! of the process's own on a device with no window,
 //! opened by the first capture and kept for the next. Not the window's
 //! swapchain: that is a render attachment only, and making it readable
 //! would cost every frame for a rare capture. So a headless core, which
@@ -55,18 +55,124 @@ pub fn capture(core: &Core) -> Result<Capture, String> {
 /// A frame [`capture_begin`] drew and asked back, not yet waited for:
 /// the GPU's wait and the copy out are [`PendingFrame::wait`]'s, on
 /// whichever thread calls it.
-pub(crate) struct PendingFrame {
-    pending: kui_wgpu::PendingCapture,
-    scale: f32,
+pub(crate) enum PendingFrame {
+    Wgpu {
+        pending: kui_wgpu::PendingCapture,
+        scale: f32,
+    },
+    #[cfg(all(windows, feature = "dx11"))]
+    Dx11 {
+        device: CaptureDevice,
+        pending: kui_dx11::PendingCapture,
+        scale: f32,
+        width: u32,
+        height: u32,
+    },
+}
+
+// A failed submission retires the device for future frames. Already
+// submitted readbacks keep the immediate context that owns their staging
+// textures alive until the recording worker has finished with them.
+#[cfg(all(windows, feature = "dx11"))]
+type CaptureDevice = std::sync::Arc<std::sync::Mutex<kui_dx11::Renderer>>;
+
+#[cfg(all(windows, feature = "dx11"))]
+fn native_capture() -> std::sync::MutexGuard<'static, Option<CaptureDevice>> {
+    static DEVICE: std::sync::OnceLock<std::sync::Mutex<Option<CaptureDevice>>> =
+        std::sync::OnceLock::new();
+    DEVICE
+        .get_or_init(|| {
+            std::sync::Mutex::new(
+                kui_dx11::Renderer::new()
+                    .ok()
+                    .map(|r| std::sync::Arc::new(std::sync::Mutex::new(r))),
+            )
+        })
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+}
+
+#[cfg(all(windows, feature = "dx11"))]
+fn retire_capture_device(device: &CaptureDevice) {
+    let mut slot = native_capture();
+    if slot
+        .as_ref()
+        .is_some_and(|r| std::sync::Arc::ptr_eq(r, device))
+    {
+        *slot = None;
+    }
+}
+
+#[cfg(all(test, windows, feature = "dx11"))]
+#[test]
+fn pending_readback_keeps_its_device_after_retirement() {
+    if std::env::var_os("KUI_REQUIRE_GPU").is_none() {
+        return;
+    }
+    // Use a private slot so this test cannot retire another test's device.
+    let mut slot = Some(std::sync::Arc::new(std::sync::Mutex::new(
+        kui_dx11::Renderer::new().unwrap(),
+    )));
+    let device = slot.as_ref().unwrap().clone();
+    let dl = kui_core::DisplayList {
+        viewport: kui_core::Size::new(7., 5.),
+        ..Default::default()
+    };
+    let pending = device
+        .lock()
+        .unwrap()
+        .capture_begin(&dl, &kui_core::atlas::GlyphAtlas::new(), [1., 0., 0., 1.])
+        .unwrap();
+    let frame = PendingFrame::Dx11 {
+        device,
+        pending,
+        width: 7,
+        height: 5,
+        scale: 1.,
+    };
+    drop(slot.take());
+    let capture = std::thread::spawn(move || frame.wait())
+        .join()
+        .unwrap()
+        .unwrap();
+    assert_eq!(capture.rgba, [255, 0, 0, 255].repeat(35));
 }
 
 impl PendingFrame {
     pub(crate) fn wait(self) -> Result<Capture, String> {
-        match self.pending.wait() {
+        let (pending, scale) = match self {
+            Self::Wgpu { pending, scale } => (pending, scale),
+            #[cfg(all(windows, feature = "dx11"))]
+            Self::Dx11 {
+                device,
+                pending,
+                scale,
+                width,
+                height,
+            } => {
+                let result = device
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .finish_capture(pending);
+                return match result {
+                    Ok(rgba) => Ok(Capture {
+                        width,
+                        height,
+                        scale,
+                        rgba,
+                    }),
+                    Err(e) => {
+                        retire_capture_device(&device);
+                        Err(format!("D3D11 readback failed: {e}"))
+                    }
+                };
+            }
+        };
+        match pending.wait() {
             Ok(c) => Ok(Capture {
                 width: c.width,
                 height: c.height,
-                scale: self.scale,
+                scale,
                 rgba: c.rgba,
             }),
             // The next capture finds the device lost and opens another.
@@ -103,6 +209,32 @@ fn drawing_begin(
     if dl.viewport.w < 1.0 || dl.viewport.h < 1.0 {
         return Err("no finished frame to capture".into());
     }
+    #[cfg(all(windows, feature = "dx11"))]
+    if super::dx11::enabled() && dl.viewport.w.round() <= 16384. && dl.viewport.h.round() <= 16384.
+    {
+        let selected = native_capture().clone();
+        if let Some(device) = selected {
+            let result = device
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .capture_begin(dl, atlas, [bg.r, bg.g, bg.b, bg.a]);
+            match result {
+                Ok(pending) => {
+                    return Ok(PendingFrame::Dx11 {
+                        device,
+                        pending,
+                        scale: dl.scale,
+                        width: dl.viewport.w.round() as u32,
+                        height: dl.viewport.h.round() as u32,
+                    });
+                }
+                Err(e) => {
+                    eprintln!("kui: D3D11 capture failed, using wgpu: {e}");
+                    retire_capture_device(&device);
+                }
+            }
+        }
+    }
     let mut slot = RENDERER.lock().unwrap_or_else(|e| e.into_inner());
     if slot.as_ref().is_some_and(|r| r.gpu().lost()) {
         *slot = None;
@@ -124,7 +256,7 @@ fn drawing_begin(
     };
     r.trim_capture_cache(dl);
     match r.capture_begin(dl, atlas) {
-        Ok(pending) => Ok(PendingFrame {
+        Ok(pending) => Ok(PendingFrame::Wgpu {
             pending,
             scale: dl.scale,
         }),

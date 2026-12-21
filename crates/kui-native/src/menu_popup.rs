@@ -402,6 +402,10 @@ impl DynShell<'_> {
                 macos_drop::detach(&self.panes[i].window);
                 macos_key::release(&self.panes[i].window);
             }
+            #[cfg(all(windows, feature = "dx11"))]
+            if let Some(device) = self.dx11.as_mut() {
+                device.detach(id);
+            }
             self.panes.remove(i);
             if let Some(j) = self.pane_of(owner) {
                 if had_keyboard {
@@ -697,23 +701,11 @@ impl DynShell<'_> {
         appear_at_once(&window);
         #[cfg(target_os = "macos")]
         macos_menu::exclude_from_windows_menu(&window);
-        let Some(gpu) = self.gpu.clone() else {
+        let Ok((renderer, applied)) = self.secondary_renderer(id, &window, Backdrop::Opaque) else {
             return false;
         };
-        let px = window.inner_size();
-        let renderer =
-            match kui_wgpu::Renderer::new_in_with(&gpu, window.clone(), px.width, px.height, false)
-            {
-                Ok(mut r) => {
-                    r.set_frame_latency(self.frame_latency);
-                    r
-                }
-                Err(err) => {
-                    eprintln!("kui: cannot draw a menu's window: {err}");
-                    return false;
-                }
-            };
-        let applied = crate::gui::backdrop::apply(&window, &renderer, Backdrop::Opaque);
+        // Attaching the popup may have switched the session to another GPU.
+        core.set_subpixel_text(self.subpixel);
         #[cfg(target_os = "macos")]
         macos_key::refuse_key(&window);
         core.env.window.id = id;
