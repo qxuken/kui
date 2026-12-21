@@ -17,6 +17,30 @@
 //! image (kind 3 with that image's texture bound in the atlas's place,
 //! a run of its own) and a registered fragment (a pipeline of its own).
 
+pub mod backdrop;
+pub mod groups;
+
+/// The ground's shader: one quad over the viewport, sampling the part of
+/// the picture `g.uv` names (`u0, v0, u1, v1`), opaque.
+pub const GROUND_SHADER: &str = r"
+struct G { uv: vec4<f32> }
+@group(0) @binding(0) var<uniform> g: G;
+@group(0) @binding(1) var t: texture_2d<f32>;
+@group(0) @binding(2) var s: sampler;
+struct V { @builtin(position) pos: vec4<f32>, @location(0) uv: vec2<f32> }
+@vertex fn vs(@builtin(vertex_index) i: u32) -> V {
+    let x = f32(i & 1u);
+    let y = f32((i >> 1u) & 1u);
+    var o: V;
+    o.pos = vec4<f32>(x * 2.0 - 1.0, 1.0 - y * 2.0, 0.0, 1.0);
+    o.uv = vec2<f32>(mix(g.uv.x, g.uv.z, x), mix(g.uv.y, g.uv.w, y));
+    return o;
+}
+@fragment fn fs(v: V) -> @location(0) vec4<f32> {
+    return vec4<f32>(textureSample(t, s, v.uv).rgb, 1.0);
+}
+";
+
 use crate::display::{Clip, Quad, QuadKind};
 
 /// The WGSL template both variants come from: lines prefixed `//DUAL:`

@@ -147,6 +147,27 @@ struct FragmentParams {
 #[derive(Clone)]
 pub struct Gpu(std::sync::Arc<GpuInner>);
 
+#[derive(Default)]
+struct DevicePolicy {
+    #[cfg(windows)]
+    runner_waits: bool,
+    private_dx12: bool,
+}
+
+impl DevicePolicy {
+    fn limits(&self, backend: wgpu::Backend) -> wgpu::Limits {
+        let mut limits = wgpu::Limits::default();
+        if self.private_dx12 && backend == wgpu::Backend::Dx12 {
+            // D3D12 allocates the whole descriptor heap up front. A
+            // cached image takes two descriptors (globals and texture),
+            // shared across its draws. Leave room for over 100k image
+            // bindings across windows, plus frame and effect bindings.
+            limits.max_non_sampler_bindings = 1 << 18;
+        }
+        limits
+    }
+}
+
 type FragmentCache = std::collections::HashMap<
     (u64, wgpu::TextureFormat),
     std::sync::Arc<std::sync::OnceLock<wgpu::RenderPipeline>>,
@@ -159,6 +180,8 @@ type ImageCache = std::collections::HashMap<u64, std::sync::Arc<ImageTexture>>;
 type TextureBinds = std::collections::HashMap<u64, TextureBind>;
 
 struct GpuInner {
+    #[cfg(windows)]
+    runner_waits: bool,
     /// Changes when another renderer can hold a stale texture binding.
     texture_epoch: std::sync::atomic::AtomicU64,
     #[cfg(test)]
@@ -367,8 +390,13 @@ impl Gpu {
         let try_backend = |desc, target| {
             let finish = &finish;
             async move {
-                let (gpu, surface) =
-                    Self::open_surface(wgpu::Instance::new(desc), target, options).await?;
+                let (gpu, surface) = Self::open_surface(
+                    wgpu::Instance::new(desc),
+                    target,
+                    options,
+                    DevicePolicy::default(),
+                )
+                .await?;
                 finish(gpu, surface).await
             }
         };
@@ -408,9 +436,10 @@ impl Gpu {
         instance: wgpu::Instance,
         target: wgpu::SurfaceTarget<'static>,
         options: GpuOptions,
+        policy: DevicePolicy,
     ) -> Result<(Self, wgpu::Surface<'static>), Box<dyn std::error::Error>> {
         let surface = instance.create_surface(target)?;
-        let gpu = Self::open(instance, Some(&surface), options).await?;
+        let gpu = Self::open(instance, Some(&surface), options, policy).await?;
         Ok((gpu, surface))
     }
 
@@ -427,7 +456,7 @@ impl Gpu {
         report_faults();
         let options = GpuOptions::default();
         let instance = wgpu::Instance::new(Self::instance_descriptor(options));
-        Self::open(instance, None, options).await
+        Self::open(instance, None, options, DevicePolicy::default()).await
     }
 
     /// A `Gpu` over a device the host opened itself — a game engine's —
@@ -452,6 +481,8 @@ impl Gpu {
             && features.contains(wgpu::Features::MAPPABLE_PRIMARY_BUFFERS)
             && std::env::var("KUI_MAPPED_FRAMES").as_deref() != Ok("0");
         Self(std::sync::Arc::new(GpuInner {
+            #[cfg(windows)]
+            runner_waits: false,
             instance,
             adapter,
             device,
@@ -521,6 +552,7 @@ impl Gpu {
         instance: wgpu::Instance,
         surface: Option<&wgpu::Surface<'static>>,
         options: GpuOptions,
+        policy: DevicePolicy,
     ) -> Result<Self, Box<dyn std::error::Error>> {
         let by_visual = Self::by_visual(options);
         let adapter = instance
@@ -532,8 +564,8 @@ impl Gpu {
         // On Windows a surface takes alpha only through the visual, and
         // only D3D12 presents through one (the backends were narrowed to
         // it above; this is the check that they held).
-        let alpha =
-            !cfg!(windows) || (by_visual && adapter.get_info().backend == wgpu::Backend::Dx12);
+        let backend = adapter.get_info().backend;
+        let alpha = !cfg!(windows) || (by_visual && backend == wgpu::Backend::Dx12);
         // Per-channel blending for LCD subpixel text, when the device has it.
         let dual_source = adapter
             .features()
@@ -542,7 +574,7 @@ impl Gpu {
         // GPU reads (backlog C53), on Metal: every Apple GPU shares memory
         // with the CPU, and `write_buffer`'s copy wakes the blit engine,
         // which holds ~70 MB for as long as frames keep coming.
-        let mapped_frames = adapter.get_info().backend == wgpu::Backend::Metal
+        let mapped_frames = backend == wgpu::Backend::Metal
             && adapter
                 .features()
                 .contains(wgpu::Features::MAPPABLE_PRIMARY_BUFFERS)
@@ -550,9 +582,9 @@ impl Gpu {
         let mut required_features = wgpu::Features::empty();
         required_features.set(wgpu::Features::DUAL_SOURCE_BLENDING, dual_source);
         required_features.set(wgpu::Features::MAPPABLE_PRIMARY_BUFFERS, mapped_frames);
-        let mut required_limits = wgpu::Limits::default();
+        let mut required_limits = policy.limits(backend);
         if cfg!(target_os = "android")
-            && adapter.get_info().backend == wgpu::Backend::Gl
+            && backend == wgpu::Backend::Gl
             && !adapter
                 .get_downlevel_capabilities()
                 .flags
@@ -571,6 +603,15 @@ impl Gpu {
             .request_device(&wgpu::DeviceDescriptor {
                 required_features,
                 required_limits,
+                // The default D3D12 heaps commit hundreds of MiB even
+                // for a tiny window. Start small and let them grow.
+                memory_hints: if backend == wgpu::Backend::Dx12
+                    && (surface.is_some() || policy.private_dx12)
+                {
+                    wgpu::MemoryHints::MemoryUsage
+                } else {
+                    wgpu::MemoryHints::default()
+                },
                 ..Default::default()
             })
             .await?;
@@ -589,8 +630,10 @@ impl Gpu {
             }
         });
         Ok(Self(std::sync::Arc::new(GpuInner {
+            #[cfg(windows)]
+            runner_waits: policy.runner_waits && backend == wgpu::Backend::Dx12,
             #[cfg(target_os = "macos")]
-            owned_metal: adapter.get_info().backend == wgpu::Backend::Metal,
+            owned_metal: backend == wgpu::Backend::Metal,
             instance,
             adapter,
             device,
@@ -1136,6 +1179,8 @@ struct QuadPipelines {
 /// atlas from `Core::output`; call [`Renderer::resize`] when the window
 /// changes size. The crate root has the whole sequence.
 pub struct Renderer {
+    #[cfg(windows)]
+    frame_ready: bool,
     gpu: Gpu,
     /// The window's surface; `None` for a [`Renderer::windowless`] one,
     /// which draws only into textures it is handed.
@@ -1327,26 +1372,7 @@ fn globals_binding(buf: &wgpu::Buffer) -> wgpu::BufferBinding<'_> {
     }
 }
 
-/// The ground's shader: one quad over the viewport, sampling the part of
-/// the picture `g.uv` names (`u0, v0, u1, v1`), opaque.
-const GROUND_SHADER: &str = r"
-struct G { uv: vec4<f32> }
-@group(0) @binding(0) var<uniform> g: G;
-@group(0) @binding(1) var t: texture_2d<f32>;
-@group(0) @binding(2) var s: sampler;
-struct V { @builtin(position) pos: vec4<f32>, @location(0) uv: vec2<f32> }
-@vertex fn vs(@builtin(vertex_index) i: u32) -> V {
-    let x = f32(i & 1u);
-    let y = f32((i >> 1u) & 1u);
-    var o: V;
-    o.pos = vec4<f32>(x * 2.0 - 1.0, 1.0 - y * 2.0, 0.0, 1.0);
-    o.uv = vec2<f32>(mix(g.uv.x, g.uv.z, x), mix(g.uv.y, g.uv.w, y));
-    return o;
-}
-@fragment fn fs(v: V) -> @location(0) vec4<f32> {
-    return vec4<f32>(textureSample(t, s, v.uv).rgb, 1.0);
-}
-";
+use kui_core::gpu::GROUND_SHADER;
 
 struct Samplers {
     linear: wgpu::Sampler,
@@ -1482,14 +1508,58 @@ impl Renderer {
         .await
     }
 
-    /// The private macOS runner never records indirect draws or dispatches.
+    #[cfg(any(windows, target_os = "macos"))]
+    fn runner_instance(options: GpuOptions) -> (wgpu::InstanceDescriptor, DevicePolicy) {
+        let mut desc = Gpu::instance_descriptor(options);
+        if std::env::var_os("WGPU_VALIDATION_INDIRECT_CALL").is_none() {
+            Self::direct_draws_only(&mut desc);
+        }
+        #[cfg(target_os = "macos")]
+        let policy = DevicePolicy::default();
+        #[cfg(windows)]
+        let policy = {
+            use wgpu::Dx12UseFrameLatencyWaitableObject as Wait;
+            // All windows on the instance must use the same wait policy.
+            let runner_waits = desc.backends.contains(wgpu::Backends::DX12)
+                && matches!(
+                    desc.backend_options.dx12.latency_waitable_object,
+                    Wait::Wait
+                )
+                && !std::env::var("KUI_FRAME_PACING").is_ok_and(|s| s.trim() == "0");
+            if runner_waits {
+                desc.backend_options.dx12.latency_waitable_object = Wait::DontWait;
+            }
+            DevicePolicy {
+                runner_waits,
+                private_dx12: true,
+            }
+        };
+        (desc, policy)
+    }
+
+    /// Prepare the private D3D12 device while the runner starts up.
+    ///
+    /// # Safety
+    /// The same restrictions as [`Self::new_for_native_runner`] apply.
+    #[cfg(windows)]
+    #[doc(hidden)]
+    pub unsafe fn prepare_native_gpu(options: GpuOptions) -> Option<Gpu> {
+        let (desc, policy) = Self::runner_instance(options);
+        if desc.backends != wgpu::Backends::DX12 {
+            return None;
+        }
+        report_faults();
+        pollster::block_on(Gpu::open(wgpu::Instance::new(desc), None, options, policy)).ok()
+    }
+
+    /// The private native runner never records indirect draws or dispatches.
     /// Skip building wgpu's otherwise unused indirect-validation pipelines.
     ///
     /// # Safety
     /// Only use the resulting device inside the runner. No indirect command
     /// may be encoded on it, including through a clone or a second window.
     /// Never expose this renderer, device or queue to application code.
-    #[cfg(target_os = "macos")]
+    #[cfg(any(windows, target_os = "macos"))]
     #[doc(hidden)]
     pub async unsafe fn new_for_native_runner(
         target: impl Into<wgpu::SurfaceTarget<'static>>,
@@ -1497,15 +1567,19 @@ impl Renderer {
         height: u32,
         options: GpuOptions,
     ) -> Result<Self, Box<dyn std::error::Error>> {
-        let mut desc = Gpu::instance_descriptor(options);
-        if std::env::var_os("WGPU_VALIDATION_INDIRECT_CALL").is_none() {
-            Self::direct_draws_only(&mut desc);
-        }
-        Self::open_window(target.into(), width, height, options, desc).await
+        report_faults();
+        let (desc, policy) = Self::runner_instance(options);
+        let (gpu, surface) =
+            Gpu::open_surface(wgpu::Instance::new(desc), target.into(), options, policy).await?;
+        Self::for_surface(gpu, surface, width, height, options.transparent).await
     }
 
-    #[cfg(target_os = "macos")]
+    #[cfg(any(windows, target_os = "macos"))]
     fn direct_draws_only(desc: &mut wgpu::InstanceDescriptor) {
+        #[cfg(windows)]
+        let backend = wgpu::Backends::DX12;
+        #[cfg(target_os = "macos")]
+        let backend = wgpu::Backends::METAL;
         // Preserve validation runs and any alternate backend configuration.
         if !desc
             .flags
@@ -1513,7 +1587,7 @@ impl Renderer {
             && desc
                 .backends
                 .intersection(wgpu::Instance::enabled_backend_features())
-                == wgpu::Backends::METAL
+                == backend
         {
             desc.flags
                 .remove(wgpu::InstanceFlags::VALIDATION_INDIRECT_CALL);
@@ -1788,6 +1862,8 @@ impl Renderer {
         // and a validation error on the frame's second fragment.
         let uniform_align = device.limits().min_uniform_buffer_offset_alignment;
         let mut renderer = Self {
+            #[cfg(windows)]
+            frame_ready: false,
             #[cfg(target_os = "macos")]
             metal_encoder: if surface.is_some()
                 && gpu.0.owned_metal
@@ -2762,12 +2838,57 @@ impl Renderer {
         Ok(())
     }
 
+    #[cfg(windows)]
+    fn wait_dx12(&mut self, timeout_ms: u32) -> Result<(), RenderError> {
+        use windows::Win32::{
+            Foundation::{WAIT_OBJECT_0, WAIT_TIMEOUT},
+            System::Threading::WaitForSingleObject,
+        };
+        if !self.gpu.0.runner_waits || self.frame_ready {
+            return Ok(());
+        }
+        let surface = self.surface.as_ref().ok_or(RenderError::Skip)?;
+        // SAFETY: the HAL guard keeps the surface live. Only this
+        // renderer can reconfigure it, and we neither store nor close
+        // the borrowed handle. The instance uses DontWait so wgpu
+        // won't consume the same signal during acquisition.
+        let result = unsafe {
+            let dx = surface
+                .as_hal::<wgpu::hal::api::Dx12>()
+                .ok_or(RenderError::Reconfigure)?;
+            let handle = dx.waitable_handle().ok_or(RenderError::Reconfigure)?;
+            WaitForSingleObject(handle, timeout_ms)
+        };
+        match result {
+            WAIT_OBJECT_0 => {
+                self.frame_ready = true;
+                Ok(())
+            }
+            WAIT_TIMEOUT => Err(RenderError::Skip),
+            _ => Err(RenderError::Reconfigure),
+        }
+    }
+
+    /// Move the swapchain wait ahead of the next turn of the event loop.
+    /// Keep only the signal across ResizeBuffers. Holding a texture would
+    /// prevent resizing, and dropping it would lose the signal.
+    #[cfg(windows)]
+    #[doc(hidden)]
+    pub fn wait_for_animation(&mut self) {
+        if self.frame_latency() == 1 && !self.gpu.lost() {
+            // A stalled display falls back to the ordinary acquire.
+            let _ = self.wait_dx12(32);
+        }
+    }
+
     fn present_display_list(&mut self, dl: &DisplayList) -> Result<RenderReport, RenderError> {
         let prep = self.prepare(dl);
 
         // Acquiring the swapchain image is where vsync backpressure blocks;
         // report it separately so latency graphs show pacing vs work.
         let t_wait = Instant::now();
+        #[cfg(windows)]
+        self.wait_dx12(1000)?;
         let surface = self.surface.as_ref().expect("checked above");
         let frame = match surface.get_current_texture() {
             wgpu::CurrentSurfaceTexture::Success(f)
@@ -2803,6 +2924,10 @@ impl Renderer {
         self.draw(&mut encoder, dl, &prep, &surface_view);
         self.submit(encoder.finish());
         self.gpu.queue().present(frame);
+        #[cfg(windows)]
+        {
+            self.frame_ready = false;
+        }
         Ok(RenderReport { vsync_wait_ms })
     }
 
@@ -4083,22 +4208,44 @@ mod tests {
         assert_eq!(super::format_label(&mut buf, 1, 0), "kui.window.1.frame.0");
     }
 
-    #[cfg(target_os = "macos")]
+    #[cfg(any(windows, target_os = "macos"))]
     #[test]
-    fn private_metal_runner_only_omits_unused_indirect_pipelines() {
+    fn private_runner_only_omits_unused_indirect_pipelines() {
         use wgpu::InstanceFlags as Flags;
         let mut desc = wgpu::InstanceDescriptor::new_without_display_handle();
-        desc.backends = wgpu::Backends::METAL;
+        desc.backends = if cfg!(windows) {
+            wgpu::Backends::DX12
+        } else {
+            wgpu::Backends::METAL
+        };
         desc.flags = Flags::DEBUG | Flags::VALIDATION_INDIRECT_CALL;
         super::Renderer::direct_draws_only(&mut desc);
         assert_eq!(desc.flags, Flags::DEBUG);
         desc.flags = Flags::VALIDATION | Flags::VALIDATION_INDIRECT_CALL;
         super::Renderer::direct_draws_only(&mut desc);
         assert!(desc.flags.contains(Flags::VALIDATION_INDIRECT_CALL));
+        desc.flags = Flags::GPU_BASED_VALIDATION | Flags::VALIDATION_INDIRECT_CALL;
+        super::Renderer::direct_draws_only(&mut desc);
+        assert!(desc.flags.contains(Flags::VALIDATION_INDIRECT_CALL));
         desc.backends = wgpu::Backends::VULKAN;
         desc.flags = Flags::VALIDATION_INDIRECT_CALL;
         super::Renderer::direct_draws_only(&mut desc);
         assert!(desc.flags.contains(Flags::VALIDATION_INDIRECT_CALL));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn only_the_private_dx12_device_gets_a_smaller_descriptor_heap() {
+        let (_, policy) = Renderer::runner_instance(GpuOptions::default());
+        let defaults = wgpu::Limits::default();
+        assert_eq!(
+            DevicePolicy::default().limits(wgpu::Backend::Dx12),
+            defaults
+        );
+        assert_eq!(policy.limits(wgpu::Backend::Vulkan), defaults);
+        let mut expected = defaults;
+        expected.max_non_sampler_bindings = 262_144;
+        assert_eq!(policy.limits(wgpu::Backend::Dx12), expected);
     }
 
     use super::*;
@@ -4726,7 +4873,7 @@ mod tests {
     #[test]
     fn the_backdrop_shader_validates() {
         use wgpu::naga::valid::{Capabilities, ValidationFlags, Validator};
-        let src = include_str!("backdrop.wgsl");
+        let src = kui_core::gpu::backdrop::SHADER;
         let module = wgpu::naga::front::wgsl::parse_str(src)
             .unwrap_or_else(|e| panic!("{}", e.emit_to_string(src)));
         Validator::new(ValidationFlags::all(), Capabilities::empty())
