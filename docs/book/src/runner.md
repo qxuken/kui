@@ -234,6 +234,22 @@ window gets from the OS — `kui.input.key("tab")`,
 the next frame, so a timer step that presses Tab and a view that prints
 `env.focus` a step later read the frame after it.
 
+## Desktop audio streams
+
+The desktop runner can capture and play raw PCM. Call
+`kui.audio.devices("input")` or `kui.audio.devices("output")` for a
+list of devices, then pass an ID to `kui.audio.open_input({device = id})`
+or `kui.audio.open_output({device = id})`. Leaving out the options uses
+the system default. Open the microphone in response to a user action.
+
+A timer can poll `stream:status().levels` for each channel's peak and RMS.
+`input:read()` returns interleaved 32-bit little-endian floats as a binary
+string. `output:write(bytes)` returns the number of whole frames queued.
+Close each stream with `stream:close()` when finished. To see a working
+recorder with two device selectors, run `kui run examples/lua/features/audio`
+from the repository. The [runner reference](https://github.com/qxuken/kui/blob/main/crates/kui-cli/README.md#desktop-audio)
+covers formats, device errors, and routing UI sounds.
+
 ## Open a recording or a shared app
 
 Start Kui Desktop with `kui desktop`. Choose a file with ⌘O on macOS or

@@ -938,3 +938,22 @@ function view() return column{row{role="button",label="Go",width=120,height=40,o
         text(&output)
     );
 }
+
+#[test]
+fn audio_is_unavailable_under_the_virtual_clock() {
+    let root = app(&[(
+        "test/main.lua",
+        r#"
+        local t = require("kui.test")
+        t.it("isolates audio hardware", function()
+            for _, call in ipairs({"try_devices", "try_open_input", "try_open_output", "try_set_output"}) do
+                local ok, _, code = kui.audio[call](call == "try_devices" and "input" or nil)
+                t.expect(ok):to_be(false)
+                t.expect(code):to_be("unavailable")
+            end
+        end)
+    "#,
+    )]);
+    let output = run(root.path(), &[]);
+    assert!(output.status.success(), "{}", text(&output));
+}

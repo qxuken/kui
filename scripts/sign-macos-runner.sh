@@ -13,6 +13,7 @@ binary=$1
 volume=$2
 app="$volume/Kui.app"
 dmg=$3
+entitlements="$(dirname "$0")/../packaging/desktop/audio-input.plist"
 [[ -f "$binary" && -d "$app" ]] || { echo "Missing runner or Kui.app" >&2; exit 1; }
 
 create_image() {
@@ -22,7 +23,7 @@ create_image() {
 
 # Only an explicit local build may skip Developer ID and notarization.
 if [[ ${4:-} == --ad-hoc ]]; then
-    codesign --force --sign - "$app"
+    codesign --force --sign - --entitlements "$entitlements" "$app"
     create_image
     hdiutil verify "$dmg"
     exit 0
@@ -70,8 +71,8 @@ rm "$work_dir/certificate.p12"
 # list, even with --keychain. Keep the defaults for certificate-chain lookup.
 security list-keychains -d user -s "$keychain" "${original_keychains[@]}"
 sign=(codesign --force --sign "$MACOS_SIGN_IDENTITY" --keychain "$keychain" --timestamp)
-"${sign[@]}" --identifier dev.qxuken.kui --options runtime "$binary"
-"${sign[@]}" --options runtime "$app"
+"${sign[@]}" --identifier dev.qxuken.kui --options runtime --entitlements "$entitlements" "$binary"
+"${sign[@]}" --options runtime --entitlements "$entitlements" "$app"
 codesign --verify --strict --verbose=2 "$binary"
 codesign --verify --strict --verbose=2 "$app"
 

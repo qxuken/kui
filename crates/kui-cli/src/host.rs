@@ -421,6 +421,7 @@ impl Runner {
             let initialize = self.lua.create_function(|lua, ()| init(lua))?;
             reload.call::<()>((chunk, self.baseline.borrow().clone(), initialize))
         })();
+        modules::audio::after_reload(&self.lua);
         match result {
             Ok(()) => {
                 kui_lua::root_moved(&self.lua);
@@ -689,6 +690,7 @@ pub fn finish(lua: &Lua, shared: &Shared) {
     {
         shared.task_error(format!("on_exit: {e}"));
     }
+    modules::audio::close_all(lua);
     shared.shutdown();
 }
 

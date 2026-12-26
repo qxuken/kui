@@ -10,6 +10,7 @@ use mlua::{Lua, Table};
 
 use crate::ops::Ops;
 
+pub mod audio;
 pub mod crypto;
 pub mod formats;
 pub mod fs;
@@ -27,6 +28,7 @@ pub mod worker;
 pub struct Shared {
     pub ops: Ops,
     pub run: Arc<crate::context::RunContext>,
+    pub audio_output: std::sync::OnceLock<kui_native::audio::OutputRoute>,
     pub input: Mutex<Option<kui_native::HeadlessInput>>,
     /// The app's folder: what a relative path is read against.
     pub dir: PathBuf,
@@ -111,6 +113,7 @@ impl Shared {
         let children = run.children.clone();
         Arc::new(Shared {
             run,
+            audio_output: Default::default(),
             input: Mutex::default(),
             timers: timer::Timers::new(ops.clone()),
             ops,
@@ -467,6 +470,7 @@ pub fn install(lua: &Lua, shared: Arc<Shared>) -> mlua::Result<()> {
     process::install(lua, &kui)?;
     http::install(lua, &kui)?;
     input::install(lua, &kui)?;
+    audio::install(lua, &kui)?;
     crate::testing::ui::install(lua, &kui)?;
     sqlite::install(lua, &kui)?;
     worker::install(lua, &kui)?;
