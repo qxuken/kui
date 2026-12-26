@@ -8,6 +8,16 @@ use std::path::{Path, PathBuf};
 
 fn main() {
     let root = PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").unwrap()).join("../..");
+    // The standalone runner and its renamed clones have no .app bundle
+    // from which macOS can read the microphone purpose string.
+    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("macos") {
+        let info = root.join("packaging/desktop/runner-info.plist");
+        println!("cargo:rerun-if-changed={}", info.display());
+        println!(
+            "cargo:rustc-link-arg-bin=kui=-Wl,-sectcreate,__TEXT,__info_plist,{}",
+            info.display()
+        );
+    }
     let mut files: Vec<(String, PathBuf)> = vec![
         ("props.md".into(), root.join("docs/props.md")),
         ("howto.md".into(), root.join("docs/howto.md")),

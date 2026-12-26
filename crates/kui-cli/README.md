@@ -160,7 +160,9 @@ is a response, a refused connection is `false`. The `try_` forms:
 `dispatch`; `decode` of `kui.base64` and `kui.hex`; `kui.crypto`'s
 `encrypt`, `decrypt`, `pbkdf2`, `argon2`, `hash_password`,
 `verify_password`;
-`kui.secrets`' `get`, `set`, `delete`.
+`kui.secrets`' `get`, `set`, `delete`. The `kui.audio` module also provides
+`try_` forms for all four functions and for the stream methods `read`,
+`write` and `status`.
 
 The codes are one set across the runner, named alike on every OS where
 the messages are each OS's own:
@@ -220,6 +222,7 @@ A `try_transaction` whose function raised a database's error (a plain
 | `kui.http.get/post/...(url, opts)` *waits* | `{ status, ok, headers, body, json }`; `opts` takes `headers`, `json` or `body`, and `timeout` in milliseconds (30,000 by default) for the whole request; `pins = { "sha256/<base64 SPKI digest>", ... }` restricts HTTPS to the listed server public keys; `pin_file` reads a certificate from a path instead; `ca_file` adds trusted CAs from a PEM bundle (see below). |
 | `kui.http.serve{ port, static }` | `s:get("/api/items/:id", function(req) ... end)`; each request is a task. |
 | `kui.sqlite.open(path)` | `db:query`, `db:first`, `db:exec` *wait*; `db:transaction(fn)`. |
+| [`kui.audio.devices`, `open_input`, `open_output`, `set_output`](#desktop-audio) | Desktop audio devices, raw PCM streams, live peak and RMS levels, and routing for UI sounds. |
 | `kui.trace.open(path, { message })` | A recording (`.kuitrace`, ADR 0075) as channels: `rec.spans` (Kit's waterfall's `bars`), `rec.frames`, `rec.instants` (its `marks`); `rec:frame(row)`, `rec:span(row)`, `rec:stats(first, last)`, `rec:series(name)`; `rec:filter{ origins, name, hide_names, min_us, verdicts, hide_unchanged, where }` (`where`, a function handed each span). The file is watched: as it grows, `update` gets `message`, and `rec:poll()` appends what came. |
 | `rec:query(operation, opts)` | The shared Rust exploration results (ADR 0078). `first_frame`/`last_frame` select recorded numbers, `from_ms`/`to_ms` select time, `sort`/`descending` order lists, and `limit`/`all` control completeness. Active filters apply; `rec:frame_id(id)` and `rec:span_id(id)` resolve stable references independently. `rec:readings(from_ms, to_ms)` returns the viewer's complete tables over the expanded frame scope. [Examples](../../tools/kui-perf/README.md#explore-from-the-terminal). |
 | `kui.worker(path, handler)` | A module on a thread of its own: `w:dispatch(msg)` reaches its `on_message`; what it dispatches reaches `handler` (or `update`). A channel in a message crosses without a copy. |
@@ -455,6 +458,100 @@ and module cache. It discards queued callbacks from the failed load and stops
 its new workers and servers. File writes, other external effects and changes
 inside native objects cannot be undone. Put work that should begin only after
 a reload succeeds in `kui.spawn`.
+
+### Desktop audio
+
+Run [Sound check](../../examples/lua/features/audio/main.lua) with
+`kui run examples/lua/features/audio`. Choose a microphone and playback
+device, record up to three seconds in memory, then play the clip.
+The example uses the first input channel and copies it to every output
+channel. It only opens the microphone when you press Record.
+
+`kui.audio.devices("input")` and `kui.audio.devices("output")` return
+fresh lists of `{ id, name, default }`. Display the name and keep the
+opaque ID for selection. Omit `device` to use the system default.
+An explicit ID that disappears fails to open. Refresh the list and let
+the user choose again.
+
+```lua
+-- Inside a kui.spawn task started by a user action
+local ok, mic, code = kui.audio.try_open_input({ device = selected_id })
+if not ok then
+  print(code, mic)  -- e.g. "denied" and the OS message
+  return
+end
+local timer = kui.timer.every(25, function()
+  local s = mic:status()
+  if s.error then
+    kui.dispatch({ kind = "audio_error", message = s.error })
+    return
+  end
+  local pcm = mic:read()  -- consume all currently buffered frames
+  local frames = #pcm // (4 * s.channels)
+  kui.dispatch({ kind = "meter", levels = s.levels, frames = frames })
+end)
+-- Keep this function and call it on Stop or audio_error.
+local function stop()
+  timer:cancel()
+  mic:close()
+end
+```
+
+Both `open_input(opts)` and `open_output(opts)` start an independent
+stream. All options are optional. `sample_rate` (Hz) and `channels`
+default to the selected device's format. Explicit values must be
+supported by the device. `capacity_frames` sizes the application queue
+(default 8192 frames, maximum 4,194,304 samples across all channels).
+The four module calls wait. Use `kui.spawn` to keep the window responsive
+during discovery, device setup and permission prompts. Outside a task
+these calls block. Reads, writes and status checks never wait for audio.
+Explicit PCM streams work in desktop scripts and `--headless` runs.
+Under `kui test` hardware access returns `unavailable`.
+
+A frame contains one sample per channel. PCM is a Lua binary string of
+interleaved little-endian 32-bit floats (`f32le`). Use `string.unpack("<f", pcm)`
+to inspect the first sample of a nonempty buffer. `mic:read(max_frames)`
+returns up to that many frames immediately, or an empty string when
+none are ready. `out:write(pcm)` accepts whole frames and returns the
+number queued. Keep any remainder for the next call. For example, with
+a clip whose rate and channels match the output stream, call this from
+a timer until `pump` returns true, then close the stream. The app queue
+can empty while the device still has audio to play. `drained` waits for
+the estimated playback time of the last submitted frame.
+
+```lua
+local out = kui.audio.open_output({ device = speaker_id, sample_rate = rate, channels = channels })
+local pos = 1
+local function pump(clip)
+  local s = out:status()
+  if s.error then error(s.error) end
+  if pos > #clip then return s.drained end
+  local stride = 4 * s.channels
+  local n = out:write(clip:sub(pos, pos + s.free_frames * stride - 1))
+  pos = pos + n * stride
+  return false
+end
+```
+
+`stream:status()` reports `direction`, the opening `device` ID and `name`,
+`format`, `sample_rate`, `channels`, `capacity_frames`, `queued_frames` and
+`free_frames`. Each entry of `levels` gives linear `peak` and `rms` for
+one channel of the latest device callback (1 is full scale). Output
+samples are clipped to the range −1 to 1. Non-finite samples become zero.
+Meters keep updating even if the input queue fills. `frames` counts all
+device frames, `dropped_frames` counts new input frames lost to a full
+queue, `silent_frames` counts output frames filled with silence, and
+`xruns` counts driver-reported overruns and underruns. A terminal
+`error` means the stream needs reopening. `close()` stops immediately
+and may be called repeatedly. Lua's `<close>` also works.
+
+For existing UI sounds in the main windowed state, call
+`kui.audio.set_output(id)` or `kui.audio.set_output()` to restore system
+routing. The change applies when all playbacks are idle, so stop loops
+first. If an explicitly selected UI output disconnects, playback fails
+on that device until you select an available output or restore system
+routing. Each PCM stream has its own device and meters. `env.audio`
+continues to describe UI sound playback.
 
 ## The manifest
 

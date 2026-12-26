@@ -3047,8 +3047,8 @@ fn packer(name: &str) -> PathBuf {
     )
 }
 
-// Exercise the real CLI and ZIP writer, with a stand-in for Apple's network service.
-#[cfg(target_os = "linux")]
+// Exercise the real CLI and ZIP writer with stand-ins for both signing tools.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
 fn pack_macos_signs_before_archiving_and_stops_on_notary_failure() {
     use kui_runner::archive::ZipReader;
@@ -3056,9 +3056,11 @@ fn pack_macos_signs_before_archiving_and_stops_on_notary_failure() {
 
     let dir = packer("pack-macos-signing");
     let tools = tempfile::tempdir().unwrap();
-    let certificate = tools.path().join("certificate with spaces");
-    let password = tools.path().join("password file");
-    let api_key = tools.path().join("api key");
+    // The signer gets canonical paths. On macOS /var is a symlink.
+    let credentials = tools.path().canonicalize().unwrap();
+    let certificate = credentials.join("certificate with spaces");
+    let password = credentials.join("password file");
+    let api_key = credentials.join("api key");
     for path in [&certificate, &password, &api_key] {
         std::fs::write(path, "fixture").unwrap();
     }
@@ -3072,12 +3074,29 @@ test -s "$bundle/Contents/MacOS/Packer"
 test -s "$bundle/Contents/Info.plist"
 test -s "$bundle/Contents/Resources/app.zip"
 seal="$bundle/Contents/seal"
+check_audio() {
+  test -s "$1"
+  while read -r line; do
+    case "$line" in *com.apple.security.device.audio-input*) return 0 ;; esac
+  done < "$1"
+  exit 1
+}
 case "$1" in
+  --force)
+    test "$#" = 7 && test "$5" = --entitlements || exit 1
+    check_audio "$6"
+    echo adhoc > "$seal" ;;
   sign)
-    if [ "$#" = 2 ]; then echo adhoc > "$seal"; exit; fi
-    test "$#" = 7 && test "$2" = --for-notarization && test "$3" = --p12-file &&
+    if [ "$#" = 4 ]; then
+      test "$2" = --entitlements-xml-path
+      check_audio "$3"
+      echo adhoc > "$seal"
+      exit
+    fi
+    test "$#" = 9 && test "$2" = --for-notarization && test "$3" = --p12-file &&
       test "$4" = "$MACOS_P12_FILE" && test "$5" = --p12-password-file &&
-      test "$6" = "$MACOS_P12_PASSWORD_FILE" || exit 1
+      test "$6" = "$MACOS_P12_PASSWORD_FILE" && test "$7" = --entitlements-xml-path || exit 1
+    check_audio "$8"
     echo developer-id > "$seal" ;;
   notary-submit)
     test "$#" = 5 && test "$2" = --api-key-file && test "$3" = "$APPLE_NOTARY_API_KEY_FILE" &&
@@ -3090,6 +3109,7 @@ esac
     )
     .unwrap();
     std::fs::set_permissions(&signer, std::fs::Permissions::from_mode(0o755)).unwrap();
+    std::fs::copy(&signer, tools.path().join("codesign")).unwrap();
     for (folder, notarize, fail) in [
         ("local", false, false),
         ("release", true, false),
@@ -3134,6 +3154,16 @@ esac
             assert!(!output.join("SHA256SUMS").exists());
         } else {
             let zip = ZipReader::open_file(&path).unwrap();
+            let plist = zip
+                .get("Packer.app/Contents/Info.plist")
+                .unwrap()
+                .read()
+                .unwrap();
+            assert!(
+                String::from_utf8(plist)
+                    .unwrap()
+                    .contains("NSMicrophoneUsageDescription")
+            );
             let seal = zip.get("Packer.app/Contents/seal").unwrap().read().unwrap();
             assert_eq!(
                 seal,
@@ -5826,4 +5856,86 @@ fn throwing_worker_message_reaches_the_parent_instead_of_parking() {
         "{}",
         out(&result)
     );
+}
+
+#[test]
+fn audio_rejects_invalid_options_before_opening_a_device() {
+    let dir = app(
+        "audio-options",
+        &[(
+            "main.lua",
+            r#"
+        local a = kui.audio
+        local function rejects(f, arg, expected)
+            local ok, message, code = f(arg)
+            assert(not ok and #message > 0 and code == expected, tostring(code))
+        end
+        rejects(a.try_devices, "both", "invalid")
+        rejects(a.try_open_input, {device_id="typo"}, "invalid")
+        rejects(a.try_open_input, {channels=0}, "invalid")
+        rejects(a.try_open_output, {sample_rate=-1}, "invalid")
+        rejects(a.try_open_output, {capacity_frames=math.maxinteger}, "invalid")
+        rejects(a.try_set_output, nil, "unavailable") -- no window
+        assert(not pcall(a.open_input, {capacity_frames=0}))
+        local returned = false
+        kui.spawn(function()
+            rejects(a.try_open_input, {capacity_frames=0}, "invalid")
+            assert(returned, "device setup must yield inside a task")
+            print("audio options checked")
+            kui.exit(0)
+        end)
+        returned = true
+        function view() return column{} end
+    "#,
+        )],
+    );
+    let output = kui(&dir, &["run", "--headless"], 15);
+    let text = out(&output);
+    assert!(
+        output.status.success() && text.contains("audio options checked"),
+        "{text}"
+    );
+}
+
+#[test]
+#[ignore = "requires an audio output device, writes silence only"]
+fn audio_output_stream_accepts_frames_and_drains() {
+    let dir = app(
+        "audio-output",
+        &[(
+            "main.lua",
+            r#"
+        local a = kui.audio
+        local id
+        for _, d in ipairs(a.devices("output")) do
+            if d.default then id = d.id end
+        end
+        local s <close> = a.open_output{ device=assert(id), capacity_frames=256 }
+        local st = s:status()
+        assert(st.device == id and st.format == "f32le" and st.sample_rate > 0)
+        assert(s:write(string.rep(string.pack("<f", 0), 512 * st.channels)) == 256)
+        local ok, _, code = s:try_write("x")
+        assert(not ok and code == "invalid")
+        ok, _, code = s:try_read()
+        assert(not ok and code == "invalid")
+        repeat
+            kui.sleep(20)
+            st = s:status()
+            assert(not st.error, st.error)
+        until st.drained and st.frames > 256
+        assert(st.free_frames == 256 and st.silent_frames > 0)
+        assert(#st.levels == st.channels and st.levels[1].peak == 0)
+        s:close()
+        s:close()
+        ok, _, code = s:try_status()
+        assert(not ok and code == "closed")
+        local success, err = pcall(function() s:status() end)
+        assert(not success and type(err) == "string" and kui.__code_of(err) == "closed")
+        assert(not err:find("stack traceback"))
+        kui.exit(0)
+    "#,
+        )],
+    );
+    let output = kui(&dir, &["run", "--headless"], 15);
+    assert!(output.status.success(), "{}", out(&output));
 }

@@ -2340,6 +2340,7 @@ dependencies = [
  "pollster 1.0.1",
  "rfd",
  "roxmltree 0.21.2",
+ "rtrb",
  "spellkit",
  "sys-locale",
  "tempfile",

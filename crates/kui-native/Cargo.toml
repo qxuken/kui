@@ -34,6 +34,7 @@ accesskit_winit = { version = "0.34", optional = true }
 # The audio device behind the core's audio commands (feature `audio`, on by
 # default). Default features are trimmed: no realtime-priority dbus
 # (libdbus), no streaming formats — decoding covers wav/ogg/mp3/flac.
+rtrb = { version = "0.4", optional = true }
 kira = { version = "0.12", default-features = false, features = ["cpal", "mp3", "ogg", "vorbis", "flac", "wav", "pcm"], optional = true }
 # The platform's Open / Save / folder dialogs (backlog C51), shown by the
 # runner when an app asks. On Linux through the XDG desktop portal (no GTK).
@@ -80,9 +81,9 @@ image-codecs = ["dep:image", "dep:image-webp", "dep:png", "dep:gif"]
 tracing = ["dep:tracing", "kui-core/tracing"]
 # Reference scenes for checking the other bindings against the native host.
 conformance = ["kui-core/conformance"]
-# Play sounds through kira/cpal. Off: audio commands are dropped, the UI
+# Play sounds and stream PCM through kira/cpal. Off: audio commands are dropped, the UI
 # runs the same, and the crate links no audio libraries (ALSA on Linux).
-audio = ["gui", "dep:kira"]
+audio = ["gui", "dep:kira", "dep:rtrb"]
 # `#[derive(Message)]`: a Rust app's own message enum to and from the
 # plain-data payload, so `on_click(Msg::Save)` and `ev.message::<Msg>()`
 # replace building and picking apart `Value`s by string (backlog C50). On by

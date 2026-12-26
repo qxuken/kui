@@ -80,7 +80,11 @@ fn kui_decls() -> String {
     match KUI_DECLS[start..].find("\nend\n") {
         Some(rel) => {
             let at = start + rel + 1;
-            format!("{}{}\n{}", &KUI_DECLS[..at], RUNNER_DECLS, &KUI_DECLS[at..])
+            // Teal shares the name kui.audio between the widget's props
+            // and the runner module. Extend the record only in the runner.
+            let body =
+                KUI_DECLS[..at].replace("record audio is Props", "record audio is Props, AudioApi");
+            format!("{body}{RUNNER_DECLS}\n{}", &KUI_DECLS[at..])
         }
         None => KUI_DECLS.to_string(),
     }
@@ -223,6 +227,31 @@ pub fn check(dir: &Path, files: &[PathBuf]) -> Result<Vec<Problem>, String> {
 
 #[cfg(test)]
 mod decls_tests {
+    #[test]
+    fn audio_streams_and_widget_props_share_the_runner_namespace() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("main.tl");
+        std::fs::write(
+            &file,
+            r#"
+            local props: kui.audio = {src = 1, loop = true}
+            local node: kui.Node = audio(props)
+            local mic = kui.audio.open_input({device = kui.audio.devices("input")[1].id})
+            local status = mic:status()
+            local peak: number = status.levels[1].peak
+            local out = kui.audio.open_output({sample_rate = status.sample_rate, channels = status.channels})
+            local frames: integer = out:write(mic:read(512))
+            out:close()
+            mic:close()
+            local reset: boolean = kui.audio.set_output()
+            "#,
+        )
+        .unwrap();
+        if let Some(problem) = super::check(dir.path(), &[file]).unwrap().first() {
+            panic!("{}:{} {}", problem.line, problem.col, problem.msg);
+        }
+    }
+
     /// `kui check` runs read the declarations folder another run is
     /// writing — the tests run eight at once, an editor's check beside the
     /// command line's — and a reader never sees a file part written:

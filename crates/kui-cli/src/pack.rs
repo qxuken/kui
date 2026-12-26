@@ -520,7 +520,14 @@ fn app(
     put(&format!("MacOS/{name}"), &runner, 0o755)?;
     put("Resources/app.zip", &archive, 0o644)?;
     put("Resources/AppIcon.icns", &crate::icons::icns(icon), 0o644)?;
-    sign_macos_app(&bundle, notary)?;
+    // Keep the signing input outside the bundle and its archive.
+    let entitlements = build.path().join("audio-input.plist");
+    std::fs::write(
+        &entitlements,
+        include_bytes!("../../../packaging/desktop/audio-input.plist"),
+    )
+    .map_err(|e| format!("{}: {e}", entitlements.display()))?;
+    sign_macos_app(&bundle, &entitlements, notary)?;
     let mut zip = ZipWriter::new();
     zip_tree(&mut zip, build.path(), &bundle)?;
     let bytes = zip.finish(0, b"").map_err(|e| e.to_string())?;
@@ -572,7 +579,11 @@ impl MacNotary {
     }
 }
 
-fn sign_macos_app(bundle: &Path, notary: Option<&MacNotary>) -> Result<(), String> {
+fn sign_macos_app(
+    bundle: &Path,
+    entitlements: &Path,
+    notary: Option<&MacNotary>,
+) -> Result<(), String> {
     let run = |cmd: &mut Command| -> Result<(), String> {
         // Stream the signing diagnostics and Apple's submission ID to the CI log.
         let program = cmd.get_program().to_string_lossy().into_owned();
@@ -592,15 +603,27 @@ fn sign_macos_app(bundle: &Path, notary: Option<&MacNotary>) -> Result<(), Strin
             .args(["sign", "--for-notarization", "--p12-file"])
             .arg(&creds.certificate)
             .arg("--p12-password-file")
-            .arg(&creds.password))?;
+            .arg(&creds.password)
+            .arg("--entitlements-xml-path")
+            .arg(entitlements))?;
         run(Command::new("rcodesign")
             .args(["notary-submit", "--api-key-file"])
             .arg(&creds.api_key)
             .arg("--staple"))?;
     } else if cfg!(target_os = "linux") {
-        run(Command::new("rcodesign").arg("sign"))?;
+        run(Command::new("rcodesign")
+            .args(["sign", "--entitlements-xml-path"])
+            .arg(entitlements))?;
     } else if cfg!(target_os = "macos") {
-        run(Command::new("codesign").args(["--force", "--sign", "-", "--timestamp=none"]))?;
+        run(Command::new("codesign")
+            .args([
+                "--force",
+                "--sign",
+                "-",
+                "--timestamp=none",
+                "--entitlements",
+            ])
+            .arg(entitlements))?;
     }
     Ok(())
 }
@@ -673,6 +696,7 @@ fn info_plist(project: &Project, exe: &str, version: &str) -> String {
   <key>CFBundleShortVersionString</key><string>{version}</string>
   <key>CFBundleVersion</key><string>{version}</string>
   <key>LSMinimumSystemVersion</key><string>12.0</string>
+  <key>NSMicrophoneUsageDescription</key><string>{name} uses the microphone to record audio and measure live input levels.</string>
   <key>NSHighResolutionCapable</key><true/>
   <key>NSSupportsAutomaticGraphicsSwitching</key><true/>
 </dict>
