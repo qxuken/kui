@@ -351,6 +351,7 @@ pub enum TextAa {
 pub fn app(title: &str) -> Launcher {
     Launcher {
         title: title.to_string(),
+        audio: audio::Audio::new(),
         chrome: Chrome::Native,
         size: (960.0, 640.0),
         min_size: None,
@@ -381,6 +382,7 @@ type CoreSetup = Box<dyn FnOnce(&mut Core)>;
 /// window and runs the event loop, [`Launcher::open`] opens it and hands the
 /// loop back as a [`PumpRunner`].
 pub struct Launcher {
+    audio: audio::Audio,
     title: String,
     chrome: Chrome,
     size: (f64, f64),
@@ -427,6 +429,13 @@ pub struct Launcher {
 }
 
 impl Launcher {
+    /// Select where the window's sounds play, before or during the run.
+    /// Independent PCM streams each select their own device at open.
+    #[cfg(feature = "audio")]
+    pub fn audio_output(&self) -> audio::OutputRoute {
+        self.audio.output_route()
+    }
+
     /// Who draws the window chrome; see [`Chrome`]. The OS by default.
     pub fn chrome(mut self, chrome: Chrome) -> Self {
         self.chrome = chrome;
@@ -935,7 +944,7 @@ impl Launcher {
             native_menu_bar: macos_menu::MacMenuBar::new(),
             #[cfg(target_os = "macos")]
             applied_menu_bar: None,
-            audio: audio::Audio::new(),
+            audio: self.audio,
             audio_touch: std::time::Instant::now(),
             smoke_frames: Self::smoke_frames(),
             frames_drawn: 0,

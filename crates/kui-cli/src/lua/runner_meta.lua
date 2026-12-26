@@ -325,6 +325,84 @@ function kui.input.click(x, y) end
 ---@param s string
 function kui.input.text(s) end
 
+---@alias kui.AudioDirection "input"|"output"
+
+---@class kui.AudioDevice
+---@field id string Pass this to open_input, open_output or set_output.
+---@field name string Display name.
+---@field default boolean
+
+---@class kui.AudioOpts
+---@field device? string Omit to use the system default.
+---@field sample_rate? integer Hz.
+---@field channels? integer
+---@field capacity_frames? integer Queue capacity in whole frames.
+
+---@class kui.AudioLevel
+---@field peak number Linear peak amplitude.
+---@field rms number Root mean square amplitude.
+
+---@class kui.AudioStatus
+---@field direction kui.AudioDirection
+---@field device string Device id.
+---@field name string
+---@field sample_rate integer Hz.
+---@field channels integer
+---@field format string
+---@field capacity_frames integer
+---@field queued_frames integer
+---@field free_frames integer
+---@field frames integer Total frames processed by the device.
+---@field dropped_frames integer Input frames discarded when the queue filled.
+---@field silent_frames integer Output frames filled with silence when the queue emptied.
+---@field xruns integer
+---@field error? string
+---@field levels kui.AudioLevel[] Per-channel levels from the most recent device callback.
+
+---@class kui.AudioStream
+---@field read fun(self: kui.AudioStream, max_frames?: integer): string Interleaved f32le PCM, four bytes per channel per frame.
+---@field write fun(self: kui.AudioStream, data: string): integer Returns the number of whole frames accepted.
+---@field status fun(self: kui.AudioStream): kui.AudioStatus
+---@field close fun(self: kui.AudioStream)
+---@field try_read fun(self: kui.AudioStream, max_frames?: integer): boolean, string, kui.ErrorCode?
+---@field try_write fun(self: kui.AudioStream, data: string): boolean, integer|string, kui.ErrorCode?
+---@field try_status fun(self: kui.AudioStream): boolean, kui.AudioStatus|string, kui.ErrorCode?
+
+kui.audio = {}
+---@param direction kui.AudioDirection
+---@return kui.AudioDevice[]
+function kui.audio.devices(direction) end
+---@param opts? kui.AudioOpts
+---@return kui.AudioStream
+function kui.audio.open_input(opts) end
+---@param opts? kui.AudioOpts
+---@return kui.AudioStream
+function kui.audio.open_output(opts) end
+---Select the device for declarative sounds while idle. Omit for the system default.
+---@param device? string
+---@return boolean
+function kui.audio.set_output(device) end
+---@param direction kui.AudioDirection
+---@return boolean ok
+---@return kui.AudioDevice[]|string devices_or_err
+---@return kui.ErrorCode? code
+function kui.audio.try_devices(direction) end
+---@param opts? kui.AudioOpts
+---@return boolean ok
+---@return kui.AudioStream|string stream_or_err
+---@return kui.ErrorCode? code
+function kui.audio.try_open_input(opts) end
+---@param opts? kui.AudioOpts
+---@return boolean ok
+---@return kui.AudioStream|string stream_or_err
+---@return kui.ErrorCode? code
+function kui.audio.try_open_output(opts) end
+---@param device? string
+---@return boolean ok
+---@return boolean|string result_or_err
+---@return kui.ErrorCode? code
+function kui.audio.try_set_output(device) end
+
 ---Digests: lowercase hex unless `enc` names "base64", "base64url" or "raw".
 kui.hash = {}
 ---@alias kui.Encoding "hex"|"base64"|"base64url"|"raw"

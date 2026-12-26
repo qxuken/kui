@@ -28,6 +28,8 @@ bash "$(dirname "$0")/sign-macos-runner.sh" "$work/kui" "$work/volume" "$dmg" "$
 "$work/kui"
 hdiutil attach -readonly -nobrowse -mountpoint "$mount" "$dmg"
 codesign --verify --strict "$mount/Kui.app"
+codesign --display --entitlements - --xml "$mount/Kui.app" > "$work/entitlements.plist"
+[[ $(/usr/libexec/PlistBuddy -c 'Print :com.apple.security.device.audio-input' "$work/entitlements.plist") == true ]]
 if [[ ${1:-} != --ad-hoc ]]; then
     xcrun stapler validate "$mount/Kui.app"
     xcrun stapler validate "$dmg"

@@ -559,6 +559,10 @@ fn run(args: &Args, packed: Option<&packed::Packed>) -> Result<i32, String> {
         }
     }
     let mut guard = RunGuard(shared.clone(), None);
+    let launcher = project.launcher();
+    if !args.headless {
+        shared.audio_output.get_or_init(|| launcher.audio_output());
+    }
     let loaded = host::load_app(&project, shared.clone(), args.watch);
     if let Ok((ext, ..)) = &loaded {
         guard.1 = Some(ext.lua().clone());
@@ -611,7 +615,7 @@ fn run(args: &Args, packed: Option<&packed::Packed>) -> Result<i32, String> {
         shot,
     )?;
     let (w, h) = args.size.unwrap_or(project.size);
-    let mut launcher = project.launcher().with_extensions(extensions);
+    let mut launcher = launcher.with_extensions(extensions);
     if let Some(media) = testing::ui::media() {
         launcher = launcher
             .extension_as("testmedia", media)

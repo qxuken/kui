@@ -1,0 +1,271 @@
+//! One bounded single-producer/single-consumer queue per stream. Both ends
+//! commit whole interleaved frames. Only the callback writes the meters.
+
+use std::sync::{
+    Arc,
+    atomic::{AtomicU64, Ordering::Relaxed},
+};
+
+use cpal::Sample;
+use kira::backend::cpal::cpal;
+use rtrb::{Consumer, Producer, RingBuffer};
+
+enum End {
+    Input(Consumer<f32>),
+    Output(Producer<f32>),
+}
+
+pub(super) struct Queue {
+    end: End,
+    stats: Arc<Stats>,
+}
+
+struct Stats {
+    // Pack each peak/RMS pair into one atomic so the two readings agree.
+    levels: Vec<AtomicU64>,
+    frames: AtomicU64,
+    missed: AtomicU64,
+}
+
+impl Queue {
+    pub(super) fn read(&mut self, dst: &mut [f32]) -> usize {
+        let End::Input(rx) = &mut self.end else {
+            return 0;
+        };
+        let channels = self.stats.levels.len();
+        let n = dst.len() / channels * channels;
+        rx.pop_partial_slice(&mut dst[..n]).0.len() / channels
+    }
+
+    pub(super) fn write(&mut self, src: &[f32]) -> usize {
+        let End::Output(tx) = &mut self.end else {
+            return 0;
+        };
+        let channels = self.stats.levels.len();
+        let n = src.len() / channels * channels;
+        tx.push_partial_slice(&src[..n]).0.len() / channels
+    }
+
+    pub(super) fn queued_frames(&self) -> usize {
+        let samples = match &self.end {
+            End::Input(rx) => rx.slots(),
+            End::Output(tx) => tx.buffer().capacity() - tx.slots(),
+        };
+        samples / self.stats.levels.len()
+    }
+
+    pub(super) fn levels(&self) -> Vec<(f32, f32)> {
+        self.stats
+            .levels
+            .iter()
+            .map(|pair| {
+                let bits = pair.load(Relaxed);
+                (
+                    f32::from_bits((bits >> 32) as u32),
+                    f32::from_bits(bits as u32),
+                )
+            })
+            .collect()
+    }
+
+    pub(super) fn frames(&self) -> u64 {
+        self.stats.frames.load(Relaxed)
+    }
+
+    pub(super) fn dropped_frames(&self) -> u64 {
+        match self.end {
+            End::Input(_) => self.stats.missed.load(Relaxed),
+            End::Output(_) => 0,
+        }
+    }
+
+    pub(super) fn silent_frames(&self) -> u64 {
+        match self.end {
+            End::Output(_) => self.stats.missed.load(Relaxed),
+            End::Input(_) => 0,
+        }
+    }
+}
+
+struct Meter {
+    stats: Arc<Stats>,
+    // Peak and sum of squares per channel for this callback.
+    sums: Vec<(f32, f64)>,
+}
+
+impl Meter {
+    fn new(channels: usize, end: End) -> (Queue, Self) {
+        let stats = Arc::new(Stats {
+            levels: (0..channels).map(|_| AtomicU64::new(0)).collect(),
+            frames: AtomicU64::new(0),
+            missed: AtomicU64::new(0),
+        });
+        let queue = Queue {
+            end,
+            stats: stats.clone(),
+        };
+        (
+            queue,
+            Self {
+                stats,
+                sums: vec![(0., 0.); channels],
+            },
+        )
+    }
+
+    fn sample(&mut self, index: usize, x: f32) -> f32 {
+        let channels = self.sums.len();
+        let (peak, sum) = &mut self.sums[index % channels];
+        *peak = peak.max(x.abs());
+        *sum += f64::from(x) * f64::from(x);
+        x
+    }
+
+    fn publish(&mut self, frames: usize, missed: usize) {
+        if frames == 0 {
+            return;
+        }
+        for (sum, pair) in self.sums.iter_mut().zip(&self.stats.levels) {
+            let (peak, energy) = std::mem::take(sum);
+            let rms = (energy / frames as f64).sqrt() as f32;
+            pair.store(
+                (u64::from(peak.to_bits()) << 32) | u64::from(rms.to_bits()),
+                Relaxed,
+            );
+        }
+        self.stats.frames.fetch_add(frames as u64, Relaxed);
+        self.stats.missed.fetch_add(missed as u64, Relaxed);
+    }
+}
+
+pub(super) fn input<T>(
+    channels: usize,
+    capacity_frames: usize,
+) -> (
+    Queue,
+    impl FnMut(&[T], &cpal::InputCallbackInfo) + Send + 'static,
+)
+where
+    T: Sample + 'static,
+    f32: cpal::FromSample<T>,
+{
+    let (mut tx, rx) = RingBuffer::new(channels * capacity_frames);
+    let (queue, mut meter) = Meter::new(channels, End::Input(rx));
+    (queue, move |data, _| {
+        let frames = data.len() / channels;
+        let n = frames * channels;
+        let mut samples = data[..n].iter().enumerate().map(|(i, &x)| {
+            let x = f32::from_sample(x);
+            meter.sample(i, if x.is_finite() { x } else { 0. })
+        });
+        let written = tx
+            .write_chunk_uninit(n.min(tx.slots()))
+            .map_or(0, |chunk| chunk.fill_from_iter(&mut samples));
+        // A full queue must not freeze a level meter that never reads PCM.
+        samples.for_each(drop);
+        meter.publish(frames, frames - written / channels);
+    })
+}
+
+pub(super) fn output<T>(
+    channels: usize,
+    capacity_frames: usize,
+) -> (
+    Queue,
+    impl FnMut(&mut [T], &cpal::OutputCallbackInfo) + Send + 'static,
+)
+where
+    T: cpal::SizedSample + cpal::FromSample<f32> + 'static,
+{
+    let (tx, mut rx) = RingBuffer::new(channels * capacity_frames);
+    let (queue, mut meter) = Meter::new(channels, End::Output(tx));
+    // dasp's integer conversions (especially I24) require [-1, 1).
+    let ceiling = if T::FORMAT.is_float() {
+        1.0
+    } else {
+        1.0_f32.next_down()
+    };
+    (queue, move |data, _| {
+        let frames = data.len() / channels;
+        let n = (frames * channels).min(rx.slots());
+        let mut read = 0;
+        if let Ok(chunk) = rx.read_chunk(n) {
+            for (i, x) in chunk.into_iter().enumerate() {
+                data[i] = T::from_sample(
+                    meter
+                        .sample(i, if x.is_finite() { x.clamp(-1., 1.) } else { 0. })
+                        .min(ceiling),
+                );
+            }
+            read = n;
+        }
+        data[read..].fill(T::EQUILIBRIUM);
+        meter.publish(frames, frames - read / channels);
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    const ZERO: cpal::StreamInstant = cpal::StreamInstant::ZERO;
+
+    fn capture() -> cpal::InputCallbackInfo {
+        cpal::InputCallbackInfo::new(cpal::InputStreamTimestamp {
+            callback: ZERO,
+            capture: ZERO,
+        })
+    }
+
+    fn playback() -> cpal::OutputCallbackInfo {
+        cpal::OutputCallbackInfo::new(cpal::OutputStreamTimestamp {
+            callback: ZERO,
+            playback: ZERO,
+        })
+    }
+
+    #[test]
+    fn input_meters_dropped_frames_and_preserves_stereo_order_on_wrap() {
+        let (mut q, mut record) = input::<i16>(2, 3);
+        record(&[0, 0, 0, 16384], &capture());
+        assert_eq!(q.read(&mut [0.; 3]), 1);
+        record(&[8192, 0, 0, -8192, i16::MIN, 0], &capture());
+        assert_eq!(q.frames(), 5);
+        assert_eq!(q.queued_frames(), 3);
+        assert_eq!(q.dropped_frames(), 1);
+        assert_eq!(q.silent_frames(), 0);
+        let levels = q.levels();
+        assert_eq!((levels[0].0, levels[1].0), (1., 0.25));
+        assert!((levels[0].1 - (1.0625_f32 / 3.).sqrt()).abs() < 1e-6);
+        let mut buf = [0.; 8];
+        assert_eq!(q.read(&mut buf), 3);
+        assert_eq!(&buf[..6], &[0., 0.5, 0.25, 0., 0., -0.25]);
+        assert_eq!(q.read(&mut buf), 0);
+    }
+
+    #[test]
+    fn output_meters_include_silence_and_unsigned_silence_is_midpoint() {
+        let (mut q, mut play) = output::<u16>(2, 1);
+        assert_eq!(q.write(&[1., -0.5, 0., 0.]), 1);
+        assert_eq!(q.queued_frames(), 1);
+        let mut buf = [0; 4];
+        play(&mut buf, &playback());
+        assert_eq!(buf, [65535, 16384, 32768, 32768]);
+        assert_eq!(q.frames(), 2);
+        assert_eq!(q.dropped_frames(), 0);
+        assert_eq!(q.silent_frames(), 1);
+        assert_eq!(q.queued_frames(), 0);
+        assert_eq!(q.levels(), [(1., 0.5_f32.sqrt()), (0.5, 0.125_f32.sqrt())]);
+        play(&mut buf, &playback());
+        assert_eq!(q.levels(), [(0., 0.); 2]);
+    }
+
+    #[test]
+    fn invalid_samples_cannot_poison_the_output_or_meters() {
+        let (mut q, mut play) = output::<f32>(1, 4);
+        q.write(&[f32::NAN, f32::INFINITY, -2., 2.]);
+        let mut buf = [0.; 4];
+        play(&mut buf, &playback());
+        assert_eq!(buf, [0., 0., -1., 1.]);
+        assert_eq!(q.levels(), [(1., 0.5_f32.sqrt())]);
+    }
+}

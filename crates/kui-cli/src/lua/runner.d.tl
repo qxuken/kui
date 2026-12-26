@@ -118,6 +118,67 @@
     text: function(s: string)
   end
 
+  enum AudioDirection
+    "input" "output"
+  end
+  record AudioDevice
+    id: string
+    name: string
+    default: boolean
+  end
+  record AudioOpts
+    -- Pass the id from devices(), or omit it for the system default.
+    device: string
+    sample_rate: integer
+    channels: integer
+    capacity_frames: integer
+  end
+  record AudioLevel
+    peak: number
+    rms: number
+  end
+  record AudioStatus
+    direction: AudioDirection
+    device: string
+    name: string
+    sample_rate: integer
+    channels: integer
+    format: string
+    capacity_frames: integer
+    queued_frames: integer
+    free_frames: integer
+    frames: integer
+    dropped_frames: integer
+    silent_frames: integer
+    xruns: integer
+    -- Nil while healthy.
+    error: string
+    -- One pair of linear amplitudes per channel.
+    levels: {AudioLevel}
+  end
+  record AudioStream is userdata
+    -- Interleaved f32le PCM, four bytes per channel per frame.
+    read: function(self: AudioStream, max_frames?: integer): string
+    -- Returns the number of whole frames accepted.
+    write: function(self: AudioStream, data: string): integer
+    status: function(self: AudioStream): AudioStatus
+    close: function(self: AudioStream)
+    try_read: function(self: AudioStream, max_frames?: integer): boolean, string, string
+    try_write: function(self: AudioStream, data: string): boolean, integer | string, string
+    try_status: function(self: AudioStream): boolean, AudioStatus | string, string
+  end
+  interface AudioApi
+    devices: function(direction: AudioDirection): {AudioDevice}
+    open_input: function(opts?: AudioOpts): AudioStream
+    open_output: function(opts?: AudioOpts): AudioStream
+    -- Select the device for declarative sounds while idle. Omit for the system default.
+    set_output: function(device?: string): boolean
+    try_devices: function(direction: AudioDirection): boolean, {AudioDevice} | string, string
+    try_open_input: function(opts?: AudioOpts): boolean, AudioStream | string, string
+    try_open_output: function(opts?: AudioOpts): boolean, AudioStream | string, string
+    try_set_output: function(device?: string): boolean, boolean | string, string
+  end
+
   -- Digests: lowercase hex unless `enc` names "base64", "base64url" or "raw".
   record hash
     sha1: function(data: string, enc?: string): string

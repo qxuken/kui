@@ -1,3 +1,9 @@
+//! With the `audio` feature, enumerate endpoints with `devices`, select
+//! where UI sounds play with `Launcher::audio_output`, or open independent
+//! `PcmStream`s for capture and playback. A stream exposes nonblocking
+//! interleaved f32 samples and per-channel peak and RMS readings. Drop it
+//! to stop. Device discovery and opening are synchronous.
+//!
 //! The audio device behind the core's [`AudioCommand`]s, used by the runner
 //! and by hosts that drive a [`Core`](kui_core::Core) themselves.
 //!
@@ -22,6 +28,16 @@
 use kui_core::{AudioCommand, AudioEnv, PlaybackId, SharedResources};
 
 pub use backend::Audio;
+
+#[cfg(feature = "audio")]
+mod pcm;
+#[cfg(feature = "audio")]
+mod stream;
+#[cfg(feature = "audio")]
+pub use stream::{
+    DeviceInfo, Direction, Error, ErrorKind, OutputRoute, PcmStream, StreamOptions, StreamStatus,
+    devices,
+};
 
 /// A `Stop` that landed on a sound still playing, and how far into the
 /// sound (seconds) it was; `Core::audio_truncated` turns it into a
@@ -61,6 +77,8 @@ mod backend {
     /// calls [`Audio::apply`] and [`Audio::poll_ended`] on its own turns.
     pub struct Audio {
         device: Device,
+        route: OutputRoute,
+        selected: Option<String>,
         /// Commands that arrived while the device was still opening, in
         /// order, with the registry to decode their sounds from. Applied
         /// the moment it is open: a click sound plays a few ms late
@@ -102,6 +120,8 @@ mod backend {
         pub fn new() -> Self {
             Audio {
                 device: Device::Closed,
+                route: OutputRoute::default(),
+                selected: None,
                 pending: Vec::new(),
                 decoded: HashMap::new(),
                 playing: HashMap::new(),
@@ -110,21 +130,46 @@ mod backend {
             }
         }
 
+        /// A handle for routing this player's sounds. Changes wait for idle
+        /// so a tagged or looping sound never loses its handle mid-play.
+        pub fn output_route(&self) -> OutputRoute {
+            self.route.clone()
+        }
+
+        fn update_route(&mut self) {
+            if !self.active()
+                && let Some(id) = self.route.take()
+                && (self.selected != id || matches!(self.device, Device::Failed))
+            {
+                self.device = Device::Closed;
+                self.selected = id;
+            }
+        }
+
         /// Starts opening the device if nothing has yet. Cheap to call
         /// every frame; the driver calls it once the session holds a
         /// sound, so the device is open by the time a click asks for one.
         pub fn warm(&mut self) {
+            self.update_route();
             if !matches!(self.device, Device::Closed) {
                 return;
             }
+            let selected = self.selected.clone();
             let (tx, rx) = mpsc::channel();
             self.device = Device::Opening(rx);
             std::thread::Builder::new()
                 .name("kui-audio-open".into())
                 .spawn(move || {
-                    let opened =
-                        AudioManager::<DefaultBackend>::new(AudioManagerSettings::default())
-                            .map_err(|e| e.to_string());
+                    let opened = (|| {
+                        let mut settings = AudioManagerSettings::<DefaultBackend>::default();
+                        if let Some(id) = selected {
+                            settings.backend_settings.device = Some(
+                                stream::resolve(Direction::Output, Some(&id))
+                                    .map_err(|e| e.to_string())?,
+                            );
+                        }
+                        AudioManager::new(settings).map_err(|e| e.to_string())
+                    })();
                     let _ = tx.send(opened);
                 })
                 .expect("spawn the audio-open thread");
@@ -152,12 +197,9 @@ mod backend {
             false
         }
 
-        /// The device, once open. Starts the open if nothing has.
+        /// Only called inside a batch after the open has answered. Never
+        /// switch devices in the middle of flushing queued commands.
         fn manager(&mut self) -> Option<&mut AudioManager<DefaultBackend>> {
-            self.warm();
-            if self.opening() {
-                return None;
-            }
             match &mut self.device {
                 Device::Open(m) => Some(m),
                 _ => None,
@@ -392,6 +434,28 @@ mod backend {
     #[cfg(test)]
     mod tests {
         use super::*;
+
+        #[test]
+        fn output_selection_waits_for_pending_playbacks_then_resets_a_failed_device() {
+            let mut audio = Audio::new();
+            audio.selected = Some("previous".into());
+            audio.device = Device::Failed;
+            let core = kui_core::Core::new();
+            audio.pending.push((
+                AudioCommand::MasterVolume {
+                    volume: 1.0,
+                    tween_ms: 0.0,
+                },
+                core.resources.clone(),
+            ));
+            audio.output_route().set(None).unwrap();
+            audio.update_route();
+            assert_eq!(audio.selected.as_deref(), Some("previous"));
+            audio.flush_pending();
+            audio.update_route();
+            assert!(audio.selected.is_none());
+            assert!(matches!(audio.device, Device::Closed));
+        }
 
         /// An idle device is let go, and a warm that was never commanded
         /// is the case that matters: nothing but `close` calls `opening`,

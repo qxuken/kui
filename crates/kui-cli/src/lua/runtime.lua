@@ -766,6 +766,7 @@ end
 
 -- The plain calls, each made from its `try_` form.
 plain(kui, { "worker" })
+plain(kui.audio, { "devices", "open_input", "open_output", "set_output" })
 plain(kui.base64, { "decode" })
 plain(kui.hex, { "decode" })
 plain(kui.crypto, { "encrypt", "decrypt", "pbkdf2", "argon2", "hash_password", "verify_password" })

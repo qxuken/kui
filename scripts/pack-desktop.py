@@ -37,6 +37,7 @@ def mac_info(version):
                 CFBundleShortVersionString=numeric,
                 CFBundleVersion=suffix.split(".")[-1] if suffix else numeric,
                 CFBundleGetInfoString="Kui " + version,
+                **plistlib.loads((FILES / "runner-info.plist").read_bytes()),
                 NSHighResolutionCapable=True, LSApplicationCategoryType="public.app-category.developer-tools",
                 CFBundleDocumentTypes=docs, UTExportedTypeDeclarations=types)
 
