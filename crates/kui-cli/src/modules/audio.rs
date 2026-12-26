@@ -1,13 +1,14 @@
 //! Desktop audio. Lua strings hold binary f32le, never UTF-8 text.
 //! No Lua state, app lock or task queue is touched by a device callback.
 
+use kui_core::Value as Answer;
 use kui_native::audio::{self, Direction, ErrorKind, PcmStream, StreamOptions};
 use mlua::{AnyUserData, Lua, Table, UserData, UserDataMethods, Value};
 
-use super::{fail_as, shared, tried, try_fn};
+use super::{coded, fail_as, shared, tried, try_fn};
 
-fn error(e: audio::Error) -> mlua::Error {
-    let code = match e.kind() {
+fn code(e: &audio::Error) -> &'static str {
+    match e.kind() {
         ErrorKind::InvalidInput
         | ErrorKind::UnsupportedConfig
         | ErrorKind::UnsupportedOperation => "invalid",
@@ -17,8 +18,18 @@ fn error(e: audio::Error) -> mlua::Error {
         | ErrorKind::HostUnavailable
         | ErrorKind::StreamInvalidated => "unavailable",
         _ => "failed",
-    };
-    fail_as(code, e)
+    }
+}
+
+fn error(e: audio::Error) -> mlua::Error {
+    fail_as(code(&e), e)
+}
+
+fn start(lua: &Lua, work: impl FnOnce() -> Result<Answer, audio::Error> + Send + 'static) -> u64 {
+    let ops = &shared(lua).ops;
+    let id = ops.id();
+    crate::ops::run(ops, id, move || work().map_err(|e| coded(code(&e), e)));
+    id
 }
 
 fn check_host(lua: &Lua) -> mlua::Result<()> {
@@ -123,6 +134,7 @@ impl Stream {
         t.set("channels", s.channels)?;
         t.set("capacity_frames", s.capacity_frames)?;
         t.set("queued_frames", s.queued_frames)?;
+        t.set("drained", s.drained)?;
         t.set("free_frames", s.capacity_frames - s.queued_frames)?;
         t.set("frames", s.frames)?;
         t.set("dropped_frames", s.dropped_frames)?;
@@ -142,12 +154,15 @@ impl Stream {
 }
 
 impl UserData for Stream {
+    fn add_fields<F: mlua::UserDataFields<Self>>(fields: &mut F) {
+        fields.add_meta_field_with(mlua::MetaMethod::Index, |lua| {
+            lua.named_registry_value::<Table>("kui:audio:methods")
+        });
+    }
+
     fn add_methods<M: UserDataMethods<Self>>(m: &mut M) {
-        m.add_method_mut("read", |lua, this, n| this.read(lua, n));
         m.add_method_mut("try_read", |lua, this, n| tried(lua, this.read(lua, n)));
-        m.add_method_mut("write", |_, this, data| this.write(data));
         m.add_method_mut("try_write", |lua, this, data| tried(lua, this.write(data)));
-        m.add_method_mut("status", |lua, this, ()| this.status(lua));
         m.add_method_mut("try_status", |lua, this, ()| tried(lua, this.status(lua)));
         m.add_method_mut("close", |_, this, ()| {
             this.0 = None;
@@ -190,8 +205,11 @@ pub fn install(lua: &Lua, kui: &Table) -> mlua::Result<()> {
     streams.set_metatable(Some(meta))?;
     lua.set_named_registry_value(STREAMS, streams)?;
     let t = lua.create_table()?;
+    let methods = lua.create_table()?;
+    lua.set_named_registry_value("kui:audio:methods", methods.clone())?;
+    t.set("__methods", methods)?;
     t.set(
-        "try_devices",
+        "__try_devices",
         try_fn(lua, |lua, kind: String| {
             let direction = match kind.as_str() {
                 "input" => Direction::Input,
@@ -199,35 +217,52 @@ pub fn install(lua: &Lua, kui: &Table) -> mlua::Result<()> {
                 _ => return Err(fail_as("invalid", "expected 'input' or 'output'")),
             };
             check_host(lua)?;
-            let list = lua.create_table()?;
-            for device in audio::devices(direction).map_err(error)? {
-                let d = lua.create_table()?;
-                d.set("id", device.id)?;
-                d.set("name", device.name)?;
-                d.set("default", device.default)?;
-                list.push(d)?;
-            }
-            Ok(list)
+            Ok(start(lua, move || {
+                Ok(Answer::List(
+                    audio::devices(direction)?
+                        .into_iter()
+                        .map(|device| {
+                            Answer::map([
+                                ("id", Answer::Str(device.id)),
+                                ("name", Answer::Str(device.name)),
+                                ("default", Answer::Bool(device.default)),
+                            ])
+                        })
+                        .collect(),
+                ))
+            }))
         })?,
     )?;
     for (name, direction) in [
-        ("try_open_input", Direction::Input),
-        ("try_open_output", Direction::Output),
+        ("__try_open_input", Direction::Input),
+        ("__try_open_output", Direction::Output),
     ] {
         t.set(
             name,
             try_fn(lua, move |lua, table| {
                 check_host(lua)?;
-                let stream = PcmStream::open(direction, options(table)?).map_err(error)?;
-                let handle = lua.create_userdata(Stream(Some(stream)))?;
-                lua.named_registry_value::<Table>(STREAMS)?
-                    .raw_set(&handle, true)?;
-                Ok(handle)
+                let options = options(table)?;
+                // Only the operation id crosses the Lua scheduler. The receiver
+                // belongs to the waiting coroutine, so cancellation drops the
+                // open stream even if its answer is never collected.
+                let (send, receive) = std::sync::mpsc::sync_channel(1);
+                let finish = lua.create_function(move |lua, ()| {
+                    let stream = receive.try_recv().map_err(mlua::Error::external)?;
+                    let handle = lua.create_userdata(Stream(Some(stream)))?;
+                    lua.named_registry_value::<Table>(STREAMS)?
+                        .raw_set(&handle, true)?;
+                    Ok(handle)
+                })?;
+                let id = start(lua, move || {
+                    let _ = send.send(PcmStream::open(direction, options)?);
+                    Ok(Answer::Null)
+                });
+                Ok((id, finish))
             })?,
         )?;
     }
     t.set(
-        "try_set_output",
+        "__try_set_output",
         try_fn(lua, |lua, id: Option<String>| {
             check_host(lua)?;
             let state = shared(lua);
@@ -237,8 +272,11 @@ pub fn install(lua: &Lua, kui: &Table) -> mlua::Result<()> {
                     "set_output requires a windowed app's main state",
                 )
             })?;
-            route.set(id.as_deref()).map_err(error)?;
-            Ok(true)
+            let route = route.clone();
+            Ok(start(lua, move || {
+                route.set(id.as_deref())?;
+                Ok(Answer::Bool(true))
+            }))
         })?,
     )?;
     kui.set("audio", t)

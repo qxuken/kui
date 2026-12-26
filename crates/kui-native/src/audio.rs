@@ -2,7 +2,9 @@
 //! where UI sounds play with `Launcher::audio_output`, or open independent
 //! `PcmStream`s for capture and playback. A stream exposes nonblocking
 //! interleaved f32 samples and per-channel peak and RMS readings. Drop it
-//! to stop. Device discovery and opening are synchronous.
+//! to stop. Device discovery and opening are synchronous. On macOS a
+//! custom host needs an Info.plist with `NSMicrophoneUsageDescription`
+//! and, when hardened, the `com.apple.security.device.audio-input` entitlement.
 //!
 //! The audio device behind the core's [`AudioCommand`]s, used by the runner
 //! and by hosts that drive a [`Core`](kui_core::Core) themselves.
@@ -29,14 +31,19 @@ use kui_core::{AudioCommand, AudioEnv, PlaybackId, SharedResources};
 
 pub use backend::Audio;
 
+#[cfg(all(feature = "audio", target_os = "macos"))]
+mod microphone;
 #[cfg(feature = "audio")]
 mod pcm;
+#[cfg(feature = "audio")]
+mod routing;
+#[cfg(feature = "audio")]
+pub use routing::OutputRoute;
 #[cfg(feature = "audio")]
 mod stream;
 #[cfg(feature = "audio")]
 pub use stream::{
-    DeviceInfo, Direction, Error, ErrorKind, OutputRoute, PcmStream, StreamOptions, StreamStatus,
-    devices,
+    DeviceInfo, Direction, Error, ErrorKind, PcmStream, StreamOptions, StreamStatus, devices,
 };
 
 /// A `Stop` that landed on a sound still playing, and how far into the
@@ -65,9 +72,10 @@ mod backend {
     use std::sync::{Arc, mpsc};
     use std::time::Duration;
 
+    use super::routing::{Playback, Target};
     use kira::sound::PlaybackState;
     use kira::sound::static_sound::{StaticSoundData, StaticSoundHandle};
-    use kira::{AudioManager, AudioManagerSettings, Decibels, DefaultBackend, Tween};
+    use kira::{AudioManager, AudioManagerSettings, Decibels, Tween};
     use kui_core::{AudioDevice, SoundId};
 
     use super::*;
@@ -78,7 +86,8 @@ mod backend {
     pub struct Audio {
         device: Device,
         route: OutputRoute,
-        selected: Option<String>,
+        selected: Target,
+        master_volume: f32,
         /// Commands that arrived while the device was still opening, in
         /// order, with the registry to decode their sounds from. Applied
         /// the moment it is open: a click sound plays a few ms late
@@ -102,8 +111,8 @@ mod backend {
     /// carry a click sound) and every later one flew.
     enum Device {
         Closed,
-        Opening(mpsc::Receiver<Result<AudioManager<DefaultBackend>, String>>),
-        Open(Box<AudioManager<DefaultBackend>>),
+        Opening(mpsc::Receiver<Result<AudioManager<Playback>, String>>),
+        Open(Box<AudioManager<Playback>>),
         /// The device refused to open; commands are dropped after one
         /// warning.
         Failed,
@@ -121,7 +130,8 @@ mod backend {
             Audio {
                 device: Device::Closed,
                 route: OutputRoute::default(),
-                selected: None,
+                selected: Target::System,
+                master_volume: 1.0,
                 pending: Vec::new(),
                 decoded: HashMap::new(),
                 playing: HashMap::new(),
@@ -155,21 +165,18 @@ mod backend {
                 return;
             }
             let selected = self.selected.clone();
+            let volume = db(self.master_volume);
             let (tx, rx) = mpsc::channel();
             self.device = Device::Opening(rx);
             std::thread::Builder::new()
                 .name("kui-audio-open".into())
                 .spawn(move || {
-                    let opened = (|| {
-                        let mut settings = AudioManagerSettings::<DefaultBackend>::default();
-                        if let Some(id) = selected {
-                            settings.backend_settings.device = Some(
-                                stream::resolve(Direction::Output, Some(&id))
-                                    .map_err(|e| e.to_string())?,
-                            );
-                        }
-                        AudioManager::new(settings).map_err(|e| e.to_string())
-                    })();
+                    let opened = AudioManager::<Playback>::new(AudioManagerSettings {
+                        backend_settings: selected,
+                        main_track_builder: kira::track::MainTrackBuilder::new().volume(volume),
+                        ..Default::default()
+                    })
+                    .map_err(|e| e.to_string());
                     let _ = tx.send(opened);
                 })
                 .expect("spawn the audio-open thread");
@@ -199,7 +206,7 @@ mod backend {
 
         /// Only called inside a batch after the open has answered. Never
         /// switch devices in the middle of flushing queued commands.
-        fn manager(&mut self) -> Option<&mut AudioManager<DefaultBackend>> {
+        fn manager(&mut self) -> Option<&mut AudioManager<Playback>> {
             match &mut self.device {
                 Device::Open(m) => Some(m),
                 _ => None,
@@ -340,6 +347,7 @@ mod backend {
                         }
                     }
                     AudioCommand::MasterVolume { volume, tween_ms } => {
+                        self.master_volume = volume;
                         if let Some(m) = self.manager() {
                             m.main_track().set_volume(db(volume), tween(tween_ms));
                         }
@@ -357,6 +365,11 @@ mod backend {
         /// polls while anything is active.
         pub fn poll_ended(&mut self) -> Vec<PlaybackId> {
             self.flush_pending();
+            if let Some(error) = self.manager().and_then(|m| m.backend_mut().failure()) {
+                eprintln!("kui: selected audio device failed ({error})");
+                self.device = Device::Failed;
+                self.refused.extend(self.playing.drain().map(|(id, _)| id));
+            }
             let ended: Vec<PlaybackId> = self
                 .playing
                 .iter()
@@ -438,22 +451,59 @@ mod backend {
         #[test]
         fn output_selection_waits_for_pending_playbacks_then_resets_a_failed_device() {
             let mut audio = Audio::new();
-            audio.selected = Some("previous".into());
+            audio.selected = Target::Device("previous".into());
             audio.device = Device::Failed;
             let core = kui_core::Core::new();
             audio.pending.push((
                 AudioCommand::MasterVolume {
-                    volume: 1.0,
+                    volume: 0.0,
                     tween_ms: 0.0,
                 },
                 core.resources.clone(),
             ));
             audio.output_route().set(None).unwrap();
             audio.update_route();
-            assert_eq!(audio.selected.as_deref(), Some("previous"));
+            assert!(audio.selected == Target::Device("previous".into()));
             audio.flush_pending();
             audio.update_route();
-            assert!(audio.selected.is_none());
+            assert!(audio.selected == Target::System);
+            assert_eq!(audio.master_volume, 0.0);
+            assert!(matches!(audio.device, Device::Closed));
+        }
+
+        #[test]
+        #[ignore = "requires an audio output device, writes silence only"]
+        fn losing_a_selected_device_releases_the_loop_without_switching_to_speakers() {
+            let id = devices(Direction::Output)
+                .unwrap()
+                .into_iter()
+                .find(|d| d.default)
+                .unwrap()
+                .id;
+            let mut audio = Audio::new();
+            audio.output_route().set(Some(&id)).unwrap();
+            let mut core = kui_core::Core::new();
+            let sound = core.add_sound(super::super::blip(48_000, 440.0, 50.0, 0.0));
+            let playback = core.play(sound, kui_core::PlayOptions::default().looped());
+            audio.apply(core.take_audio_commands(), &core.resources);
+            let deadline = std::time::Instant::now() + Duration::from_secs(5);
+            while audio.opening() && std::time::Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            audio.poll_ended();
+            assert!(audio.playing.contains_key(&playback));
+            let Playback::Selected { failed, .. } = audio.manager().unwrap().backend_mut() else {
+                panic!("explicit selection used the system route");
+            };
+            // Simulate the error callback without disturbing the actual hardware.
+            failed.set(ErrorKind::DeviceNotAvailable.into()).unwrap();
+            audio.poll_ended();
+            let answer = audio.apply(vec![], &core.resources);
+            assert_eq!(answer.refused, [playback]);
+            assert!(!audio.active());
+            assert!(matches!(audio.device, Device::Failed));
+            audio.output_route().set(Some(&id)).unwrap();
+            audio.update_route();
             assert!(matches!(audio.device, Device::Closed));
         }
 

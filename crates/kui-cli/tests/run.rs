@@ -5877,8 +5877,15 @@ fn audio_rejects_invalid_options_before_opening_a_device() {
         rejects(a.try_open_output, {capacity_frames=math.maxinteger}, "invalid")
         rejects(a.try_set_output, nil, "unavailable") -- no window
         assert(not pcall(a.open_input, {capacity_frames=0}))
-        print("audio options checked")
-        kui.exit(0)
+        local returned = false
+        kui.spawn(function()
+            rejects(a.try_open_input, {capacity_frames=0}, "invalid")
+            assert(returned, "device setup must yield inside a task")
+            print("audio options checked")
+            kui.exit(0)
+        end)
+        returned = true
+        function view() return column{} end
     "#,
         )],
     );
@@ -5915,13 +5922,16 @@ fn audio_output_stream_accepts_frames_and_drains() {
             kui.sleep(20)
             st = s:status()
             assert(not st.error, st.error)
-        until st.queued_frames == 0 and st.frames > 256
+        until st.drained and st.frames > 256
         assert(st.free_frames == 256 and st.silent_frames > 0)
         assert(#st.levels == st.channels and st.levels[1].peak == 0)
         s:close()
         s:close()
         ok, _, code = s:try_status()
         assert(not ok and code == "closed")
+        local success, err = pcall(function() s:status() end)
+        assert(not success and type(err) == "string" and kui.__code_of(err) == "closed")
+        assert(not err:find("stack traceback"))
         kui.exit(0)
     "#,
         )],

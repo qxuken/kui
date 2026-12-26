@@ -474,7 +474,7 @@ An explicit ID that disappears fails to open. Refresh the list and let
 the user choose again.
 
 ```lua
--- In the handler for a user action
+-- Inside a kui.spawn task started by a user action
 local ok, mic, code = kui.audio.try_open_input({ device = selected_id })
 if not ok then
   print(code, mic)  -- e.g. "denied" and the OS message
@@ -502,8 +502,9 @@ stream. All options are optional. `sample_rate` (Hz) and `channels`
 default to the selected device's format. Explicit values must be
 supported by the device. `capacity_frames` sizes the application queue
 (default 8192 frames, maximum 4,194,304 samples across all channels).
-Opening a device is synchronous and can involve a permission prompt.
-For slow devices a `kui.worker` can own the stream and dispatch readings.
+The four module calls wait. Use `kui.spawn` to keep the window responsive
+during discovery, device setup and permission prompts. Outside a task
+these calls block. Reads, writes and status checks never wait for audio.
 Explicit PCM streams work in desktop scripts and `--headless` runs.
 Under `kui test` hardware access returns `unavailable`.
 
@@ -514,7 +515,9 @@ returns up to that many frames immediately, or an empty string when
 none are ready. `out:write(pcm)` accepts whole frames and returns the
 number queued. Keep any remainder for the next call. For example, with
 a clip whose rate and channels match the output stream, call this from
-a timer until the clip and queue are both empty.
+a timer until `pump` returns true, then close the stream. The app queue
+can empty while the device still has audio to play. `drained` waits for
+the estimated playback time of the last submitted frame.
 
 ```lua
 local out = kui.audio.open_output({ device = speaker_id, sample_rate = rate, channels = channels })
@@ -522,7 +525,7 @@ local pos = 1
 local function pump(clip)
   local s = out:status()
   if s.error then error(s.error) end
-  if pos > #clip then return s.queued_frames == 0 end
+  if pos > #clip then return s.drained end
   local stride = 4 * s.channels
   local n = out:write(clip:sub(pos, pos + s.free_frames * stride - 1))
   pos = pos + n * stride
@@ -545,7 +548,9 @@ and may be called repeatedly. Lua's `<close>` also works.
 For existing UI sounds in the main windowed state, call
 `kui.audio.set_output(id)` or `kui.audio.set_output()` to restore system
 routing. The change applies when all playbacks are idle, so stop loops
-first. Each PCM stream has its own device and meters. `env.audio`
+first. If an explicitly selected UI output disconnects, playback fails
+on that device until you select an available output or restore system
+routing. Each PCM stream has its own device and meters. `env.audio`
 continues to describe UI sound playback.
 
 ## The manifest

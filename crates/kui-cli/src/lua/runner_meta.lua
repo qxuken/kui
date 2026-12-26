@@ -351,6 +351,7 @@ function kui.input.text(s) end
 ---@field format string
 ---@field capacity_frames integer
 ---@field queued_frames integer
+---@field drained boolean All queued frames consumed and the last output block due to have played.
 ---@field free_frames integer
 ---@field frames integer Total frames processed by the device.
 ---@field dropped_frames integer Input frames discarded when the queue filled.
@@ -368,6 +369,7 @@ function kui.input.text(s) end
 ---@field try_write fun(self: kui.AudioStream, data: string): boolean, integer|string, kui.ErrorCode?
 ---@field try_status fun(self: kui.AudioStream): boolean, kui.AudioStatus|string, kui.ErrorCode?
 
+---These calls wait. Inside kui.spawn the task yields while the device opens.
 kui.audio = {}
 ---@param direction kui.AudioDirection
 ---@return kui.AudioDevice[]

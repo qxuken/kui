@@ -146,6 +146,7 @@
     format: string
     capacity_frames: integer
     queued_frames: integer
+    drained: boolean
     free_frames: integer
     frames: integer
     dropped_frames: integer
@@ -167,6 +168,7 @@
     try_write: function(self: AudioStream, data: string): boolean, integer | string, string
     try_status: function(self: AudioStream): boolean, AudioStatus | string, string
   end
+  -- These calls wait. Inside kui.spawn the task yields while the device opens.
   interface AudioApi
     devices: function(direction: AudioDirection): {AudioDevice}
     open_input: function(opts?: AudioOpts): AudioStream

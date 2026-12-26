@@ -764,6 +764,26 @@ function kui.secrets.probe(opts)
   return false, err, code
 end
 
+-- Device enumeration, validation and permission prompts can all wait.
+function kui.audio.try_devices(kind) return waits(kui.audio.__try_devices, kind) end
+function kui.audio.try_set_output(id) return waits(kui.audio.__try_set_output, id) end
+for _, name in ipairs({ "open_input", "open_output" }) do
+  local open = kui.audio["__try_" .. name]
+  kui.audio["try_" .. name] = function(opts)
+    if coroutine.running() == progress_callback_thread then error("http progress callbacks must not yield; use kui.dispatch or spawn a task", 2) end
+    local ok, id, finish = open(opts)
+    if not ok then return false, id, finish end
+    local ready, err, code = kui.__try_await(id)
+    if not ready then return false, err, code end
+    return true, finish()
+  end
+end
+local stream = kui.audio.__methods
+kui.audio.__methods = nil
+for _, name in ipairs({ "read", "write", "status" }) do
+  stream[name] = raising(function(self, ...) return self["try_" .. name](self, ...) end)
+end
+
 -- The plain calls, each made from its `try_` form.
 plain(kui, { "worker" })
 plain(kui.audio, { "devices", "open_input", "open_output", "set_output" })

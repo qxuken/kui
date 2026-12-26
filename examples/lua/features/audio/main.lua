@@ -28,7 +28,7 @@ local function stop(note)
   if m.timer then m.timer:cancel() end
   if m.stream then m.stream:close() end
   if m.parts then m.clip = table.concat(m.parts) end
-  m.stream, m.timer, m.parts = nil, nil, nil
+  m.stream, m.timer, m.parts, m.opening = nil, nil, nil, nil
   m.peak, m.rms = 0, 0
   m.note = note or (#m.clip > 0 and ("%.2f seconds in memory"):format(#m.clip / 4 / m.rate) or "Ready")
 end
@@ -55,7 +55,7 @@ local function tick(m)
     end
     m.pos = m.pos + 4 * m.stream:write(table.concat(block))
     m.note = ("Playing   %d Hz     %d channels"):format(s.sample_rate, s.channels)
-  elseif s.queued_frames == 0 then
+  elseif s.drained then
     stop()
   end
 end
@@ -70,18 +70,30 @@ function update(msg)
   elseif msg.kind == "tick" and m.stream then
     local ok, err = pcall(tick, m)
     if not ok then stop(tostring(err)) end
-  elseif msg.kind == "start" and not m.stream then
+  elseif msg.kind == "start" and not m.stream and not m.opening then
     local id = m[msg.device].id
     local opts = {}
     if id ~= "default" then opts.device = id end
     local capture = msg.device == "input"
     if not capture then opts.sample_rate = m.rate end
     local open = capture and audio.try_open_input or audio.try_open_output
-    local ok, stream = open(opts)
-    if not ok then m.note = stream return end
-    m.stream = stream
-    if capture then
-      m.parts, m.frames, m.rate, m.started = {}, 0, stream:status().sample_rate, kui.now()
+    local request = {}
+    m.opening, m.note = request, "Opening device…"
+    kui.spawn(function()
+      local ok, result = open(opts)
+      kui.dispatch({kind = "opened", request = request, capture = capture, ok = ok, result = result})
+    end)
+  elseif msg.kind == "opened" then
+    -- Stop or a device change can arrive while permission is pending.
+    if m.opening ~= msg.request then
+      if msg.ok then msg.result:close() end
+      return
+    end
+    m.opening = nil
+    if not msg.ok then m.note = msg.result return end
+    m.stream = msg.result
+    if msg.capture then
+      m.parts, m.frames, m.rate, m.started = {}, 0, m.stream:status().sample_rate, kui.now()
     else m.pos = 1 end
     m.timer = kui.timer.every(25, function() kui.dispatch({kind = "tick"}) end)
     update({kind = "tick"})
@@ -104,6 +116,7 @@ end
 
 function view()
   local m = model
+  local busy = m.stream ~= nil or m.opening ~= nil
   return column {width = "grow", height = "grow", bg = "$kitBg", pad = 24, gap = 14,
     kit.settings({skin = "ledger"}),
     row {width = "grow", cross_align = "center",
@@ -112,11 +125,11 @@ function view()
       kit.button({label = "Refresh devices", on_press = {kind = "refresh"}})},
     picker("input", "Microphone"), picker("output", "Playback"),
     row {gap = 8,
-      kit.button({label = "Record 3 seconds", variant = "primary", disabled = m.stream ~= nil,
+      kit.button({label = "Record 3 seconds", variant = "primary", disabled = busy,
         on_press = {kind = "start", device = "input"}}),
-      kit.button({label = "Play clip", disabled = m.stream ~= nil or #m.clip == 0,
+      kit.button({label = "Play clip", disabled = busy or #m.clip == 0,
         on_press = {kind = "start", device = "output"}}),
-      kit.button({label = "Stop", disabled = not m.stream, on_press = {kind = "stop"}})},
+      kit.button({label = "Stop", disabled = not busy, on_press = {kind = "stop"}})},
     meter("Peak", m.peak), meter("RMS", m.rms),
     text(m.note, {size = 13, color = "$kitMuted", wrap = "word"}),
   }

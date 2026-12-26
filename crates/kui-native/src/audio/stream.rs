@@ -2,7 +2,7 @@
 //! caller only sees interleaved f32 samples and counts in whole frames.
 
 use std::sync::{
-    Arc, Mutex, OnceLock,
+    Arc, OnceLock,
     atomic::{AtomicU64, Ordering},
 };
 use std::time::Duration;
@@ -81,27 +81,6 @@ pub(super) fn resolve(direction: Direction, id: Option<&str>) -> Result<Device, 
                 format!("No {direction:?} device with id {id:?}"),
             )
         })
-}
-
-/// Selection for the runner's existing sounds. The latest request wins.
-/// The outer Option is an outstanding request, the inner one the device.
-#[derive(Clone, Default)]
-pub struct OutputRoute(Arc<Mutex<Option<Option<String>>>>);
-
-impl OutputRoute {
-    /// Validate now, apply when no playbacks are active. None restores
-    /// system routing. A device lost before playback fails at open.
-    pub fn set(&self, id: Option<&str>) -> Result<(), Error> {
-        if id.is_some() {
-            resolve(Direction::Output, id)?;
-        }
-        *self.0.lock().unwrap() = Some(id.map(str::to_owned));
-        Ok(())
-    }
-
-    pub(super) fn take(&self) -> Option<Option<String>> {
-        self.0.lock().unwrap().take()
-    }
 }
 
 #[derive(Default, Debug)]
@@ -211,6 +190,8 @@ pub struct StreamStatus<'a> {
     pub sample_rate: u32,
     pub capacity_frames: usize,
     pub queued_frames: usize,
+    /// All queued frames consumed and the last output block due to have played.
+    pub drained: bool,
     /// Total hardware frames, including missed frames.
     pub frames: u64,
     pub dropped_frames: u64,
@@ -236,6 +217,10 @@ impl PcmStream {
         let config = supported.config();
         let channels = config.channels as usize;
         let capacity = options.capacity(channels)?;
+        #[cfg(target_os = "macos")]
+        if direction == Direction::Input {
+            super::microphone::authorize()?;
+        }
         let health = Arc::new(Health::default());
         let report = {
             let health = health.clone();
@@ -253,7 +238,8 @@ impl PcmStream {
                         )
                     }
                     Direction::Output => {
-                        let (q, callback) = pcm::output::<$ty>(channels, capacity);
+                        let (q, callback) =
+                            pcm::output::<$ty>(channels, capacity, supported.sample_rate());
                         (
                             q,
                             device.build_output_stream(config, callback, report, timeout)?,
@@ -300,6 +286,7 @@ impl PcmStream {
             sample_rate: self.sample_rate,
             capacity_frames: self.capacity_frames,
             queued_frames: self.queue.queued_frames(),
+            drained: self.queue.drained(),
             frames: self.queue.frames(),
             dropped_frames: self.queue.dropped_frames(),
             silent_frames: self.queue.silent_frames(),

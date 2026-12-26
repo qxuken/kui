@@ -3,8 +3,9 @@
 
 use std::sync::{
     Arc,
-    atomic::{AtomicU64, Ordering::Relaxed},
+    atomic::{AtomicBool, AtomicU64, Ordering::Relaxed},
 };
+use std::time::Duration;
 
 use cpal::Sample;
 use kira::backend::cpal::cpal;
@@ -25,6 +26,7 @@ struct Stats {
     levels: Vec<AtomicU64>,
     frames: AtomicU64,
     missed: AtomicU64,
+    playback_pending: AtomicBool,
 }
 
 impl Queue {
@@ -52,6 +54,10 @@ impl Queue {
             End::Output(tx) => tx.buffer().capacity() - tx.slots(),
         };
         samples / self.stats.levels.len()
+    }
+
+    pub(super) fn drained(&self) -> bool {
+        self.queued_frames() == 0 && !self.stats.playback_pending.load(Relaxed)
     }
 
     pub(super) fn levels(&self) -> Vec<(f32, f32)> {
@@ -99,6 +105,7 @@ impl Meter {
             levels: (0..channels).map(|_| AtomicU64::new(0)).collect(),
             frames: AtomicU64::new(0),
             missed: AtomicU64::new(0),
+            playback_pending: AtomicBool::new(false),
         });
         let queue = Queue {
             end,
@@ -170,6 +177,7 @@ where
 pub(super) fn output<T>(
     channels: usize,
     capacity_frames: usize,
+    sample_rate: u32,
 ) -> (
     Queue,
     impl FnMut(&mut [T], &cpal::OutputCallbackInfo) + Send + 'static,
@@ -185,11 +193,26 @@ where
     } else {
         1.0_f32.next_down()
     };
-    (queue, move |data, _| {
+    let mut playback_end = cpal::StreamInstant::ZERO;
+    (queue, move |data, info| {
         let frames = data.len() / channels;
         let n = (frames * channels).min(rx.slots());
         let mut read = 0;
         if let Ok(chunk) = rx.read_chunk(n) {
+            let time = info.timestamp();
+            if n > 0 {
+                // Only count the supplied frames, excluding underrun padding.
+                let duration =
+                    Duration::from_secs_f64((n / channels) as f64 / f64::from(sample_rate));
+                let end = time.playback.checked_add(duration).unwrap_or(time.playback);
+                playback_end = playback_end.max(end);
+            }
+            // Publish before releasing the chunk. A producer that sees an
+            // empty queue via slots() also observes this pending flag.
+            meter
+                .stats
+                .playback_pending
+                .store(time.callback < playback_end, Relaxed);
             for (i, x) in chunk.into_iter().enumerate() {
                 data[i] = T::from_sample(
                     meter
@@ -227,6 +250,7 @@ mod tests {
     fn input_meters_dropped_frames_and_preserves_stereo_order_on_wrap() {
         let (mut q, mut record) = input::<i16>(2, 3);
         record(&[0, 0, 0, 16384], &capture());
+        assert!(!q.drained());
         assert_eq!(q.read(&mut [0.; 3]), 1);
         record(&[8192, 0, 0, -8192, i16::MIN, 0], &capture());
         assert_eq!(q.frames(), 5);
@@ -240,11 +264,39 @@ mod tests {
         assert_eq!(q.read(&mut buf), 3);
         assert_eq!(&buf[..6], &[0., 0.5, 0.25, 0., 0., -0.25]);
         assert_eq!(q.read(&mut buf), 0);
+        assert!(q.drained());
+    }
+
+    #[test]
+    fn drain_waits_for_device_latency_and_last_pcm_frame_but_not_silence_padding() {
+        let (mut q, mut play) = output::<f32>(2, 48, 48_000);
+        let at = |ms| {
+            cpal::OutputCallbackInfo::new(cpal::OutputStreamTimestamp {
+                callback: cpal::StreamInstant::from_millis(ms),
+                playback: cpal::StreamInstant::from_millis(ms + 10),
+            })
+        };
+        let mut buf = [0.; 192];
+        assert!(q.drained());
+        assert_eq!(q.write(&[0.5; 96]), 48);
+        assert!(!q.drained());
+        play(&mut buf, &at(0));
+        assert_eq!(q.queued_frames(), 0);
+        assert!(!q.drained());
+        play(&mut buf, &at(10));
+        assert!(!q.drained());
+        play(&mut buf, &at(11));
+        assert!(q.drained());
+        assert_eq!(q.write(&[0.; 96]), 48);
+        play(&mut buf, &at(12));
+        assert!(!q.drained());
+        play(&mut buf, &at(23));
+        assert!(q.drained());
     }
 
     #[test]
     fn output_meters_include_silence_and_unsigned_silence_is_midpoint() {
-        let (mut q, mut play) = output::<u16>(2, 1);
+        let (mut q, mut play) = output::<u16>(2, 1, 48_000);
         assert_eq!(q.write(&[1., -0.5, 0., 0.]), 1);
         assert_eq!(q.queued_frames(), 1);
         let mut buf = [0; 4];
@@ -261,7 +313,7 @@ mod tests {
 
     #[test]
     fn invalid_samples_cannot_poison_the_output_or_meters() {
-        let (mut q, mut play) = output::<f32>(1, 4);
+        let (mut q, mut play) = output::<f32>(1, 4, 48_000);
         q.write(&[f32::NAN, f32::INFINITY, -2., 2.]);
         let mut buf = [0.; 4];
         play(&mut buf, &playback());
