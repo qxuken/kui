@@ -509,6 +509,7 @@ pub fn install(lua: &Lua, shared: Arc<Shared>) -> mlua::Result<()> {
         .set_name("@kui:record")
         .call::<()>(include_str!("../lua/snapshot.lua"))?;
     lua.load(RUNTIME).set_name("@kui:runtime").exec()?;
+    kui_runner::image::install(lua)?;
     lua.load(ARGS_LUA).set_name("@kui:args").exec()?;
     lua.load(include_str!("../lua/test.lua"))
         .set_name("@kui:test")

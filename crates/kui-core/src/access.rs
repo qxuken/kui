@@ -920,7 +920,7 @@ pub(crate) fn derived_role(tree: &Tree, i: usize) -> Option<Role> {
         // the derivation below still reaches it: a fragment with an
         // `on_click` is a button, and one that means something says so
         // with its own `role` and `label`.
-        NodeContent::Fragment(_) => {}
+        NodeContent::Fragment(_) | NodeContent::Canvas(_) => {}
         NodeContent::Container => {}
     }
     match spec.window {

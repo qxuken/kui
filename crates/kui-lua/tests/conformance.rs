@@ -707,6 +707,26 @@ fn lua_source(scene: &Scene, f: &Fixtures) -> String {
             stream = f.stream.to_ffi(),
             snd = f.sound.to_ffi(),
         ),
+        "canvas" => format!(
+            r#"
+            local back = drawing(function(p)
+              p:rect(-4, 0, 72, 32, 0x14161eff, 3)
+              p:sprite({image}, 1, 0, 2, 4, 4, 4, 12, 24)
+            end)
+            local front = drawing(function(p)
+              p:segment(0, 2, 62, 30, 2, 0xffffffff)
+              -- Lua frame indices start at one.
+              p:sprites({stream}, {{0, 0, 4, 2, 16, 8, 4, 0, 4, 2, 20, 10}},
+                                  {{2, 20, 8, 1, 52, 12, 1, 80, 0}})
+            end)
+            return column {{ pad = 6,
+              canvas {{ key = "panel", width = 64, height = 32, radius = 5,
+                        layers = {{back, front}} }},
+            }}
+        "#,
+            image = f.image.to_ffi(),
+            stream = f.stream.to_ffi(),
+        ),
         // docs/adr/0025-the-image-is-the-canvas.md, decision 6: five fills
         // in a 200×120 canvas; the triangle takes a click, hit by its outline
         // (ADR 0026), the star is keyed, the ninth point is dropped, the quad

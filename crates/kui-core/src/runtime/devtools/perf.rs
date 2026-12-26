@@ -27,8 +27,11 @@ use kui_trace::{LoopEvent, Origin, Track};
 use super::icons::Icon;
 use super::panel::{icon_button, section, small_button};
 use super::{PerfView, Place, State, action};
+use crate::Drawing;
+use crate::canvas::ColumnRect;
 use crate::color::Color;
 use crate::key::Key;
+use crate::runtime::perf::LIVE_FRAMES;
 use crate::spec::{Align, FloatConfig, Min, NodeSpec, Sizing, TextStyle};
 use crate::theme::Theme;
 use crate::ui::Ui;
@@ -99,8 +102,10 @@ const EXTENSION: Color = Color {
 
 /// The chart's bars' area: twice the frame budget tall.
 const CHART_H: f32 = 64.0;
+/// A gap and two marker rows below each stack in the recording.
+const MARK_H: f32 = 2.0;
 const BAR_W: f32 = 4.0;
-const LIVE_BAR_W: f32 = 1.0;
+const LIVE_KEY: &str = "kui-devtools/perf-live";
 
 fn ms(us: u64) -> String {
     format!("{:.2}", us as f64 / 1000.0)
@@ -348,13 +353,8 @@ fn live(ui: &mut Ui<'_>, t: &Theme, place: Place) {
     let (bars, top) = if recorded {
         let trace = ui.core().perf_trace_read();
         let tl = trace.timeline();
-        let bars: Vec<Bar> = (0..tl.frames.len())
-            .map(|i| Bar {
-                phases: analysis::phases(&tl, i, &trace),
-                unchanged: false,
-                burn: false,
-                in_range: false,
-            })
+        let bars: Vec<Phases> = (0..tl.frames.len())
+            .map(|i| analysis::phases(&tl, i, &trace))
             .collect();
         let top: Vec<(String, u64, u64)> = analysis::by_span(&tl, &tl.spans)
             .into_iter()
@@ -367,25 +367,20 @@ fn live(ui: &mut Ui<'_>, t: &Theme, place: Place) {
             .core()
             .stats
             .iter()
-            .map(|s| Bar {
-                phases: Phases {
-                    build: (s.view_ms * 1000.0) as u64,
-                    layout: (s.layout_ms * 1000.0) as u64,
-                    handler: (s.input_ms * 1000.0) as u64,
-                    render: (s.render_ms * 1000.0) as u64,
-                    wait: (s.wait_ms * 1000.0) as u64,
-                    ..Default::default()
-                },
-                unchanged: false,
-                burn: false,
-                in_range: false,
+            .map(|s| Phases {
+                build: (s.view_ms * 1000.0) as u64,
+                layout: (s.layout_ms * 1000.0) as u64,
+                handler: (s.input_ms * 1000.0) as u64,
+                render: (s.render_ms * 1000.0) as u64,
+                wait: (s.wait_ms * 1000.0) as u64,
+                ..Default::default()
             })
             .collect();
         (bars, Vec::new())
     };
     ui.with(NodeSpec::column().fill().gap(10.0).scroll_y(), |ui| {
         section(ui, t, "live");
-        let works: Vec<u64> = bars.iter().map(|b| b.phases.work()).collect();
+        let works: Vec<u64> = bars.iter().map(Phases::work).collect();
         let (avg, p95, max) = analysis::spread(&works);
         ui.text(
             &if works.is_empty() {
@@ -402,7 +397,7 @@ fn live(ui: &mut Ui<'_>, t: &Theme, place: Place) {
             },
             TextStyle::new(11.0).color(t.muted).nowrap().ellipsis(),
         );
-        chart(ui, t, &bars, budget, None, false, false);
+        live_chart(ui, t, &bars, budget);
         legend(ui, t);
         if !top.is_empty() {
             section(ui, t, "spans · last frames");
@@ -467,43 +462,10 @@ fn legend(ui: &mut Ui<'_>, t: &Theme) {
     );
 }
 
-/// The bars, oldest on the left, each its phases stacked from the bottom
-/// at [`CHART_H`] for twice `budget` µs, one past that capped in the
-/// danger colour; under each, a mark for a frame that drew nothing new
-/// and a band under a burn. `pick` makes each a button opening its frame,
-/// `selected` lit. The budget is a line across.
-fn chart(
-    ui: &mut Ui<'_>,
-    t: &Theme,
-    bars: &[Bar],
-    budget: u64,
-    selected: Option<usize>,
-    pick: bool,
-    to_end: bool,
-) {
+/// The background and floating budget line are shared by the live strip
+/// and the interactive recording. Twice the budget fills the plot.
+fn chart(ui: &mut Ui<'_>, t: &Theme, budget: u64, body: impl FnOnce(&mut Ui<'_>, f32)) {
     let per_us = CHART_H / (budget as f32 * 2.0).max(1.0);
-    let (w, gap) = if pick {
-        (BAR_W, 1.0)
-    } else {
-        (LIVE_BAR_W, 0.0)
-    };
-    // The live strip is a fixed number of slots, the newest on the right,
-    // so a bar keeps its width while the ring fills; it never scrolls, so
-    // it shares no scroll state with a recording's chart and shows no
-    // bar. A recording's chart scrolls once its bars are past the width.
-    let (key, empty) = if pick {
-        (BARS, 0)
-    } else {
-        (
-            "kui-devtools/perf-live",
-            crate::runtime::perf::LIVE_FRAMES.saturating_sub(bars.len()),
-        )
-    };
-    let bars = if pick {
-        bars
-    } else {
-        &bars[bars.len().saturating_sub(crate::runtime::perf::LIVE_FRAMES)..]
-    };
     ui.with(
         NodeSpec::column()
             .grow_width()
@@ -524,48 +486,108 @@ fn chart(
                     .height(1.0)
                     .bg(t.danger.faded(0.5)),
             );
-            let bars_key = ui.with_keyed(
-                key,
-                {
-                    let row = NodeSpec::row()
-                        .fill()
-                        .pad_xy(BARS_PAD, 4.0)
-                        .gap(gap)
-                        .main_align(Align::End)
-                        .cross_align(Align::End);
-                    if pick {
-                        row.scroll_x()
-                            .scrollbar(crate::spec::ScrollbarMode::Auto)
-                            .on_drag(action("perf-drag"))
-                    } else {
-                        row
-                    }
-                },
-                |ui| {
-                    for _ in 0..empty {
-                        ui.leaf(NodeSpec::row().grow_width().min_width(w));
-                    }
-                    for (i, b) in bars.iter().enumerate() {
-                        bar(ui, t, i, b, w, per_us, selected == Some(i), pick);
-                    }
-                },
-            );
-            // A recording opens on its newest frames, once: a pin every
-            // frame would ask for frames for ever.
-            if to_end {
-                ui.set_scroll(bars_key, crate::geom::Vec2::new(f32::MAX, 0.0));
-            }
+            body(ui, per_us);
         },
     );
 }
 
-#[allow(clippy::too_many_arguments)]
-fn bar(ui: &mut Ui<'_>, t: &Theme, i: usize, b: &Bar, w: f32, per_us: f32, on: bool, pick: bool) {
-    // Each bar an equal share of the chart's width, `w` at the least: a
-    // short recording fills the chart, a long one scrolls.
-    let mut spec = NodeSpec::column()
+/// Top to bottom, including the over-budget cap or the empty-frame mark.
+fn stack(t: &Theme, phases: &Phases, per_us: f32) -> smallvec::SmallVec<[(Color, f32); 8]> {
+    let mut parts = smallvec::SmallVec::new();
+    let mut left = CHART_H;
+    if phases.work() as f32 * per_us > CHART_H {
+        parts.push((t.danger, 3.0));
+        left -= 3.0;
+    }
+    let mut any = false;
+    for (color, us) in phase_colors(phases) {
+        let h = (us as f32 * per_us).min(left);
+        if h >= 0.5 {
+            parts.push((color, h));
+            left -= h;
+            any = true;
+        }
+    }
+    if !any {
+        parts.push((t.faint, 2.0));
+    }
+    parts
+}
+
+/// One non-interactive drawing. Leave empty slots on the left while the
+/// history fills. Column widths follow this frame's layout, even on resize.
+fn live_chart(ui: &mut Ui<'_>, t: &Theme, bars: &[Phases], budget: u64) {
+    let bars = &bars[bars.len().saturating_sub(LIVE_FRAMES)..];
+    chart(ui, t, budget, |ui, per_us| {
+        let layer = Drawing::record(|p| {
+            let mut rects = Vec::with_capacity(bars.len() * 7);
+            for (slot, phases) in (LIVE_FRAMES - bars.len()..LIVE_FRAMES).zip(bars) {
+                let parts = stack(t, phases, per_us);
+                // Accumulate in layout order, including the recording's
+                // three reserved rows, to preserve fractional pixel edges.
+                let height: f32 = parts.iter().map(|&(_, h)| h).sum();
+                let used = height + MARK_H + MARK_H + MARK_H;
+                let mut cursor = (CHART_H + 3.0 * MARK_H - used).max(0.0);
+                for (color, h) in parts {
+                    rects.push(ColumnRect {
+                        slot,
+                        y: 4.0 + cursor,
+                        height: h,
+                        color,
+                    });
+                    cursor += h;
+                }
+            }
+            p.columns(LIVE_FRAMES, BARS_PAD, rects);
+        })
+        .expect("bounded live history");
+        ui.canvas_keyed(
+            LIVE_KEY,
+            &[layer],
+            NodeSpec::row().fill().role(crate::access::Role::None),
+        );
+    });
+}
+
+/// The recording's chart scrolls once the bars outgrow its width.
+fn recorded_chart(
+    ui: &mut Ui<'_>,
+    t: &Theme,
+    bars: &[Bar],
+    budget: u64,
+    selected: Option<usize>,
+    to_end: bool,
+) {
+    chart(ui, t, budget, |ui, per_us| {
+        let bars_key = ui.with_keyed(
+            BARS,
+            NodeSpec::row()
+                .fill()
+                .pad_xy(BARS_PAD, 4.0)
+                .gap(1.0)
+                .main_align(Align::End)
+                .cross_align(Align::End)
+                .scroll_x()
+                .scrollbar(crate::spec::ScrollbarMode::Auto)
+                .on_drag(action("perf-drag")),
+            |ui| {
+                for (i, b) in bars.iter().enumerate() {
+                    bar(ui, t, i, b, per_us, selected == Some(i));
+                }
+            },
+        );
+        // Open on the newest frames once. Pinning every frame would
+        // keep requesting frames forever.
+        if to_end {
+            ui.set_scroll(bars_key, crate::geom::Vec2::new(f32::MAX, 0.0));
+        }
+    });
+}
+
+fn bar(ui: &mut Ui<'_>, t: &Theme, i: usize, b: &Bar, per_us: f32, on: bool) {
+    let spec = NodeSpec::column()
         .grow_width()
-        .min_width(w)
+        .min_width(BAR_W)
         .grow_height()
         .main_align(Align::End)
         .radius(1.0)
@@ -575,52 +597,34 @@ fn bar(ui: &mut Ui<'_>, t: &Theme, i: usize, b: &Bar, w: f32, per_us: f32, on: b
             t.accent_soft.faded(0.45)
         } else {
             Color::TRANSPARENT
-        });
-    if pick {
-        spec = spec
-            .hover_bg(if on { t.accent_soft } else { t.hover })
-            .on_click(action(format!("perf-frame:{i}")))
-            // A bar takes the press, so the drag that reads a range
-            // starts on it as well as between bars.
-            .on_drag(action("perf-drag"))
-            .label(format!("frame {i}").as_str());
-    }
-    let body = |ui: &mut Ui<'_>| {
-        let over = b.phases.work() as f32 * per_us > CHART_H;
-        let mut left = CHART_H;
-        if over {
-            ui.leaf(NodeSpec::row().grow_width().height(3.0).bg(t.danger));
-            left -= 3.0;
+        })
+        .hover_bg(if on { t.accent_soft } else { t.hover })
+        .on_click(action(format!("perf-frame:{i}")))
+        // A bar takes the press, so the drag that reads a range
+        // starts on it as well as between bars.
+        .on_drag(action("perf-drag"))
+        .label(format!("frame {i}").as_str());
+    ui.with_keyed(&format!("perf-bar:{i}"), spec, |ui| {
+        for (color, h) in stack(t, &b.phases, per_us) {
+            ui.leaf(NodeSpec::row().grow_width().height(h).bg(color));
         }
-        let mut any = false;
-        for (c, us) in phase_colors(&b.phases) {
-            let h = (us as f32 * per_us).min(left);
-            if h >= 0.5 {
-                ui.leaf(NodeSpec::row().grow_width().height(h).bg(c));
-                left -= h;
-                any = true;
-            }
-        }
-        if !any {
-            ui.leaf(NodeSpec::row().grow_width().height(2.0).bg(t.faint));
-        }
-        ui.leaf(NodeSpec::row().grow_width().height(2.0));
-        ui.leaf(NodeSpec::row().grow_width().height(2.0).bg(if b.unchanged {
-            UNCHANGED
-        } else {
-            Color::TRANSPARENT
-        }));
-        ui.leaf(NodeSpec::row().grow_width().height(2.0).bg(if b.burn {
+        ui.leaf(NodeSpec::row().grow_width().height(MARK_H));
+        ui.leaf(
+            NodeSpec::row()
+                .grow_width()
+                .height(MARK_H)
+                .bg(if b.unchanged {
+                    UNCHANGED
+                } else {
+                    Color::TRANSPARENT
+                }),
+        );
+        ui.leaf(NodeSpec::row().grow_width().height(MARK_H).bg(if b.burn {
             t.warning
         } else {
             Color::TRANSPARENT
         }));
-    };
-    if pick {
-        ui.with_keyed(&format!("perf-bar:{i}"), spec, body);
-    } else {
-        ui.with(spec.role(crate::access::Role::None), body);
-    }
+    });
 }
 
 /// The frames a drag across the bars covers, by the bars' geometry as
@@ -903,7 +907,7 @@ fn timeline(
             .gap(4.0),
         |ui| {
             section(ui, t, "frames");
-            chart(ui, t, &bars, view.budget, selected, true, to_end);
+            recorded_chart(ui, t, &bars, view.budget, selected, to_end);
             legend(ui, t);
             if range.is_none() {
                 ui.text(
@@ -1517,3 +1521,6 @@ fn holder_row(
         ui.with(spec, body);
     }
 }
+
+#[cfg(test)]
+mod history;

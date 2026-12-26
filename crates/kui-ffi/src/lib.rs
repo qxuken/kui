@@ -193,6 +193,7 @@ pub use ext::{CExtension, open_extension, register_native_loader};
 #[macro_use]
 mod abi;
 mod access;
+mod canvas;
 mod channel;
 mod convert;
 mod dialogs;
@@ -215,6 +216,7 @@ mod windows;
 
 pub use abi::*;
 pub use access::*;
+pub use canvas::*;
 pub use channel::*;
 pub use dialogs::*;
 pub use focus::*;

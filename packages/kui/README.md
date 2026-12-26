@@ -133,6 +133,49 @@ ran, so a test asserts the effect the way it asserts an audio command.
 return one too. kui's own effects stay where they are: a sound is
 `surface.play` or an `<audio>` node, a window is `windows`.
 
+## Canvas layers
+
+A canvas occupies one layout and input node. Record static and dynamic
+layers separately. A drawing can contain rectangles, line segments, image
+crops, streamed sprites and GPU-resident geometry.
+
+```tsx
+import { drawing, SpriteBuffer, VertexShader } from '@qxuken/kui';
+
+const grid = drawing(p => p.segment(0, 75, 320, 75, 1, 0x40516bff));
+const sprites = new SpriteBuffer(
+  new Float32Array([0, 0, 24, 16, 48, 32]),
+  new Float32Array([0, 10, 20, 0, 120, 40]),
+);
+const bob = new VertexShader(`
+  fn vertex(v: SpriteVertex, p: array<vec4<f32>, 4>) -> SpriteVertex {
+    var o = v;
+    o.position.y += sin(v.time + f32(v.index)) * p[0].x;
+    return o;
+  }`);
+
+function scene(sheet: string) {
+  const moving = drawing(p => p.buffer(sheet, sprites, bob, [8]));
+  return <canvas width={320} height={150} layers={[grid, moving]} animate />;
+}
+```
+
+Register the sheet once with `addImage`. Frame rows contain source x, y,
+width and height in texels followed by destination width and height.
+Placement rows contain a zero-based frame number, x and y in logical pixels.
+Both arrays are copied on creation. Use `p.sprites(sheet, frames, items)`
+to stream CPU-updated placements. A shader accepts up to 16 numbers.
+Native redraws update `v.time` without calling the JS view. In headless
+tests set `startTime: 0` on `createApp` so seconds fit in a shader float.
+For a Unix clock, pass elapsed seconds as a parameter instead.
+
+Custom frame encoders should pass the returned `layers` alongside the
+stream and strings to `frameBinary` or after the window name to
+`setViewBinary`. The normal JSX drivers do this automatically.
+
+[Canvas lab](https://github.com/qxuken/kui/blob/main/examples/node/apps/canvas.tsx)
+shows a chart, 20,000 animated particles and a sketch pad with undo.
+
 ## Testing
 
 `createApp` runs the same app headless, and everything a frame produces

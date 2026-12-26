@@ -242,6 +242,8 @@ odin_type :: proc(c_type: string, many := false) -> string {
 		bare_base := strings.trim_prefix(base, "const ")
 		switch {
 		case strings.has_suffix(bare_base, "*"):
+			// A counted input holds pointers. Uncounted T** returns an array.
+			if many do return fmt.aprintf("[^]%s", odin_type(base))
 			return fmt.aprintf("^%s", odin_type(base, many = true))
 		case bare_base == "void":
 			return "rawptr"

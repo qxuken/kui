@@ -89,6 +89,11 @@ end
 For an end-to-end perf workflow, option reference, JSON contract and Lua
 examples, see the [perf exploration guide](../../tools/kui-perf/README.md).
 
+When saving or replaying a frame in `kui test`, the runner allows 64 MiB
+of uncompressed drawing metadata and a separate 64 MiB of uncompressed
+sprite geometry. Draws that use identical sprite data count only once
+toward the geometry limit.
+
 ## App subcommands
 
 `kui.parse_args` accepts a `commands` table whose keys are command names
@@ -160,7 +165,7 @@ is a response, a refused connection is `false`. The `try_` forms:
 `dispatch`; `decode` of `kui.base64` and `kui.hex`; `kui.crypto`'s
 `encrypt`, `decrypt`, `pbkdf2`, `argon2`, `hash_password`,
 `verify_password`;
-`kui.secrets`' `get`, `set`, `delete`.
+`kui.secrets`' `get`, `set`, `delete` and `kui.images`' `load`, `decode`.
 
 The codes are one set across the runner, named alike on every OS where
 the messages are each OS's own:
@@ -207,6 +212,7 @@ A `try_transaction` whose function raised a database's error (a plain
 | `kui.base64`, `kui.hex` | `encode(bytes)` and `decode(text)`. `kui.base64.encode(s, { url = true })` is a JWT's alphabet, unpadded; `decode` reads either alphabet, padded or not, past line breaks. |
 | `kui.crypto` | `random(n)` bytes; `equal(a, b)` in constant time (a MAC's check); `encrypt(key, data, { alg, aad })` and `decrypt` with a 32-byte key, AES-256-GCM or `alg = "chacha20-poly1305"`, the nonce kept in front of what it returns. Keys from passwords *wait*: `pbkdf2(password, salt, { iterations = 600000 })`, `argon2(password, salt, { memory, iterations, parallelism })` (Argon2id); `hash_password(pw)` makes a PHC string to keep and `verify_password(pw, hash)` checks one. |
 | `kui.secrets` | The OS's own store — the Keychain, the Credential Manager, the Secret Service — under the app's `id` (or `{ service = … }`): `get(name)` (nil when absent), `set(name, text)`, `delete(name)`, each *waits*. `probe()` answers `true`, or `false`, why and the code — `denied` (a Keychain prompt refused, a locked collection), `unavailable` (no Secret Service on the bus) — never raising. Nothing falls back to a file: what to do without a store is the app's choice. `kui.secrets.store` names the store; `KUI_SECRETS=memory` keeps secrets in the process, for a test. |
+| `kui.images.load(path)`, `kui.images.decode(bytes)` | Synchronously read an app file or decode bytes for PNG, JPEG, WebP or GIF. Both return width, height and a straight RGBA8 string. Register it once with `env.add_image(w, h, rgba)`. Use `env.update_image(id, w, h, rgba)` or `env.remove_image(id)` during a view. See [Solar Shift](../../examples/lua/apps/solar-shift/README.md) for sprite crops, persistent GPU buffers and a custom vertex shader. |
 | `kui.fs.temp_dir(opts)`, `temp_file(opts)` | Creates an absolute temporary path, automatically removed at app shutdown; `{ prefix, suffix, dir, keep = true }` customizes allocation or retains it. Both have `try_` forms. |
 | `kui.fs` | `read`, `write`, `append`, `create` (only if absent: a lock), `exists`, `list`, `lines`, `stat`, `mkdir`, `remove`, `rename` — at once; paths are the app's folder's. `walk(dir, { match, skip, dirs })` and `read_all(paths)` *wait*: a tree or a batch of files in one hop off the frame. |
 | `kui.json.array(t)` | Marks a list, so that empty it encodes as `[]`; a decoded empty list comes back marked. |

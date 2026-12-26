@@ -533,6 +533,7 @@ pub struct Core {
     /// Whether a faded subtree is drawn as one picture (ADR 0056): the
     /// renderer's switch, off for a host that draws the quads itself.
     opacity_groups: bool,
+    compact_sprites: bool,
     /// The paint audit's counts (ADR 0074), `None` while it is off, and
     /// the runs of quads by node the frame being emitted noted for it.
     paint_audit: Option<Box<audit::PaintAudit>>,
@@ -1583,6 +1584,7 @@ impl Core {
             clip_ids: Vec::new(),
             opacity: Vec::new(),
             opacity_groups: false,
+            compact_sprites: false,
             paint_audit: None,
             audit_spans: None,
             groups: Vec::new(),
@@ -2090,6 +2092,13 @@ impl Core {
 
     pub fn subpixel_text(&self) -> bool {
         self.text.subpixel()
+    }
+
+    /// Allow large streamed sprite batches to emit [`QuadKind::Sprites`](crate::QuadKind::Sprites)
+    /// with the identity vertex shader. Enable for kui-wgpu. Off by default
+    /// so hosts that draw ordinary image quads can replay the same drawings.
+    pub fn set_compact_sprites(&mut self, on: bool) {
+        self.compact_sprites = on;
     }
 
     /// Draws a faded subtree as one picture, faded once (backlog V11,

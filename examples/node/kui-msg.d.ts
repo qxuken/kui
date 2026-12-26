@@ -28,6 +28,10 @@ import type {
 import type { ButtonPressMsg, SegmentedChangeMsg } from '@qxuken/kui/kit';
 
 type AppMessages =
+  | { kind: 'scene'; tab: number }
+  | { kind: 'undoStroke' }
+  | HoverMsg<{ kind: 'trackPlot' }>
+  | DragMsg<{ kind: 'ink' }>
   // The harness's own (devtools.tsx): an OS setting changing, declared on
   // the root it wraps every example in so the view re-runs for it.
   | SystemMsg<{ kind: '@harness'; what: 'system' }>

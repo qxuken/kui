@@ -113,6 +113,7 @@ mod groups;
 #[cfg(target_os = "macos")]
 mod metal;
 mod outline;
+mod sprites;
 
 use kui_core::atlas::GlyphAtlas;
 use kui_core::gpu::{Globals, Instance, instance_of, shader as preprocess_shader};
@@ -217,6 +218,8 @@ struct GpuInner {
     /// shared by every window like the pipelines above, dropped when the
     /// core says the handle is gone.
     textures: std::sync::Mutex<ImageCache>,
+    /// Immutable sprite vertex buffers are independent of the surface format.
+    sprite_geometry: sprites::Geometry,
     /// Set by the device's lost callback: a driver update, a GPU reset, a
     /// hang the OS answered by removing the device. Nothing on it works
     /// again; a shell opens a new one ([`Gpu::lost`]).
@@ -495,6 +498,7 @@ impl Gpu {
             owned_metal: false,
             fragment_pipelines: Default::default(),
             textures: Default::default(),
+            sprite_geometry: Default::default(),
             texture_epoch: Default::default(),
             #[cfg(test)]
             image_uploads: Default::default(),
@@ -644,6 +648,7 @@ impl Gpu {
             mapped_frames,
             fragment_pipelines: Default::default(),
             textures: Default::default(),
+            sprite_geometry: Default::default(),
             texture_epoch: Default::default(),
             #[cfg(test)]
             image_uploads: Default::default(),
@@ -1047,14 +1052,11 @@ impl Bindings {
                 label: Some("kui.fragment.params"),
                 entries: &[wgpu::BindGroupLayoutEntry {
                     binding: 0,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
                     ty: wgpu::BindingType::Buffer {
                         ty: wgpu::BufferBindingType::Uniform,
                         has_dynamic_offset: true,
-                        min_binding_size: std::num::NonZeroU64::new(std::mem::size_of::<
-                            FragmentParams,
-                        >()
-                            as u64),
+                        min_binding_size: std::num::NonZeroU64::new(sprites::UNIFORM_SIZE as u64),
                     },
                     count: None,
                 }],
@@ -1231,8 +1233,10 @@ pub struct Renderer {
     visibility: batches::Visibility,
     /// The alignment slots are padded to; `dynamic_offset` steps by it.
     uniform_align: u32,
-    /// Scratch for one frame's padded parameter slots.
+    max_buffer_size: u64,
+    /// Scratch for dynamic uniforms, fragments first and then sprite draws.
     fragment_bytes: Vec<u8>,
+    sprites: sprites::Cache,
     /// The color a frame is cleared to before anything is drawn.
     ///
     /// A runner usually sets it to the theme's background each frame. It
@@ -1320,11 +1324,63 @@ struct SlotKit<'a> {
     align: u32,
 }
 
+/// Uniforms and instances share a single buffer. They may each fit
+/// separately after rounding up, but exceed the device limit together.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct SlotSize {
+    instances: usize,
+    uniforms: usize,
+}
+
+impl SlotSize {
+    fn fits(self, align: u32, limit: u64) -> bool {
+        let uniforms = (self.uniforms as u64).saturating_mul(u64::from(align));
+        let instances = (self.instances as u64).saturating_mul(size_of::<Instance>() as u64);
+        // Dynamic uniform offsets are u32, even on a larger device.
+        uniforms.saturating_sub(u64::from(align)) <= u64::from(u32::MAX)
+            && FRAGMENTS_AT
+                .saturating_add(uniforms)
+                .saturating_add(instances)
+                <= limit.min(isize::MAX as u64)
+    }
+
+    fn required(
+        instances: usize,
+        uniforms: usize,
+        align: u32,
+        limit: u64,
+    ) -> Result<Self, RenderError> {
+        // Both bindings need storage even if a frame uses neither.
+        let size = Self {
+            instances: instances.max(1),
+            uniforms: uniforms.max(1),
+        };
+        size.fits(align, limit)
+            .then_some(size)
+            .ok_or(RenderError::Validation)
+    }
+
+    fn grow(self, cap: usize, frag_cap: usize, align: u32, limit: u64) -> Self {
+        let rounded = Self {
+            instances: cap.max(self.instances.next_power_of_two()),
+            uniforms: frag_cap.max(self.uniforms.next_power_of_two()),
+        };
+        if rounded.fits(align, limit) {
+            rounded
+        } else {
+            self
+        }
+    }
+}
+
 impl FrameSlot {
     /// A slot for `cap` instances and `frag_cap` fragments: mapped and
     /// ready on a mapped device, copied into elsewhere.
-    fn new(kit: &SlotKit<'_>, cap: usize, frag_cap: usize) -> Self {
-        let frag_cap = frag_cap.max(1);
+    fn new(kit: &SlotKit<'_>, size: SlotSize) -> Self {
+        let SlotSize {
+            instances: cap,
+            uniforms: frag_cap,
+        } = size;
         let instances_at = FRAGMENTS_AT + (frag_cap * kit.align as usize) as u64;
         let buf = kit.device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("kui.frame"),
@@ -1389,11 +1445,36 @@ struct ImageWork {
 }
 
 struct TextureBind {
+    // A fixed image draw ignores time. Remember the last value actually
+    // uploaded in case the same texture is used by a shader again later.
+    clock: f32,
     prepared: (u64, u32),
     frame_index: usize,
     texture: std::sync::Arc<ImageTexture>,
     globals: wgpu::Buffer,
     bind: wgpu::BindGroup,
+}
+
+// Atlas draws use the frame globals. Only a custom shader sampling a
+// standalone texture needs a clock in that texture's private bind group.
+fn clocked_textures(dl: &DisplayList) -> std::collections::HashSet<u64> {
+    let mut ids = std::collections::HashSet::new();
+    let mut include = |image| {
+        if let kui_core::FragmentImage::Texture { index, .. } = image
+            && let Some(texture) = dl.textures.get(index as usize)
+        {
+            ids.insert(texture.id.to_ffi());
+        }
+    };
+    for draw in &dl.fragments {
+        include(draw.image);
+    }
+    for sprite in &dl.sprite_draws {
+        if !sprite.draw.shader.is_identity() {
+            include(sprite.image);
+        }
+    }
+    ids
 }
 
 fn upload_image(gpu: &Gpu, texture: &wgpu::Texture, px: &kui_core::display::TexturePixels) {
@@ -1860,7 +1941,10 @@ impl Renderer {
         // for rather than to what the hardware could have done. An adapter
         // reporting the smaller 64 — which DX12 does — then gave 64-byte slots
         // and a validation error on the frame's second fragment.
-        let uniform_align = device.limits().min_uniform_buffer_offset_alignment;
+        let limits = device.limits();
+        let uniform_align = limits
+            .min_uniform_buffer_offset_alignment
+            .max(sprites::UNIFORM_SIZE as u32);
         let mut renderer = Self {
             #[cfg(windows)]
             frame_ready: false,
@@ -1902,7 +1986,9 @@ impl Renderer {
             instances: Vec::new(),
             visibility: batches::Visibility::default(),
             uniform_align,
+            max_buffer_size: limits.max_buffer_size,
             fragment_bytes: Vec::new(),
+            sprites: Default::default(),
             clear_color: wgpu::Color {
                 r: 0.06,
                 g: 0.065,
@@ -2296,7 +2382,7 @@ impl Renderer {
     /// fit, and writes into its mapping; [`Renderer::render`] unmaps it
     /// just before the submit, so a frame that never submits leaves it
     /// ready. Elsewhere: `write_buffer` into the one slot.
-    fn write_frame(&mut self, dl: &DisplayList, globals: &Globals) {
+    fn write_frame(&mut self, dl: &DisplayList, globals: &Globals, required: SlotSize) {
         let need = self.visibility.len(dl);
         let byte_len = need * std::mem::size_of::<Instance>();
         let write = |mut dst: wgpu::WriteOnly<'_, [u8]>| {
@@ -2320,21 +2406,17 @@ impl Renderer {
             samplers: &bindings.samplers,
             align: self.uniform_align,
         };
-        if self.slots.is_empty() {
-            let minimum = if kit.mapped { 1024 } else { 4096 };
-            self.slots.push(FrameSlot::new(
-                &kit,
-                minimum.max(need.next_power_of_two()),
-                16.max(frags.next_power_of_two()),
-            ));
-        }
-        let grown = |slot: &FrameSlot| {
+        let allocate = |cap, frag_cap| {
             FrameSlot::new(
                 &kit,
-                slot.cap.max(need.next_power_of_two()),
-                slot.frag_cap.max(frags.next_power_of_two()),
+                required.grow(cap, frag_cap, kit.align, self.max_buffer_size),
             )
         };
+        if self.slots.is_empty() {
+            let minimum = if kit.mapped { 1024 } else { 4096 };
+            self.slots.push(allocate(minimum, 16));
+        }
+        let grown = |slot: &FrameSlot| allocate(slot.cap, slot.frag_cap);
         if !kit.mapped {
             let slot = &mut self.slots[0];
             if need > slot.cap || frags > slot.frag_cap {
@@ -2706,7 +2788,10 @@ impl Renderer {
             return;
         }
         let frame = &self.slots[self.slot];
-        if prep.fragment_pipelines.is_empty() && prep.texture_binds.is_empty() {
+        if prep.fragment_pipelines.is_empty()
+            && prep.texture_binds.is_empty()
+            && dl.sprite_draws.is_empty()
+        {
             // Ordinary quads need no texture/fragment binding changes.
             pass.set_bind_group(0, &frame.bind, &[]);
             self.draw_plain(pass, dl, range);
@@ -2719,7 +2804,10 @@ impl Renderer {
         let mut i = range.start;
         while i < range.end {
             let q = &dl.quads[i as usize];
-            if q.kind != QuadKind::Fragment && q.kind != QuadKind::Texture {
+            if !matches!(
+                q.kind,
+                QuadKind::Fragment | QuadKind::Texture | QuadKind::Sprites
+            ) {
                 i += 1;
                 continue;
             }
@@ -2733,7 +2821,12 @@ impl Renderer {
             // `uv[0]` is the index into the side list, which is also this
             // fragment's parameter slot, or this texture's bind.
             let slot = q.uv[0] as usize;
-            if q.kind == QuadKind::Texture {
+            if q.kind == QuadKind::Sprites {
+                self.draw_sprites(pass, dl, prep, slot);
+                on_quads = false;
+                last_fragment = None;
+                texture_until = None;
+            } else if q.kind == QuadKind::Texture {
                 if let Some(&Some(index)) = prep.texture_binds.get(slot) {
                     // Changing only the image leaves the texture pipeline active.
                     if texture_until != Some(i) {
@@ -2882,7 +2975,7 @@ impl Renderer {
     }
 
     fn present_display_list(&mut self, dl: &DisplayList) -> Result<RenderReport, RenderError> {
-        let prep = self.prepare(dl);
+        let prep = self.prepare(dl)?;
 
         // Acquiring the swapchain image is where vsync backpressure blocks;
         // report it separately so latency graphs show pacing vs work.
@@ -3012,6 +3105,30 @@ impl Renderer {
         target: &wgpu::TextureView,
         load: wgpu::LoadOp<wgpu::Color>,
     ) -> Result<(), RenderError> {
+        self.render_into_with_timestamps(dl, atlas, encoder, target, load, None)
+    }
+
+    /// Like [`Self::render_into`], with optional GPU timestamps around the
+    /// render pass. The host enables TIMESTAMP_QUERY and resolves its query set
+    /// after submission. A timed frame must be a single pass so a partial
+    /// measurement cannot be mistaken for the full draw. Uploads are excluded.
+    pub fn render_into_with_timestamps(
+        &mut self,
+        dl: &DisplayList,
+        atlas: &mut GlyphAtlas,
+        encoder: &mut wgpu::CommandEncoder,
+        target: &wgpu::TextureView,
+        load: wgpu::LoadOp<wgpu::Color>,
+        timestamps: Option<wgpu::RenderPassTimestampWrites<'_>>,
+    ) -> Result<(), RenderError> {
+        if timestamps.is_some()
+            && dl
+                .quads
+                .iter()
+                .any(|q| matches!(q.kind, QuadKind::GroupBegin | QuadKind::Backdrop))
+        {
+            return Err(RenderError::Validation);
+        }
         self.check_frame()?;
         self.sync_atlas(atlas, true);
         atlas.mark_uploaded();
@@ -3025,7 +3142,7 @@ impl Renderer {
                 || (src.usage().contains(wgpu::TextureUsages::COPY_SRC)
                     && src.format() == self.config.format)))
             .then(|| (src.width(), src.height()));
-        let prep = self.prepare_for(dl, false, extent);
+        let prep = self.prepare_for(dl, false, extent)?;
         if load_host && let Some((frame, _)) = self.backdrop.get() {
             encoder.copy_texture_to_texture(
                 src.as_image_copy(),
@@ -3033,7 +3150,7 @@ impl Renderer {
                 src.size(),
             );
         }
-        self.draw_with_load(encoder, dl, &prep, target, load);
+        self.draw_with_load(encoder, dl, &prep, target, load, timestamps);
         self.recording = Some(prep.image_reads);
         Ok(())
     }
@@ -3157,7 +3274,7 @@ impl Renderer {
         self.config.width = w;
         self.config.height = h;
         self.sync_atlas(atlas, false);
-        let prep = self.prepare(dl);
+        let prep = self.prepare(dl)?;
         let view = target.create_view(&wgpu::TextureViewDescriptor::default());
         let mut encoder =
             device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("kui") });
@@ -3207,7 +3324,7 @@ impl Renderer {
     /// fragment parameters written where the draw reads them, the
     /// texture-backed images' bind groups and the fragments' pipelines.
     /// The atlas is the caller's to sync first.
-    fn prepare(&mut self, dl: &DisplayList) -> Prepared {
+    fn prepare(&mut self, dl: &DisplayList) -> Result<Prepared, RenderError> {
         self.prepare_for(dl, true, Some((self.config.width, self.config.height)))
     }
 
@@ -3216,7 +3333,7 @@ impl Renderer {
         dl: &DisplayList,
         owned_target: bool,
         backdrop_extent: Option<(u32, u32)>,
-    ) -> Prepared {
+    ) -> Result<Prepared, RenderError> {
         #[cfg(test)]
         let started = std::time::Instant::now();
         #[cfg(test)]
@@ -3270,6 +3387,23 @@ impl Renderer {
         // own viewports. Keep the original numbering for the entire frame.
         if any_group {
             self.visibility.reset();
+        }
+        let required = SlotSize::required(
+            self.visibility.len(dl),
+            dl.fragments.len() + dl.sprite_draws.len(),
+            self.uniform_align,
+            self.max_buffer_size,
+        )?;
+        // A sprite marker occupies only one frame slot, but the separate
+        // immutable vertex buffer must also fit the host device's limit.
+        if dl
+            .sprite_draws
+            .iter()
+            .any(|s| sprites::buffer_size(&s.draw.buffer) > self.max_buffer_size)
+        {
+            return Err(RenderError::Validation);
+        }
+        if any_group {
             self.instances.extend(
                 dl.quads
                     .iter()
@@ -3300,7 +3434,8 @@ impl Renderer {
                     .copy_from_slice(bytemuck::bytes_of(&slot));
             }
         }
-        self.write_frame(dl, &globals);
+        let sprite_buffers = self.prepare_sprites(dl);
+        self.write_frame(dl, &globals, required);
 
         self.retire_removed(dl);
         // A drop or replacement carried by another window can stale
@@ -3317,18 +3452,12 @@ impl Renderer {
         let mut texture_binds = Vec::new();
         let mut image_groups = Vec::new();
         if !dl.textures.is_empty() {
-            // The stock shader reads only viewport and atlas_size. The
-            // texture dimensions are fixed for a bind's lifetime. Custom
-            // fragments can also read the clock and scale. Remember when
-            // the shared inputs last changed, including for images that
-            // skipped frames, without storing another Globals per image.
+            // A texture can appear as an ordinary image before its shader
+            // draw. Resolve clock dependencies by image id before deduping.
+            let clocked = clocked_textures(dl);
             let shared = Globals {
                 atlas_size: [0.; 2],
-                time: if dl.fragments.is_empty() {
-                    0.
-                } else {
-                    globals.time
-                },
+                time: 0.,
                 ..globals
             };
             if bytemuck::bytes_of(&self.image_globals) != bytemuck::bytes_of(&shared) {
@@ -3369,6 +3498,7 @@ impl Renderer {
                     self.texture_binds.insert(
                         id,
                         TextureBind {
+                            clock: 0.,
                             texture,
                             prepared: (0, 0),
                             frame_index: 0,
@@ -3378,12 +3508,16 @@ impl Renderer {
                     );
                 }
                 let b = self.texture_binds.get_mut(&id).expect("resolved texture");
-                if b.prepared.0 < self.image_globals_since {
+                if b.prepared.0 < self.image_globals_since
+                    || (b.clock != globals.time && clocked.contains(&id))
+                {
+                    b.clock = globals.time;
                     #[cfg(test)]
                     {
                         self.image_work.writes += 1;
                     }
                     let mine = Globals {
+                        time: b.clock,
                         atlas_size: [b.texture.width as f32, b.texture.height as f32],
                         ..shared
                     };
@@ -3429,13 +3563,14 @@ impl Renderer {
                 .load(std::sync::atomic::Ordering::Relaxed)
                 - uploads;
         }
-        Prepared {
+        Ok(Prepared {
+            sprite_buffers,
             image_reads,
             image_groups,
             outlines,
             texture_binds,
             fragment_pipelines,
-        }
+        })
     }
 
     /// The GPU half of a frame: its passes into `surface_view` — the
@@ -3454,6 +3589,7 @@ impl Renderer {
             prep,
             surface_view,
             wgpu::LoadOp::Clear(self.clear_color),
+            None,
         );
     }
 
@@ -3465,6 +3601,7 @@ impl Renderer {
         prep: &Prepared,
         surface_view: &wgpu::TextureView,
         first_load: wgpu::LoadOp<wgpu::Color>,
+        mut timestamps: Option<wgpu::RenderPassTimestampWrites<'_>>,
     ) {
         // The groups' pictures first, each pass reading only the
         // pictures one depth deeper (ADR 0056), bound in the atlas's place
@@ -3521,7 +3658,7 @@ impl Renderer {
                         },
                     })],
                     depth_stencil_attachment: None,
-                    timestamp_writes: None,
+                    timestamp_writes: timestamps.take(),
                     occlusion_query_set: None,
                     multiview_mask: None,
                 });
@@ -3715,6 +3852,7 @@ impl PendingCapture {
 /// image whose bind group it uses (`None` draws nothing), and per
 /// fragment draw, its pipeline.
 struct Prepared {
+    sprite_buffers: Vec<sprites::Buffer>,
     image_reads: ImageReads,
     outlines: Vec<outline::Plan>,
     // Resolve the hash table once during preparation. Encoding indexes
@@ -3887,7 +4025,8 @@ pub enum RenderError {
     /// acquire timed out): try again next frame.
     Skip,
     /// A host recording is still pending (submit or discard it), the target
-    /// is invalid, or the surface is configured wrong for the window. For
+    /// is invalid, the frame exceeds the device buffer limit, or the
+    /// surface is configured wrong for the window. For
     /// the latter, call
     /// [`Renderer::resize`] with the window's size and draw again. A
     /// surface that stays wrong is best given up with its device.
@@ -3973,7 +4112,7 @@ fn create_fragment_bind_group(
             resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
                 buffer: buf,
                 offset: FRAGMENTS_AT,
-                size: std::num::NonZeroU64::new(std::mem::size_of::<FragmentParams>() as u64),
+                size: std::num::NonZeroU64::new(sprites::UNIFORM_SIZE as u64),
             }),
         }],
     })
@@ -4385,6 +4524,503 @@ mod tests {
     }
 
     #[test]
+    fn area_skips_half_pixel_baseline_spans_and_keeps_both_sides() {
+        use kui_core::{Color, Core, Drawing, NodeSpec, Size, Vec2};
+        let Some(gpu) = test_gpu() else { return };
+        let mut renderer = Renderer::windowless(&gpu, wgpu::TextureFormat::Rgba8Unorm).unwrap();
+        let mut core = Core::new();
+        let drawing = Drawing::record(|p| {
+            p.area([Vec2::new(1., 7.5), Vec2::new(15., 7.5)], 7.5, Color::WHITE);
+            p.area(
+                [
+                    Vec2::new(0., 1.),
+                    Vec2::new(4., 1.),
+                    Vec2::new(4., 4.5),
+                    Vec2::new(8., 4.5),
+                    Vec2::new(12., 4.5),
+                    Vec2::new(12., 1.),
+                    Vec2::new(16., 1.),
+                ],
+                4.5,
+                Color::WHITE,
+            );
+        })
+        .unwrap();
+        let mut ui = core.frame(Size::new(16., 10.), 1.);
+        ui.configure_root(NodeSpec::row().fill().bg(Color::hex(0x000000ff)));
+        ui.canvas(&[drawing], NodeSpec::row().fill());
+        ui.finish();
+        let (dl, atlas) = core.output();
+        assert_eq!(dl.fragments.len(), 2);
+        let capture = renderer.capture(dl, atlas).unwrap();
+        let pixels = capture.rgba.as_chunks::<4>().0;
+        assert_eq!(pixels[2 * 16 + 2], [255; 4]);
+        assert_eq!(pixels[2 * 16 + 14], [255; 4]);
+        assert_eq!(pixels[4 * 16 + 8], [0, 0, 0, 255]);
+        assert_eq!(pixels[7 * 16 + 8], [0, 0, 0, 255]);
+    }
+
+    #[test]
+    fn transformed_area_ignores_a_zero_width_trip_to_the_baseline() {
+        use kui_core::{Color, Core, Drawing, NodeSpec, Size, Vec2};
+        let Some(gpu) = test_gpu() else { return };
+        let mut renderer = Renderer::windowless(&gpu, wgpu::TextureFormat::Rgba8Unorm).unwrap();
+        let mut core = Core::new();
+        let drawing = Drawing::record(|p| {
+            p.area(
+                [
+                    Vec2::new(0., 1.),
+                    Vec2::new(5., 1.),
+                    Vec2::new(5., 9.),
+                    Vec2::new(5., 9.),
+                    Vec2::new(5., 1.),
+                    Vec2::new(10., 1.),
+                ],
+                9.,
+                Color::WHITE,
+            );
+        })
+        .unwrap();
+        let mut ui = core.frame(Size::new(15., 10.), 1.);
+        ui.configure_root(NodeSpec::row().fill().bg(Color::hex(0x000000ff)));
+        ui.canvas(
+            &[drawing],
+            NodeSpec::row().fill().scale_x(1.5).pivot(0., 0.),
+        );
+        ui.finish();
+        let (dl, atlas) = core.output();
+        let capture = renderer.capture(dl, atlas).unwrap();
+        // The vertical excursion lands exactly on the centre of pixel 7.
+        assert_eq!(capture.rgba.as_chunks::<4>().0[4 * 15 + 7], [255; 4]);
+    }
+
+    #[test]
+    fn an_area_step_has_the_same_coverage_at_a_strip_cut_as_inside_a_strip() {
+        use kui_core::{Color, Core, Drawing, NodeSpec, Size, Vec2};
+        let Some(gpu) = test_gpu() else { return };
+        let mut renderer = Renderer::windowless(&gpu, wgpu::TextureFormat::Rgba8Unorm).unwrap();
+        let mut core = Core::new();
+        for (a, b) in [(1., 5.), (5., 1.)] {
+            for x in [5.25, 5.5, 5.75] {
+                let mut render = |extra: &[f32]| {
+                    let mut points = vec![Vec2::new(0., a)];
+                    // Keep the intermediate points after flat-run reduction.
+                    points.extend(
+                        extra
+                            .iter()
+                            .enumerate()
+                            .map(|(i, &tx)| Vec2::new(tx, a + (i % 2) as f32 * 0.1)),
+                    );
+                    points.extend([Vec2::new(x, a), Vec2::new(x, b), Vec2::new(10., b)]);
+                    let drawing = Drawing::record(|p| p.area(points, 9., Color::WHITE)).unwrap();
+                    let mut ui = core.frame(Size::new(10., 10.), 1.);
+                    ui.configure_root(NodeSpec::row().fill().bg(Color::hex(0x000000ff)));
+                    ui.canvas(&[drawing], NodeSpec::row().fill());
+                    ui.finish();
+                    let (dl, atlas) = core.output();
+                    renderer.capture(dl, atlas).unwrap().rgba[4 * (3 * 10 + 5)]
+                };
+                let reference = render(&[]);
+                assert!(reference > 0 && reference < 255);
+                for extra in [
+                    &[1., 2., 3.][..],
+                    &[1., 2., 3., 4.],
+                    &[1., 2., x - 0.4, x - 0.15],
+                    &[1., x - 0.45, x - 0.35, x - 0.15],
+                    &[1., 2., 3., x - 0.45, x - 0.15],
+                    &[1., 2., 3., x - 0.45, x - 0.35, x - 0.15],
+                    &[1., 2., 3., x - 0.45, x - 0.35, x - 0.25, x - 0.15],
+                ] {
+                    assert!(
+                        render(extra).abs_diff(reference) <= 1,
+                        "{a} {b} {x} {extra:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn dense_area_chunks_cover_each_interior_pixel_once() {
+        use kui_core::{Color, Core, Drawing, NodeSpec, Size, Vec2};
+        let Some(gpu) = test_gpu() else { return };
+        let mut renderer = Renderer::windowless(&gpu, wgpu::TextureFormat::Rgba8Unorm).unwrap();
+        let mut core = Core::new();
+        for (scale, xs) in [
+            (1., [0., 1., 2., 3., 4., 5.5, 5.5, 10.]),
+            (1., [0., 1., 2., 3., 4., 5.5, 5.75, 10.]),
+            (1., [0., 1., 2., 3., 5.1, 5.25, 6., 10.]),
+            (1.5, [0., 1., 2., 3., 4., 5., 6., 10.]),
+            (2., [0., 1., 2., 3., 4., 5., 6., 10.]),
+        ] {
+            let drawing = Drawing::record(|p| {
+                p.area(xs.map(|x| Vec2::new(x, 1.)), 9., Color::hex(0xffffff80));
+            })
+            .unwrap();
+            let w = (10. * scale) as usize;
+            let mut ui = core.frame(Size::new(w as f32, 10.), 1.);
+            ui.configure_root(NodeSpec::row().fill().bg(Color::hex(0x000000ff)));
+            ui.canvas(
+                &[drawing],
+                NodeSpec::row().fill().scale_x(scale).pivot(0., 0.),
+            );
+            ui.finish();
+            let (dl, atlas) = core.output();
+            let capture = renderer.capture(dl, atlas).unwrap();
+            let row = &capture.rgba.as_chunks::<4>().0[4 * w + 1..5 * w - 1];
+            assert!(
+                row[0][0] > 0 && row.iter().all(|p| *p == row[0]),
+                "{scale} {xs:?} {row:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn compact_sprites_cull_disjoint_edges_before_rounded_clip_coverage() {
+        use kui_core::{Color, Core, Drawing, NodeSpec, Size, SpriteFrame, SpriteInstance, Vec2};
+        let Some(gpu) = test_gpu() else { return };
+        let mut renderer = Renderer::windowless(&gpu, wgpu::TextureFormat::Rgba8Unorm).unwrap();
+        let mut core = Core::new();
+        let sheet = core.resources.add_image(1, 1, vec![255; 4]);
+        for (scale, left, x, width, edge) in [
+            (1., 0., 20., 4., 9 * 32 + 20),
+            (1.5, 10.6, -43., 43., 14 * 48 + 15),
+            (1.5, 1.7, -4., 4., 14 * 48 + 2),
+        ] {
+            let mut rows = vec![
+                SpriteInstance {
+                    position: Vec2::new(x, 8.),
+                    frame: 0
+                };
+                1024
+            ];
+            // A visible sprite forces the batch to survive whole-draw culling.
+            rows[0].position = Vec2::new(8., 8.);
+            rows[0].frame = 1;
+            let layer = Drawing::record(|p| {
+                p.sprites(
+                    sheet,
+                    [width, 4.].map(|w| SpriteFrame {
+                        src: [0, 0, 1, 1],
+                        size: Size::new(w, 4.),
+                    }),
+                    rows,
+                )
+            })
+            .unwrap();
+            let mut capture = |compact| {
+                core.set_compact_sprites(compact);
+                let mut ui = core.frame(Size::new(32., 32.), scale);
+                ui.configure_root(
+                    NodeSpec::column()
+                        .fill()
+                        .padding(kui_core::Edges {
+                            l: left,
+                            ..Default::default()
+                        })
+                        .bg(Color::hex(0x000000ff)),
+                );
+                ui.canvas(
+                    std::slice::from_ref(&layer),
+                    NodeSpec::column().size(20., 20.).radius(2.),
+                );
+                ui.finish();
+                let (dl, atlas) = core.output();
+                assert_eq!(dl.sprite_draws.len(), usize::from(compact));
+                renderer.capture(dl, atlas).unwrap().rgba
+            };
+            let expected = capture(false);
+            let actual = capture(true);
+            let edge = 4 * edge;
+            assert_eq!(&actual[edge..edge + 4], &[0, 0, 0, 255]);
+            assert!(actual == expected, "scale={scale}");
+        }
+    }
+
+    #[test]
+    fn streamed_sprites_match_quad_fallback_across_sheet_changes() {
+        use kui_core::{
+            Color, Core, Drawing, NodeSpec, Rect, Size, SpriteFrame, SpriteInstance, Vec2,
+        };
+        let Some(gpu) = test_gpu() else { return };
+        let mut renderer = Renderer::windowless(&gpu, wgpu::TextureFormat::Rgba8Unorm).unwrap();
+        let mut core = Core::new();
+        core.set_opacity_groups(true);
+        let sheet = core
+            .resources
+            .add_image(2, 1, vec![255, 0, 0, 255, 0, 255, 0, 160]);
+        let frames = [0, 1].map(|x| SpriteFrame {
+            src: [x, 0, 1, 1],
+            size: Size::new(4., 4.),
+        });
+        let layer = Drawing::record(|p| {
+            p.rect(Rect::new(0., 0., 10., 8.), Color::hex(0x0000ffff));
+            let mut rows = vec![
+                SpriteInstance {
+                    frame: 0,
+                    position: Vec2::new(-40., 0.)
+                };
+                4096
+            ];
+            rows[0].position = Vec2::new(-1., 1.);
+            rows[4095] = SpriteInstance {
+                frame: 1,
+                position: Vec2::new(1., 2.),
+            };
+            p.sprites(sheet, frames, rows);
+            p.rect(Rect::new(3., 2., 1., 1.), Color::WHITE);
+        })
+        .unwrap();
+        let mut capture = |core: &mut Core, compact: bool| {
+            core.set_compact_sprites(compact);
+            let mut ui = core.frame(Size::new(16., 12.), 2.);
+            ui.configure_root(NodeSpec::column().pad(2.));
+            ui.canvas(
+                std::slice::from_ref(&layer),
+                NodeSpec::row().size(10., 8.).radius(2.).opacity(0.8),
+            );
+            ui.finish();
+            let (dl, atlas) = core.output();
+            assert_eq!(dl.sprite_draws.len(), usize::from(compact));
+            renderer.capture(dl, atlas).unwrap().rgba
+        };
+        let mut compare = |core: &mut Core| {
+            let expected = capture(core, false);
+            assert_eq!(capture(core, true), expected);
+            expected
+        };
+        let atlas = compare(&mut core);
+        assert!(core.update_image(sheet, 2, 1, vec![255, 0, 0, 255, 0, 0, 255, 160]));
+        let texture = compare(&mut core);
+        assert_ne!(texture, atlas);
+        // The second crop is now invalid. Replaying the same layer must skip it.
+        assert!(core.update_image(sheet, 1, 1, vec![255, 0, 0, 255]));
+        assert_ne!(compare(&mut core), texture);
+    }
+
+    #[test]
+    fn persistent_sprites_reuse_geometry_and_follow_texture_updates() {
+        use kui_core::{
+            Core, Drawing, NodeSpec, Rect, Size, SpriteBuffer, SpriteFrame, SpriteInstance, Vec2,
+            VertexShader,
+        };
+        use std::sync::Arc;
+        let Some(gpu) = test_gpu() else { return };
+        let mut renderer = Renderer::windowless(&gpu, wgpu::TextureFormat::Rgba8Unorm).unwrap();
+        let mut core = Core::new();
+        let image = core
+            .resources
+            .add_image(2, 1, vec![255, 0, 0, 255, 0, 255, 0, 255]);
+        let buffer = Arc::new(
+            SpriteBuffer::new(
+                [SpriteFrame {
+                    src: [0, 0, 1, 1],
+                    size: Size::new(3., 3.),
+                }],
+                [SpriteInstance {
+                    frame: 0,
+                    position: Vec2::ZERO,
+                }],
+            )
+            .unwrap(),
+        );
+        let shader = VertexShader::new(
+            "fn vertex(v: SpriteVertex, p: array<vec4<f32>,4>) -> SpriteVertex {
+            var result=v;
+            result.position.x += p[0].x;
+            result.source.x = p[0].y;
+            return result;
+        }",
+        )
+        .unwrap();
+        let paint = |core: &mut Core, renderer: &mut Renderer, shift: f32| {
+            let layer = Drawing::record(|p| {
+                let mut params = [0.; 16];
+                params[0] = shift;
+                params[1] = 1.;
+                p.buffer(image, buffer.clone(), shader.clone(), params);
+                p.buffer(image, buffer.clone(), VertexShader::default(), [0.; 16]);
+                p.rect(Rect::new(0., 0., 1., 1.), kui_core::Color::WHITE);
+            })
+            .unwrap();
+            let mut ui = core.frame(Size::new(12., 6.), 2.);
+            ui.configure_root(
+                NodeSpec::column()
+                    .fill()
+                    .pad(1.)
+                    .bg(kui_core::Color::hex(0x000000ff)),
+            );
+            ui.canvas(&[layer], NodeSpec::row().size(8., 4.));
+            ui.finish();
+            let (dl, atlas) = core.output();
+            assert_eq!(dl.sprite_draws.len(), 2);
+            renderer.capture(dl, atlas).unwrap().rgba
+        };
+        let pixel = |bytes: &[u8], x: usize| -> [u8; 4] {
+            let at = 4 * (24 * 2 + x);
+            bytes[at..at + 4].try_into().unwrap()
+        };
+        let first = paint(&mut core, &mut renderer, 3.);
+        assert_eq!(pixel(&first, 2), [255; 4]);
+        assert_eq!(pixel(&first, 5), [255, 0, 0, 255]);
+        assert_eq!(pixel(&first, 8), [0, 255, 0, 255]);
+
+        // A second renderer on the same device shares the geometry. A
+        // frame without the drawing must not cause a pipeline rebuild.
+        let mut other = Renderer::windowless(&gpu, wgpu::TextureFormat::Rgba8Unorm).unwrap();
+        assert_eq!(paint(&mut core, &mut other, 3.), first);
+        drop(other);
+        core.frame(Size::new(12., 6.), 2.).finish();
+        let (dl, atlas) = core.output();
+        renderer.capture(dl, atlas).unwrap();
+        let moved = paint(&mut core, &mut renderer, 7.);
+        assert_eq!(pixel(&moved, 8), [0, 0, 0, 255]);
+        assert_eq!(pixel(&moved, 17), [0, 255, 0, 255]);
+        assert_eq!(pixel(&moved, 18), [0, 0, 0, 255]);
+        assert!(core.update_image(image, 2, 1, vec![255, 0, 0, 255, 0, 0, 255, 255]));
+        assert_eq!(
+            pixel(&paint(&mut core, &mut renderer, 3.), 8),
+            [0, 0, 255, 255]
+        );
+        assert!(core.update_image(image, 1, 1, vec![255; 4]));
+        assert_eq!(
+            pixel(&paint(&mut core, &mut renderer, 3.), 8),
+            [0, 0, 0, 255]
+        );
+        assert_eq!(renderer.sprites.compilations, 2);
+        assert_eq!(gpu.0.sprite_geometry.uploads(), 1);
+        drop(buffer);
+        drop(core);
+        drop(renderer.prepare_sprites(&DisplayList::default()));
+        assert_eq!(gpu.0.sprite_geometry.live_buffers(), 0);
+    }
+
+    #[test]
+    fn frame_capacity_uses_exact_counts_when_rounding_would_exceed_the_device_limit() {
+        let limit = 256 << 20;
+        let size = SlotSize::required(540_000, 140_000, 256, limit).unwrap();
+        assert_eq!(size.grow(1024, 16, 256, limit), size);
+        // A previous frame can also leave a lopsided capacity.
+        let smaller = SlotSize::required(400_000, 140_000, 256, limit).unwrap();
+        assert_eq!(smaller.grow(1 << 20, 16, 256, limit), smaller);
+        let rounded = smaller.grow(1024, 16, 256, limit);
+        assert_eq!(rounded.instances, 1 << 19);
+        assert_eq!(rounded.uniforms, 1 << 18);
+        assert!(matches!(
+            SlotSize::required(1 << 20, 1 << 18, 256, limit),
+            Err(RenderError::Validation)
+        ));
+    }
+
+    #[test]
+    fn oversized_sprite_buffer_is_rejected_before_upload() {
+        use kui_core::{Core, Drawing, NodeSpec, Size, SpriteBuffer};
+        let Some(gpu) = test_gpu() else { return };
+        let mut renderer = Renderer::windowless(&gpu, wgpu::TextureFormat::Rgba8Unorm).unwrap();
+        let mut core = Core::new();
+        let image = core.resources.add_image(1, 1, vec![255; 4]);
+        let buffer = SpriteBuffer::from_flat(&[0., 0., 1., 1., 4., 4.], &[0.; 128 * 3]).unwrap();
+        let bytes = sprites::buffer_size(&buffer);
+        let drawing = Drawing::record(|p| {
+            p.buffer(image, buffer.into(), Default::default(), [0.; 16]);
+        })
+        .unwrap();
+        let mut ui = core.frame(Size::new(8., 8.), 1.);
+        ui.canvas(&[drawing], NodeSpec::row().fill());
+        ui.finish();
+        let (dl, atlas) = core.output();
+        renderer.max_buffer_size = bytes - 1;
+        assert!(matches!(
+            renderer.capture(dl, atlas),
+            Err(RenderError::Validation)
+        ));
+        assert_eq!(gpu.0.sprite_geometry.uploads(), 0);
+        renderer.max_buffer_size = bytes;
+        renderer.capture(dl, atlas).unwrap();
+        assert_eq!(gpu.0.sprite_geometry.uploads(), 1);
+    }
+
+    #[test]
+    fn flipped_sprite_clamps_the_inclusive_edge_to_the_crop() {
+        use kui_core::{Core, Drawing, NodeSpec, Size, SpriteBuffer, VertexShader};
+        let Some(gpu) = test_gpu() else { return };
+        let mut renderer = Renderer::windowless(&gpu, wgpu::TextureFormat::Rgba8Unorm).unwrap();
+        let mut core = Core::new();
+        let image = core
+            .resources
+            .add_image(2, 1, vec![255, 0, 0, 255, 0, 255, 0, 255]);
+        let buffer = SpriteBuffer::from_flat(&[0., 0., 1., 1., 4., 4.], &[0., 0.5, 0.]).unwrap();
+        let shader = VertexShader::new(
+            "fn vertex(v: SpriteVertex, p: array<vec4<f32>,4>) -> SpriteVertex {
+                var o = v; o.corner.x = 1.0 - v.corner.x; return o;
+            }",
+        )
+        .unwrap();
+        let drawing = Drawing::record(|p| {
+            p.buffer(image, buffer.into(), shader, [0.; 16]);
+        })
+        .unwrap();
+        let mut ui = core.frame(Size::new(8., 8.), 1.);
+        ui.configure_root(NodeSpec::row().fill().bg(kui_core::Color::hex(0x000000ff)));
+        ui.canvas(&[drawing], NodeSpec::row().fill());
+        ui.finish();
+        let (dl, atlas) = core.output();
+        let pixels = renderer.capture(dl, atlas).unwrap().rgba;
+        let left_edge = &pixels[32..36];
+        assert!(left_edge[0] > 0 && left_edge[1] == 0, "{left_edge:?}");
+
+        // A frame larger than the actual limit returns a controlled error
+        // even after a larger slot has already been allocated.
+        renderer.max_buffer_size = 256;
+        assert!(matches!(
+            renderer.capture(dl, atlas),
+            Err(RenderError::Validation)
+        ));
+    }
+
+    #[test]
+    fn one_invalid_corner_rejects_the_whole_sprite() {
+        use kui_core::{Core, Drawing, NodeSpec, Size, SpriteBuffer, VertexShader};
+        let Some(gpu) = test_gpu() else { return };
+        let mut renderer = Renderer::windowless(&gpu, wgpu::TextureFormat::Rgba8Unorm).unwrap();
+        let mut core = Core::new();
+        let image = core.resources.add_image(1, 1, vec![255; 4]);
+        let buffer = std::sync::Arc::new(
+            SpriteBuffer::from_flat(&[0., 0., 1., 1., 6., 6.], &[0., 3., 3.]).unwrap(),
+        );
+        for change in [
+            "o.source.x += v.corner.x;",
+            "o.size.y *= 1.0 - v.corner.x * v.corner.y;",
+        ] {
+            let shader = VertexShader::new(&format!(
+                "fn vertex(v: SpriteVertex, p: array<vec4<f32>,4>) -> SpriteVertex {{
+                    var o=v; {change} return o;
+                }}"
+            ))
+            .unwrap();
+            let drawing = Drawing::record(|p| {
+                p.buffer(image, buffer.clone(), shader, [0.; 16]);
+            })
+            .unwrap();
+            let mut ui = core.frame(Size::new(16., 16.), 1.);
+            ui.configure_root(NodeSpec::row().fill().bg(kui_core::Color::hex(0x000000ff)));
+            ui.canvas(&[drawing], NodeSpec::row().fill());
+            ui.finish();
+            let (dl, atlas) = core.output();
+            assert_eq!(dl.sprite_draws.len(), 1);
+            let pixels = renderer.capture(dl, atlas).unwrap().rgba;
+            assert!(
+                pixels
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .all(|p| *p == [0, 0, 0, 255]),
+                "{change}"
+            );
+        }
+    }
+
+    #[test]
     fn fragments_share_the_pipeline_and_keep_their_parameters_after_culling() {
         use kui_core::{Core, NodeSpec, Size};
         let Some(gpu) = test_gpu() else { return };
@@ -4420,7 +5056,7 @@ mod tests {
         let capture = renderer.capture(&dl, atlas).unwrap();
         assert_eq!(capture.rgba[..4], [255, 0, 0, 255]);
         assert_eq!(capture.rgba[64..68], [0, 255, 0, 255]);
-        assert_eq!(renderer.prepare(&dl).fragment_pipelines.len(), 1);
+        assert_eq!(renderer.prepare(&dl).unwrap().fragment_pipelines.len(), 1);
     }
 
     #[test]
@@ -4550,6 +5186,60 @@ mod tests {
     }
 
     #[test]
+    fn sprite_clock_updates_only_the_texture_used_by_a_custom_shader() {
+        use kui_core::{Core, Drawing, NodeSpec, Size, SpriteBuffer, VertexShader};
+        use std::sync::Arc;
+        let Some(gpu) = test_gpu() else { return };
+        let mut renderer = Renderer::windowless(&gpu, wgpu::TextureFormat::Rgba8Unorm).unwrap();
+        let mut core = Core::new();
+        core.set_compact_sprites(true);
+        let atlas_sheet = core.resources.add_image(1, 1, vec![255; 4]);
+        let textures = [0; 8].map(|_| {
+            let id = core.resources.add_image(1, 1, vec![255; 4]);
+            assert!(core.update_image(id, 1, 1, vec![255; 4]));
+            id
+        });
+        let frames = [0., 0., 1., 1., 1., 1.];
+        let items = [0., 1., 1.];
+        let buffer = Arc::new(SpriteBuffer::from_flat(&frames, &items).unwrap());
+        let shader = VertexShader::new(
+            "fn vertex(v: SpriteVertex, p: array<vec4<f32>,4>) -> SpriteVertex {
+            var o = v; o.position.x = v.time; return o;
+        }",
+        )
+        .unwrap();
+        let mut render = |time, custom| {
+            core.set_time(time);
+            let layer = Drawing::record(|pen| {
+                pen.sprites_flat(atlas_sheet, &frames, &items.repeat(1024));
+                // This ordinary use of the same texture precedes the animated one.
+                for id in textures {
+                    pen.sprites_flat(id, &frames, &items);
+                }
+                if custom {
+                    pen.buffer(textures[0], buffer.clone(), shader.clone(), [0.; 16]);
+                }
+            })
+            .unwrap();
+            let mut ui = core.frame(Size::new(16., 4.), 1.);
+            ui.canvas(&[layer], NodeSpec::column().fill());
+            ui.finish();
+            let (dl, atlas) = core.output();
+            let pixels = renderer.capture(dl, atlas).unwrap().rgba;
+            if custom {
+                assert_eq!(pixels[(16 + time as usize) * 4], 255);
+            }
+            renderer.image_work.writes
+        };
+        assert_eq!(render(1., false), 8);
+        assert_eq!(render(2., false), 0);
+        assert_eq!(render(3., true), 1);
+        assert_eq!(render(4., true), 1);
+        assert_eq!(render(5., false), 0);
+        assert_eq!(render(6., true), 1);
+    }
+
+    #[test]
     fn texture_preparation_scales_with_distinct_images() {
         let Some(gpu) = test_gpu() else { return };
         for unique in [1000, 2, 1] {
@@ -4607,7 +5297,7 @@ mod tests {
             assert_eq!(renderer.image_work.map_locks, 0);
             assert_eq!(renderer.image_work.writes, 0);
             assert_eq!(renderer.image_work.uploads, 0);
-            let frame = renderer.prepare(dl);
+            let frame = renderer.prepare(dl).unwrap();
             assert_eq!(frame.image_reads.len(), unique);
             assert_eq!(frame.image_groups.len(), unique);
             assert_eq!(frame.texture_binds.len(), dl.textures.len());
@@ -4616,9 +5306,9 @@ mod tests {
             }
             drop(frame);
             let (resized, _) = core.output_for_surface(kui_core::Size::new(12., 1000.));
-            renderer.prepare(resized);
+            renderer.prepare(resized).unwrap();
             assert_eq!(renderer.image_work.writes, unique);
-            renderer.prepare(resized);
+            renderer.prepare(resized).unwrap();
             assert_eq!(renderer.image_work.writes, 0);
         }
     }

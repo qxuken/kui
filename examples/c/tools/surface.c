@@ -1297,6 +1297,44 @@ static int surface(void) {
         KuiDrawData fdd = KUI_DRAW_DATA_INIT;
         check(kui_draw_data(ui, &fdd) && fdd.fragment_count == 1, "kui_fragment_open_with drew one");
         kui_fragment_remove(ui, frag);
+        const float frames[] = {0,0,2,2,4,4}, items[] = {0,8,0};
+        KuiDrawing *d = kui_drawing_new();
+        KuiSpriteBuffer *buf = kui_sprite_buffer_new(frames, 6, items, 3);
+        KuiValue *shader_error = NULL;
+        KuiStr diagnostic = {0};
+        check(!kui_vertex_shader_compile(KUI_STR("fn vertex(v: Bad) {}"), &shader_error) &&
+              shader_error && kui_value_as_str(shader_error, &diagnostic) && diagnostic.len,
+              "invalid sprite shader returns a compiler diagnostic");
+        kui_value_free(shader_error);
+        KuiVertexShader *vs = kui_vertex_shader_new(KUI_STR(
+            "fn vertex(v: SpriteVertex, p: array<vec4<f32>,4>) -> SpriteVertex {"
+            "var o=v; o.position.y+=p[0].x; return o;}"));
+        check(d && buf && vs, "canvas resources");
+        check(kui_draw_rect(d,0,0,20,20,0xff00ffff,2) &&
+              kui_draw_segment(d,0,0,10,10,2,0xffffffff) &&
+              kui_draw_sprite(d,k.image,0,0,2,2,0,0,4,4) &&
+              kui_draw_sprites(d,k.image,frames,6,items,3) &&
+              kui_draw_buffer(d,k.image,buf,vs,params,1), "record a canvas");
+        kui_sprite_buffer_free(buf);
+        kui_vertex_shader_free(vs);
+        check(kui_drawing_finish(d) && !kui_draw_rect(d,0,0,1,1,0,0), "drawing is immutable");
+        kui_frame_begin(ui, 320, 240, 1);
+        check(kui_canvas_with(ui, KUI_STR("art"), &d, 1, &fspec,
+                              kui_value_str(KUI_STR("paint")), NULL, NULL, NULL),
+              "place an interactive canvas");
+        kui_drawing_free(d);
+        kui_frame_finish(ui);
+        check(kui_draw_data(ui,&fdd) && fdd.quad_count >= 5 &&
+              fdd.quads[fdd.quad_count-1].kind == KUI_QUAD_SPRITES, "canvas keeps its drawing");
+        while (kui_poll_event(ui, &ev)) {}
+        kui_input_cursor(ui, 8, 8);
+        kui_input_mouse(ui, true, 1);
+        kui_input_mouse(ui, false, 1);
+        bool clicked = false;
+        while (kui_poll_event(ui, &ev)) {
+            if (has(ev.event, "click")) clicked = true;
+        }
+        check(clicked, "a canvas receives its click after the layer handle is freed");
         check(!kui_fragment_source(ui, frag, &wgsl), "kui_fragment_remove: the handle is dead");
     }
 

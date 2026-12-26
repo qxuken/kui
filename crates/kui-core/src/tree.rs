@@ -65,6 +65,8 @@ pub enum NodeContent {
     Line(crate::line::LineId),
     /// A cell grid (see `crate::cells`): a terminal's screen as one node.
     Cells(crate::cells::CellsId),
+    /// Index into the tree’s canvas layers.
+    Canvas(u32),
     /// A box a registered WGSL function paints (see `crate::fragment`).
     /// The handle and the sixteen parameters live in the frame's
     /// `FragmentList`; the node carries only where.
@@ -148,6 +150,7 @@ pub struct Tree {
     pub origins: Vec<OriginId>,
     pub specs: Vec<NodeSpec>,
     pub content: Vec<NodeContent>,
+    pub(crate) canvases: Vec<crate::canvas::Layers>,
 
     pub parent: Vec<u32>,
     pub first_child: Vec<u32>,
@@ -391,6 +394,7 @@ impl Tree {
         self.origins.clear();
         self.specs.clear();
         self.content.clear();
+        self.canvases.clear();
         self.parent.clear();
         self.first_child.clear();
         self.last_child.clear();

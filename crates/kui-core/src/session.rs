@@ -130,16 +130,15 @@ impl SessionState {
 
 impl SessionState {
     /// Unregisters an image: the registry forgets it, every core's atlas
-    /// hears (through `images_rev`) and, for a texture-backed one, the
-    /// next display list any core builds tells the backend to drop the
-    /// texture. `None` for a handle the registry did not hold, which is
-    /// noted as a miss.
+    /// hears (through `images_rev`) and the next display list any core
+    /// builds retires any standalone texture. `None` for a handle the
+    /// registry did not hold, which is noted as a miss.
     pub(crate) fn remove_image(&mut self, id: ImageId) -> Option<crate::resources::ImageEntry> {
         let entry = self.resources.remove_image(id)?;
         self.images_rev += 1;
-        if entry.backing == crate::resources::ImageBacking::Texture {
-            self.dropped.images.push(id);
-        }
+        // Even an atlas image can fall back to a standalone texture in
+        // any window whose page was full. Only the device knows which did.
+        self.dropped.images.push(id);
         Some(entry)
     }
 
@@ -158,8 +157,7 @@ impl SessionState {
 /// [`SessionState::dropped`].
 #[derive(Default)]
 pub(crate) struct Dropped {
-    /// Texture-backed images (an atlas-backed one has nothing on the
-    /// device to free).
+    /// Removed images, including possible atlas fallbacks.
     pub(crate) images: Vec<ImageId>,
     pub(crate) fragments: Vec<FragmentId>,
 }

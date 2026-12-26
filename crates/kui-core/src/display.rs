@@ -145,13 +145,18 @@ pub enum QuadKind {
     /// one — and `uv[0]` the begin marker's index. `clip` is the entry
     /// that clips nothing: what the group drew was clipped as it was drawn.
     GroupEnd,
+    /// An instanced drawing. The marker covers the canvas and uv[0]
+    /// indexes DisplayList::sprite_draws. With uv[3] set, uv[1..3] holds
+    /// the logical canvas origin as f32 bits for exact fractional scaling.
+    /// Requires a sprite-aware backend.
+    Sprites,
 }
 
 impl QuadKind {
     /// Every kind, in discriminant order — what the C header's
     /// `KUI_QUAD_*` mirror. The conformance report's `kinds` line counts
     /// the first ten: its driver asks for no groups.
-    pub const ALL: [QuadKind; 12] = [
+    pub const ALL: [QuadKind; 13] = [
         QuadKind::Solid,
         QuadKind::GlyphMask,
         QuadKind::GlyphColor,
@@ -164,6 +169,7 @@ impl QuadKind {
         QuadKind::Backdrop,
         QuadKind::GroupBegin,
         QuadKind::GroupEnd,
+        QuadKind::Sprites,
     ];
 }
 
@@ -388,6 +394,19 @@ impl Clip {
         self.inner.intersect(&outer)
     }
 
+    /// Visible bounds in the quad's own space, limited to the framebuffer.
+    /// Intersect before inverting the transform so an empty line cannot
+    /// rotate into a nonempty bounding box.
+    pub fn visible_in(&self, viewport: Size) -> Rect {
+        let rect = self
+            .rect
+            .intersect(&Rect::new(0., 0., viewport.w, viewport.h));
+        if rect.w <= 0. || rect.h <= 0. {
+            return Rect::new(0., 0., 0., 0.);
+        }
+        Self { rect, ..*self }.visible()
+    }
+
     /// Where `rect`, a box in the quad's own space, shows on screen:
     /// itself cut to the clip when nothing turns, else the bounding box
     /// of its turned shape, cut to the outer clip. What the access tree
@@ -551,8 +570,15 @@ pub struct TexturePixels {
     pub rgba: std::sync::Arc<Vec<u8>>,
 }
 
+#[derive(Clone, Debug)]
+pub struct SpriteDraw {
+    pub draw: crate::canvas::BufferDraw,
+    pub image: FragmentImage,
+}
+
 #[derive(Default)]
 pub struct DisplayList {
+    pub sprite_draws: Vec<SpriteDraw>,
     pub quads: Vec<Quad>,
     /// The clips the quads name, in physical pixels. One entry per
     /// *distinct* clip a frame reaches — a handful, even on a frame of
@@ -577,8 +603,8 @@ pub struct DisplayList {
     /// this is a refcount per texture quad and no copy — the reason
     /// `fragment_sources` rides here the same way.
     pub texture_pixels: Vec<TexturePixels>,
-    /// Image handles removed since the last frame whose backing was a
-    /// texture: what a backend drops from its cache. Cleared with the
+    /// Image handles removed since the last frame. Drop any cached
+    /// texture, including an atlas fallback. Cleared with the
     /// quads, so a host that renders one list a frame sees each once —
     /// and a removal is carried by one window's list, whichever drew
     /// next after it, since the device the cache lives on is shared by
@@ -602,6 +628,7 @@ impl DisplayList {
         self.quads.clear();
         self.clips.clear();
         self.fragments.clear();
+        self.sprite_draws.clear();
         self.fragment_sources.clear();
         self.textures.clear();
         self.texture_pixels.clear();

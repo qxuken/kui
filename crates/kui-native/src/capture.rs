@@ -210,7 +210,10 @@ fn drawing_begin(
         return Err("no finished frame to capture".into());
     }
     #[cfg(all(windows, feature = "dx11"))]
-    if super::dx11::enabled() && dl.viewport.w.round() <= 16384. && dl.viewport.h.round() <= 16384.
+    if super::dx11::enabled()
+        && kui_dx11::Renderer::supports(dl)
+        && dl.viewport.w.round() <= 16384.
+        && dl.viewport.h.round() <= 16384.
     {
         let selected = native_capture().clone();
         if let Some(device) = selected {

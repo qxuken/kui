@@ -2,3 +2,6 @@
 //! re-exported here.
 
 pub use kui_channel::*;
+
+mod series;
+pub use series::{SeriesCache, SeriesWindow, SeriesX};

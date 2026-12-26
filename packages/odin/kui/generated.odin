@@ -621,6 +621,7 @@ Quad_Kind :: enum u32 {
 	Backdrop = 9, // KUI_QUAD_BACKDROP
 	Group_Begin = 10, // KUI_QUAD_GROUP_BEGIN
 	Group_End = 11, // KUI_QUAD_GROUP_END
+	Sprites = 12, // KUI_QUAD_SPRITES
 }
 
 Fragment_Image :: enum u32 {

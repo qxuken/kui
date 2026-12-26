@@ -272,6 +272,7 @@ panel is three languages deep.
 
 | Example | Run | Shows | Headless |
 |---|---|---|---|
+| [Solar Shift](lua/apps/solar-shift/README.md) | `kui run examples/lua/apps/solar-shift` | Arcade game and frame benchmark using canvas layers, persistent sprites and a custom vertex shader | `kui test examples/lua/apps/solar-shift` |
 | [`features/slots/panel.rs`](lua/features/slots/panel.rs) + [`panel.lua`](lua/features/slots/panel.lua) | `cargo run -p kui-lua --example lua_panel` | Rust host and Lua panel sharing one frame: the component placed, the title from its props, its `on_toggle` emit arriving as the host's message, clicks routed by origin | ✓ `lua_panel --headless` |
 | [`features/kit/spike.rs`](lua/features/kit/spike.rs) + [`scene.rs`](lua/features/kit/scene.rs) | `cargo run -p kui-lua --example lua_kit_spike` | Kit ([`addons/kit`](../addons/kit)) from Rust through the `kui-kit` wrappers: a toolbar, a table of 100,000 rows and a trace waterfall of 18,000 spans from channels, every event arriving as the app's own message; its budgets are `cargo bench -p kui-lua --bench kit` | ✓ `lua_kit_spike --headless` |
 | [`tutorial/tasks/`](lua/tutorial/tasks/main.lua) | `kui run examples/lua/tutorial/tasks` | The book's runner chapter: a whole app in Lua on Kit and the `kui` runner — arguments, a JSON file, a task, a headless test (`kui run test --headless` in its folder, which the runner's suite runs) | |
@@ -289,6 +290,7 @@ needs it; the corpus already proves the four bindings lower alike.
 
 | Example | Shows | Headless |
 |---|---|---|
+| [`apps/canvas.tsx`](node/apps/canvas.tsx) | A candlestick chart, a GPU particle field and a drawing pad with undo | ✓ `node dist/apps/canvas.mjs --headless` |
 | [`apps/counter.tsx`](node/apps/counter.tsx) | The counter in JSX, the same shape as the other three | ✓ `node dist/apps/counter.mjs --headless` |
 | [`apps/presentation.tsx`](node/apps/presentation.tsx) | Native Kit deck with reveals, private presenter notes, live demos, theme presets and PNG export | ✓ `node dist/apps/presentation.mjs --headless` |
 | [`features/window.tsx`](node/features/window.tsx) | The Node windowed driver: `init` handed the window, `resize` messages, images and sounds as the window's resources, custom chrome | |
@@ -303,6 +305,7 @@ needs it; the corpus already proves the four bindings lower alike.
 | [`widgets/table.tsx`](node/widgets/table.tsx) | `<box dir="table">`: rows whose cells line up, each column as wide as its widest cell and the `grow` one taking the rest; clickable rows, a right-aligned number, headers that sort | ✓ |
 | [`tools/types.tsx`](node/tools/types.tsx) | The shipped `.d.ts` exercised: a typed drive over every app-facing type, run as code under `--headless` | ✓ |
 | [`tools/bench.mjs`](node/tools/bench.mjs) | The JSX/Node side of `lua/tools/bench.rs` | |
+| [`tools/canvas-cost.mjs`](node/tools/canvas-cost.mjs) | Compares a chart built with JSX, a new drawing per frame and a cached drawing | `node tools/canvas-cost.mjs` checks identical pixels before timing |
 | [`tools/smoke.mjs`](node/tools/smoke.mjs) | `npm run smoke`: every example in package.json's `kui.headless` roster, driven `--headless` in turn — the one list the shell round reads too | |
 
 An extension is a C shared library either way, and the same binary loads

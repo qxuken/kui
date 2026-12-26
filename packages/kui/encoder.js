@@ -80,6 +80,7 @@ export function createEncoder(P) {
   const MENU_ITEM = P.menuItem?.name ?? 'menuItem';
   const MENU_ITEM_KEYS = new Set(P.menuItem?.keys ?? []);
   let unknown = [];
+  let layers;
   // A `$name` in a colour or length slot rides as the prop's id with this
   // bit set and the token's index in the value slot (ADR 0027, decision
   // 4). The roles come first in each index space — `$surface` is index 1
@@ -1268,6 +1269,17 @@ export function createEncoder(P) {
         props(p, el.key, false);
         return;
       }
+      case 'canvas': {
+        if (!Array.isArray(p.layers)) throw new TypeError('<canvas> needs an array of drawing layers');
+        layers ??= [];
+        reserve(3);
+        f[fi++] = OP.canvas;
+        f[fi++] = layers.length;
+        f[fi++] = p.layers.length;
+        for (const layer of p.layers) layers.push(layer);
+        props(p, el.key, false);
+        return;
+      }
       case 'fragment': {
         // A box the registered WGSL `src` paints. An open node, so its
         // children paint over it and it closes like any parent
@@ -1562,6 +1574,7 @@ export function createEncoder(P) {
     encode(tree, tokenMap, opts) {
       fi = 0;
       ui = 0;
+      layers = undefined;
       unknown = [];
       unknownTokens = [];
       names = new Map();
@@ -1572,23 +1585,28 @@ export function createEncoder(P) {
       reserve(96);
       f[fi++] = VERSION;
       f[fi++] = OP.root;
-      if (tree != null && typeof tree === 'object' && !Array.isArray(tree) && tree.type === 'box') {
-        checkProps('box', tree.props ?? {});
-        props(tree.props ?? {}, null, true);
-        children(tree.children);
-      } else {
-        f[fi++] = 0; // default column root, no props
-        children(tree);
+      try {
+        if (tree != null && typeof tree === 'object' && !Array.isArray(tree) && tree.type === 'box') {
+          checkProps('box', tree.props ?? {});
+          props(tree.props ?? {}, null, true);
+          children(tree.children);
+        } else {
+          f[fi++] = 0; // default column root, no props
+          children(tree);
+        }
+        reserve(4);
+        f[fi++] = OP.end;
+        // `unknown` is the names this pass had no id for — `[element, name]`
+        // pairs the caller hands to `warnUnknownProps` — and `unknownTokens`
+        // the `$name`s the encoder's map holds as the other kind, `[name,
+        // kind]` pairs for `warnUnknownTokens` (a name it does not hold
+        // crosses by name, and the core raises its miss). Like the buffers,
+        // both are valid until the next encode().
+        return { stream: f.subarray(0, fi), strings: u.subarray(0, ui), layers, unknown, unknownTokens };
+      } finally {
+        // A later sibling can throw after a large drawing was collected.
+        layers = undefined;
       }
-      reserve(4);
-      f[fi++] = OP.end;
-      // `unknown` is the names this pass had no id for — `[element, name]`
-      // pairs the caller hands to `warnUnknownProps` — and `unknownTokens`
-      // the `$name`s the encoder's map holds as the other kind, `[name,
-      // kind]` pairs for `warnUnknownTokens` (a name it does not hold
-      // crosses by name, and the core raises its miss). Like the buffers,
-      // both are valid until the next encode().
-      return { stream: f.subarray(0, fi), strings: u.subarray(0, ui), unknown, unknownTokens };
     },
     // One `<text>` element and nothing else — what `measureText` sends, so
     // a measured label is flattened and its style read by the same code

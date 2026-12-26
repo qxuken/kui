@@ -6,6 +6,8 @@
 //! share. Everything here reads the tree `builder` built and writes
 //! `display`; the input side of the same frame is `dispatch`.
 
+mod canvas;
+
 use crate::cosmic_text;
 
 use super::*;
@@ -54,6 +56,7 @@ macro_rules! painter {
             atlas: &mut $core.atlas,
             session: &$core.session,
             path_tex: &mut $core.path_textures,
+            compact_sprites: $core.compact_sprites,
             frame_no: $core.frame_no,
         }
     };
@@ -465,31 +468,6 @@ impl Core {
         let tracked = spec.hover_tracked() && interactive;
         if tracked {
             self.push_hit(i, rect, clip_rect, turn, hits);
-        } else if self.record_blockers
-            && !(interactive && matches!(self.tree.content[i], NodeContent::Edit(_)))
-        {
-            // What blocks a host's world without being a hit region
-            // (backlog F233): a box that paints, or one that says so. An
-            // editor's own region is pushed below.
-            use crate::spec::HostHit;
-            let blocks = match spec.interact().host_hit {
-                HostHit::Block => true,
-                HostHit::Pass => false,
-                HostHit::Auto => {
-                    paint.opacity > 0.0
-                        && (style.bg.is_visible()
-                            || (style.border_w > 0.0 && style.border_color.is_visible())
-                            || matches!(
-                                self.tree.content[i],
-                                NodeContent::Image(..) | NodeContent::Cells(_)
-                            )
-                            || ((self.tree.any_gradient || self.tree.any_backdrop_blur)
-                                && self.paints_cold(i)))
-                }
-            };
-            if blocks {
-                self.push_blocker(i, rect, clip_rect, turn, hits.written);
-            }
         }
         let spec = &self.tree.specs[i];
         // An `on_scroll` node takes the wheel the way a container does —
@@ -576,6 +554,7 @@ impl Core {
                 danger: self.theme.danger,
                 pad: self.tree.specs[i].layout.padding,
             },
+            NodeContent::Canvas(index) => Leaf::Canvas(&self.tree.canvases[index as usize]),
             NodeContent::Image(id, opts) => Leaf::Image(id, opts),
             NodeContent::Fragment(id) => Leaf::Fragment(self.fragments.get(id)),
             NodeContent::Polygon(id) => Leaf::Polygon(self.fragments.get(id)),
@@ -648,6 +627,36 @@ impl Core {
                 self.layout_reuse
                     .paint
                     .save(slot, &self.display.quads[first_quad..]);
+            }
+        }
+        if self.record_blockers
+            && !tracked
+            && !(interactive && matches!(self.tree.content[i], NodeContent::Edit(_)))
+        {
+            use crate::spec::HostHit;
+            // What blocks a host's world without being a hit region
+            // (backlog F233): a box that paints, or one that says so. An
+            // editor already has its region. A canvas blocks only if it
+            // actually emitted something, including any painted box.
+            let blocks = match self.tree.specs[i].interact().host_hit {
+                HostHit::Block => true,
+                HostHit::Pass => false,
+                HostHit::Auto => {
+                    paint.opacity > 0.0
+                        && (style.bg.is_visible()
+                            || (style.border_w > 0.0 && style.border_color.is_visible())
+                            || matches!(
+                                self.tree.content[i],
+                                NodeContent::Image(..) | NodeContent::Cells(_)
+                            )
+                            || (matches!(self.tree.content[i], NodeContent::Canvas(_))
+                                && self.display.quads.len() > first_quad)
+                            || ((self.tree.any_gradient || self.tree.any_backdrop_blur)
+                                && self.paints_cold(i)))
+                }
+            };
+            if blocks {
+                self.push_blocker(i, rect, clip_rect, turn, hits.written);
             }
         }
         // A gradient over the background the box just painted. Out of
@@ -2344,6 +2353,7 @@ impl Core {
                     danger: self.theme.danger,
                     pad: node.spec.layout.padding,
                 },
+                GhostContent::Canvas(index) => Leaf::Canvas(&g.canvases[index as usize]),
                 GhostContent::Image(id, opts) => Leaf::Image(id, opts),
                 // The picture is frozen at departure — the parameters are
                 // the ones the node last declared — while the box eases
@@ -3494,6 +3504,7 @@ enum Leaf<'a> {
         pad: crate::geom::Edges,
     },
     Image(crate::resources::ImageId, crate::resources::ImageOpts),
+    Canvas(&'a [crate::Drawing]),
     Fragment(crate::fragment::Draw),
     /// A polygon's draw; the fill is the node's `bg`, put through the
     /// fragment quad's colour rather than a box under it.
@@ -3525,6 +3536,7 @@ enum Leaf<'a> {
 /// place) and not in what they draw. The two were the same hundred and
 /// twenty lines until F41 had to be fixed in both.
 struct Painter<'a> {
+    compact_sprites: bool,
     display: &'a mut DisplayList,
     text: &'a mut TextSystem,
     edit: &'a mut EditStore,
@@ -3589,7 +3601,10 @@ impl Painter<'_> {
             // A picture or a fragment fills its box, so a border painted
             // under it with the background is covered: it moves to a ring
             // over the content, as it does over a gradient (backlog RG152).
-            let covers = matches!(leaf, Leaf::Image(..) | Leaf::Fragment(..));
+            let covers = matches!(
+                leaf,
+                Leaf::Image(..) | Leaf::Fragment(..) | Leaf::Canvas(..)
+            );
             let solid = self.display.quads.len().checked_sub(1);
             self.paint_leaf(rect, style, paint, leaf);
             if covers && style.border_w > 0.0 && style.border_color.is_visible() {
@@ -3825,6 +3840,7 @@ impl Painter<'_> {
                     &mut self.display.quads,
                 );
             }
+            Leaf::Canvas(layers) => self.paint_canvas(layers, rect, style, paint),
             Leaf::Image(id, opts) => {
                 let sess = self.session.state();
                 if let Some(entry) = sess.resources.image(id) {
@@ -3856,10 +3872,7 @@ impl Painter<'_> {
                     }
                     let (kind, uv) = match slot {
                         Some(slot) => (QuadKind::Image, [slot.x, slot.y, slot.w, slot.h]),
-                        None => (
-                            QuadKind::Texture,
-                            [self.display.textures.len() as u32, 0, 0, 0],
-                        ),
+                        None => (QuadKind::Texture, [0; 4]),
                     };
                     let mut uv = uv;
                     let (rect, tex_uv) = fit_image(
@@ -3872,17 +3885,7 @@ impl Painter<'_> {
                         // The crop, if any, applied inside the atlas slot.
                         uv = [uv[0] + tex_uv[0], uv[1] + tex_uv[1], tex_uv[2], tex_uv[3]];
                     } else {
-                        self.display
-                            .textures
-                            .push(crate::display::TextureDraw { id, uv: tex_uv });
-                        self.display
-                            .texture_pixels
-                            .push(crate::display::TexturePixels {
-                                width: entry.width,
-                                height: entry.height,
-                                rev: entry.rev,
-                                rgba: entry.rgba.clone(),
-                            });
+                        uv = texture_uv(self.display, id, entry, tex_uv);
                     }
                     self.display.quads.push(Quad {
                         rect: rect.scaled(scale),
@@ -4688,6 +4691,45 @@ fn scrollbar_quad(bar: Rect, scale: f32, clip_id: ClipId, color: Color) -> Quad 
     }
 }
 
+/// Bind the whole resolved sheet for a fragment or a sprite buffer.
+fn sheet_image(
+    display: &mut DisplayList,
+    id: crate::ImageId,
+    entry: &crate::resources::ImageEntry,
+    slot: Option<crate::atlas::GlyphSlot>,
+) -> crate::FragmentImage {
+    match slot {
+        Some(slot) => crate::FragmentImage::Atlas([slot.x, slot.y, slot.w, slot.h]),
+        None => {
+            let uv = [0, 0, entry.width, entry.height];
+            crate::FragmentImage::Texture {
+                index: texture_uv(display, id, entry, uv)[0],
+                uv,
+            }
+        }
+    }
+}
+
+/// Register a standalone texture crop and pin the pixels for this frame.
+fn texture_uv(
+    display: &mut DisplayList,
+    id: crate::ImageId,
+    entry: &crate::resources::ImageEntry,
+    uv: [u32; 4],
+) -> [u32; 4] {
+    let index = display.textures.len() as u32;
+    display
+        .textures
+        .push(crate::display::TextureDraw { id, uv });
+    display.texture_pixels.push(crate::display::TexturePixels {
+        width: entry.width,
+        height: entry.height,
+        rev: entry.rev,
+        rgba: entry.rgba.clone(),
+    });
+    [index, 0, 0, 0]
+}
+
 /// One `fragment` node's quad, live or ghost.
 ///
 /// The handle is resolved first: a removed or foreign one draws nothing,
@@ -4795,25 +4837,7 @@ fn push_fragment(
                 }
                 crate::resources::ImageBacking::Texture => None,
             };
-            match slot {
-                Some(slot) => {
-                    crate::display::FragmentImage::Atlas([slot.x, slot.y, slot.w, slot.h])
-                }
-                None => {
-                    let index = display.textures.len() as u32;
-                    let uv = [0, 0, entry.width, entry.height];
-                    display
-                        .textures
-                        .push(crate::display::TextureDraw { id, uv });
-                    display.texture_pixels.push(crate::display::TexturePixels {
-                        width: entry.width,
-                        height: entry.height,
-                        rev: entry.rev,
-                        rgba: entry.rgba.clone(),
-                    });
-                    crate::display::FragmentImage::Texture { index, uv }
-                }
-            }
+            sheet_image(display, id, entry, slot)
         }
     };
     let index = display.fragments.len() as u32;

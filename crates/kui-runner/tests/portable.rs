@@ -108,3 +108,35 @@ fn large_batches_keep_order_and_park_after_the_last_message() -> mlua::Result<()
     assert!(!tasks.pending());
     Ok(())
 }
+
+#[test]
+fn image_load_uses_the_apps_reader_and_reports_both_errors() -> mlua::Result<()> {
+    let lua = mlua::Lua::new();
+    app::install_web(&lua, "Test", "dev.kui.test", "1")?;
+    let sheet = include_bytes!("../../../examples/lua/apps/solar-shift/sprites.png");
+    lua.globals().set("sheet", lua.create_string(sheet)?)?;
+    lua.load(
+        r#"
+        kui.fs.try_read = function(path)
+            if path=="sheet.png" then return true, sheet end
+            return false, "missing file", "not_found"
+        end
+        local w,h,bytes = kui.images.load("sheet.png")
+        assert(w==72 and h==16 and #bytes==4*w*h)
+        local ok,_,code = kui.images.try_load("missing.png")
+        assert(not ok and code=="not_found")
+        ok,_,code = kui.images.try_decode("broken")
+        assert(not ok and code=="parse")
+        local function read(fn, value)
+            local pixels = fn(value)
+            return pixels
+        end
+        for _, fn in ipairs({kui.images.load, kui.images.decode}) do
+            local success, message = pcall(read, fn, "broken")
+            assert(not success and message:find("assets.lua:13:", 1, true), message)
+        end
+    "#,
+    )
+    .set_name("@assets.lua")
+    .exec()
+}

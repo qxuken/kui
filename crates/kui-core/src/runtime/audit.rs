@@ -230,6 +230,7 @@ impl Core {
             NodeContent::Polygon(_) => "polygon",
             NodeContent::Path(_) => "path",
             NodeContent::Image(..) => "image",
+            NodeContent::Canvas(_) => "canvas",
             NodeContent::Container => "box",
             _ => "leaf",
         };

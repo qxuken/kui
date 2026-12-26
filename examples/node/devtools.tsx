@@ -53,6 +53,9 @@ export type Example<M, A> = {
    *  in seconds — gives `() => Date.now() + ahead`. The headless drive
    *  keeps the loop's own hands, so `app.advance(ms)` still moves them. */
   clock?: () => number;
+  /** Optional JS ticks and deterministic headless clock origin. */
+  tick?: { every: number | ((model: M) => number); msg: A };
+  startTime?: number;
   windows?: (model: M) => WindowDecl[];
   /** The messages the window's own events arrive as (ADR 0048): a resize,
    *  its keyboard, the OS's settings and the rest. The root's, so the
@@ -195,13 +198,14 @@ export async function run<M, A>(example: Example<M, A>): Promise<never> {
     const app: App<M, A> = createApp<M, A>(
       {
         init: example.init as M,
+        tick: example.tick,
         update: (m: M, msg: A | Arrived<A>, ev: UiEvent<A>): M | undefined =>
           example.update(m, msg, ev, surface!) ?? undefined,
         // No wrapper here, so the example's own root carries the group.
         view: (m: M): KuiNode => withWindowEvents(example.view(m, surface!), example.windowEvents?.(m)),
         teardown: example.teardown,
       },
-      { width: w, height: h },
+      { width: w, height: h, startTime: example.startTime },
     );
     surface = app.ctx as unknown as KuiWindow;
     let ok = false;
@@ -235,6 +239,7 @@ async function open<M, A>(example: Example<M, A>, cli: Cli): Promise<M> {
   if (dock === 'bottom') { h += DOCK_BOTTOM_H; w = Math.max(w, DOCK_BOTTOM_MIN_W); }
 
   const config = {
+    tick: example.tick,
     init: (win: KuiWindow): M =>
       typeof example.init === 'function' ? (example.init as (w: KuiWindow) => M)(win) : example.init,
     update: (m: M, msg: A | Arrived<A>, ev: UiEvent<A>, win: KuiWindow) =>

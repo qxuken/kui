@@ -771,6 +771,18 @@ fn digest(dl: &crate::display::DisplayList) -> u64 {
             fr.image.hash(&mut h);
         }
     }
+    h.write_usize(dl.sprite_draws.len());
+    for sprite in &dl.sprite_draws {
+        h.write_u64(sprite.draw.buffer.digest());
+        sprite.draw.shader.hash(&mut h);
+        if !sprite.draw.shader.is_identity() {
+            f(&mut h, dl.time);
+            for v in sprite.draw.params {
+                f(&mut h, v);
+            }
+        }
+        sprite.image.hash(&mut h);
+    }
     h.write_usize(dl.textures.len());
     for (t, px) in dl.textures.iter().zip(&dl.texture_pixels) {
         t.id.hash(&mut h);

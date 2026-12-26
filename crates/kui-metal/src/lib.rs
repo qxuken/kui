@@ -233,6 +233,7 @@ impl Encoder {
             || !dl.dropped_fragments.is_empty()
             || !dl.textures.is_empty()
             || !dl.fragments.is_empty()
+            || !dl.sprite_draws.is_empty()
         {
             return None;
         }

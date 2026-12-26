@@ -214,6 +214,8 @@ app.ctx.setInspect(true);
 const stats = app.render();
 console.log(`frame: ${stats.quadCount} quads @ ${stats.viewportW}x${stats.viewportH}`);
 const tokened = app.ctx.nodes().find((n) => n.label === 'tokened');
+// Canvas is a first-class inspection kind.
+app.ctx.nodes().filter((n) => n.kind === 'canvas');
 const resolved = app.ctx.tokens();
 
 // Buttons are the radius-6 solid quads, in row order: +1, -1, reset.

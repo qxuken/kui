@@ -117,6 +117,7 @@ end
 
 local function tick_number(v, step, top)
    if math.abs(v) < step * 1e-6 then v = 0 end
+   if step < 1e-9 or top >= 1e20 then return string.format("%.5g", v) end
    local scale, suffix = 1.0, ""
    local a = math.abs(top)
    if a >= 1e9 then scale, suffix = 1e9, "G"
@@ -170,7 +171,7 @@ local function tick_labels(x0, x1, step, fmt, unit)
    local labels = {}
    local top = math.max(math.abs(x0), math.abs(x1))
    local v = math.ceil(x0 / step - 1e-9) * step
-   while v <= x1 + step * 1e-6 do
+   while math.abs(v) < math.huge and v <= x1 + step * 1e-6 do
       local s
       if fmt == "clock" then
          s = os.date(step < 60 and "%H:%M:%S" or "%H:%M", math.floor(v + 0.5))
@@ -181,6 +182,7 @@ local function tick_labels(x0, x1, step, fmt, unit)
          s = with_unit(tick_number(v, step, top), unit)
       end
       at[#at + 1], labels[#labels + 1] = v, s
+      if v + step <= v then break end
       v = v + step
    end
    return at, labels
@@ -191,6 +193,31 @@ end
 
 local X_GAP = 12
 local X_TICK = 50
+local MIN_FINITE = -1.7976931348623157e308
+
+
+
+local function distance(x, origin, halve)
+   if halve then return x * 0.5 - origin * 0.5 end
+
+   if x > -(2 ^ 52) and x < 2 ^ 52 and origin > -(2 ^ 52) and origin < 2 ^ 52 then return x - origin end
+
+   x, origin = math.tointeger(x) or x, math.tointeger(origin) or origin
+
+
+   if math.type(origin) == "integer" and not (math.type(x) == "integer") and math.abs(origin * 1.0) >= 2 ^ 52 then
+      local base = origin & ~1023
+      return (x - base) - (origin - base)
+   elseif math.type(x) == "integer" and not (math.type(origin) == "integer") and math.abs(x * 1.0) >= 2 ^ 52 then
+      local base = x & ~1023
+      return (x - base) - (origin - base)
+   end
+   local delta = x - origin
+   if (origin > 0 and delta > x) or (origin < 0 and delta < x) then
+      return x * 1.0 - origin
+   end
+   return delta
+end
 
 
 
@@ -198,7 +225,7 @@ local X_TICK = 50
 
 
 local function x_ticks(c, x0, x1, w, fmt, unit)
-   local span = x1 - x0
+   local span = distance(x1, x0)
    local clock = fmt == "clock"
 
 
@@ -206,7 +233,9 @@ local function x_ticks(c, x0, x1, w, fmt, unit)
    local guess_step = clock and clock_step(loose, true) or nice(loose)
    local _, guess = tick_labels(x1 - guess_step, x1, guess_step, fmt, unit)
    local est = guess[#guess] and label_w(c, guess[#guess]) or 40
-   local raw = span * math.max(est + X_GAP, X_TICK) / math.max(w, 1)
+
+
+   local raw = span / math.max(w, 1) * math.max(est + X_GAP, X_TICK)
    local step
    if clock then
       step = CLOCK_STEPS[#CLOCK_STEPS]
@@ -291,71 +320,42 @@ end
 
 
 
-
-local function clip_run(pts, w)
-   local n = #pts
-   local lo, hi = -w, 2 * w
-   if n < 2 or (pts[1][1] >= lo and pts[n][1] <= hi) then return pts end
-   local function cross(a, b, x)
-      local t = (x - a[1]) / (b[1] - a[1])
-      return { x, a[2] + (b[2] - a[2]) * t }
-   end
-   local out = {}
-   for i = 1, n do
-      local p = pts[i]
-      local prev = pts[i - 1]
-      if p[1] < lo then
-
-         if pts[i + 1] and pts[i + 1][1] >= lo then out[#out + 1] = cross(p, pts[i + 1], lo) end
-      elseif p[1] > hi then
-         if prev and prev[1] <= hi then
-            if prev[1] < lo then out[#out + 1] = cross(prev, p, lo) end
-            out[#out + 1] = cross(prev, p, hi)
-         end
-      else
-         out[#out + 1] = p
+local function area(plot, runs, w, foot, fill, opacity, slide, above)
+   local layer = drawing(function(p)
+      for _, pts in ipairs(runs) do
+         p:area(pts, foot + above, fill, slide, above)
       end
-   end
-   return out
+   end)
+   plot[#plot + 1] = canvas({
+      width = w + slide, height = foot + above, float = { anchor = "parent", dx = -slide, dy = -above },
+      layers = { layer }, opacity = opacity, role = "none",
+   })
 end
 
 
 
+local function expanded(lo, hi, lower, upper)
+   if lower > -math.huge and hi - lower < math.huge then lo = math.min(lo, lower) end
+   if upper < math.huge and upper - lo < math.huge then hi = math.max(hi, upper) end
+   return lo, hi
+end
 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-local function area(plot, pts, h, bg, opacity, ox, scale)
-   local n = #pts
-   local start = pts[1]
-   local i = 1
-   while i < n do
-      local j = math.min(i + 5, n)
-      local stop = pts[j]
-      if j < n then
-         local x = math.floor((stop[1] + ox) * scale + 0.5) / scale - ox
-         local prev = j - 1 == i and start or pts[j - 1]
-         if x > prev[1] and x < pts[j + 1][1] then stop = { x, stop[2] } end
-      end
-      local poly = { start }
-      for k = i + 1, j - 1 do poly[k - i + 1] = pts[k] end
-      poly[#poly + 1] = stop
-      poly[#poly + 1] = { stop[1], h }
-      poly[#poly + 1] = { start[1], h }
-      plot[#plot + 1] = polygon({ points = poly, bg = bg, opacity = opacity })
-      start, i = stop, j
+local function nonempty_range(lo, hi)
+   if lo > hi then return 0, 1 end
+   if lo == hi then
+      local pad = math.max(1.0, math.abs(lo * 1.0) * 1e-15)
+      return expanded(lo, hi, lo - pad, hi + pad)
    end
+   return lo, hi
+end
+
+
+
+local function fraction(v, lo, hi)
+   if hi - lo == math.huge then
+      return (v * 0.5 - lo * 0.5) / (hi * 0.5 - lo * 0.5)
+   end
+   return (v - lo) / (hi - lo)
 end
 
 local function range_of(ys, from, to)
@@ -367,9 +367,7 @@ local function range_of(ys, from, to)
          if y > hi then hi = y end
       end
    end
-   if lo > hi then return 0, 1 end
-   if lo == hi then return lo - 1, hi + 1 end
-   return lo, hi
+   return nonempty_range(lo, hi)
 end
 
 
@@ -400,6 +398,12 @@ end
 
 
 
+
+
+
+
+
+local reductions = setmetatable({}, { __mode = "k" })
 
 function M.sparkline(c, p)
    local w, h = (p.width or 80), (p.height or 18)
@@ -420,8 +424,7 @@ function M.sparkline(c, p)
          lo, hi = held_lo, held_hi
       else
          local pad = span * 0.1
-         local padded_lo, padded_hi = lo - pad, hi + pad
-         if padded_hi - padded_lo < math.huge then lo, hi = padded_lo, padded_hi end
+         lo, hi = expanded(lo, hi, lo - pad, hi + pad)
          st.spark_channel, st.spark_field = ch.id, field
          st.spark_lo, st.spark_hi = lo, hi
       end
@@ -483,108 +486,23 @@ end
 
 
 
-local function lower_row(ch, field, lo, hi, t)
+local function lower_row(ch, field, lo, hi, t, after, origin, halve)
    while lo < hi do
       local mid = (lo + hi) // 2
       local x = num(ch:get(mid, field)) or 0
-      if x < t then lo = mid + 1 else hi = mid end
+      if origin then x = distance(x, origin, halve) end
+      if x < t or (after and x == t) then lo = mid + 1 else hi = mid end
    end
    return lo
 end
 
 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-local function segments(ch, xf, from, to, w)
-   local segs = {}
-   if to <= from then return segs end
-   local buckets = math.max(1, math.floor(w / 2))
-   local k = math.max(1, (to - from + buckets - 1) // buckets)
-   local start = (from // k) * k
-   local full = start + ((to - start) // k) * k
-   if full > start then
-      local nb = (full - start) // k
-      segs[#segs + 1] = { from = start, to = full, buckets = nb, rx = ch:reduce(xf, start, full, nb) }
-   end
-   if to > full then
-      segs[#segs + 1] = { from = full, to = to, buckets = 1, rx = ch:reduce(xf, full, to, 1) }
-   end
-   return segs
-end
-
-local function reduced_runs(ch, segs, field, x0, x1,
-   y0, y1, w, h)
-   local runs = {}
-   local sx = w / math.max(x1 - x0, 1e-12)
-   local sy = h / math.max(y1 - y0, 1e-12)
-   local base = h + y0 * sy
-   local run = {}
-   local n = 0
-   for _, seg in ipairs(segs) do
-      local rx = seg.rx
-      local ry = ch:reduce(field, seg.from, seg.to, seg.buckets)
-
-
-      local xfs, xls, xfr, xlr = rx.first, rx.last, rx.first_row, rx.last_row
-      local yfr, ymnr, ymxr, ylr = ry.first_row, ry.min_row, ry.max_row, ry.last_row
-      local yf, ymn, ymx, yl = ry.first, ry.min, ry.max, ry.last
-      for i = 1, #yf do
-         local fr, lr = xfr[i], xlr[i]
-         local xa, xb = xfs[i], xls[i]
-         local k = lr > fr and (xb - xa) / (lr - fr) or 0
-
-
-         local r1, v1 = yfr[i], yf[i]
-         local r2, v2, r3, v3 = ymnr[i], ymn[i], ymxr[i], ymx[i]
-         if r3 < r2 then r2, v2, r3, v3 = r3, v3, r2, v2 end
-         local r4, v4 = ylr[i], yl[i]
-         for j = 1, 4 do
-            local row, v
-            if j == 1 then row, v = r1, v1
-            elseif j == 2 then row, v = r2, v2
-            elseif j == 3 then row, v = r3, v3
-            else row, v = r4, v4 end
-            local again = (j > 1 and row == r1) or (j > 2 and row == r2) or (j > 3 and row == r3)
-            if not again then
-               if v ~= v then
-
-                  if n >= 2 then runs[#runs + 1] = run end
-                  run, n = {}, 0
-               else
-                  n = n + 1
-                  run[n] = { (xa + (row - fr) * k - x0) * sx, base - v * sy }
-               end
-            end
-         end
-      end
-   end
-   if n >= 2 then runs[#runs + 1] = run end
-   return runs
-end
-
-
 local GLIDE_MS = 240
+
+
+local function glide_remaining(now, start)
+   return (1 - math.min(1, math.max(0, (now - start) * 1000 / GLIDE_MS))) ^ 3
+end
 
 
 
@@ -605,22 +523,26 @@ local GLIDE_MS = 240
 local function glide(c, lo, hi, h)
    local st = ctx.state(c, function() return {} end)
    local now = c.env.now or 0
-   local a, b = -h / (hi - lo), h + lo * h / (hi - lo)
+   local a, b = -h / (hi - lo), h + lo / (hi - lo) * h
    st.ygen = st.ygen or 0
    if not st.ga or now <= 0 or ctx.reduced(c) then
       st.ga, st.gb, st.ga0, st.gb0, st.t0 = a, b, a, b, -math.huge
       return "glide" .. st.ygen, nil, h
    end
    if a ~= st.ga or b ~= st.gb then
-      local k = math.min(1, (now - st.t0) * 1000 / GLIDE_MS)
-      local e = 1 - (1 - k) ^ 3
+      local e = 1 - glide_remaining(now, st.t0)
       st.ga0, st.gb0 = st.ga0 + (st.ga - st.ga0) * e, st.gb0 + (st.gb - st.gb0) * e
       st.ga, st.gb, st.t0, st.ygen = a, b, now, st.ygen + 1
+      st.glide_opened = now
 
 
 
       local ratio = st.ga0 / st.ga
-      if not (ratio >= 0.5 and ratio <= 2) then
+
+
+
+      local offset = st.gb0 - ratio * st.gb
+      if not (ratio >= 0.5 and ratio <= 2 and offset < h and offset + ratio * h > 0) then
          st.ga0, st.gb0, st.t0 = a, b, -math.huge
          return "glide" .. st.ygen, nil, h
       end
@@ -634,15 +556,20 @@ local function glide(c, lo, hi, h)
    local sy = st.ga0 / st.ga
    local dy = st.gb0 - sy * st.gb
    local foot = h
-   if sy > 0 and sy < 1 then foot = math.max(h, (h - dy) / sy) end
+   if sy > 0 then foot = math.max(h, (h - dy) / sy) end
    return key, { scale_y = sy, dy = dy }, foot
 end
 
 
-local function nearest_row(ch, xf, lo, hi, t)
-   local r = lower_row(ch, xf, lo, hi, t)
+
+local function nearest_row(ch, xf, lo, hi, origin, t, halve)
+   local r = lower_row(ch, xf, lo, hi, t, false, origin, halve)
    if r >= hi then return hi - 1 end
-   if r > lo and t - (num(ch:get(r - 1, xf)) or t) < (num(ch:get(r, xf)) or t) - t then return r - 1 end
+   if r > lo then
+      local before = distance(num(ch:get(r - 1, xf)) or origin, origin, halve)
+      local after = distance(num(ch:get(r, xf)) or origin, origin, halve)
+      if t - before < after - t then return r - 1 end
+   end
    return r
 end
 
@@ -651,10 +578,13 @@ local function said_of(ch, xf, at, series, fmt, x_unit,
    y_unit)
    local xv = num(ch:get(at, xf)) or 0
    local title
+   local integer_x = math.tointeger(xv)
    if fmt == "clock" then
       title = os.date("%H:%M:%S", math.floor(xv + 0.5))
    elseif fmt == "ago" then
       title = math.abs(xv) < 1e-9 and "now" or (with_unit(string.format("%.4g", math.abs(xv)), x_unit) .. " ago")
+   elseif integer_x then
+      title = with_unit(tostring(integer_x), x_unit)
    else
 
 
@@ -668,6 +598,10 @@ local function said_of(ch, xf, at, series, fmt, x_unit,
       end
    end
    return title, said
+end
+
+local function series_color(k, s)
+   return (s.color) or ("$kitSeries" .. ((k - 1) % 6 + 1))
 end
 
 function M.line_chart(c, p)
@@ -685,19 +619,48 @@ function M.line_chart(c, p)
    local x0 = n > 0 and (num(ch:get(0, xf)) or 0) or 0
    local x1 = n > 0 and (num(ch:get(n - 1, xf)) or 1) or 1
    if p.window and n > 0 then
-      x0 = x1 - (p.window)
-      from = lower_row(ch, xf, 0, n, x0)
+      local duration = math.tointeger(p.window) or (p.window)
+
+
+      from = lower_row(ch, xf, 0, n, -duration, false, x1)
+      x1 = math.tointeger(x1) or x1
+      x0 = x1 - duration
+
+
+      if duration > 0 and math.type(x1) == "integer" and math.abs(x0 * 1.0) >= 2 ^ 52 then
+         x0 = x1 - math.floor(duration)
+      end
+
+      if duration > 0 and x0 > x1 then x0 = math.mininteger end
+      x0 = math.max(x0, MIN_FINITE)
    end
 
 
-
+   local drawn_to = to
    if (p.x_min ~= nil or p.x_max ~= nil) and n > 0 then
       x0 = (p.x_min or x0)
       x1 = (p.x_max or x1)
-      from = math.max(0, lower_row(ch, xf, 0, n, x0) - 1)
-      to = math.min(n, lower_row(ch, xf, from, n, x1) + 1)
+      if p.x_min ~= nil then from = lower_row(ch, xf, 0, n, x0) end
+      to = lower_row(ch, xf, from, n, x1, true)
+      drawn_to = to
+      if to < n and (to == from or num(ch:get(to - 1, xf)) ~= x1) then drawn_to = to + 1 end
    end
-   if x1 <= x0 then x1 = x0 + 1 end
+
+
+   x0, x1 = math.tointeger(x0) or x0, math.tointeger(x1) or x1
+   if x1 <= x0 then
+      local pad = math.max(1, math.abs(x0 * 1.0) * 2.23e-16)
+      if x0 + pad < math.huge then x1 = x0 + pad else x0, x1 = x0 - pad, x0 end
+   end
+
+
+   local span = distance(x1, x0)
+   local halve = span == math.huge
+   if halve then span = distance(x1, x0, true) end
+
+
+   local exact_labels = halve or (math.type(x0) == "integer" and math.type(x1) == "integer" and
+   span < math.max(math.abs(x0 * 1.0), math.abs(x1 * 1.0)) * 1e-14)
    local st = ctx.state(c, function() return {} end)
 
 
@@ -718,17 +681,25 @@ function M.line_chart(c, p)
          if st.t_landed and gap > 0 and gap < 5 then
             st.every = st.every and st.every * 0.7 + gap * 0.3 or gap
          end
-         st.step_x, st.t_landed, st.gen = x1 - st.x_last, now, (st.gen or 0) + 1
+         st.step_x, st.t_landed, st.gen = distance(x1, st.x_last), now, (st.gen or 0) + 1
       elseif st.x_last and x1 < st.x_last then
          st.step_x, st.every, st.t_landed = nil, nil, nil
       end
       st.x_last = x1
-      if st.step_x and st.every and not ctx.reduced(c) then
-         slide = st.step_x / (x1 - x0) * w
+
+
+      if st.step_x and st.step_x <= span and st.every and not ctx.reduced(c) then
+         slide = st.step_x / span * w
 
 
          slide_ms = st.every * 1000 * 0.95
+      else
+
+
+         st.step_x = nil
       end
+   else
+      st.x_last, st.step_x, st.every, st.t_landed = nil, nil, nil, nil
    end
 
 
@@ -742,41 +713,57 @@ function M.line_chart(c, p)
 
 
    local drawn_from = math.max(0, from - 1)
-   if slide > 0 then drawn_from = math.max(0, lower_row(ch, xf, 0, n, x0 - st.step_x) - 1) end
-
-   local lo, hi = math.huge, -math.huge
-   for _, s in ipairs(series) do
-      if to > from then
-         local whole = ch:reduce(s.field, from, to, 1)
-         local a, b = whole.min[1], whole.max[1]
-         if a and a == a and a < lo then lo = a end
-         if b and b == b and b > hi then hi = b end
-      end
+   local slide_origin = x0
+   if slide > 0 then
+      slide_origin = math.max(distance(x0, st.step_x), MIN_FINITE)
+      drawn_from = math.max(0, lower_row(ch, xf, 0, n, slide_origin) - 1)
    end
-   if lo == hi then lo, hi = lo - 1, hi + 1 end
-   if lo > hi then lo, hi = 0, 1 end
+
+
+   local buckets = reductions[st]
+   if not buckets then
+      buckets = series_cache()
+      reductions[st] = buckets
+   end
+
+
+   local between = from == to and from > 0 and to < n
+   local has_lines = (to > from or between) and #series > 0
+   local lo, hi = math.huge, -math.huge
+   if has_lines then
+      local fields = {}
+      for k, s in ipairs(series) do fields[k] = s.field end
+      local a, b = buckets:update(ch, { x = xf, fields = fields,
+from = between and from - 1 or from, to = between and to + 1 or to,
+drawn_from = drawn_from, drawn_to = drawn_to, width = w, })
+      if a == a then lo, hi = a, b end
+   end
+   lo, hi = nonempty_range(lo, hi)
    if lo > 0 and lo < (hi - lo) then lo = 0 end
 
 
-   local step = nice((hi - lo) / math.max(1, math.min(4, math.floor(h / 24))))
-   lo = math.floor(lo / step) * step
-   hi = math.ceil(hi / step) * step
+
+   local count = math.max(1, math.min(4, math.floor(h / 24)))
+   local raw = (hi - lo) / count
+   if raw == math.huge then raw = hi / math.max(2, count) - lo / math.max(2, count) end
+   local step = nice(math.max(raw, math.max(math.abs(lo), math.abs(hi)) * 2.23e-16))
+   if step == math.huge or step == 0 then step = math.max(math.abs(lo), math.abs(hi)) end
+
+
+   lo, hi = expanded(lo, hi, math.floor(lo / step) * step, math.ceil(hi / step) * step)
 
    local inset_v = (hi - lo) / math.max(h - 2, 1)
+   local line_lo, line_hi = expanded(lo, hi, lo - inset_v, hi + inset_v)
    local y_unit = str(p.y_unit)
    local faint, rule = ref(c, "faint"), ref(c, "rule")
 
    local gutter = 0.0
-   do
-      local v = lo
-      while v <= hi + step / 2 do
-         gutter = math.max(gutter, label_w(c, with_unit(tick_number(v, step, math.max(math.abs(lo), math.abs(hi))), y_unit)))
-         v = v + step
-      end
-   end
 
 
    local glide_key, glide_from, foot = glide(c, lo, hi, h)
+
+
+   local above = glide_from and math.max(0, glide_from.dy / glide_from.scale_y) or 0
 
 
 
@@ -809,6 +796,12 @@ on_layout = act(c, "line_chart.layout"), }
    local moving = sliding("slide")
 
 
+
+   if slide > 0 and st.glide_opened and st.glide_opened > st.t_landed then
+      moving.delay = -math.min(slide_ms, (st.glide_opened - st.t_landed) * 1000)
+   end
+
+
    local marks = sliding("marks")
 
 
@@ -824,10 +817,11 @@ pivot_y = 0, }
    do
       local top = math.max(math.abs(lo), math.abs(hi))
       local v = math.ceil(lo / step - 1e-9) * step
-      while v <= hi + step * 1e-6 do
+      while math.abs(v) < math.huge and v <= hi + step * 1e-6 do
          local s = with_unit(tick_number(v, step, top), y_unit)
          ys[#ys + 1], ylabels[#ylabels + 1] = v, s
          gutter = math.max(gutter, label_w(c, s))
+         if v + step <= v then break end
          v = v + step
       end
    end
@@ -839,8 +833,8 @@ pivot_y = 0, }
 
    local fade = glide_from and { opacity = 0 } or nil
    for i, v in ipairs(ys) do
-      local y = h - (v - lo) / (hi - lo) * h
-      local vk = string.format("%.12g", v)
+      local y = h - fraction(v, lo, hi) * h
+      local vk = string.format(step < math.abs(v) * 1e-11 and "%.17g" or "%.12g", v)
 
 
       plot[#plot + 1] = column({ key = "g" .. vk, float = { anchor = "parent", dy = y },
@@ -861,59 +855,90 @@ line({ from = { 0, 0 }, to = { w, 0 }, width = 1, color = rule }), })
 
 
    local fmt = str(p.x_format) or "number"
-   local tick_at, tick_label, tick_w = x_ticks(c, x0, x1, w, fmt, str(p.x_unit))
-   if slide > 0 and #tick_at >= 2 then
-      tick_at, tick_label = tick_labels(x0 - st.step_x, x1, tick_at[2] - tick_at[1], fmt, str(p.x_unit))
+   local tick_at, tick_label, tick_w
+   if exact_labels then
+      tick_at = { x0, x1 }
+      tick_label = { with_unit(tostring(x0), str(p.x_unit)), with_unit(tostring(x1), str(p.x_unit)) }
+      tick_w = { label_w(c, tick_label[1]), label_w(c, tick_label[2]) }
+   else
+      tick_at, tick_label, tick_w = x_ticks(c, x0, x1, w, fmt, str(p.x_unit))
+   end
+   if slide > 0 and #tick_at >= 2 and not exact_labels then
+      tick_at, tick_label = tick_labels(slide_origin, x1, tick_at[2] - tick_at[1], fmt, str(p.x_unit))
       tick_w = {}
       for i, s in ipairs(tick_label) do tick_w[i] = label_w(c, s) end
    end
    local axis = { width = "grow", height = 14, clip = slide > 0 }
    local axis_moving = sliding("axis")
-   local placed = {}
-   local shown = {}
-   for i, tx in ipairs(tick_at) do
-      local px = (tx - x0) / (x1 - x0) * w
-      marks[#marks + 1] = line({ from = { px, h - 4 }, to = { px, h }, width = 1, color = faint })
-      placed[i] = slide > 0 and px - tick_w[i] / 2 or math.max(0, math.min(w - tick_w[i], px - tick_w[i] / 2))
-      shown[i] = true
-   end
-   local nt = #tick_at
-   local function touch(a, b)
-      return placed[a] + tick_w[a] + 4 > placed[b]
-   end
-   if slide == 0 and nt >= 2 and touch(1, 2) then
-      local edge = (tick_at[1] - x0) / (x1 - x0) * w < 1
-      if edge and nt > 2 then shown[2] = false else shown[1] = false end
-   end
-   if slide == 0 and nt >= 3 and shown[nt - 1] and touch(nt - 1, nt) then
-      local edge = (x1 - tick_at[nt]) / (x1 - x0) * w < 1
-      if edge then shown[nt - 1] = false else shown[nt] = false end
-   end
-   for i = 1, nt do
-      if shown[i] then
-         axis_moving[#axis_moving + 1] = row({ key = "x" .. i, width = tick_w[i],
+
+
+   local ticks = { at = tick_at, x0 = x0, x1 = x1, w = w, color = faint }
+   marks[1] = memo("ticks", { ticks = ticks, h = h }, function()
+      local lines = {}
+      for i, tx in ipairs(tick_at) do
+         local px = distance(tx, x0, halve) / span * w
+         lines[i] = line({ from = { px, h - 4 }, to = { px, h }, width = 1, color = faint })
+      end
+      return lines
+   end)
+   axis_moving[1] = memo("labels", { ticks = ticks, labels = tick_label, widths = tick_w,
+sliding = slide > 0, }, function()
+      local rows = {}
+      local placed = {}
+      local shown = {}
+      for i, tx in ipairs(tick_at) do
+         local px = distance(tx, x0, halve) / span * w
+         placed[i] = slide > 0 and px - tick_w[i] / 2 or math.max(0, math.min(w - tick_w[i], px - tick_w[i] / 2))
+         shown[i] = true
+      end
+      local nt = #tick_at
+      local function touch(a, b)
+         return placed[a] + tick_w[a] + 4 > placed[b]
+      end
+      if slide == 0 and nt >= 2 and touch(1, 2) then
+         local edge = distance(tick_at[1], x0, halve) / span * w < 1
+         if edge and nt > 2 then shown[2] = false else shown[1] = false end
+      end
+      if slide == 0 and nt >= 3 and shown[nt - 1] and touch(nt - 1, nt) then
+         local edge = distance(x1, tick_at[nt], halve) / span * w < 1
+         if edge then shown[nt - 1] = false else shown[nt] = false end
+      end
+      for i = 1, nt do
+         if shown[i] then
+            rows[#rows + 1] = row({ key = "x" .. i, width = tick_w[i],
 float = { anchor = "parent", dx = placed[i], dy = 0 },
 text(tick_label[i], { size = "$kitChartSize", family = "$kitData", color = faint, max_lines = 1 }), })
+         end
       end
-   end
+      return rows
+   end)
    axis[#axis + 1] = column(axis_moving)
-   local legend = { gap = 12, cross_align = "center" }
-
-   local segs = segments(ch, xf, drawn_from, to, w)
 
 
 
-   local line_lo, line_hi = lo - inset_v, hi + inset_v
-   for k, s in ipairs(series) do
-      local color = (s.color) or ("$kitSeries" .. ((k - 1) % 6 + 1))
-      local runs = reduced_runs(ch, segs, s.field, x0, x1, line_lo, line_hi, w, h)
-      for _, run in ipairs(runs) do
-         local pts = clip_run(run, w)
-         if k == 1 and p.area == true and #pts >= 2 then
+
+   moving[1] = memo("series", {
+      id = ch and ch.id, rev = ch and ch.rev, x = xf, series = series, area = p.area == true,
+      first = drawn_from, last = drawn_to, x0 = x0, x1 = x1, lo = lo, hi = hi,
+      w = w, h = h, foot = foot, slide = slide, above = above,
+   }, function()
+      local shapes = {}
+
+
+      local strokes = shapes
+      if p.area == true then strokes = { width = w, height = h, float = { anchor = "parent" } } end
+      if not has_lines or drawn_to - drawn_from < 2 then return shapes end
+
+      local axes = { x_min = x0, x_max = x1, height = h,
+y_min = line_lo, y_max = line_hi, }
+      for k, s in ipairs(series) do
+         local color = series_color(k, s)
+         local runs = buckets:runs(k, axes)
+         if k == 1 and p.area == true and #runs > 0 then
 
 
 
-            local fill = "$kitArea" .. ((k - 1) % 6 + 1)
+            local fill = "$kitArea1"
             local opacity = nil
             local own = s.color
             if math.type(own) == "integer" then
@@ -921,12 +946,18 @@ text(tick_label[i], { size = "$kitChartSize", family = "$kitData", color = faint
             elseif own then
                fill, opacity = color, skin.AREA_ALPHA
             end
-            area(moving, pts, foot, fill, opacity, r and r.x or 0, c.env.scale or 1)
+            area(shapes, runs, w, foot, fill, opacity, slide, above)
          end
-         if #pts >= 2 then
-            moving[#moving + 1] = line({ points = pts, width = 1.5, color = color })
+         for _, pts in ipairs(runs) do
+            strokes[#strokes + 1] = line({ points = pts, width = 1.5, color = color })
          end
       end
+      if p.area == true then shapes[#shapes + 1] = column(strokes) end
+      return shapes
+   end)
+   local legend = { gap = 12, cross_align = "center" }
+   for k, s in ipairs(series) do
+      local color = series_color(k, s)
       legend[#legend + 1] = row({ gap = 4, cross_align = "center",
 column({ width = 10, height = 2, bg = color }),
 ctx.muted(c, (s.name or s.field)), })
@@ -943,42 +974,57 @@ ctx.muted(c, (s.name or s.field)), })
    local readout = p.readout ~= false
    local focusable = p.focusable == true
    local px_at = nil
+   local track_motion = false
    if (readout or p.on_hover) and to > from then
       local layer = { key = "over", width = "grow", height = h, hoverable = true,
 float = { anchor = "parent" }, on_hover = act(c, "line_chart.over"), }
       if st.over then
+         local off = 0.0
+         if slide > 0 then
+            off = slide * (1 - math.min(1, math.max(0, (now - st.t_landed) * 1000 / slide_ms)))
+         end
+         local first = off > 0 and drawn_from or from
          local at = env.pointer_in("over")
          if at and at.x >= 0 and at.x < at.w and at.y >= 0 and at.y < at.h then
-            local off = 0.0
-            if slide > 0 then
-               off = slide * (1 - math.min(1, math.max(0, (now - st.t_landed) * 1000 / slide_ms)))
-            end
+
+
+
+            track_motion = off > 0
             px_at = at.x
-            st.row = nearest_row(ch, xf, drawn_from, to, x0 + (at.x - off) / w * (x1 - x0))
+            st.row = nearest_row(ch, xf, first, to, x0, (at.x - off) / w * span, halve)
          end
          if p.on_hover then
 
 
 
-            local bands = math.max(1, math.floor(w / 3))
-            local bw = w / bands
-            local lo_row, run_row, run_from = drawn_from, -1, 0
-            local function flush(b)
-               if run_row >= 0 then
-                  layer[#layer + 1] = column({ key = "b" .. run_row, width = (b - run_from) * bw, height = h,
+
+
+            layer[1] = memo("hover_bands", {
+               id = ch.id, rev = ch.rev, x = xf, first = first, last = to,
+               x0 = x0, x1 = x1, w = w, h = h, offset = off, inst = c.inst,
+            }, function()
+               local targets = {}
+               local bands = math.max(1, math.floor(w / 3))
+               local bw = w / bands
+               local lo_row, run_row, run_from = first, -1, 0
+               local function flush(b)
+                  if run_row >= 0 then
+                     targets[#targets + 1] = column({ key = "b" .. run_row, width = (b - run_from) * bw, height = h,
 hoverable = true, float = { anchor = "parent", dx = run_from * bw },
 on_hover = act(c, "line_chart.hover", { row = run_row }), })
+                  end
                end
-            end
-            for b = 0, bands - 1 do
-               local row = nearest_row(ch, xf, lo_row, to, x0 + (b + 0.5) * bw / w * (x1 - x0))
-               lo_row = row
-               if row ~= run_row then
-                  flush(b)
-                  run_row, run_from = row, b
+               for b = 0, bands - 1 do
+                  local row = nearest_row(ch, xf, lo_row, to, x0, ((b + 0.5) * bw - off) / w * span, halve)
+                  lo_row = row
+                  if row ~= run_row then
+                     flush(b)
+                     run_row, run_from = row, b
+                  end
                end
-            end
-            flush(bands)
+               flush(bands)
+               return targets
+            end)
          end
       end
       plot[#plot + 1] = row(layer)
@@ -992,6 +1038,7 @@ on_hover = act(c, "line_chart.hover", { row = run_row }), })
       local at = st.key_row or (to - 1)
       if at < from then at = from end
       if at > to - 1 then at = to - 1 end
+      if st.key_row then st.key_row = at end
       local _, said = said_of(ch, xf, at, series, fmt, str(p.x_unit), y_unit)
       plot.role = "slider"
       plot.label = "line chart"
@@ -1001,7 +1048,7 @@ on_hover = act(c, "line_chart.hover", { row = run_row }), })
       plot.on_focus = act(c, "line_chart.focus")
    end
    local pointer_row = (st.over and px_at) and st.row or nil
-   local at_row = pointer_row or st.key_row
+   local at_row = pointer_row or (focusable and to > from and st.key_row or nil)
 
 
 
@@ -1010,7 +1057,7 @@ on_hover = act(c, "line_chart.hover", { row = run_row }), })
       local xv = num(ch:get(at_row, xf)) or x0
 
 
-      local px = px_at or (xv - x0) / (x1 - x0) * w
+      local px = px_at or distance(xv, x0, halve) / span * w
       local layer = px_at and plot or marks
       layer[#layer + 1] = line({ from = { px, 0 }, to = { px, h }, width = 1, color = faint })
       local title, said = said_of(ch, xf, at_row, series, fmt, str(p.x_unit), y_unit)
@@ -1025,11 +1072,19 @@ ctx.data(c, title, { size = "$kitSizeLabel", color = ref(c, "muted"), max_lines 
 
       local box_w = label_w(c, title)
       local pys = {}
+
+
+      local sy, dy = 1.0, 0.0
+      if glide_from then
+         local remaining = glide_remaining(now, st.t0)
+         sy, dy = 1 + (glide_from.scale_y - 1) * remaining, glide_from.dy * remaining
+         track_motion = true
+      end
       for k, s in ipairs(series) do
          local v = num(ch:get(at_row, s.field))
-         local color = (s.color) or ("$kitSeries" .. ((k - 1) % 6 + 1))
+         local color = series_color(k, s)
          if v and v == v then
-            local py = h - (v - lo + inset_v) / (hi - lo + 2 * inset_v) * h
+            local py = (h - fraction(v, line_lo, line_hi) * h) * sy + dy
             pys[#pys + 1] = py
             layer[#layer + 1] = column({ float = { anchor = "parent", dx = px - 3.5, dy = py - 3.5 },
 width = 7, height = 7, radius = 3.5, bg = color, border = { w = 1, color = ref(c, "panel") }, })
@@ -1069,6 +1124,7 @@ ctx.data(c, value, { size = "$kitSizeLabel", bold = true, max_lines = 1 }), })
       box.float = { anchor = "parent", dx = x, dy = math.max(4, math.min(dy, h - 4 - box_h)) }
       said_box = column(box)
    end
+   if track_motion then env.request_frame_for("line_chart.readout") end
 
 
    gliding[1] = column(moving)

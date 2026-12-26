@@ -1897,7 +1897,7 @@ export interface NodeInfo {
   parent: string | null;
   /** Nesting depth; the root is 0. */
   depth: number;
-  kind: 'box' | 'text' | 'edit' | 'image' | 'line' | 'cells' | 'fragment' | 'polygon' | 'path';
+  kind: 'box' | 'text' | 'edit' | 'image' | 'line' | 'cells' | 'fragment' | 'polygon' | 'path' | 'canvas';
   label: string | null;
   rect: Rect;
   dir: 'row' | 'column';
@@ -2620,11 +2620,16 @@ export interface Protocol {
  *  itself with the same set. */
 export declare function windowOptions(opts?: WindowOptions & Record<string, unknown>): WindowOptions;
 
+declare const drawingBrand: unique symbol;
+/** Record synchronously. Colours are numeric 0xRRGGBBAA values. */
+export declare function drawing(draw: (pen: Recorder) => void): Drawing;
+
 /** A reusable frame encoder for the binary IR path (drivers make their own). */
 export declare function createEncoder(p: Protocol): {
   encode(tree: KuiNode, tokens?: Map<string, { kind: 'color' | 'length'; index: number }>): {
     stream: Float64Array;
     strings: Uint8Array;
+    layers?: Drawing[];
     unknown: [string, string][];
     unknownTokens: [string, string][];
   };
@@ -2764,6 +2769,26 @@ export interface ResolvedTokens {
 }
 
 // -- generated from the addon's `#[napi]` surface; edit crates/kui-node/src/lib.rs, then `npm run gen` --
+
+export interface Drawing { readonly [drawingBrand]: true }
+
+export declare class SpriteBuffer {
+  private readonly _brand: never;
+  constructor(frames: Float32Array, instances: Float32Array)
+}
+
+export declare class VertexShader {
+  private readonly _brand: never;
+  constructor(source: string)
+}
+
+export interface Recorder {
+  rect(x: number, y: number, w: number, h: number, rgba: number, radius?: number | undefined | null): void
+  segment(x: number, y: number, u: number, v: number, width: number, rgba: number): void
+  sprite(id: string, sx: number, sy: number, sw: number, sh: number, x: number, y: number, w: number, h: number): void
+  sprites(id: string, frames: Float32Array, instances: Float32Array): void
+  buffer(id: string, buffer: SpriteBuffer, shader?: VertexShader | undefined | null, params?: Array<number> | undefined | null): void
+}
 
 /**
  * One revision of a channel, held. Columns are numbers (a `Float64Array`
@@ -3007,7 +3032,7 @@ export declare class Ctx {
    * fastest path, and what the JS drivers use. Buffers are read
    * zero-copy.
    */
-  frameBinary(width: number, height: number, scale: number, stream: Float64Array, strings: Uint8Array): void
+  frameBinary(width: number, height: number, scale: number, stream: Float64Array, strings: Uint8Array, layers?: Array<Drawing> | undefined | null): void
   /**
    * Starts the next frame's record before its view runs: from here
    * until the frame after it begins, `frameCause()` and `owedBy()`
@@ -5063,7 +5088,7 @@ export declare class KuiWindow {
    * `window` names which window the tree is for — `"main"` when left
    * out; the names `windows()` lists otherwise.
    */
-  setViewBinary(stream: Float64Array, strings: Uint8Array, window?: string | undefined | null): void
+  setViewBinary(stream: Float64Array, strings: Uint8Array, window?: string | undefined | null, layers?: Array<Drawing> | undefined | null): void
   /**
    * Processes pending OS events without blocking. Returns false once the
    * window has closed.
@@ -6861,7 +6886,9 @@ export interface Quad {
   blur: number;
   /** 0 solid, 1 mask glyph, 2 color glyph, 3 image, 4 subpixel glyph,
    *  5 shadow, 6 segment, 7 fragment, 8 texture, 9 backdrop, 10 and 11 a
-   *  group's begin and end (`setOpacityGroups`, ADR 0056) — `QuadKind` in
+   *  group's begin and end (`setOpacityGroups`, ADR 0056), 12 a sprite
+   *  draw marker. Its `uv[0]` indexes a native sprite table that JavaScript
+   *  cannot read. Use `capture()` to read the rendered pixels. See `QuadKind` in
    *  the core and `KUI_QUAD_*` in `include/kui.h`, in the same order. A
    *  group's markers carry its bounds and its fade in `color[3]`, and
    *  `uv[0]` the other marker's index. A fragment

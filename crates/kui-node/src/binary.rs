@@ -147,7 +147,8 @@ use crate::{Result, err, value_of};
 /// v29: `progress` is a new op (31), the stock progress bar (backlog
 /// F267), and `progress` and `meter` are new roles at the tail of the
 /// role index.
-pub const VERSION: u32 = 29;
+/// v30: canvas layer ranges refer to immutable drawings beside the stream.
+pub const VERSION: u32 = 30;
 
 /// The bit an encoder sets on a prop id to say the value slot holds a
 /// token index rather than a value: `bg="$peach"` rides as `P_BG | TOKEN_TAG` then the index
@@ -221,6 +222,7 @@ pub const OP_LAZY: u32 = 30;
 /// The stock progress bar (backlog F267): label, key?, a prop list of
 /// the rows it admits — the slider's, read-only, and `role` for a meter.
 pub const OP_PROGRESS: u32 = 31;
+pub const OP_CANVAS: u32 = 32;
 
 pub fn protocol_json() -> Json {
     let mut o = JsonMap::new();
@@ -245,6 +247,7 @@ pub fn protocol_json() -> Json {
                 ("audio", OP_AUDIO),
                 ("line", OP_LINE),
                 ("cells", OP_CELLS),
+                ("canvas", OP_CANVAS),
                 ("fragment", OP_FRAGMENT),
                 ("menuBar", OP_MENU_BAR),
                 ("polygon", OP_POLYGON),
@@ -393,6 +396,7 @@ pub fn protocol_json() -> Json {
 }
 
 struct Reader<'a> {
+    layers: &'a [kui_core::Drawing],
     s: &'a [f64],
     i: usize,
     strings: &'a [u8],
@@ -1223,6 +1227,7 @@ fn with_text_binary<R>(
     rich: impl FnOnce(&mut kui_core::Core, &[Span<'_>], &kui_core::TextStyle, Option<f32>) -> R,
 ) -> Result<R> {
     let mut r = Reader {
+        layers: &[],
         s: stream,
         i: 0,
         strings,
@@ -1555,6 +1560,7 @@ fn decode_op(op: u32, r: &mut Reader<'_>, ui: &mut kui_core::Ui<'_>) -> Result<(
                     return;
                 };
                 let mut sub = Reader {
+                    layers: r.layers,
                     s: &stream[start..start + len],
                     i: 0,
                     strings,
@@ -1624,6 +1630,17 @@ fn decode_op(op: u32, r: &mut Reader<'_>, ui: &mut kui_core::Ui<'_>) -> Result<(
             stroke.curve = flags & 1 != 0;
             stroke.dash = dash;
             ui.core().open_from(p, Content::Line(&points, stroke));
+            Ok(())
+        }
+        OP_CANVAS => {
+            let start = crate::count(r.f()?, "canvas layer offset")? as usize;
+            let count = crate::count(r.f()?, "canvas layer count")? as usize;
+            let layers = r
+                .layers
+                .get(start..start.saturating_add(count))
+                .ok_or_else(|| err("invalid canvas layer range"))?;
+            let props = lower_props(r, ui)?;
+            ui.core().open_from(props, Content::Canvas(layers));
             Ok(())
         }
         // src (hi, lo), image (hi, lo; both zero for none), param count,
@@ -1906,8 +1923,19 @@ fn decode_until_close(r: &mut Reader<'_>, ui: &mut kui_core::Ui<'_>) -> Result<(
 }
 
 /// Lowers a whole encoded frame (the binary analogue of `lower_root`).
+#[cfg(test)]
 pub fn lower_binary(ui: &mut kui_core::Ui<'_>, stream: &[f64], strings: &[u8]) -> Result<()> {
+    lower_frame(ui, stream, strings, &[])
+}
+
+pub fn lower_frame(
+    ui: &mut kui_core::Ui<'_>,
+    stream: &[f64],
+    strings: &[u8],
+    layers: &[kui_core::Drawing],
+) -> Result<()> {
     let mut r = Reader {
+        layers,
         s: stream,
         i: 0,
         strings,
@@ -1990,6 +2018,7 @@ mod tests {
     /// Decodes one prop list from a hand-built stream.
     fn decode(stream: &[f64], strings: &[u8]) -> PropsOut {
         let mut r = Reader {
+            layers: &[],
             s: stream,
             i: 0,
             strings,

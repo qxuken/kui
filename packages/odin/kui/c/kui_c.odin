@@ -44,6 +44,9 @@ ReplySink :: struct {}
 ChannelBuilder :: struct {}
 Channel :: struct {}
 ChannelLanes :: struct {}
+Drawing :: struct {}
+SpriteBuffer :: struct {}
+VertexShader :: struct {}
 Waker :: struct {}
 AnimationEncoder :: struct {}
 
@@ -115,6 +118,7 @@ QUAD_TEXTURE :: 8
 QUAD_BACKDROP :: 9
 QUAD_GROUP_BEGIN :: 10
 QUAD_GROUP_END :: 11
+QUAD_SPRITES :: 12
 
 SAMPLING_LINEAR :: 0
 SAMPLING_NEAREST :: 1
@@ -1399,6 +1403,21 @@ foreign lib {
 	font_set_fallback :: proc(ctx: ^Ctx, ids: [^]u64, len: uint) ---
 	font_remove :: proc(ctx: ^Ctx, id: u64) ---
 	image_add :: proc(ctx: ^Ctx, w: u32, h: u32, rgba: [^]u8) -> u64 ---
+	drawing_new :: proc() -> ^Drawing ---
+	draw_rect :: proc(drawing: ^Drawing, x: f32, y: f32, w: f32, h: f32, rgba: u32, radius: f32) -> bool ---
+	draw_segment :: proc(drawing: ^Drawing, x: f32, y: f32, u: f32, v: f32, width: f32, rgba: u32) -> bool ---
+	draw_sprite :: proc(drawing: ^Drawing, image: u64, sx: u32, sy: u32, sw: u32, sh: u32, x: f32, y: f32, w: f32, h: f32) -> bool ---
+	draw_sprites :: proc(drawing: ^Drawing, image: u64, frames: [^]f32, frames_len: uint, items: [^]f32, items_len: uint) -> bool ---
+	sprite_buffer_new :: proc(frames: [^]f32, frames_len: uint, items: [^]f32, items_len: uint) -> ^SpriteBuffer ---
+	vertex_shader_new :: proc(wgsl: string) -> ^VertexShader ---
+	vertex_shader_compile :: proc(wgsl: string, error: ^[^]Value) -> ^VertexShader ---
+	draw_buffer :: proc(drawing: ^Drawing, image: u64, buffer: ^SpriteBuffer, shader: ^VertexShader, params: [^]f32, count: uint) -> bool ---
+	drawing_finish :: proc(drawing: ^Drawing) -> bool ---
+	canvas :: proc(ctx: ^Ctx, key: string, layers: [^]^Drawing, count: uint, spec: ^Spec) -> bool ---
+	canvas_with :: proc(ctx: ^Ctx, key: string, layers: [^]^Drawing, count: uint, spec: ^Spec, on_click: ^Value, on_drag: ^Value, on_key: ^Value, on_hover: ^Value) -> bool ---
+	drawing_free :: proc(drawing: ^Drawing) ---
+	sprite_buffer_free :: proc(buffer: ^SpriteBuffer) ---
+	vertex_shader_free :: proc(shader: ^VertexShader) ---
 	image_remove :: proc(ctx: ^Ctx, id: u64) ---
 	image_update :: proc(ctx: ^Ctx, id: u64, w: u32, h: u32, rgba: [^]u8) ---
 	image_pixels :: proc(ctx: ^Ctx, id: u64, w: ^u32, h: ^u32, rgba: ^[^]u8) -> bool ---

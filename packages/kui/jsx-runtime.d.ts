@@ -1067,6 +1067,7 @@ export declare namespace JSX {
   }
   interface IntrinsicElements {
     box: BoxProps;
+    canvas: BoxProps & { layers: readonly import('./index.js').Drawing[]; children?: never };
     text: TextProps;
     button: ButtonProps;
     checkbox: ToggleProps;

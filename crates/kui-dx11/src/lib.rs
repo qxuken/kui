@@ -357,10 +357,13 @@ impl Renderer {
         &self.adapter
     }
 
-    /// Whether all side tables required by this display list are present.
+    /// Whether every draw has a D3D11 pipeline and the required side tables.
+    /// Persistent sprites use wgpu's vertex pipeline. Their ordinary quad
+    /// markers intentionally have zero area and cannot stand in for a draw.
     /// Shader compilation and hardware allocation may still fail at draw time.
     pub fn supports(dl: &DisplayList) -> bool {
-        dl.fragments.len() == dl.fragment_sources.len()
+        dl.sprite_draws.is_empty()
+            && dl.fragments.len() == dl.fragment_sources.len()
             && dl.textures.len() == dl.texture_pixels.len()
     }
 
@@ -427,6 +430,8 @@ impl Renderer {
         clear: [f32; 4],
         ground: Option<&(effects::Ground, [f32; 4])>,
     ) -> Result<()> {
+        // Both presentation and capture can retry the same list on wgpu.
+        check(Self::supports(dl))?;
         self.sync(atlas, dl)?;
         let n = dl.quads.len();
         let ctx = &self.context;
@@ -1080,6 +1085,25 @@ mod tests {
     use super::*;
     use windows::Win32::UI::WindowsAndMessaging::{CreateWindowExW, DestroyWindow, WS_POPUP};
     use windows::core::w;
+
+    #[test]
+    fn persistent_sprites_require_the_wgpu_fallback() {
+        use kui_core::{Core, Drawing, NodeSpec, Size, SpriteBuffer};
+        let mut core = Core::new();
+        let image = core.resources.add_image(1, 1, vec![255; 4]);
+        let buffer = SpriteBuffer::from_flat(&[0., 0., 1., 1., 4., 4.], &[0., 0., 0.]).unwrap();
+        let drawing = Drawing::record(|p| {
+            p.buffer(image, buffer.into(), Default::default(), [0.; 16]);
+        })
+        .unwrap();
+        let mut ui = core.frame(Size::new(8., 8.), 1.);
+        ui.canvas(&[drawing], NodeSpec::row().fill());
+        ui.finish();
+        let (dl, _) = core.drawn();
+        assert_eq!(dl.sprite_draws.len(), 1);
+        assert!(!Renderer::supports(dl));
+        assert!(Renderer::supports(&DisplayList::default()));
+    }
 
     #[test]
     fn hidden_window_retires_shared_resources_without_presenting() -> Result<()> {

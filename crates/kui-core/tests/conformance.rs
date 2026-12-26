@@ -124,6 +124,14 @@ fn every_scene_matches_its_expectations() {
     }
 }
 
+#[test]
+fn canvas_preserves_visible_sprite_order_and_culls_the_offscreen_crop() {
+    let out = conformance::run(conformance::scene("canvas").unwrap());
+    // The second sprite crosses the clip. Its source stays intact, while
+    // the third sprite must not leave an unused texture table entry.
+    assert_eq!(out.textures, [[4, 0, 4, 2], [0, 0, 4, 2]]);
+}
+
 /// The `clip-access` scene's rects, which no text sizes, so they can be
 /// checked in (backlog F93): the reference the other three bindings'
 /// reports are diffed against, pinned here so the reference itself cannot

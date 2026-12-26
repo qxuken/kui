@@ -116,6 +116,17 @@ const ENV_CALLS: &[(&str, &str, &str)] = &[
     ("request_copy", "", "string, boolean"),
     ("answer_selection_range", "text: string", "boolean"),
     ("answer_typeahead", "key: KeyRef, index: integer", "boolean"),
+    (
+        "add_image",
+        "width: integer, height: integer, rgba: string",
+        "integer",
+    ),
+    (
+        "update_image",
+        "id: integer, width: integer, height: integer, rgba: string",
+        "",
+    ),
+    ("remove_image", "id: integer", ""),
     ("add_fragment", "wgsl: string", "integer"),
     ("system_font_families", "", "{string}"),
     ("window_name", "", "string"),
@@ -303,18 +314,54 @@ pub fn teal_decls() -> String {
         "  -- A node: what a constructor returns and a view gives back.\n  record Node is Props\n    type: string\n  end\n\n",
     );
 
+    body.push_str("  record Drawing is userdata\n  end\n\n");
     // An element's own props, on a record of its own. One `kui.Props`
     // already types keeps that type: Teal refuses a record that retypes
     // its interface's field, where LuaLS lets the subclass say `any`.
     let props: Vec<&str> = meta::props_fields().into_iter().map(|p| p.0).collect();
     for e in schema::ELEMENTS.iter().filter(|e| !e.lua_own.is_empty()) {
-        let _ = writeln!(body, "  record {} is Props", e.name);
+        let _ = writeln!(body, "  record {} is Props", meta::element_class(e));
         for own in e.lua_own.iter().filter(|o| !props.contains(o)) {
-            field(&mut body, own, "any", e.doc);
+            if let Some(ty) = meta::required_field(e, own) {
+                let _ = writeln!(body, "    {}: {}", key(own), t.ty(ty, &camel(own)));
+            } else {
+                field(&mut body, own, "any", e.doc);
+            }
         }
         body.push_str("  end\n\n");
     }
 
+    body.push_str(
+        r#"  record SpriteBuffer is userdata
+  end
+
+  record VertexShader is userdata
+  end
+
+  -- Native points for line { points = run } and pen:area(run, ...).
+  record SeriesRun is userdata
+    metamethod __len: function(self: SeriesRun): integer
+  end
+
+
+"#,
+    );
+    for (record, fields) in meta::SERIES_RECORDS {
+        let _ = writeln!(body, "  record {record}");
+        for (name, _, ty, doc) in *fields {
+            let ty = t.ty(ty, &format!("{record}{}", camel(name)));
+            field(&mut body, name, &ty, doc);
+        }
+        body.push_str("  end\n\n");
+    }
+    for (record, methods) in meta::DRAWING_METHODS {
+        let _ = writeln!(body, "  record {record} is userdata");
+        for (name, signature, doc) in *methods {
+            let ty = t.function(signature, &format!("{record}{}", camel(name)));
+            field(&mut body, name, &ty, doc);
+        }
+        body.push_str("  end\n\n");
+    }
     // The list builders' options, and the heights `list` slices by.
     body.push_str("  -- What `uniform_list` reads off its options; every other key is the container's.\n  record UniformList is Props\n");
     for (name, _, ty, d) in UNIFORM_LIST {
@@ -374,6 +421,9 @@ pub fn teal_decls() -> String {
     out.push_str(&body);
     out.push_str("end\n\n");
 
+    out.push_str("-- Retain one aligned reduction per chart for panning.\nglobal series_cache: function(): kui.SeriesCache\n");
+    out.push_str("-- Project a sorted x column over rows [from, to), 0-based. Share the window across series.\nglobal series_window: function(ch: kui.Channel, options: kui.SeriesOptions): kui.SeriesWindow\n");
+    out.push_str("global sprite_buffer: function(frames: {number}, instances: {number}): kui.SpriteBuffer\nglobal vertex_shader: function(wgsl: string): kui.VertexShader\nglobal drawing: function(draw: function(p: kui.Recorder)): kui.Drawing\n\n");
     // The prelude's builders, each with the comment above it.
     t.outside = true;
     let class_of = meta::class_of();
@@ -632,6 +682,16 @@ impl Teal {
     fn claim_classes(&mut self) {
         let mut classes: Vec<String> = [
             "Props",
+            "Drawing",
+            "Recorder",
+            "SeriesRun",
+            "SeriesWindow",
+            "SeriesCache",
+            "SeriesUpdate",
+            "SeriesAxes",
+            "SeriesOptions",
+            "SpriteBuffer",
+            "VertexShader",
             "Node",
             "UniformList",
             "List",
@@ -661,7 +721,7 @@ impl Teal {
             schema::ELEMENTS
                 .iter()
                 .filter(|e| !e.lua_own.is_empty())
-                .map(|e| e.name.to_string()),
+                .map(|e| meta::element_class(e).to_string()),
         );
         for c in classes {
             let prev = self.names.insert(c.clone(), format!("class {c}"));
@@ -851,7 +911,11 @@ impl Teal {
         if ret.is_empty() || ret == "nil" {
             format!("function({})", params.join(", "))
         } else {
-            let ret = self.ty(ret, ctx);
+            let ret = split_top(ret, ',')
+                .into_iter()
+                .map(|ty| self.ty(ty.trim(), ctx))
+                .collect::<Vec<_>>()
+                .join(", ");
             format!("function({}): {ret}", params.join(", "))
         }
     }
@@ -940,8 +1004,11 @@ fn doc(out: &mut String, doc: &str) {
 
 /// A record field with its doc above it.
 fn field(out: &mut String, name: &str, ty: &str, doc: &str) {
-    let doc = doc.split_whitespace().collect::<Vec<_>>().join(" ");
-    let _ = writeln!(out, "    -- {doc}\n    {}: {ty}", key(name));
+    if !doc.is_empty() {
+        let doc = doc.split_whitespace().collect::<Vec<_>>().join(" ");
+        let _ = writeln!(out, "    -- {doc}");
+    }
+    let _ = writeln!(out, "    {}: {ty}", key(name));
 }
 
 #[cfg(test)]

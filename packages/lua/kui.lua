@@ -188,6 +188,82 @@
 ---@class kui.Node: kui.Props
 ---@field type string
 
+
+---@class kui.Drawing
+
+---@class kui.SpriteBuffer
+
+---@class kui.VertexShader
+
+---@param frames number[]
+---@param instances number[]
+---@return kui.SpriteBuffer
+function sprite_buffer(frames, instances) end
+
+---@param wgsl string
+---@return kui.VertexShader
+function vertex_shader(wgsl) end
+
+---Native points for line { points = run } and pen:area(run, ...).
+---@class kui.SeriesRun
+
+---@class kui.SeriesUpdate
+---@field x string Sorted numeric column.
+---@field fields string[] Y columns in series order.
+---@field from integer First visible row (0-based).
+---@field to integer Exclusive upper row.
+---@field drawn_from? integer Optional earlier row for overscan.
+---@field drawn_to? integer Optional later exclusive row for overscan.
+---@field width number
+
+---@class kui.SeriesAxes
+---@field x_min number
+---@field x_max number
+---@field y_min number
+---@field y_max number
+---@field height number
+
+---@class kui.SeriesOptions
+---@field x string Sorted numeric column.
+---@field from integer First row (0-based).
+---@field to integer Exclusive upper row.
+---@field x_min number
+---@field x_max number
+---@field y_min number
+---@field y_max number
+---@field width number
+---@field height number
+
+---@class kui.SeriesWindow
+---@field runs fun(self: kui.SeriesWindow, field: string): kui.SeriesRun[] Continuous runs of two or more points.
+
+---@class kui.SeriesCache
+---@field update fun(self: kui.SeriesCache, ch: kui.Channel, opts: kui.SeriesUpdate): number, number Visible low and high, both NaN if empty. A failed update invalidates prepared runs.
+---@field runs fun(self: kui.SeriesCache, series: integer, axes: kui.SeriesAxes): kui.SeriesRun[] Project the prepared series (1-based).
+
+---@class kui.Recorder
+---@field area fun(self: kui.Recorder, points: number[][]|kui.SeriesRun, baseline: number, color: kui.Color, dx?: number, dy?: number) Fill one run to the baseline. A token resolves in the current view.
+---@field buffer fun(self: kui.Recorder, image: integer, buffer: kui.SpriteBuffer, shader?: kui.VertexShader, params?: number[])
+---@field rect fun(self: kui.Recorder, x: number, y: number, w: number, h: number, rgba: integer, radius?: number)
+---@field segment fun(self: kui.Recorder, x: number, y: number, u: number, v: number, width: number, rgba: integer)
+---@field sprite fun(self: kui.Recorder, image: integer, sx: integer, sy: integer, sw: integer, sh: integer, x: number, y: number, w: number, h: number)
+---@field sprites fun(self: kui.Recorder, image: integer, frames: number[], instances: number[]) Frames contain sx,sy,sw,sh,w,h. Instances contain frame (1-based),x,y.
+
+---Retain one aligned reduction per chart for panning.
+---@return kui.SeriesCache
+function series_cache() end
+
+---Share a projection and row interval across series of one channel revision.
+---@param ch kui.Channel
+---@param options kui.SeriesOptions
+---@return kui.SeriesWindow
+function series_window(ch, options) end
+
+---Record once in logical pixels. The recorder expires when draw returns.
+---@param draw fun(p: kui.Recorder)
+---@return kui.Drawing
+function drawing(draw) end
+
 ---@class kui.text: kui.Props
 ---@field value? any Plain or rich text; spans shape as one paragraph, so wrapping crosses style boundaries. A text is content plus a style and no box of its own, so the rows it reads are the style rows (`size`, `lineHeight`, `color`, `family`, `font`, `wrap`, `maxLines`, `ellipsis`, `initialLetter`, `underline`, `strikethrough`, `features`) and nothing else: a container row, an access row (`label`, `role`, `live`), `key` or `onClick` on a text is dropped with an `unknown-prop` warning naming the rows it does take — put them on the box around it. `wrap`, `maxLines` and `ellipsis` control line breaking. A span's `bg` is a background behind its glyphs alone, one rect per line it spans, so it follows the span across a wrap the way a box around a run cannot. With `bgRadius` (`bg_radius` in Lua, `KuiSpan.bg_radius` in C, `Span::bg_radius` in Rust; logical px) the background is rounded and joined into one shape with every rounded background of the same colour and radius it meets: a piece whose edge touches it exactly on the line above or below and overlaps it sideways, or that meets it end to end on its own line, in this text or another. Its corners are then convex where a line reaches past its neighbour, a fillet where it falls short, and round where nothing meets it — a selection over many rows, or over the wrapped lines of a paragraph, is one rounded outline, joined after every text of the frame is laid out and painted, so it is never a frame behind. Nothing names the shape: two that touch are one. With `bgPad` (`bg_pad` in Lua, `KuiSpan.bg_pad` in C, `Span::bg_pad` in Rust; logical px) the background reaches that far past its first and last glyphs, at the two ends of the rect it is drawn in and on each line a wrapped span covers — never between spans of one background merged into one rect, and never over another background it meets on its line: the edge they share stays, and two closer than their padding share the gap (backlog F227). Paint only: the layout, the line breaks and a hit do not move; `underline` and `strikethrough` on a span or on the whole text are lines where the face puts them. A span takes a face and a size of its own: `family` (a stock name or an installed family's, as the text's) or `font` (a handle, which wins) — inline code in `mono` inside a sans paragraph — and `size` in logical px, its line height scaled at the paragraph's ratio (`Span::family` / `Span::mono` / `Span::size` in Rust, `KuiSpan.family` with `KUI_SPAN_FAMILY`, `.font` and `.size` in C). Its glyphs are shaped in that face, so a caret, a hit, a selection and the measurement read the same glyphs and byte positions stay exact across the change; a line is as tall as its tallest span, and a span's background is its own height around its glyphs. A paragraph with a sized span is shaped whole, never in chunks. A text with no line breaks that is 4096 bytes or longer (and no `maxLines` or `ellipsis`), plain or spans alike, is shaped in ~1 KB chunks as they come on screen, so a minified bundle or a log line with a blob in it costs the screenful it shows and a keystroke into it — or a span moving along it, an editor's caret — costs the chunk it lands in; wrapped, the rows are broken from the chunks' positions, so a 100k-character paragraph costs the rows it shows. Its size is estimated from the first chunk until the rest shape (exact under monospace), and the access tree carries its value without its runs.
 ---@field spans? any Plain or rich text; spans shape as one paragraph, so wrapping crosses style boundaries. A text is content plus a style and no box of its own, so the rows it reads are the style rows (`size`, `lineHeight`, `color`, `family`, `font`, `wrap`, `maxLines`, `ellipsis`, `initialLetter`, `underline`, `strikethrough`, `features`) and nothing else: a container row, an access row (`label`, `role`, `live`), `key` or `onClick` on a text is dropped with an `unknown-prop` warning naming the rows it does take — put them on the box around it. `wrap`, `maxLines` and `ellipsis` control line breaking. A span's `bg` is a background behind its glyphs alone, one rect per line it spans, so it follows the span across a wrap the way a box around a run cannot. With `bgRadius` (`bg_radius` in Lua, `KuiSpan.bg_radius` in C, `Span::bg_radius` in Rust; logical px) the background is rounded and joined into one shape with every rounded background of the same colour and radius it meets: a piece whose edge touches it exactly on the line above or below and overlaps it sideways, or that meets it end to end on its own line, in this text or another. Its corners are then convex where a line reaches past its neighbour, a fillet where it falls short, and round where nothing meets it — a selection over many rows, or over the wrapped lines of a paragraph, is one rounded outline, joined after every text of the frame is laid out and painted, so it is never a frame behind. Nothing names the shape: two that touch are one. With `bgPad` (`bg_pad` in Lua, `KuiSpan.bg_pad` in C, `Span::bg_pad` in Rust; logical px) the background reaches that far past its first and last glyphs, at the two ends of the rect it is drawn in and on each line a wrapped span covers — never between spans of one background merged into one rect, and never over another background it meets on its line: the edge they share stays, and two closer than their padding share the gap (backlog F227). Paint only: the layout, the line breaks and a hit do not move; `underline` and `strikethrough` on a span or on the whole text are lines where the face puts them. A span takes a face and a size of its own: `family` (a stock name or an installed family's, as the text's) or `font` (a handle, which wins) — inline code in `mono` inside a sans paragraph — and `size` in logical px, its line height scaled at the paragraph's ratio (`Span::family` / `Span::mono` / `Span::size` in Rust, `KuiSpan.family` with `KUI_SPAN_FAMILY`, `.font` and `.size` in C). Its glyphs are shaped in that face, so a caret, a hit, a selection and the measurement read the same glyphs and byte positions stay exact across the change; a line is as tall as its tallest span, and a span's background is its own height around its glyphs. A paragraph with a sized span is shaped whole, never in chunks. A text with no line breaks that is 4096 bytes or longer (and no `maxLines` or `ellipsis`), plain or spans alike, is shaped in ~1 KB chunks as they come on screen, so a minified bundle or a log line with a blob in it costs the screenful it shows and a keystroke into it — or a span moving along it, an editor's caret — costs the chunk it lands in; wrapped, the rows are broken from the chunks' positions, so a 100k-character paragraph costs the rows it shows. Its size is estimated from the first chunk until the rest shape (exact under monospace), and the access tree carries its value without its runs.
@@ -219,6 +295,9 @@
 
 ---@class kui.switch: kui.Props
 ---@field text? any The stock switch (`widgets::toggle_with`, ADR 0034): a track and a knob drawn from `checked`, the knob sliding across when it changes, and its label; read as a switch, on or off. The state is the app's, as a checkbox's is; the rows are the checkbox's, `mixed` aside.
+
+---@class kui.Canvas: kui.Props
+---@field layers kui.Drawing[]
 
 ---@class kui.image: kui.Props
 ---@field id? any A registered RGBA image. Sizing: `width="fit"` takes the pixel size, a fit height against a resolved width keeps the aspect, `radius` rounds it. Two rows say how the pixels meet the box (`docs/adr/0025-the-image-is-the-canvas.md`): `sampling` is `linear` (the default) or `nearest` — pixel art, an emulator, a data grid that must stay square under zoom; `fit` is `fill` (the default: the pixels stretch to the box), `contain` (the largest rect of the image's aspect that fits, centred, the rest of the box showing what is behind) or `cover` (the box filled and the pixels that do not fit cropped, centred). The box — its layout, its hit region, its access rect — is the same in every mode. The pixels come from the atlas, or from a texture of the image's own once `updateImage` has replaced them or when no atlas page could hold them; the node cannot tell and need not. Drawn at less than half its texels a pixel, a `linear` image is drawn from a level the core halved it to (`docs/adr/0044-an-image-drawn-smaller-is-drawn-from-a-level.md`): the deepest level with at least a texel a pixel, the 2×2 means taken in linear light, made once per session at the first draw that wants it and kept in the atlas in place of the whole image — so a photo registered as decoded and shown on a card is neither resampled by the app nor aliased on screen. The display's scale and any `scale` the node is drawn through count. `nearest` and an image ever updated (a stream) draw the whole image.
@@ -920,9 +999,15 @@ function dropdown(t) end
 ---@return kui.Node
 function edit(t) end
 
+---canvas { layers = { scenery, actors }, width = 640, height = 360 }:
+---immutable drawings in paint order, clipped to one node.
+---@param t kui.Canvas
+---@return kui.Node
+function canvas(t) end
+
 ---image { id = handle, width = 16, sampling = "nearest", fit = "contain" }:
----a registered image (the host registers it and passes the handle in as a
----plain integer). `sampling` is "linear" (default) or "nearest"; `fit` is
+---a registered image (an integer from env.add_image or the host).
+---`sampling` is "linear" (default) or "nearest"; `fit` is
 ---"fill" (default), "contain" or "cover" -- how the pixels meet the box,
 ---which is itself the same in every mode (docs/adr/0025).
 ---@param t kui.image

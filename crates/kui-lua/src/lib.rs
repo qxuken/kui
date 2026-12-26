@@ -136,6 +136,14 @@
 //!   value = | initial =, on_change = }` (bare editor), `dropdown {
 //!   options =, current =, on_menu = }` (named `dropdown` because `select`
 //!   is Lua's).
+//! - `canvas { layers = { scene, actors } }` clips to its box. Record a layer
+//!   with `drawing(function(p) p:rect(0, 0, 16, 16, 0xffffffff) end)`.
+//!   `p:area({{0, 3}, {8, 1}}, 10, "$fill")` fills to y = 10. Record
+//!   separate runs for gaps. The optional fourth argument shifts x. A
+//!   colour token resolves when recording in a view or component.
+//!   Use `env.add_image(w, h, rgba)` for a sprite sheet or an image leaf,
+//!   `env.update_image(id, w, h, rgba)` to replace pixels in place and
+//!   `env.remove_image(id)` to free it early. RGBA is a binary string.
 //! - Media: `image { id = }`, `fragment { id = }` (a WGSL-painted box),
 //!   `line { from =, to = }`, `polygon { points = }`, `path { d = }` (any
 //!   outline, SVG path data), `cells { }` (a terminal screen as one
@@ -368,6 +376,7 @@ use kui_core::{
 use mlua::{Lua, Table};
 
 use kui_channel::lua as channel;
+mod canvas;
 mod meta;
 mod rows;
 mod teal;
@@ -546,6 +555,7 @@ impl LuaExtension {
         let lua = Lua::new();
         let root = ScriptDir::default();
         lua.set_app_data(root.clone());
+        canvas::register(&lua)?;
         rows::register(&lua)?;
         channel::register(&lua)?;
         lua.load(PRELUDE).set_name("kui:prelude").exec()?;
@@ -2010,6 +2020,7 @@ fn env_table(
             Ok(())
         })?,
     )?;
+    canvas::images(lua, &t, ui)?;
     // Registers a WGSL fragment function and returns its id, for `fragment
     // { id = }` (ADR 0015, backlog C111): nil, with a
     // `fragment-rejected` warning naming the line, when it does not
@@ -3305,7 +3316,10 @@ fn build_lazy(ui: &mut Ui<'_>, t: &Table) -> mlua::Result<()> {
 /// What a `render` function returned, built: a node, a list of nodes, or
 /// nil for nothing.
 fn build_rendered(ui: &mut Ui<'_>, f: &mlua::Function, what: &str) -> mlua::Result<()> {
-    match f.call::<mlua::Value>(())? {
+    // Deferred renderers run after the initial view returned. Restore its
+    // frame for the callback so drawing tokens resolve and their reads
+    // belong to the memo that recorded them.
+    match with_frame(ui, || f.call::<mlua::Value>(()))? {
         mlua::Value::Nil => Ok(()),
         mlua::Value::Table(node) => {
             if matches!(node.get::<mlua::Value>("type")?, mlua::Value::Nil)
@@ -3450,12 +3464,18 @@ fn build_widget(ui: &mut Ui<'_>, t: &Table, ty: &str) -> mlua::Result<()> {
             }
             Ok(())
         }
+        "canvas" => {
+            let layers = canvas::layers(t)?;
+            let props = props_of(ui, t, ty, &mut checked)?;
+            ui.core().open_from(props, Content::Canvas(&layers));
+            Ok(())
+        }
         "image" => {
-            // Handle from the host (kui_image_add / Resources::add_image),
+            // Handle from env.add_image or the host,
             // passed to scripts as a plain integer. `sampling` and `fit`
             // are the rows ADR 0025 gives the element, by name.
             let id = handle_at(t, "id", "image id")?
-                .ok_or_else(|| bad("image needs an id, the handle the host added it as"))?;
+                .ok_or_else(|| bad("image needs an id from env.add_image or the host"))?;
             // A leaf: its `tooltip` floats beside it (backlog RG113).
             let spec = props_of(ui, t, ty, &mut checked)?.for_leaf().spec;
             let named = |row: &str, names: &[&str]| -> mlua::Result<usize> {
@@ -3600,20 +3620,30 @@ fn build_widget(ui: &mut Ui<'_>, t: &Table, ty: &str) -> mlua::Result<()> {
                 };
                 Ok(kui_core::Vec2::new(pt.get(1)?, pt.get(2)?))
             };
-            let points: Vec<kui_core::Vec2> = match t.get::<Option<Table>>("points")? {
-                Some(list) => list
-                    .sequence_values::<mlua::Value>()
-                    .map(|v| point(v?))
-                    .collect::<mlua::Result<_>>()?,
-                None => {
+            let native;
+            let pairs;
+            let points: &[kui_core::Vec2] = match t.get::<mlua::Value>("points")? {
+                mlua::Value::UserData(ud) => {
+                    native = ud.borrow::<canvas::SeriesRun>()?;
+                    &native.0
+                }
+                mlua::Value::Table(list) => {
+                    pairs = list
+                        .sequence_values::<mlua::Value>()
+                        .map(|v| point(v?))
+                        .collect::<mlua::Result<Vec<_>>>()?;
+                    &pairs
+                }
+                mlua::Value::Nil => {
                     let (Some(from), Some(to)) = (
                         t.get::<Option<mlua::Value>>("from")?,
                         t.get::<Option<mlua::Value>>("to")?,
                     ) else {
                         return Err(bad("line needs from and to, or points"));
                     };
-                    vec![point(from)?, point(to)?]
+                    &[point(from)?, point(to)?]
                 }
+                _ => return Err(bad("line: expected point pairs or a series run")),
             };
             // A `$name` width is a length token; one that misses is the
             // default stroke, 1 px (AR14).
@@ -3627,7 +3657,7 @@ fn build_widget(ui: &mut Ui<'_>, t: &Table, ty: &str) -> mlua::Result<()> {
             let mut stroke = kui_core::Stroke::new(width, stroke_color);
             stroke.curve = t.get::<Option<bool>>("curve")?.unwrap_or(false);
             stroke.dash = dash_of(t)?;
-            ui.core().open_from(p, Content::Line(&points, stroke));
+            ui.core().open_from(p, Content::Line(points, stroke));
             Ok(())
         }
         "cells" => {

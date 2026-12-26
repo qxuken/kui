@@ -4,6 +4,7 @@
   "type": "module",
   "scripts": {
     "build": "esbuild apps/*.tsx features/*.tsx widgets/*.tsx tools/*.tsx --bundle --packages=external --jsx=automatic --jsx-import-source=@qxuken/kui --format=esm --platform=node --outdir=dist --outbase=. --out-extension:.js=.mjs",
+    "canvas": "npm run build && node dist/apps/canvas.mjs",
     "counter": "npm run build && node dist/apps/counter.mjs",
     "presentation": "npm run build && node dist/apps/presentation.mjs",
     "window": "npm run build && node dist/features/window.mjs",
@@ -21,8 +22,8 @@
     "bench": "node tools/bench.mjs"
   },
   "kui": {
-    "windowed": ["apps/counter", "features/window", "features/relaunch", "features/slide", "features/clipboard", "features/drop", "features/devtools_tab", "widgets/virtual_list", "widgets/select", "widgets/controls", "widgets/table", "apps/presentation"],
-    "headless": ["apps/counter", "features/slide", "features/clipboard", "features/drop", "features/devtools_tab", "widgets/virtual_list", "widgets/select", "widgets/controls", "widgets/table", "tools/types", "apps/presentation"]
+    "windowed": ["apps/canvas", "apps/counter", "features/window", "features/relaunch", "features/slide", "features/clipboard", "features/drop", "features/devtools_tab", "widgets/virtual_list", "widgets/select", "widgets/controls", "widgets/table", "apps/presentation"],
+    "headless": ["apps/canvas", "apps/counter", "features/slide", "features/clipboard", "features/drop", "features/devtools_tab", "widgets/virtual_list", "widgets/select", "widgets/controls", "widgets/table", "tools/types", "apps/presentation"]
   },
   "dependencies": {
     "@qxuken/kui": "file:../../packages/kui"

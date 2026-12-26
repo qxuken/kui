@@ -209,7 +209,17 @@ fn finish(dl: &mut DisplayList, s: Span) {
         if r.w <= 0.0 || r.h <= 0.0 {
             continue;
         }
-        drawn += 1;
+        // A custom vertex function can fold even a single quad over itself.
+        drawn += if q.kind == QuadKind::Sprites {
+            let draw = &dl.sprite_draws[q.uv[0] as usize].draw;
+            if draw.shader.is_identity() {
+                draw.buffer.instances().len().min(2)
+            } else {
+                2
+            }
+        } else {
+            1
+        };
         x0 = x0.min(r.x);
         y0 = y0.min(r.y);
         x1 = x1.max(r.x + r.w);

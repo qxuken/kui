@@ -15,6 +15,9 @@ struct Frame {
     clips: Vec<ClipData>,
     textures: Vec<TextureData>,
     fragments: Vec<FragmentData>,
+    sprites: Vec<SpriteData>,
+    reset_sprites: bool,
+    dropped_sprites: Vec<u64>,
     dropped_textures: Vec<u64>,
     dropped_fragments: Vec<u64>,
 }
@@ -165,6 +168,32 @@ impl From<&TextureDraw> for TextureData {
 }
 
 #[derive(Serialize, Deserialize)]
+struct SpriteData {
+    id: u64,
+    geometry: Option<Vec<u8>>,
+    shader: String,
+    params: [f32; 16],
+    image: FragmentImageData,
+}
+
+#[cfg(any(feature = "rust-wgpu", test))]
+impl SpriteData {
+    fn resolve(
+        &mut self,
+        uploaded: &mut std::collections::HashMap<u64, std::sync::Arc<kui_core::SpriteBuffer>>,
+    ) -> Result<std::sync::Arc<kui_core::SpriteBuffer>, String> {
+        if let Some(data) = self.geometry.take() {
+            let buffer = kui_core::SpriteBuffer::decode(&data).map_err(|e| e.to_string())?;
+            uploaded.insert(self.id, std::sync::Arc::new(buffer));
+        }
+        uploaded
+            .get(&self.id)
+            .cloned()
+            .ok_or_else(|| "missing sprite upload".into())
+    }
+}
+
+#[derive(Serialize, Deserialize)]
 struct FragmentData {
     id: u64,
     params: [f32; 16],
@@ -235,16 +264,53 @@ mod sender {
         atlas_rows: Vec<u8>,
         textures: HashMap<ImageId, u32>,
         fragments: HashSet<FragmentId>,
+        // Pin allocation identities until the receiver retires them.
+        sprites: HashMap<u64, std::sync::Weak<kui_core::SpriteBuffer>>,
     }
 
     impl Sender {
+        // A hidden layer can own the same geometry for many frames.
+        // Retire it only once its last application reference disappears.
+        fn record_sprites(&mut self, list: &DisplayList) {
+            self.frame.sprites.clear();
+            self.frame.dropped_sprites.clear();
+            if self.frame.reset_sprites {
+                self.sprites.clear();
+            }
+            self.sprites.retain(|id, owner| {
+                if owner.strong_count() > 0 {
+                    return true;
+                }
+                self.frame.dropped_sprites.push(*id);
+                false
+            });
+            for sprite in &list.sprite_draws {
+                let draw = &sprite.draw;
+                let id = std::sync::Arc::as_ptr(&draw.buffer) as u64;
+                let mut geometry = None;
+                self.sprites.entry(id).or_insert_with(|| {
+                    geometry = Some(draw.buffer.encode());
+                    std::sync::Arc::downgrade(&draw.buffer)
+                });
+                self.frame.sprites.push(SpriteData {
+                    id,
+                    geometry,
+                    shader: draw.shader.source().to_owned(),
+                    params: draw.params,
+                    image: sprite.image.into(),
+                });
+            }
+        }
+
         pub fn present(&mut self, core: &mut Core) -> u32 {
             let background = color(core.theme().bg);
             let (list, atlas) = core.output();
             self.frame.record(list, background);
+            self.record_sprites(list);
             self.bytes.clear();
             let Ok(bytes) = postcard::to_extend(&self.frame, std::mem::take(&mut self.bytes))
             else {
+                self.frame.reset_sprites = true;
                 return 2;
             };
             self.bytes = bytes;
@@ -291,12 +357,52 @@ mod sender {
                     }
                 }
                 let status = render(self.bytes.as_ptr(), self.bytes.len());
+                self.frame.reset_sprites = status == 2;
                 if status != 2 {
                     atlas.mark_uploaded();
                 }
                 status
             }
         }
+    }
+
+    #[test]
+    fn sprite_upload_survives_hidden_frames_and_retires_with_its_owner() {
+        use kui_core::{SpriteBuffer, canvas::BufferDraw, display::SpriteDraw};
+        use std::sync::Arc;
+        let mut sender = Sender::default();
+        let mut uploaded = HashMap::new();
+        let mut dl = DisplayList::default();
+        let sprite = SpriteDraw {
+            image: FragmentImage::None,
+            draw: BufferDraw {
+                buffer: Arc::new(
+                    SpriteBuffer::from_flat(&[0., 0., 1., 1., 2., 2.], &[0., 0., 0.]).unwrap(),
+                ),
+                shader: Default::default(),
+                params: [0.; 16],
+            },
+        };
+        dl.sprite_draws.push(sprite.clone());
+        sender.record_sprites(&dl);
+        let id = sender.frame.sprites[0].id;
+        let first = sender.frame.sprites[0].resolve(&mut uploaded).unwrap();
+        dl.clear();
+        sender.record_sprites(&dl);
+        assert!(sender.frame.dropped_sprites.is_empty());
+        dl.sprite_draws.push(sprite);
+        sender.record_sprites(&dl);
+        assert!(sender.frame.sprites[0].geometry.is_none());
+        let again = sender.frame.sprites[0].resolve(&mut uploaded).unwrap();
+        assert!(Arc::ptr_eq(&first, &again));
+
+        sender.frame.reset_sprites = true;
+        sender.record_sprites(&dl);
+        assert!(sender.frame.sprites[0].geometry.is_some());
+        sender.frame.reset_sprites = false;
+        dl.clear();
+        sender.record_sprites(&dl);
+        assert_eq!(sender.frame.dropped_sprites, [id]);
     }
 }
 
@@ -318,6 +424,8 @@ mod receiver {
         frame: DisplayList,
         textures: HashMap<ImageId, TexturePixels>,
         fragments: HashMap<FragmentId, Arc<str>>,
+        sprites: HashMap<u64, Arc<kui_core::SpriteBuffer>>,
+        shaders: HashMap<String, kui_core::VertexShader>,
     }
 
     #[wasm_bindgen]
@@ -337,6 +445,8 @@ mod receiver {
                 frame: DisplayList::default(),
                 textures: HashMap::new(),
                 fragments: HashMap::new(),
+                sprites: HashMap::new(),
+                shaders: HashMap::new(),
             })
         }
 
@@ -424,6 +534,39 @@ mod receiver {
                 });
                 frame.fragment_sources.push(source.clone());
             }
+            if packet.reset_sprites {
+                self.sprites.clear();
+            }
+            for id in packet.dropped_sprites {
+                self.sprites.remove(&id);
+            }
+            let mut shaders = HashMap::new();
+            for mut sprite in packet.sprites {
+                let buffer = sprite
+                    .resolve(&mut self.sprites)
+                    .map_err(|e| JsValue::from_str(&e))?;
+                let shader = match shaders
+                    .get(&sprite.shader)
+                    .or_else(|| self.shaders.get(&sprite.shader))
+                {
+                    Some(shader) => shader.clone(),
+                    None => kui_core::VertexShader::new(&sprite.shader)
+                        .map_err(|e| JsValue::from_str(&e))?,
+                };
+                shaders.insert(sprite.shader, shader.clone());
+                frame.sprite_draws.push(kui_core::display::SpriteDraw {
+                    image: sprite.image.into(),
+                    draw: kui_core::canvas::BufferDraw {
+                        buffer,
+                        shader,
+                        params: sprite.params,
+                    },
+                });
+            }
+            // As in the native renderer, retain a few inactive programs
+            // so blinking layers don't have to validate WGSL again.
+            shaders.extend(self.shaders.drain().take(8));
+            self.shaders = shaders;
             self.painter
                 .paint_uploaded(frame, unpack_color(packet.background), [width, height])
                 .map(u32::from)

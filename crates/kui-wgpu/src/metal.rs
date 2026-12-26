@@ -123,6 +123,9 @@ impl Renderer {
             if unsafe { pass.encode(&command, &raw, clear_color(self.clear_color)) }.is_some() {
                 command.presentDrawable(objc2::runtime::ProtocolObject::from_ref(drawable));
                 command.commit();
+                // Native passes never contain sprite draws. Retire
+                // geometry whose last owner left since the wgpu pass.
+                drop(self.prepare_sprites(dl));
                 self.finish_metal_upload(atlas);
                 self.plan_backdrops(dl, None);
                 self.plan_groups(dl, false);
@@ -165,7 +168,7 @@ impl Renderer {
         };
         self.sync_atlas(atlas, true);
         atlas.mark_uploaded();
-        let prep = self.prepare(dl);
+        let prep = self.prepare(dl)?;
         let view = texture.create_view(&Default::default());
         let mut encoder = self
             .gpu

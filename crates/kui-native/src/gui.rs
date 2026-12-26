@@ -3020,6 +3020,10 @@ impl DynShell<'_> {
             let report = if lose {
                 eprintln!("kui: simulating D3D11 device loss");
                 None
+            } else if !kui_dx11::Renderer::supports(pane.core.drawn().0) {
+                // Hand the complete session to wgpu before waiting for a
+                // D3D11 drawable or consuming any pending atlas updates.
+                None
             } else {
                 device
                     .present(pane, clear(pane), animation)

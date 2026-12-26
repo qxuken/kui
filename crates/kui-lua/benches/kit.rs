@@ -275,14 +275,105 @@ fn chart_frame(core: &mut Core, exts: &mut Extensions, props: &kui_core::Value) 
     ui.finish();
 }
 
+/// Set KUI_CHART_FRESH=1 to reduce from scratch on each update. This
+/// changes only the cache lifetime in the benchmark VM. KUI_CHART_KIT
+/// optionally selects a saved Kit directory for comparisons across revisions.
+fn chart_extensions() -> Extensions {
+    let kit = match std::env::var_os("KUI_CHART_KIT") {
+        Some(dir) => {
+            kui_lua::LuaExtension::from_file(std::path::PathBuf::from(dir).join("kit.lua")).unwrap()
+        }
+        None => scene::load_kit(),
+    };
+    if std::env::var("KUI_CHART_FRESH").as_deref() == Ok("1") {
+        kit.lua()
+            .load(
+                r#"
+                local new = series_cache
+                function series_cache()
+                    return {
+                        update = function(self, ch, opts)
+                            self.cache = new()
+                            return self.cache:update(ch, opts)
+                        end,
+                        runs = function(self, series, axes)
+                            return self.cache:runs(series, axes)
+                        end,
+                    }
+                end
+                "#,
+            )
+            .exec()
+            .unwrap();
+    }
+    let mut exts = Extensions::new();
+    exts.push_as("kit", Box::new(kit)).unwrap();
+    exts
+}
+
+/// Move over a stationary two-series area chart. Verify the live region
+/// actually follows the pointer before timing input, view and layout.
+#[divan::bench(consts = [300, 100_000])]
+fn line_chart_hover<const N: usize>(bencher: divan::Bencher) {
+    hover::<N>(bencher, false)
+}
+
+/// Host row notifications also exercise the per-band hover targets.
+#[divan::bench]
+fn line_chart_callback_100k(bencher: divan::Bencher) {
+    hover::<100_000>(bencher, true)
+}
+
+fn hover<const N: usize>(bencher: divan::Bencher, callback: bool) {
+    use kui_core::{InputEvent, Live, Value, Vec2};
+    let ch = kui_core::channel::Channel::table(chart_columns(0, N)).unwrap();
+    let mut props = chart_props(&ch, None);
+    if let Value::Map(fields) = &mut props {
+        fields.push(("focusable".into(), Value::Bool(true)));
+        if callback {
+            fields.push((
+                "on_hover".into(),
+                Value::Map(vec![("kind".into(), Value::Str("sample".into()))]),
+            ));
+        }
+    }
+    let mut exts = chart_extensions();
+    let mut core = Core::new();
+    let mut step = |core: &mut Core, x| {
+        let ev = core.handle_input(InputEvent::CursorMoved(Vec2::new(x, 160.)));
+        exts.route(ev, |_| {});
+        chart_frame(core, &mut exts, &props);
+        exts.route(core.take_pending_events(), |_| {});
+    };
+    let readout = |core: &mut Core| {
+        core.access_tree()
+            .nodes
+            .iter()
+            .find(|n| n.live != Live::Off)
+            .and_then(|n| n.name.clone())
+            .expect("live readout")
+    };
+    for _ in 0..5 {
+        step(&mut core, 200.);
+    }
+    let first = readout(&mut core);
+    step(&mut core, 900.);
+    assert_ne!(first, readout(&mut core));
+    assert!(core.take_warnings().is_empty());
+    let mut x = 0;
+    bencher.bench_local(|| {
+        x = (x + 13) % 1100;
+        step(&mut core, 100. + x as f32);
+    });
+}
+
 /// A live line chart: 300 samples of two series, its area filled, a new
 /// revision every frame with the oldest sample gone and a new one on —
 /// what the Kit app's Charts page draws on every tick (budget 1 ms).
 #[divan::bench]
 fn line_chart_live_300(bencher: divan::Bencher) {
     let mut ch = kui_core::channel::Channel::table(chart_columns(0, 300)).unwrap();
-    let mut exts = Extensions::new();
-    exts.push_as("kit", Box::new(scene::load_kit())).unwrap();
+    let mut exts = chart_extensions();
     let mut core = Core::new();
     for _ in 0..3 {
         chart_frame(&mut core, &mut exts, &chart_props(&ch, None));
@@ -308,8 +399,7 @@ fn line_chart_live_300(bencher: divan::Bencher) {
 #[divan::bench(args = ["sample", "between", "reframed"])]
 fn line_chart_live_window(bencher: divan::Bencher, frame: &str) {
     let mut ch = kui_core::channel::Channel::table(chart_columns(0, 300)).unwrap();
-    let mut exts = Extensions::new();
-    exts.push_as("kit", Box::new(scene::load_kit())).unwrap();
+    let mut exts = chart_extensions();
     let mut core = Core::new();
     let mut t = 1.0;
     let mut from = 0;
@@ -356,24 +446,77 @@ fn line_chart_live_window(bencher: divan::Bencher, frame: &str) {
     }
 }
 
-/// 100,000 samples of two series in view, the chart asked again every
-/// frame (its window moves by a sample): the cut to two points a pixel
-/// is the cost, and Kit's plan gave it 1 ms.
+/// With KUI_CHART_FRAME_CSV set, time individual CPU frames for tail
+/// latency analysis. Keep all file I/O outside the measured loop.
+fn moving_frames(bencher: divan::Bencher, case: &str, mut step: impl FnMut()) {
+    use std::io::Write;
+    let Some(path) = std::env::var_os("KUI_CHART_FRAME_CSV") else {
+        bencher.bench_local(step);
+        return;
+    };
+    let mut frames = Vec::with_capacity(1024);
+    bencher.bench_local(|| {
+        let start = std::time::Instant::now();
+        step();
+        frames.push(start.elapsed().as_nanos());
+    });
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+        .unwrap();
+    let mut csv = std::io::BufWriter::new(file);
+    for ns in frames {
+        writeln!(csv, "{case},{ns}").unwrap();
+    }
+    csv.flush().unwrap();
+}
+
+/// Historical moving-window case. The right edge stays on the final row
+/// while the left edge moves back and forth by one sample.
 #[divan::bench]
 fn line_chart_100k(bencher: divan::Bencher) {
     let ch = kui_core::channel::Channel::table(chart_columns(0, 100_000)).unwrap();
-    let mut exts = Extensions::new();
-    exts.push_as("kit", Box::new(scene::load_kit())).unwrap();
+    let mut exts = chart_extensions();
     let mut core = Core::new();
     for _ in 0..3 {
         chart_frame(&mut core, &mut exts, &chart_props(&ch, Some(10_000.0)));
     }
     let mut odd = false;
-    bencher.bench_local(|| {
+    moving_frames(bencher, "window", || {
         odd = !odd;
         let window = if odd { 9_999.9 } else { 10_000.0 };
         chart_frame(&mut core, &mut exts, &chart_props(&ch, Some(window)));
     });
+}
+
+/// Pan a fixed-width window by one row per frame over a longer channel.
+/// Both ends move and the two series each have 100,000 rows in view.
+#[divan::bench]
+fn line_chart_pan_100k(bencher: divan::Bencher) {
+    use kui_core::Value;
+    let ch = kui_core::channel::Channel::table(chart_columns(0, 120_000)).unwrap();
+    let mut exts = chart_extensions();
+    let mut core = Core::new();
+    let mut start = 0;
+    let mut step = |core: &mut Core| {
+        start = start % 19_999 + 1;
+        let mut props = chart_props(&ch, None);
+        if let Value::Map(fields) = &mut props {
+            fields.push(("x_min".into(), Value::Float(start as f64 * 0.1)));
+            fields.push(("x_max".into(), Value::Float((start + 99_999) as f64 * 0.1)));
+        }
+        chart_frame(core, &mut exts, &props);
+    };
+    for _ in 0..4 {
+        step(&mut core);
+    }
+    assert!(core.take_warnings().is_empty());
+    assert!(
+        core.output().0.fragments.len() > 100,
+        "expected a filled series"
+    );
+    moving_frames(bencher, "pan", || step(&mut core));
 }
 
 fn main() {

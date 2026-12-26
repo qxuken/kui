@@ -231,7 +231,8 @@ pub(crate) fn install(lua: &Lua, app: Metadata<'_>, paths: &Paths) -> mlua::Resu
     lua.load(ARGS_LUA).set_name("@kui:args").exec()?;
     lua.load(include_str!("app.lua"))
         .set_name("@kui:app")
-        .exec()
+        .exec()?;
+    crate::image::install(lua)
 }
 
 fn write(path: &Path, bytes: &[u8]) -> io::Result<()> {

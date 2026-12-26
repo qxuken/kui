@@ -267,6 +267,12 @@
     dir: string
     keep: boolean
   end
+  record images
+    load: function(path: string): integer, integer, string
+    decode: function(bytes: string): integer, integer, string
+    try_load: function(path: string): boolean, integer | string, integer | string, string
+    try_decode: function(bytes: string): boolean, integer | string, integer | string, string
+  end
   record fs
     -- Absolute paths, removed when the app ends unless keep=true.
     temp_dir: function(opts?: TempOpts): string

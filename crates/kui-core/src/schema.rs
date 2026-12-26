@@ -2489,6 +2489,18 @@ pub const ELEMENTS: &[ElementDef] = &[
         doc: "The stock progress bar (`widgets::progress_with`, backlog F267): the slider's track and a fill to `valueNow` in `valueMin`..`valueMax` (0..100 unset), with no thumb, as wide as a menu (`width` sizes it), keyed by its `label`, which is also its accessible name. It is the `progress` role, read-only: a reader hears the label and the value (`valueText` where the number does not say it — \"3 of 8 files\"), and the new one each time the view declares another; it takes no focus and no press. With no `valueNow` it is busy — indeterminate to a reader, and drawn as a third of the track filled in its middle. `role=\"meter\"` makes it a meter, a level rather than a task's progress (a battery, a disk): drawn the same, read as a level indicator; any other role is ignored. Its look is its spec, so the rows it reads are the value rows, the access rows and its width.",
     },
     ElementDef {
+        name: "canvas",
+        jsx_own: &["layers"],
+        lua_own: &["layers"],
+        jsx_rows: None,
+        lua_rows: None,
+        jsx: "`<canvas layers={drawings} />`",
+        lua: "`canvas { layers = { ... } }`",
+        c: "`kui_canvas`",
+        odin: "`kui.canvas`",
+        doc: "An ordered stack of immutable drawings in local logical pixels, clipped to one node. Set both dimensions or use grow. A layer may mix rectangles, segments, image crops, streamed sprites and persistent GPU sprite buffers. The canvas owns input and accessibility for the entire scene.",
+    },
+    ElementDef {
         name: "image",
         jsx_own: &["src", "sampling", "fit"],
         lua_own: &["id", "sampling", "fit"],
@@ -2957,7 +2969,7 @@ pub const RESOURCES: &[ResourceDef] = &[
     ResourceDef {
         what: "image",
         node: "`ctx.addImage(w, h, rgba)` → id for `<image src>`",
-        lua: "the host registers; `image { id }`",
+        lua: "`env.add_image(w, h, rgba)` → `image { id = id }`",
         c: "`kui_image_add` → `kui_image`",
     },
     ResourceDef {

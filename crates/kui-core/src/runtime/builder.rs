@@ -15,6 +15,7 @@ pub enum Content<'a> {
     Box,
     /// A fragment: the function (and its image, if any) and the params.
     Fragment(crate::fragment::FragmentRef, &'a [f32]),
+    Canvas(&'a [crate::Drawing]),
     Cells(&'a crate::cells::CellGrid<'a>),
     Line(&'a [Vec2], Stroke),
     /// A filled polygon; the fill is the spec's `bg`.
@@ -1415,6 +1416,7 @@ impl Core {
         match content {
             Content::Box => self.open_with_key(key, spec),
             Content::Fragment(frag, params) => self.fragment_with_key(key, frag, params, spec),
+            Content::Canvas(layers) => self.canvas_with_key(key, layers.into(), spec),
             Content::Cells(grid) => self.cells_at(key, grid, spec),
             Content::Line(points, stroke) => self.line_with_key(key, points, &stroke, spec),
             Content::Polygon(points) => self.polygon_with_key(key, points, spec),
@@ -1751,6 +1753,28 @@ impl Core {
         self.push_leaf(key, spec, NodeContent::Image(id, opts));
     }
 
+    pub(crate) fn canvas_with_key(
+        &mut self,
+        key: Key,
+        layers: crate::canvas::Layers,
+        mut spec: NodeSpec,
+    ) {
+        if self.tree.is_empty() {
+            return;
+        }
+        if self.keeping() {
+            self.keep_op(replay::Op::Canvas {
+                key,
+                layers: layers.clone(),
+                spec: Box::new(spec.clone()),
+            });
+        }
+        self.prepare_spec(key, &mut spec, None);
+        let index = self.tree.canvases.len() as u32;
+        self.tree.canvases.push(layers);
+        self.push_leaf(key, spec, NodeContent::Canvas(index));
+    }
+
     /// A box a registered WGSL function paints.
     ///
     /// An ordinary node in every other respect: it lays out where it is
@@ -2060,25 +2084,7 @@ impl Core {
         }
         let points = &points[..points.len().min(crate::fragment::POLYGON_MAX_POINTS)];
         let id = self.stock_polygon();
-        // The box: the points' bounds, a logical pixel out on every side
-        // so the one-pixel edge ramp is never cut by the quad's own edge.
-        let (mut x0, mut y0, mut x1, mut y1) = (f32::MAX, f32::MAX, f32::MIN, f32::MIN);
-        for p in points {
-            x0 = x0.min(p.x);
-            y0 = y0.min(p.y);
-            x1 = x1.max(p.x);
-            y1 = y1.max(p.y);
-        }
-        let rect = Rect::new(x0 - 1.0, y0 - 1.0, x1 - x0 + 2.0, y1 - y0 + 2.0);
-        // The vertices, normalised to that box; the last repeated to pad,
-        // which the stock source reads as a zero-length edge and skips.
-        let mut params = [0.0f32; 16];
-        let last = points[points.len() - 1];
-        for i in 0..crate::fragment::POLYGON_MAX_POINTS {
-            let p = points.get(i).copied().unwrap_or(last);
-            params[i * 2] = (p.x - rect.x) / rect.w;
-            params[i * 2 + 1] = (p.y - rect.y) / rect.h;
-        }
+        let (rect, params) = crate::fragment::polygon_geometry(points);
         let draw = self.fragments.push(crate::fragment::Draw {
             id,
             image: None,

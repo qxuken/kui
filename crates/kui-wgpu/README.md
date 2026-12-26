@@ -70,6 +70,7 @@ fn run(
     let mut renderer = pollster::block_on(Renderer::new(window, width, height))?;
     let mut core = Core::new();
     core.set_subpixel_text(renderer.subpixel_text());
+    core.set_compact_sprites(true);
 
     loop {
         // On a resize event: renderer.resize(new_width, new_height);
@@ -133,6 +134,25 @@ own feature:
 ```sh
 cargo run -p kui-native --example host_pass --features host-pass
 ```
+
+## Streaming sprites
+
+Enable `Core::set_compact_sprites(true)` when sending the display list to
+kui-wgpu. Native windows already do this. Large `Recorder::sprites` batches
+then use one draw with compact instances. A custom host that reads only
+ordinary quads should leave the switch off. Use `Recorder::buffer` to
+retain geometry across drawings and supply a custom vertex shader.
+
+## Timing a render pass
+
+For a single-pass frame use `Renderer::render_into_with_timestamps`
+with `Some(wgpu::RenderPassTimestampWrites { ... })` on a device opened
+with `TIMESTAMP_QUERY`. Submit through `Renderer::submit`, resolve the
+query set and multiply the tick difference by the queue's timestamp
+period to get nanoseconds. Timed frames with backdrop blur or opacity
+groups are rejected to avoid reporting just part of the draw. The
+[uncapped sprite benchmark](https://github.com/qxuken/kui/blob/main/crates/kui-runner/benches/sprites.rs)
+shows batching the readback across a run.
 
 ## Where it fits
 

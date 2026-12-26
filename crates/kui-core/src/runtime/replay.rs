@@ -146,6 +146,11 @@ pub(crate) enum Op {
         spans: Vec<(String, Span<'static>)>,
         base: TextStyle,
     },
+    Canvas {
+        key: Key,
+        layers: crate::canvas::Layers,
+        spec: Box<NodeSpec>,
+    },
     Image {
         key: Key,
         id: ImageId,
@@ -297,6 +302,7 @@ pub(crate) const ONCE_THEME: u8 = 1;
 pub(crate) const ONCE_METRICS: u8 = 2;
 pub(crate) const ONCE_ACCENT: u8 = 4;
 pub(crate) const ONCE_TOKENS: u8 = 8;
+pub(crate) const ONCE_IMAGE_WRITE: u8 = 16;
 
 /// Storage passed directly from an invalidated fill to its replacement.
 /// Nothing is pooled across keys or held past an abandoned fill.
@@ -441,6 +447,7 @@ impl Op {
             Self::Open { .. }
                 | Self::Text { .. }
                 | Self::Rich { .. }
+                | Self::Canvas { .. }
                 | Self::Image { .. }
                 | Self::Fragment { .. }
                 | Self::Line { .. }
@@ -1055,6 +1062,9 @@ pub(crate) fn replay_op(ui: &mut Ui<'_>, op: &mut Op) {
             let mut borrowed = smallvec::SmallVec::<[Span<'_>; 4]>::with_capacity(spans.len());
             borrowed.extend(spans.iter().map(|(text, s)| Span { text, ..*s }));
             core.rich_text_with_key(*key, &borrowed, *base);
+        }
+        Op::Canvas { key, layers, spec } => {
+            core.canvas_with_key(*key, layers.clone(), (**spec).clone())
         }
         Op::Image {
             key,

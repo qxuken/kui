@@ -5728,6 +5728,22 @@ const SCENE_TREES = {
         ]),
       ]),
     ]),
+  canvas: (fx) => {
+    const back = pkg.drawing(p => {
+      p.rect(-4, 0, 72, 32, 0x14161eff, 3);
+      p.sprite(fx().image, 1, 0, 2, 4, 4, 4, 12, 24);
+    });
+    const front = pkg.drawing(p => {
+      p.segment(0, 2, 62, 30, 2, 0xffffffff);
+      p.sprites(fx().stream, Float32Array.of(0, 0, 4, 2, 16, 8, 4, 0, 4, 2, 20, 10),
+        Float32Array.of(1, 20, 8, 0, 52, 12, 0, 80, 0));
+    });
+    return root({}, [
+      box({ pad: 6 }, [
+        el('canvas', { width: 64, height: 32, radius: 5, layers: [back, front] }, [], 'panel'),
+      ]),
+    ]);
+  },
   // docs/adr/0025-the-image-is-the-canvas.md, decision 6: five fills — the
   // triangle takes a click, hit by its outline (ADR 0026), the star is
   // keyed, the nine-point outline loses its ninth with a warning, the quad
@@ -10410,6 +10426,31 @@ test('a Lua component holds the host\'s children and its events arrive as the ho
   }
 });
 
+test('Kit area charts keep the slider and pointer readout over a single canvas', async () => {
+  const kit = await import('./kit/index.js');
+  const ctx = new Ctx();
+  ctx.setInspect(true);
+  kit.install(ctx);
+  const enc = createEncoder(protocol());
+  const data = new Channel({ t: [0, 1, 2, 3, 4], y: [10, 20, 30, 40, 50] });
+  const chart = kit.LineChart({
+    data, x: 't', series: [{ field: 'y', name: 'Y' }], area: true, focusable: true,
+  });
+  const draw = () => {
+    const { stream, strings } = enc.encode(box({ width: 'grow', height: 'grow' }, [chart]));
+    ctx.frameBinary(640, 320, 1, stream, strings);
+  };
+  draw();
+  draw();
+  assert.equal(ctx.nodes().filter((n) => n.kind === 'canvas').length, 1);
+  const plot = ctx.accessTree().nodes.find((n) => n.role === 'slider').rect;
+  ctx.cursor(plot.x + plot.w / 2, plot.y + plot.h / 2);
+  draw();
+  draw();
+  assert.equal(ctx.accessTree().nodes.find((n) => n.live === 'polite')?.name, '2, Y 30');
+  assert.deepEqual(ctx.warnings(), []);
+});
+
 test('Kit through its generated wrappers: a Kit button in a Kit toolbar, pressed, is the host\'s message (ADR 0066)', async () => {
   // As an app gets it: @qxuken/kui/kit, Kit loaded by its `install`.
   const kit = await import('./kit/index.js');
@@ -10942,4 +10983,118 @@ test('createApp draws a crossed <Lazy> again before the frame is read (ADR 0069)
   app.step();
   assert.ok(app.ctx.nodes().some((n) => n.label === 'small'), 'and the fallback once it no longer fits');
   assert.equal(app.ctx.rerunOwed(), false);
+});
+
+test('canvas snapshots arrays, preserves paint order and reuses buffers after an image update', (t) => {
+  const ctx = new Ctx();
+  const img = ctx.addImage(1, 1, Buffer.from([255, 0, 0, 255]));
+  const frames = Float32Array.of(0, 0, 1, 1, 4, 4);
+  const items = Float32Array.of(0, 4, 0);
+  const sprites = new pkg.SpriteBuffer(frames, items);
+  const move = new pkg.VertexShader(`
+    fn vertex(v: SpriteVertex, p: array<vec4<f32>, 4>) -> SpriteVertex {
+      var o = v;
+      o.position.x += p[0].x;
+      return o;
+    }`);
+  const front = pkg.drawing(p => {
+    p.sprite(img, 0, 0, 1, 1, 0, 0, 4, 4);
+    p.sprites(img, frames, items);
+    p.buffer(img, sprites, move, [4]);
+    p.segment(1, 1, 3, 1, 1, 0xffffffff);
+  });
+  const back = pkg.drawing(p => p.rect(0, 0, 16, 4, 0x00ff00ff));
+  items.fill(NaN);
+  frames.fill(0);
+  const tree = el('canvas', { layers: [back, front], width: 16, height: 4 });
+  const {stream, strings, layers} = createEncoder(protocol()).encode(tree);
+  assert.equal(layers.length, 2);
+  assert.throws(() => ctx.frameBinary(16, 4, 1, stream, strings), /layer range/);
+  ctx.frameBinary(16, 4, 1, stream, strings, layers);
+  const markers = decodeQuads(ctx.quads()).filter(q => q.kind === 12);
+  assert.equal(markers.length, 1);
+  assert.equal(markers[0].uv[0], 0);
+  function check(color) {
+    const {rgba} = ctx.capture();
+    for (const x of [2, 6, 10]) assert.equal(rgba.readUInt32BE((2 * 16 + x) * 4), color);
+    assert.equal(rgba.readUInt32BE((2 * 16 + 14) * 4), 0x00ff00ff);
+  }
+  try { check(0xff0000ff); }
+  catch (e) {
+    if (/no GPU/.test(e.message) && !process.env.KUI_REQUIRE_GPU) return t.skip(e.message);
+    throw e;
+  }
+  ctx.updateImage(img, 1, 1, Buffer.from([0, 0, 255, 255]));
+  ctx.frame(16, 4, 1, tree);
+  check(0x0000ffff);
+});
+
+test('canvas rejects invalid inputs and expires the recorder on success or throw', () => {
+  const f = Float32Array.of(0, 0, 1, 1, 2, 2);
+  const s = new pkg.SpriteBuffer(f, Float32Array.of(0, 0, 0));
+  for (const index of [-1, 0.5, 1, NaN]) {
+    assert.throws(() => new pkg.SpriteBuffer(f, Float32Array.of(index, 0, 0)));
+  }
+  assert.throws(() => new pkg.SpriteBuffer(f, Float32Array.of(0, 1)));
+  assert.throws(() => new pkg.VertexShader('fn wrong() {}'));
+  assert.throws(() => pkg.drawing(p => p.buffer('1', s, undefined, Array(17).fill(1))));
+  assert.throws(() => pkg.drawing(p => p.buffer('1', s, undefined, [Infinity])));
+  assert.throws(() => pkg.drawing(p => p.sprites('1', f, Float32Array.of(1, 0, 0))));
+  let pen;
+  pkg.drawing(p => { pen = p; });
+  assert.throws(() => pen.rect(0, 0, 1, 1, 0), /expired/);
+  assert.throws(() => pkg.drawing(p => { pen = p; throw new Error('oops'); }), /oops/);
+  assert.throws(() => pen.rect(0, 0, 1, 1, 0), /expired/);
+});
+
+test('rejecting an asynchronous drawing callback does not leave a rejected promise', () => {
+  const child = spawnSync(process.execPath, ['--unhandled-rejections=strict', '--input-type=module', '-e', `
+    import assert from 'node:assert/strict';
+    import { drawing } from ${JSON.stringify(new URL('./index.js', import.meta.url).href)};
+    assert.throws(() => drawing(async p => {
+      await Promise.resolve();
+      p.rect(0, 0, 1, 1, 0);
+    }), /synchronous callback/);
+    assert.throws(() => drawing(() => Promise.reject(new Error('aborted'))), /synchronous callback/);
+  `], { encoding: 'utf8' });
+  assert.equal(child.status, 0, child.stderr);
+});
+
+test('caught buffer validation errors discard the entire drawing', () => {
+  const buffer = new pkg.SpriteBuffer(Float32Array.of(0, 0, 1, 1, 4, 4), Float32Array.of(0, 0, 0));
+  assert.throws(() => pkg.drawing(p => {
+    p.rect(0, 0, 1, 1, 0xffffffff);
+    assert.throws(() => p.buffer('1', buffer, undefined, Array(17).fill(1)));
+  }), /expired/);
+});
+
+test('caught N-API argument conversion errors discard the entire drawing', () => {
+  assert.throws(() => pkg.drawing(p => {
+    p.rect(0, 0, 1, 1, 0xffffffff);
+    assert.throws(() => p.rect(Symbol(), 0, 1, 1, 0), { code: 'NumberExpected' });
+  }), /expired/);
+});
+
+test('binary canvas layer ranges require unsigned integer offsets and lengths', () => {
+  const layer = pkg.drawing(p => p.rect(0, 0, 1, 1, 0xffffffff));
+  const tree = el('canvas', { layers: [layer], width: 4, height: 4 });
+  const {stream, strings, layers} = createEncoder(protocol()).encode(tree);
+  const op = stream.indexOf(protocol().op.canvas);
+  assert.ok(op >= 0);
+  for (const field of [op + 1, op + 2]) {
+    for (const bad of [-1, 0.9, NaN, Infinity, 2 ** 32]) {
+      const ctx = new Ctx();
+      const invalid = stream.slice();
+      invalid[field] = bad;
+      assert.throws(() => ctx.frameBinary(4, 4, 1, invalid, strings, layers), /canvas layer/);
+    }
+  }
+});
+
+test('a failed encoding does not carry drawing layers into a retry', () => {
+  const encoder = createEncoder(protocol());
+  const layer = pkg.drawing(p => p.rect(0, 0, 1, 1, 0xffffffff));
+  const canvas = el('canvas', { layers: [layer], width: 4, height: 4 });
+  assert.throws(() => encoder.encode([canvas, el('unknown')]), /unknown element/);
+  assert.deepEqual(encoder.encode(canvas).layers, [layer]);
 });

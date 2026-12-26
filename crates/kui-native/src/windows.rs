@@ -457,6 +457,7 @@ impl DynShell<'_> {
         #[cfg(not(target_os = "macos"))]
         let native_menus = false;
         core.set_native_menus(native_menus);
+        core.set_compact_sprites(true);
         // A menu the core draws that does not fit the window goes in a
         // popup of its own, where the platform lets the runner place one
         // (`mod menu_popup`, backlog F210): the runner says where each
