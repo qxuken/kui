@@ -177,6 +177,7 @@ pub fn instance_of(q: &Quad, clips: &[Clip], textures: &[crate::display::Texture
         // A group's picture, its place in the texture written into `uv`
         // once the frame's groups are placed (`plan_groups`).
         QuadKind::GroupEnd => 8.0,
+        QuadKind::Sprites => 3.0,
     };
     // `uv` is atlas texels on every kind but two: a segment carries its
     // endpoints there as f32 bits, and a texture quad an index into the
@@ -227,7 +228,13 @@ pub fn instance_of(q: &Quad, clips: &[Clip], textures: &[crate::display::Texture
     }
     Instance {
         pos: [q.rect.x, q.rect.y],
-        size: [q.rect.w, q.rect.h],
+        // Sprite-aware backends draw the side buffer in place of this
+        // marker. Leave no visible pixels on other backends.
+        size: if q.kind == QuadKind::Sprites {
+            [0.; 2]
+        } else {
+            [q.rect.w, q.rect.h]
+        },
         color: [q.color.r, q.color.g, q.color.b, q.color.a],
         border_color,
         params: [q.blur, q.border_w, kind, 0.0],

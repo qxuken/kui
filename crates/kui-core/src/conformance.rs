@@ -2210,6 +2210,39 @@ pub const SCENES: &[Scene] = &[
         },
     },
     Scene {
+        name: "canvas",
+        doc: "Two layers share one keyed canvas and its rounded clip. A \
+              rectangle and an atlas sprite sit behind a segment and a \
+              bulk draw from the updated stream. Two placements are visible \
+              in reverse frame order and the third is outside the canvas.",
+        custom: &["key"],
+        elements: &["canvas"],
+        build: build_canvas,
+        env: NATIVE_CHROME,
+        steps: &[],
+        expect: Expect {
+            solid: 1,
+            shadows: 0,
+            images: 1,
+            segments: 1,
+            segments_follow_text: false,
+            fragments: 0,
+            textures: 2,
+            glyphs_min: 0,
+            access: &["0 window ||"],
+            events: &[],
+            announcements: &[],
+            warnings: &[],
+            commands: &[],
+            audio: &[],
+            title: None,
+            always_on_top: false,
+            secure_input: false,
+            option_as_alt: OptionAsAlt::None,
+            ime_off: false,
+        },
+    },
+    Scene {
         name: "polygon",
         doc: "Five fills in a 200×120 canvas (ADR 0025, decision 6): a \
               triangle that declares a click and a label, so it is a button \
@@ -5764,6 +5797,30 @@ fn build_path(ui: &mut Ui<'_>, _f: &Fixtures, _phase: u32) {
     );
 }
 
+fn build_canvas(ui: &mut Ui<'_>, f: &Fixtures, _phase: u32) {
+    let back = crate::Drawing::record(|p| {
+        p.rounded_rect(Rect::new(-4., 0., 72., 32.), Color::hex(0x14161eff), 3.);
+        p.sprite(f.image, [1, 0, 2, 4], Rect::new(4., 4., 12., 24.));
+    })
+    .unwrap();
+    let front = crate::Drawing::record(|p| {
+        p.segment(Vec2::new(0., 2.), Vec2::new(62., 30.), 2., Color::WHITE);
+        p.sprites_flat(
+            f.stream,
+            &[0., 0., 4., 2., 16., 8., 4., 0., 4., 2., 20., 10.],
+            &[1., 20., 8., 0., 52., 12., 0., 80., 0.],
+        );
+    })
+    .unwrap();
+    ui.with(NodeSpec::column().pad(6.), |ui| {
+        ui.canvas_keyed(
+            "panel",
+            &[back, front],
+            NodeSpec::column().size(64., 32.).radius(5.),
+        );
+    });
+}
+
 fn polygon_points(pts: &[(f32, f32)]) -> Vec<Vec2> {
     pts.iter().map(|&(x, y)| Vec2::new(x, y)).collect()
 }
@@ -6894,6 +6951,9 @@ fn observe(core: &Core, cov: &mut Coverage) {
             NodeContent::Line(_) => {
                 cov.elements.insert("line");
             }
+            NodeContent::Canvas(_) => {
+                cov.elements.insert("canvas");
+            }
             NodeContent::Fragment(_) => {
                 cov.elements.insert("fragment");
             }
@@ -7471,7 +7531,7 @@ pub fn drive_with(
             QuadKind::Fragment => 7,
             QuadKind::Texture => 8,
             QuadKind::Backdrop => 9,
-            QuadKind::GroupBegin | QuadKind::GroupEnd => continue,
+            QuadKind::GroupBegin | QuadKind::GroupEnd | QuadKind::Sprites => continue,
         }] += 1;
     }
     Output {

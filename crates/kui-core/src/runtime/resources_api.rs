@@ -534,7 +534,7 @@ impl Core {
             .resources
             .update_image(id, width, height, rgba);
         if taken {
-            self.atlas.evict_image(id);
+            self.image_updated(id);
         }
         taken
     }
@@ -562,9 +562,17 @@ impl Core {
             .resources
             .update_image_with(id, width, height, fill);
         if taken {
-            self.atlas.evict_image(id);
+            self.image_updated(id);
         }
         taken
+    }
+
+    fn image_updated(&mut self, id: crate::resources::ImageId) {
+        // A later component or another window can overwrite the same image.
+        // Neither a kept fill nor a whole-tree reframe repeats the write.
+        self.taint_kept("it updated image pixels");
+        self.note_read_once(replay::ONCE_IMAGE_WRITE, || replay::Read::Opaque);
+        self.atlas.evict_image(id);
     }
 
     /// The pixels behind an image handle — its size and a shared handle on
@@ -587,9 +595,8 @@ impl Core {
     }
 
     /// Unregisters an image and forgets its atlas slot — every other
-    /// window's atlas forgets its own at that window's next frame — or,
-    /// for a texture-backed one, has the next display list any window
-    /// builds tell the backend to drop the texture.
+    /// window's atlas forgets its own at that window's next frame. The next
+    /// display list any window builds retires any standalone texture too.
     pub fn remove_image(&mut self, id: crate::resources::ImageId) {
         self.session.state().remove_image(id);
         self.atlas.evict_image(id);

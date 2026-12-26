@@ -2374,13 +2374,18 @@ version = "0.1.0-alpha.92"
 dependencies = [
  "crc32fast",
  "flate2",
+ "image",
+ "image-webp",
  "kui-core",
  "kui-kit",
  "kui-lua",
  "kui-native",
+ "kui-wgpu",
  "mlua",
+ "pollster 1.0.1",
  "ring",
  "tempfile",
+ "wgpu",
 ]
 
 [[package]]

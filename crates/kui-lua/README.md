@@ -74,6 +74,39 @@ end
 
 The crate docs list everything a script gets: the builders, the `env` facts and functions, the `inst` argument, the props shapes, `kui_lua::luals_meta()` for editor completion, and `kui_lua::teal_decls()` for a script written in [Teal](https://teal-language.org), typed Lua, checked by `tl check` and compiled by `tl gen` to the Lua this crate loads. Both files are also in the repository, under [`packages/lua`](https://github.com/qxuken/kui/tree/main/packages/lua), to copy.
 
+## Drawing on a canvas
+
+Use a canvas when a group of shapes shares one layout box and one input
+target. Record static layers once. Rebuild only the layers that change.
+
+```lua
+local background = drawing(function(p)
+  p:rect(0, 0, 320, 120, 0x172130ff, 8)
+end)
+
+function view(env)
+  local cursor = drawing(function(p)
+    local x = 8 + (env.now * 80) % 288
+    p:rect(x, 52, 16, 16, 0x67ebc2ff, 4)
+  end)
+  env.request_frame_for("cursor")
+  return canvas {
+    key = "cursor", width = 320, height = 120,
+    layers = { background, cursor },
+  }
+end
+```
+
+Coordinates are local logical pixels. Colours use `0xRRGGBBAA`. Keep the
+drawing for reuse. The pen expires when its callback returns, and a failed
+command discards the entire drawing even if the callback catches the error.
+
+Use `p:sprites` for many CPU-updated placements from one sheet. Use
+`sprite_buffer` and `p:buffer` when the GPU can animate fixed geometry.
+Pass dense, one-based Lua arrays. The [canvas guide](../../docs/adr/drafts/a-canvas-records-drawings.md)
+describes each command, and [Solar Shift](../../examples/lua/apps/solar-shift)
+shows image uploads, a sprite sheet and a custom vertex shader.
+
 ## Where it fits
 
 | Crate | Role |

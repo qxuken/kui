@@ -7,12 +7,62 @@ import native from './native.cjs';
 import { createEncoder } from './encoder.js';
 
 export const {
-  Ctx, KuiWindow, RowHeights, Channel, quadStride, clipStride, protocol,
+  Ctx, KuiWindow, SpriteBuffer, VertexShader, RowHeights, Channel, quadStride, clipStride, protocol,
   decodeImage, decodeAnimation, animationAt, encodeImage, AnimationEncoder,
   showInFolder, openExternal, openRecording, threadSpanBegin, threadSpanEnd,
   loadTokens,
 } = native;
 export { createEncoder };
+
+// N-API converts arguments before Rust can mark a failed recording. Cancel
+// here too in case the callback catches a conversion error. Fixed signatures
+// avoid allocating an argument array for each primitive.
+class Recorder {
+  #pen;
+  constructor(pen) { this.#pen = pen; }
+  #fail(error) {
+    this.#pen.cancel();
+    throw error;
+  }
+  rect(x, y, w, h, rgba, radius) {
+    try { this.#pen.rect(x, y, w, h, rgba, radius); }
+    catch (error) { this.#fail(error); }
+  }
+  segment(x, y, u, v, width, rgba) {
+    try { this.#pen.segment(x, y, u, v, width, rgba); }
+    catch (error) { this.#fail(error); }
+  }
+  sprite(id, sx, sy, sw, sh, x, y, w, h) {
+    try { this.#pen.sprite(id, sx, sy, sw, sh, x, y, w, h); }
+    catch (error) { this.#fail(error); }
+  }
+  sprites(id, frames, instances) {
+    try { this.#pen.sprites(id, frames, instances); }
+    catch (error) { this.#fail(error); }
+  }
+  buffer(id, buffer, shader, params) {
+    try { this.#pen.buffer(id, buffer, shader, params); }
+    catch (error) { this.#fail(error); }
+  }
+}
+
+/** Record synchronously. A view can retain the immutable result across frames. */
+export function drawing(draw) {
+  const pen = new native.Recorder();
+  try {
+    const result = draw(new Recorder(pen));
+    if (typeof result?.then === 'function') {
+      // A suspended callback can reject when it next uses the expired pen.
+      // Report the misuse synchronously without leaving an unhandled rejection.
+      Promise.resolve(result).catch(() => {});
+      throw new TypeError('drawing requires a synchronous callback');
+    }
+    return pen.finish();
+  } catch (error) {
+    pen.cancel();
+    throw error;
+  }
+}
 
 // The brand on what `update` (or a function `init`) returns to hand the loop
 // effects beside the model. A Symbol rather than a shape, because the model
@@ -199,8 +249,8 @@ Ctx.prototype.frame = function frame(width, height, scale, tree) {
   // `<devtoolsTab>`'s function child is called only for it (ADR 0032).
   const shownTab = this.devtoolsShownTab();
   const lazy = this.lazyChoices();
-  const { stream, strings, unknown, unknownTokens } = encoder.encode(tree, this[TOKENS], { shownTab, lazy });
-  this.frameBinary(width, height, scale, stream, strings);
+  const { stream, strings, layers, unknown, unknownTokens } = encoder.encode(tree, this[TOKENS], { shownTab, lazy });
+  this.frameBinary(width, height, scale, stream, strings, layers);
   this[SIZE] = null;
   reportUnknown(this, unknown, unknownTokens);
 };
@@ -225,8 +275,8 @@ KuiWindow.prototype.setView = function setView(tree, window) {
   // decision 6): another window's tree calls no function child.
   const shownTab = window == null || window === 'main' ? this.devtoolsShownTab() : null;
   const lazy = this.lazyChoices();
-  const { stream, strings, unknown, unknownTokens } = encoder.encode(tree, this[TOKENS], { shownTab, lazy });
-  this.setViewBinary(stream, strings, window);
+  const { stream, strings, layers, unknown, unknownTokens } = encoder.encode(tree, this[TOKENS], { shownTab, lazy });
+  this.setViewBinary(stream, strings, window, layers);
   reportUnknown(this, unknown, unknownTokens);
 };
 

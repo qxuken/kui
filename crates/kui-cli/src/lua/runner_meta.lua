@@ -937,3 +937,18 @@ function kui.trace.try_read(bytes) end
 
 ---@type any The app's state: `init()`'s result, kept across a --watch reload.
 model = nil
+
+---Decode a still image into width, height and straight RGBA8 bytes.
+kui.images = {}
+---@param path string
+---@return integer width, integer height, string rgba
+function kui.images.load(path) end
+---@param bytes string
+---@return integer width, integer height, string rgba
+function kui.images.decode(bytes) end
+---@param path string
+---@return boolean, integer|string, integer|string, string?
+function kui.images.try_load(path) end
+---@param bytes string
+---@return boolean, integer|string, integer|string, string?
+function kui.images.try_decode(bytes) end

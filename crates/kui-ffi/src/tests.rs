@@ -5594,3 +5594,46 @@ fn channel_append_branches_keep_their_own_rows_and_distinct_revisions() {
     assert!(kui_channel_resolve(h).is_null());
     kui_value_free(h);
 }
+
+#[test]
+fn canvas_handlers_receive_clicks_and_drags() {
+    let ctx = kui_ctx_new();
+    let mut spec: KuiSpec = unsafe { std::mem::zeroed() };
+    spec.width = KuiSizing { tag: 2, value: 80. };
+    spec.height = KuiSizing { tag: 2, value: 80. };
+    let mut layer = kui_drawing_new();
+    assert!(kui_drawing_finish(layer));
+    for drag in [false, true] {
+        kui_frame_begin(ctx, 100., 100., 1.);
+        assert!(kui_canvas_with(
+            ctx,
+            ks("art"),
+            &mut layer,
+            1,
+            &spec,
+            kui_value_str(ks("select")),
+            if drag {
+                kui_value_str(ks("move"))
+            } else {
+                NONE
+            },
+            NONE,
+            NONE
+        ));
+        kui_frame_finish(ctx);
+        kui_input_cursor(ctx, 10., 10.);
+        kui_input_mouse(ctx, true, 1);
+        if drag {
+            kui_input_cursor(ctx, 40., 20.);
+        }
+        kui_input_mouse(ctx, false, 1);
+        let mut ev = KuiEvent::default();
+        let mut found = false;
+        while kui_poll_event(ctx, &mut ev) {
+            found |= ev_kind(&ev) == if drag { "drag" } else { "click" };
+        }
+        assert!(found, "canvas handler not reached, drag={drag}");
+    }
+    kui_drawing_free(layer);
+    kui_ctx_free(ctx);
+}

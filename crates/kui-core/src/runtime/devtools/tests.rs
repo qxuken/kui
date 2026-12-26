@@ -1414,7 +1414,13 @@ fn the_panel_pops_out_into_a_window_of_its_own() {
     let mut panel = Core::new_in(core.session());
     panel.env.window.id = open.0;
     panel.set_inspect(true);
-    frame(&mut panel);
+    let mut ui = panel.frame(VIEWPORT, 1.0);
+    view(&mut ui, None);
+    ui.canvas(&[], NodeSpec::column().fill());
+    ui.canvas_keyed("app-canvas", &[], NodeSpec::column().fill());
+    assert!(ui.core().tree.is_empty());
+    ui.finish();
+    assert!(panel.key_of("app-canvas").is_none());
     assert!(panel.devtools_window());
     assert_eq!(&*panel.window_name(), DEVTOOLS_WINDOW);
     assert!(
@@ -3004,15 +3010,17 @@ fn clear_after_a_recording_starts_the_live_strip_again() {
         core.scroll_geometry(live).is_none(),
         "the live strip never scrolls"
     );
-    let slots = node(&core, live).children;
-    assert_eq!(slots, crate::runtime::perf::LIVE_FRAMES as u32);
+    assert_eq!(
+        node(&core, live).kind,
+        crate::runtime::inspect::NodeKind::Canvas
+    );
     for _ in 0..10 {
         busy(&mut core);
     }
     assert_eq!(
         node(&core, live).children,
-        slots,
-        "as many slots as it fills"
+        0,
+        "the strip stays one leaf as it fills"
     );
 }
 

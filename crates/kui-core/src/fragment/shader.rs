@@ -296,36 +296,8 @@ pub const POLYGON_MAX_POINTS: usize = 8;
 /// session, through the same idempotent registry as an app's source. The
 /// build script validates this fixed source; user sources are validated at
 /// registration. `kui_fragment_source` hands a C host that exact source.
-pub const POLYGON: &str = r#"
-fn fragment(in: FragmentIn, params: array<vec4<f32>, 4>) -> vec4<f32> {
-    var v: array<vec2<f32>, 8>;
-    for (var i = 0; i < 4; i++) {
-        v[i * 2] = params[i].xy * in.size;
-        v[i * 2 + 1] = params[i].zw * in.size;
-    }
-    let p = in.local;
-    var d = dot(p - v[0], p - v[0]);
-    var s = 1.0;
-    var j = 7;
-    for (var i = 0; i < 8; i++) {
-        let e = v[j] - v[i];
-        let w = p - v[i];
-        let ee = dot(e, e);
-        if ee > 0.0 {
-            let b = w - e * clamp(dot(w, e) / ee, 0.0, 1.0);
-            d = min(d, dot(b, b));
-            let c = vec3<bool>((p.y >= v[i].y), (p.y < v[j].y), (e.x * w.y > e.y * w.x));
-            if all(c) || all(!c) {
-                s = -s;
-            }
-        }
-        j = i;
-    }
-    let dist = s * sqrt(d);
-    let cov = clamp(0.5 - dist, 0.0, 1.0);
-    return vec4<f32>(in.color.rgb, cov);
-}
-"#;
+pub const POLYGON: &str = concat!("const AREA_STRIP = false;\n", include_str!("polygon.wgsl"));
+const AREA: &str = concat!("const AREA_STRIP = true;\n", include_str!("polygon.wgsl"));
 
 /// The whole module for an app's source: prelude, the app, epilogue. What
 /// the core validates and what a backend compiles, from one function so
@@ -337,6 +309,7 @@ pub fn module_source(app: &str) -> String {
 /// How far an error's line number has to move to land in the app's own
 /// numbering: the prelude's own lines, plus the blank one
 /// [`module_source`] puts between it and the app.
+#[cfg(test)]
 fn prelude_lines() -> usize {
     PRELUDE.lines().count() + 1
 }
@@ -349,21 +322,36 @@ fn prelude_lines() -> usize {
 /// idempotent: a view that registers every frame should pay a comparison,
 /// not this.
 pub fn validate(app: &str) -> Result<(), String> {
+    validate_module(&module_source(app), PRELUDE, app).map(|_| ())
+}
+
+/// Both shader stages insert a prelude followed by one newline before
+/// the guest source. Keep compiler diagnostics relative to that source.
+pub(crate) fn validate_module(
+    full: &str,
+    prelude: &str,
+    guest: &str,
+) -> Result<naga::Module, String> {
     use naga::valid::{Capabilities, ValidationFlags, Validator};
-    let full = module_source(app);
-    let module = naga::front::wgsl::parse_str(&full)
-        .map_err(|e| renumber(&e.emit_to_string(&full), prelude_lines()))?;
+    let report = |msg: String| {
+        renumber(
+            &msg,
+            prelude.bytes().filter(|&c| c == b'\n').count() + 1,
+            guest.lines().count(),
+        )
+    };
+    let module = naga::front::wgsl::parse_str(full).map_err(|e| report(e.emit_to_string(full)))?;
     Validator::new(ValidationFlags::all(), Capabilities::empty())
         .validate(&module)
-        .map(|_| ())
-        .map_err(|e| renumber(&e.emit_to_string(&full), prelude_lines()))
+        .map_err(|e| report(e.emit_to_string(full)))?;
+    Ok(module)
 }
 
 /// Rewrites `wgsl:N:` line references by subtracting the prelude's length,
 /// so an app sees its own line numbers. A reference inside the prelude or
 /// the epilogue clamps to 1 rather than going negative — an app cannot fix
 /// a line it did not write, and the message text still names what failed.
-fn renumber(msg: &str, offset: usize) -> String {
+fn renumber(msg: &str, offset: usize, lines: usize) -> String {
     let mut out = String::with_capacity(msg.len());
     let mut rest = msg;
     while let Some(i) = rest.find("wgsl:") {
@@ -374,7 +362,9 @@ fn renumber(msg: &str, offset: usize) -> String {
             continue;
         }
         let n = digits.parse::<usize>().unwrap_or(offset + 1);
-        out.push_str(&n.saturating_sub(offset).max(1).to_string());
+        let line = n.saturating_sub(offset);
+        let line = if (1..=lines).contains(&line) { line } else { 1 };
+        out.push_str(&line.to_string());
         rest = &rest[digits.len()..];
     }
     out.push_str(rest);
@@ -387,16 +377,18 @@ fn renumber(msg: &str, offset: usize) -> String {
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum Builtin {
     Polygon,
+    Area,
     Join,
 }
 
 impl Builtin {
     #[allow(dead_code, reason = "enumerated by build.rs, not the runtime")]
-    pub(crate) const ALL: [Self; 2] = [Self::Polygon, Self::Join];
+    pub(crate) const ALL: [Self; 3] = [Self::Polygon, Self::Area, Self::Join];
 
     pub(crate) fn source(self) -> &'static str {
         match self {
             Self::Polygon => POLYGON,
+            Self::Area => AREA,
             Self::Join => JOIN,
         }
     }

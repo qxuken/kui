@@ -1589,6 +1589,26 @@ impl<'a> Ui<'a> {
         self.core.image_node_with(id, opts, spec);
     }
 
+    /// Place immutable drawings in order, clipped to one node. Set its
+    /// size or use grow. A canvas has no intrinsic dimensions.
+    pub fn canvas(&mut self, layers: &[crate::Drawing], spec: NodeSpec) {
+        if self.core.tree.is_empty() {
+            return;
+        }
+        let key = self.core.auto_key();
+        self.core.canvas_with_key(key, layers.into(), spec);
+    }
+
+    /// Like [`Self::canvas`], under a stable key label.
+    pub fn canvas_keyed(&mut self, label: &str, layers: &[crate::Drawing], spec: NodeSpec) {
+        if self.core.tree.is_empty() {
+            return;
+        }
+        let key = self.core.child_key(label);
+        self.core.canvas_with_key(key, layers.into(), spec);
+        self.core.note_label(key, label);
+    }
+
     /// A box a registered WGSL function paints; see `Core::fragment_node`
     /// for what it is, and `Core::add_fragment` for where the handle comes
     /// from. It has no intrinsic size, so give it one.

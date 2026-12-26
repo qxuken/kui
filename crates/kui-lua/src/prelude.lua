@@ -170,9 +170,16 @@ function edit(t)
   return t
 end
 
+-- canvas { layers = { scenery, actors }, width = 640, height = 360 }:
+-- immutable drawings in paint order, clipped to one node.
+function canvas(t)
+  t.type = "canvas"
+  return t
+end
+
 -- image { id = handle, width = 16, sampling = "nearest", fit = "contain" }:
--- a registered image (the host registers it and passes the handle in as a
--- plain integer). `sampling` is "linear" (default) or "nearest"; `fit` is
+-- a registered image (an integer from env.add_image or the host).
+-- `sampling` is "linear" (default) or "nearest"; `fit` is
 -- "fill" (default), "contain" or "cover" -- how the pixels meet the box,
 -- which is itself the same in every mode (docs/adr/0025).
 function image(t)

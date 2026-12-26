@@ -23,7 +23,7 @@
 //! text a backend compiles. `kui-wgpu` calls it rather than building its
 //! own.
 //!
-//! The fixed [`POLYGON`] and [`JOIN`] fragments are validated by the build
+//! The fixed [`POLYGON`], area strip and [`JOIN`] fragments are validated by the build
 //! script with these same sources, wrapper and rules. Their registration
 //! does not retain the runtime WGSL compiler; application-provided source
 //! still goes through [`validate`] when registered with `Core::add_fragment`.
@@ -131,8 +131,34 @@ pub fn params_of(params: &[f32]) -> ([f32; 16], usize) {
     (out, params.len().saturating_sub(16))
 }
 
+/// The same padded bounds and shader coordinates for polygon nodes and
+/// canvas fills. Callers supply three to eight vertices.
+pub(crate) fn polygon_geometry(points: &[crate::Vec2]) -> (crate::Rect, [f32; 16]) {
+    debug_assert!((3..=POLYGON_MAX_POINTS).contains(&points.len()));
+    // The box: the points' bounds, a logical pixel out on every side
+    // so the one-pixel edge ramp is never cut by the quad's own edge.
+    let (mut x0, mut y0, mut x1, mut y1) = (f32::MAX, f32::MAX, f32::MIN, f32::MIN);
+    for p in points {
+        x0 = x0.min(p.x);
+        y0 = y0.min(p.y);
+        x1 = x1.max(p.x);
+        y1 = y1.max(p.y);
+    }
+    let rect = crate::Rect::new(x0 - 1.0, y0 - 1.0, x1 - x0 + 2.0, y1 - y0 + 2.0);
+    // The vertices, normalised to that box; the last repeated to pad,
+    // which the stock source reads as a zero-length edge and skips.
+    let mut params = [0.0f32; 16];
+    let last = points[points.len() - 1];
+    for i in 0..POLYGON_MAX_POINTS {
+        let p = points.get(i).copied().unwrap_or(last);
+        params[i * 2] = (p.x - rect.x) / rect.w;
+        params[i * 2 + 1] = (p.y - rect.y) / rect.h;
+    }
+    (rect, params)
+}
+
 mod shader;
-pub(crate) use shader::Builtin;
+pub(crate) use shader::{Builtin, validate_module};
 pub use shader::{
     ENTRY_POINT, EPILOGUE, JOIN, POLYGON, POLYGON_MAX_POINTS, PRELUDE, module_source, validate,
 };

@@ -27,6 +27,7 @@ pub enum NodeKind {
     Fragment,
     Polygon,
     Path,
+    Canvas,
 }
 
 impl NodeKind {
@@ -40,6 +41,7 @@ impl NodeKind {
             NodeKind::Cells => "cells",
             NodeKind::Fragment => "fragment",
             NodeKind::Polygon => "polygon",
+            NodeKind::Canvas => "canvas",
             NodeKind::Path => "path",
         }
     }
@@ -696,6 +698,7 @@ impl Core {
                 NodeContent::Image(..) => (NodeKind::Image, None),
                 NodeContent::Line(_) => (NodeKind::Line, None),
                 NodeContent::Cells(_) => (NodeKind::Cells, None),
+                NodeContent::Canvas(_) => (NodeKind::Canvas, None),
                 NodeContent::Fragment(_) => (NodeKind::Fragment, None),
                 NodeContent::Polygon(_) => (NodeKind::Polygon, None),
                 NodeContent::Path(_) => (NodeKind::Path, None),

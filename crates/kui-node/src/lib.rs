@@ -48,6 +48,7 @@ use napi_derive::napi;
 use serde_json::{Map as JsonMap, Value as Json};
 
 mod binary;
+mod canvas;
 mod channel;
 #[cfg(test)]
 mod fuzz_binary;
@@ -566,7 +567,9 @@ impl Ctx {
         scale: f64,
         stream: Float64Array,
         strings: Uint8Array,
+        layers: Option<Vec<napi::bindgen_prelude::ClassInstance<'_, canvas::Drawing>>>,
     ) -> Result<()> {
+        let layers = canvas::collect(layers);
         let scale = if scale > 0.0 { scale } else { 1.0 };
         // `frame_with`, not `frame`: the extension list is what draws a
         // `<component>` the view places, and `Ui::finish` is what draws each
@@ -578,7 +581,7 @@ impl Ctx {
             scale as f32,
             &mut self.extensions,
         );
-        let result = binary::lower_binary(&mut ui, &stream, &strings);
+        let result = binary::lower_frame(&mut ui, &stream, &strings, &layers);
         ui.finish();
         let pending = self.core.take_pending_events();
         absorb(&mut self.extensions, pending, &mut self.events);
@@ -2299,7 +2302,7 @@ struct TreeApp {
     /// The last frame JS submitted for each window, by name: the binary IR
     /// stream and its string table, kept so a redraw between pumps can
     /// re-lower it. A window with no tree yet draws nothing.
-    trees: std::collections::HashMap<String, (Vec<f64>, Vec<u8>)>,
+    trees: std::collections::HashMap<String, canvas::Frame>,
     events: Vec<UiEvent>,
     error: Option<String>,
     /// What `onTeardown` registered: the one call JS *does* get from
@@ -2368,10 +2371,10 @@ impl kui_native::App for TreeApp {
 
     fn view(&mut self, ui: &mut kui_native::Ui<'_>) {
         let name = ui.window_name();
-        let Some((stream, strings)) = self.trees.get(&*name) else {
+        let Some(frame) = self.trees.get(&*name) else {
             return;
         };
-        if let Err(e) = binary::lower_binary(ui, stream, strings) {
+        if let Err(e) = binary::lower_frame(ui, &frame.stream, &frame.strings, &frame.layers) {
             self.error = Some(e.reason.to_string());
         }
     }
@@ -2689,12 +2692,17 @@ impl KuiWindow {
         stream: Float64Array,
         strings: Uint8Array,
         window: Option<String>,
+        layers: Option<Vec<napi::bindgen_prelude::ClassInstance<'_, canvas::Drawing>>>,
     ) {
         let name = window.unwrap_or_else(|| kui_core::session::MAIN_WINDOW_NAME.to_string());
-        self.runner
-            .app_mut()
-            .trees
-            .insert(name, (stream.to_vec(), strings.to_vec()));
+        self.runner.app_mut().trees.insert(
+            name,
+            canvas::Frame {
+                stream: stream.to_vec(),
+                strings: strings.to_vec(),
+                layers: canvas::collect(layers),
+            },
+        );
         self.runner.request_redraw();
     }
 
@@ -2712,6 +2720,17 @@ impl KuiWindow {
     /// pump is taken back, and a throw the pump gathered — the teardown
     /// callback's, or a view that would not lower — is the pump's own.
     fn after_pump(&mut self, alive: bool) -> Result<bool> {
+        // A closed secondary window gets no more setView calls. Release
+        // its last frame after the pump has applied all window commands.
+        let trees = &self.runner.app_mut().trees;
+        if !alive {
+            self.runner.app_mut().trees.clear();
+        } else if trees.len() > 1
+            || (trees.len() == 1 && !trees.contains_key(kui_core::session::MAIN_WINDOW_NAME))
+        {
+            let live = self.runner.core_mut().windows();
+            canvas::retire_closed(&mut self.runner.app_mut().trees, &live);
+        }
         let app = self.runner.app_mut();
         app.env = None;
         if let Some(e) = app.teardown_error.take() {

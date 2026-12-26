@@ -7,18 +7,33 @@ publish = false
 
 [features]
 archive = ["dep:crc32fast", "dep:flate2", "dep:ring"]
-embedded = ["archive", "dep:kui-native", "dep:tempfile"]
+embedded = ["archive", "kui-native/mobile", "dep:tempfile"]
 
 [dependencies]
 kui-core.workspace = true
 kui-kit.workspace = true
 kui-lua.workspace = true
-kui-native = { workspace = true, optional = true, features = ["mobile"] }
 mlua.workspace = true
 crc32fast = { version = "1.5", optional = true }
 flate2 = { version = "1.1", optional = true }
 ring = { version = "0.17", optional = true }
 tempfile = { version = "3", optional = true }
 
+[target.'cfg(not(target_os = "wasi"))'.dependencies]
+kui-native = { workspace = true, features = ["image-codecs"] }
+
+[target.'cfg(target_os = "wasi")'.dependencies]
+image.workspace = true
+image-webp.workspace = true
+
 [dev-dependencies]
 tempfile = "3"
+
+[target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
+kui-wgpu.workspace = true
+wgpu.workspace = true
+pollster.workspace = true
+
+[[bench]]
+name = "sprites"
+harness = false

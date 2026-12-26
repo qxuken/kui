@@ -101,6 +101,46 @@ fn a_view_that_read_the_clock_runs_again() {
 }
 
 #[test]
+fn a_view_writing_a_shared_image_runs_again_after_another_window_draws() {
+    let session = kui_core::Session::new();
+    let mut a = Core::new_in(&session);
+    let mut b = Core::new_in(&session);
+    let sheet = a.resources.add_image(1, 1, vec![0; 4]);
+    build(&mut a, 0., false);
+    assert!(!a.reframe(view(), 1.));
+    for (step, recycle) in [false, true].into_iter().enumerate() {
+        a.set_time(0.1 + step as f64 * 0.2);
+        let mut ui = a.frame(view(), 1.);
+        let red = [255, 0, 0, 255];
+        if recycle {
+            assert!(
+                ui.core()
+                    .update_image_with(sheet, 1, 1, |p| p.copy_from_slice(&red))
+            );
+        } else {
+            assert!(ui.core().update_image(sheet, 1, 1, red.to_vec()));
+        }
+        ui.image(sheet, NodeSpec::column().size(10., 10.));
+        ui.leaf_keyed(
+            "pulse",
+            NodeSpec::column()
+                .size(40., 40.)
+                .transition_with(Transition::ms(1000.))
+                .keyframes(vec![Keyframe::default().at(0.5).bg(Color::WHITE)]),
+        );
+        ui.finish();
+        assert!(a.owed().cycle);
+        assert_eq!(a.output().0.texture_pixels[0].rgba.as_slice(), red);
+        assert!(b.update_image(sheet, 1, 1, vec![0, 0, 255, 255]));
+        a.set_time(0.2 + step as f64 * 0.2);
+        assert!(
+            !a.reframe(view(), 1.),
+            "replaying would show window B's blue pixels"
+        );
+    }
+}
+
+#[test]
 fn nothing_animating_keeps_nothing() {
     let mut core = Core::new();
     let frame = |core: &mut Core| {

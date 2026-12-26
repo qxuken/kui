@@ -791,6 +791,27 @@ scene_media :: proc(ui: ^kui.Ui, f: ^Fixtures, phase: int) {
 	}
 }
 
+scene_canvas :: proc(ui: ^kui.Ui, f: ^Fixtures, phase: int) {
+	back, front := kui.drawing_new(), kui.drawing_new()
+	defer kui.drawing_free(back)
+	defer kui.drawing_free(front)
+	frames := [?]f32{0, 0, 4, 2, 16, 8, 4, 0, 4, 2, 20, 10}
+	items := [?]f32{1, 20, 8, 0, 52, 12, 0, 80, 0}
+	if !kui.draw_rect(back, -4, 0, 72, 32, 0x14161eff, 3) ||
+	   !kui.draw_sprite(back, f.image, 1, 0, 2, 4, 4, 4, 12, 24) ||
+	   !kui.drawing_finish(back) ||
+	   !kui.draw_segment(front, 0, 2, 62, 30, 2, 0xffffffff) ||
+	   !kui.draw_sprites(front, f.stream, frames[:], items[:]) ||
+	   !kui.drawing_finish(front) {
+		panic("canvas recording failed")
+	}
+	if kui.box(ui, {pad = kui.pad(6)}) {
+		layers := [?]^kui.Drawing{back, front}
+		panel := kui.Spec{width = kui.px(64), height = kui.px(32), radius = 5}
+		if !kui.canvas(ui, layers[:], panel, "panel") do panic("canvas placement failed")
+	}
+}
+
 // docs/adr/0025-the-image-is-the-canvas.md, decision 6: five fills in a
 // 200x120 canvas. The vertices are conformance::POLYGON_* to the number.
 scene_polygon :: proc(ui: ^kui.Ui, f: ^Fixtures, phase: int) {
@@ -2251,6 +2272,7 @@ SCENES := [?]Scene {
 	{"gradients", scene_gradients},
 	{"media", scene_media},
 	{"lines", scene_lines},
+	{"canvas", scene_canvas},
 	{"polygon", scene_polygon},
 	{"path", scene_path},
 	{"svg", scene_svg},

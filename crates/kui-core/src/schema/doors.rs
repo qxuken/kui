@@ -61,11 +61,11 @@ use Cell::{As, Is, No};
 /// the host hands it for one `view`, not a handle on the host.
 /// It declares a tree and answers events; what it registers, drives,
 /// times or reads back is the host's.
-pub const GUEST: &str = "a script is a guest in the host's frame (ADR 0067): its env is the view's reading, and registering, driving, pacing and reading back are the host's";
+pub const GUEST: &str = "a script is a guest in the host's frame (ADR 0067): it can register images, while the host drives, paces and reads back frames";
 
 /// The reason for Lua's `No` on the resource rows.
 const MENU_POPUPS: &str = "the runner that opens the windows places the menus: `kui_run`'s and `runWindowed`'s are kui-native's, which do";
-const NO_HANDLE: &str = "a script owns no handle: the host registers and the script names the id it was given (`image { id = }`, `font = id`, `audio { src = id }`)";
+const NO_HANDLE: &str = "the host manages this resource operation";
 
 /// The reason for Odin's `No`: every Odin door is a kui.h function, so
 /// what C has no door for, Odin has none for either - for C's reason, in
@@ -85,7 +85,7 @@ pub const DOORS: &[Door] = &[
         c: Is("kui_image_add"),
         odin: Is("image_add"),
         node: Is("addImage"),
-        lua: No(NO_HANDLE),
+        lua: Is("add_image"),
         doc: "Registers RGBA pixels and mints an id for `<image src>`.",
     },
     Door {
@@ -93,7 +93,7 @@ pub const DOORS: &[Door] = &[
         c: Is("kui_image_update"),
         odin: Is("image_update"),
         node: Is("updateImage"),
-        lua: No(NO_HANDLE),
+        lua: Is("update_image"),
         doc: "Replaces the pixels behind a live id, keeping the id (ADR 0025).",
     },
     Door {
@@ -101,7 +101,7 @@ pub const DOORS: &[Door] = &[
         c: Is("kui_image_remove"),
         odin: Is("image_remove"),
         node: Is("removeImage"),
-        lua: No(NO_HANDLE),
+        lua: Is("remove_image"),
         doc: "Drops an image; every window's atlas lets it go (backlog AR8).",
     },
     Door {
@@ -978,7 +978,7 @@ pub const DOORS: &[Door] = &[
         c: Is("kui_set_clipboard_image"),
         odin: Is("set_clipboard_image"),
         node: Is("setClipboardImage"),
-        lua: No("a script holds no pixels: capturing and decoding are the host's"),
+        lua: No("clipboard image writes are host-only"),
         doc: "Posts a picture for the clipboard — straight RGBA, a capture or a decoded image — which the host writes as the platform's image type: \"Copy image\" (ADR 0055).",
     },
     Door {
@@ -2094,6 +2094,22 @@ pub const DOORS: &[Door] = &[
         doc: "A channel's intervals on lanes, built once in Rust, read a window at a time at a level of detail — about a run a pixel, whatever the rows behind them (ADR 0075): what a waterfall draws a million spans as.",
     },
     Door {
+        rust: "SeriesWindow::new",
+        c: No("series projection is available in Rust and Lua"),
+        odin: No(ODIN_IS_C),
+        node: No("series projection is available in Rust and Lua"),
+        lua: As("`series_window(ch, options)`, read with `window:runs(field)`"),
+        doc: "Project a channel snapshot to continuous runs of chart points within a plot.",
+    },
+    Door {
+        rust: "SeriesCache::update",
+        c: No("series projection is available in Rust and Lua"),
+        odin: No(ODIN_IS_C),
+        node: No("series projection is available in Rust and Lua"),
+        lua: As("`series_cache()`, then `cache:update(ch, options)` and `cache:runs(index, axes)`"),
+        doc: "Prepare the visible y range and reuse aligned reduction buckets while the chart pans.",
+    },
+    Door {
         rust: "Launcher::extensions",
         c: As("`kui_ctx_extension_count` / `kui_ctx_extension_namespace`, one at a time"),
         odin: As("`ctx_extension_count` / `ctx_extension_namespace`, one at a time"),
@@ -2231,6 +2247,14 @@ pub const DOORS: &[Door] = &[
         doc: "LCD subpixel coverage for outline glyphs, for a renderer that blends per channel.",
     },
     Door {
+        rust: "Core::set_compact_sprites",
+        c: No("raw C quad lists do not expose the sprite side table"),
+        odin: No(ODIN_IS_C),
+        node: No("the native window selects compact sprites for its renderer"),
+        lua: No(GUEST),
+        doc: "Allow a renderer with sprite support to consume large streamed batches as compact draws. Native windows enable this automatically. A host drawing ordinary image quads leaves it off.",
+    },
+    Door {
         rust: "Core::set_opacity_groups",
         c: Is("kui_set_opacity_groups"),
         odin: Is("set_opacity_groups"),
@@ -2324,7 +2348,7 @@ pub const DOORS: &[Door] = &[
         c: Is("kui_decode_image"),
         odin: Is("decode_image"),
         node: Is("kui.decodeImage"),
-        lua: No(GUEST),
+        lua: As("`kui.images.decode(bytes)` in the runner"),
         doc: "PNG, JPEG, WebP or GIF bytes to straight RGBA with the runner's decoder, the shape `add_image` takes; C's frees with `kui_pixels_free`.",
     },
     Door {
@@ -2497,6 +2521,7 @@ mod tests {
         // `Ui`'s methods live in `ui.rs` and beside the core state they
         // reach, in `impl Ui` blocks under `runtime/` (the recording's).
         let ui = read(root.join("ui.rs")) + &runtime;
+        let series = read(root.join("channel/series.rs"));
         let session = read(root.join("session.rs"));
         let tokens = read(root.join("tokens.rs"));
         let theme = read(root.join("theme.rs"));
@@ -2530,6 +2555,7 @@ mod tests {
                 "Theme" => &theme,
                 "slot" => &slot,
                 "Channel" => &channel,
+                "SeriesWindow" | "SeriesCache" => &series,
                 "Menu" => &menu,
                 "gpu" => &gpu,
                 "WheelFeel" => &scroll,

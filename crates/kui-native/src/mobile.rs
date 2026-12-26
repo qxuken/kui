@@ -165,6 +165,7 @@ impl<A: App> Host<A> {
             crate::system::configure_spelling(&mut core);
             ios_editor::Editor::new(proxy.clone())
         };
+        core.set_compact_sprites(true);
         app.setup(Waker(proxy.clone()));
         Ok(Self {
             #[cfg(target_os = "ios")]

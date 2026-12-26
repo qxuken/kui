@@ -95,13 +95,17 @@ struct VsOut {
     @location(13) screen: vec2<f32>,
 };
 
-@vertex
-fn vs_main(@builtin(vertex_index) vi: u32, inst: Instance) -> VsOut {
+fn kui_corner(vi: u32) -> vec2<f32> {
     var corners = array<vec2<f32>, 6>(
         vec2<f32>(0.0, 0.0), vec2<f32>(1.0, 0.0), vec2<f32>(0.0, 1.0),
         vec2<f32>(1.0, 0.0), vec2<f32>(1.0, 1.0), vec2<f32>(0.0, 1.0),
     );
-    let corner = corners[vi];
+    return corners[vi];
+}
+
+@vertex
+fn vs_main(@builtin(vertex_index) vi: u32, inst: Instance) -> VsOut {
+    let corner = kui_corner(vi);
     // A path's mask carries its turn in the blur slot, radians about the
     // quad's centre (kinds 1 and 3; a shadow's blur is a blur). `local`
     // and `uv` below stay the quad's own, so everything the fragment
@@ -122,7 +126,12 @@ fn vs_main(@builtin(vertex_index) vi: u32, inst: Instance) -> VsOut {
     // cos 0, sin 0, a scale of 1 and no move — so a frame that turns
     // nothing pays nine multiplies a vertex and no divergence. `pre` keeps
     // the corner before the turn.
-    let pre = px;
+    return kui_project(inst, corner, px);
+}
+
+fn kui_project(inst: Instance, corner: vec2<f32>, pre: vec2<f32>) -> VsOut {
+    let k = u32(inst.params.z + 0.5);
+    var px = pre;
     //BEGIN_FULL
     let xs = vec2<f32>(cos(inst.xform.x), sin(inst.xform.x));
     let st = vec2<f32>(
@@ -351,7 +360,11 @@ fn shade(in: VsOut) -> Shaded {
         // Registered image tinted by color (white = as-is).
         // Sampling a texel center gives nearest filtering with the same sampler
         // as linear images. GLES requires one sampler per texture in a shader.
-        let center = (floor(in.uv) + 0.5) / globals.atlas_size;
+        // A flipped sprite can put its exclusive UV endpoint on the
+        // rasterizer's inclusive edge. Keep that sample in its own crop.
+        let crop = round(in.seg);
+        let texel = clamp(floor(in.uv), crop.xy, crop.xy + crop.zw - vec2<f32>(1.0));
+        let center = (texel + 0.5) / globals.atlas_size;
         let uv = select(in.uv, center, in.params.y > 0.5);
         let t = textureSampleLevel(atlas_tex, atlas_smp, uv, 0.0);
         return Shaded(t.rgb * in.color.rgb, vec3<f32>(t.a * in.color.a * coverage * inside));

@@ -990,6 +990,27 @@ static void conf_media(KuiCtx *ui, const Fixtures *f, int phase) {
     kui_close(ui);
 }
 
+static void conf_canvas(KuiCtx *ui, const Fixtures *f, int phase) {
+    (void)phase;
+    KuiDrawing *back = kui_drawing_new(), *front = kui_drawing_new();
+    float frames[] = {0, 0, 4, 2, 16, 8, 4, 0, 4, 2, 20, 10};
+    float items[] = {1, 20, 8, 0, 52, 12, 0, 80, 0};
+    if (!kui_draw_rect(back, -4, 0, 72, 32, 0x14161eff, 3) ||
+        !kui_draw_sprite(back, f->image, 1, 0, 2, 4, 4, 4, 12, 24) ||
+        !kui_drawing_finish(back) ||
+        !kui_draw_segment(front, 0, 2, 62, 30, 2, 0xffffffff) ||
+        !kui_draw_sprites(front, f->stream, frames, 12, items, 9) ||
+        !kui_drawing_finish(front)) abort();
+    KuiSpec outer = {.pad_l = 6, .pad_r = 6, .pad_t = 6, .pad_b = 6};
+    kui_open(ui, &outer, NULL);
+    KuiSpec panel = {.width = {KUI_FIXED, 64}, .height = {KUI_FIXED, 32}, .radius = 5};
+    KuiDrawing *layers[] = {back, front};
+    if (!kui_canvas(ui, KUI_STR("panel"), layers, 2, &panel)) abort();
+    kui_drawing_free(front);
+    kui_drawing_free(back);
+    kui_close(ui);
+}
+
 /* docs/adr/0025-the-image-is-the-canvas.md, decision 6: five fills in a
  * 200x120 canvas - the triangle declares the one input prop the spec
  * carries, which a polygon ignores; the star is keyed; the nine-point
@@ -2646,6 +2667,7 @@ static const ConfScene CONF_SCENES[] = {
     {"gradients", conf_gradients},
     {"media", conf_media},
     {"lines", conf_lines},
+    {"canvas", conf_canvas},
     {"polygon", conf_polygon},
     {"path", conf_path},
     {"svg", conf_svg},

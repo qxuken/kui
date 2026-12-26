@@ -141,6 +141,9 @@ c_type! {
     KuiWindowCommand => "KuiWindowCommand", KuiDrawData => "KuiDrawData",
     KuiWaker => "KuiWaker",
     ViewFn => "KuiViewFn",
+    KuiDrawing => "KuiDrawing",
+    KuiSpriteBuffer => "KuiSpriteBuffer",
+    KuiVertexShader => "KuiVertexShader",
     KuiChannelBuilder => "KuiChannelBuilder",
     KuiChannel => "KuiChannel",
     KuiChannelLanes => "KuiChannelLanes",
@@ -355,7 +358,7 @@ fn asserts() -> (String, Vec<&'static str>) {
         "KUI_QUAD_SOLID", "KUI_QUAD_GLYPH_MASK", "KUI_QUAD_GLYPH_COLOR",
         "KUI_QUAD_IMAGE", "KUI_QUAD_GLYPH_SUBPIXEL", "KUI_QUAD_SHADOW",
         "KUI_QUAD_SEGMENT", "KUI_QUAD_FRAGMENT", "KUI_QUAD_TEXTURE",
-        "KUI_QUAD_BACKDROP", "KUI_QUAD_GROUP_BEGIN", "KUI_QUAD_GROUP_END",
+        "KUI_QUAD_BACKDROP", "KUI_QUAD_GROUP_BEGIN", "KUI_QUAD_GROUP_END", "KUI_QUAD_SPRITES",
     ]);
     abi_enum!(o, kui_core::Sampling::ALL, 0 => [
         "KUI_SAMPLING_LINEAR", "KUI_SAMPLING_NEAREST",
@@ -1423,6 +1426,7 @@ fn every_entry_point_is_pinned() {
         include_str!("lib.rs"),
         include_str!("abi.rs"),
         include_str!("access.rs"),
+        include_str!("canvas.rs"),
         include_str!("channel.rs"),
         include_str!("dialogs.rs"),
         include_str!("focus.rs"),

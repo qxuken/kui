@@ -116,6 +116,7 @@ end
 -- in k, M or G by the axis's largest value, `top`.
 local function tick_number(v: number, step: number, top: number): string
   if math.abs(v) < step * 1e-6 then v = 0 end
+  if step < 1e-9 or top >= 1e20 then return string.format("%.5g", v) end
   local scale, suffix = 1.0, ""
   local a = math.abs(top)
   if a >= 1e9 then scale, suffix = 1e9, "G"
@@ -169,7 +170,7 @@ local function tick_labels(x0: number, x1: number, step: number, fmt: string, un
   local labels: {string} = {}
   local top = math.max(math.abs(x0), math.abs(x1))
   local v = math.ceil(x0 / step - 1e-9) * step
-  while v <= x1 + step * 1e-6 do
+  while math.abs(v) < math.huge and v <= x1 + step * 1e-6 do
     local s: string
     if fmt == "clock" then
       s = os.date(step < 60 and "%H:%M:%S" or "%H:%M", math.floor(v + 0.5)) as string
@@ -180,6 +181,7 @@ local function tick_labels(x0: number, x1: number, step: number, fmt: string, un
       s = with_unit(tick_number(v, step, top), unit)
     end
     at[#at + 1], labels[#labels + 1] = v, s
+    if v + step <= v then break end
     v = v + step
   end
   return at, labels
@@ -190,6 +192,31 @@ end
 -- labels across a wide plot fit, and cost a node and a line each).
 local X_GAP = 12
 local X_TICK = 50
+local MIN_FINITE = -1.7976931348623157e308
+
+-- Keep adjacent integer timestamps distinct. Only fall back to floating
+-- subtraction if the signed result wrapped around.
+local function distance(x: number, origin: number, halve?: boolean): number
+  if halve then return x * 0.5 - origin * 0.5 end
+  -- Ordinary ranges fit in either representation without rebasing.
+  if x > -(2^52) and x < 2^52 and origin > -(2^52) and origin < 2^52 then return x - origin end
+  -- An integral double would otherwise round a neighbouring i64 origin.
+  x, origin = math.tointeger(x) or x, math.tointeger(origin) or origin
+  -- A double just beyond the i64 range has no integer representation.
+  -- Rebase near the limit on the same exact multiple as SeriesX.
+  if origin is integer and not (x is integer) and math.abs(origin * 1.0) >= 2^52 then
+    local base = origin & ~1023
+    return (x - base) - (origin - base)
+  elseif x is integer and not (origin is integer) and math.abs(x * 1.0) >= 2^52 then
+    local base = x & ~1023
+    return (x - base) - (origin - base)
+  end
+  local delta = x - origin
+  if (origin > 0 and delta > x) or (origin < 0 and delta < x) then
+    return x * 1.0 - origin
+  end
+  return delta
+end
 
 -- The ticks across [x0, x1] in a plot `w` wide as close together as their
 -- labels allow — each label measured, and two neighbours' ticks at least
@@ -197,7 +224,7 @@ local X_TICK = 50
 -- step was a guess (a tick every 90 px, each label 80 px wide), which
 -- dropped or squeezed labels long before they would have touched.
 local function x_ticks(c: Ctx, x0: number, x1: number, w: number, fmt: string, unit: string): {number}, {string}, {number}
-  local span = x1 - x0
+  local span = distance(x1, x0)
   local clock = fmt == "clock"
   -- A first guess from the last label at a loose step, one step finer,
   -- so the search starts under the answer and climbs to it.
@@ -205,7 +232,9 @@ local function x_ticks(c: Ctx, x0: number, x1: number, w: number, fmt: string, u
   local guess_step = clock and clock_step(loose, true) or nice(loose)
   local _, guess = tick_labels(x1 - guess_step, x1, guess_step, fmt, unit)
   local est = guess[#guess] and label_w(c, guess[#guess]) or 40
-  local raw = span * math.max(est + X_GAP, X_TICK) / math.max(w, 1)
+  -- Divide before multiplying. Even a valid i64 span can wrap when
+  -- multiplied by the width of a single label.
+  local raw = span / math.max(w, 1) * math.max(est + X_GAP, X_TICK)
   local step: number
   if clock then
     step = CLOCK_STEPS[#CLOCK_STEPS]
@@ -286,75 +315,46 @@ local function points(xs: {number}, ys: {number}, from: integer, to: integer, x0
   return out
 end
 
--- A run of points cut a plot's width either side of it, the points
--- further out replaced by where the line crosses that bound: a window
--- zoomed in between two samples drew a line from millions of pixels left
--- to millions right, and drew it broken. A live chart's slide reaches a
--- sample past the left edge, well inside the bound.
-local function clip_run(pts: {{number}}, w: number): {{number}}
-  local n = #pts
-  local lo, hi = -w, 2 * w
-  if n < 2 or (pts[1][1] >= lo and pts[n][1] <= hi) then return pts end
-  local function cross(a: {number}, b: {number}, x: number): {number}
-    local t = (x - a[1]) / (b[1] - a[1])
-    return { x, a[2] + (b[2] - a[2]) * t }
-  end
-  local out: {{number}} = {}
-  for i = 1, n do
-    local p = pts[i]
-    local prev = pts[i - 1]
-    if p[1] < lo then
-      -- Past the left bound: kept only as the crossing into it.
-      if pts[i + 1] and pts[i + 1][1] >= lo then out[#out + 1] = cross(p, pts[i + 1], lo) end
-    elseif p[1] > hi then
-      if prev and prev[1] <= hi then
-        if prev[1] < lo then out[#out + 1] = cross(prev, p, lo) end
-        out[#out + 1] = cross(prev, p, hi)
-      end
-    else
-      out[#out + 1] = p
+-- One canvas, one fill per continuous run. The slide reveals a
+-- sample to the left of the plot, so extend the canvas by that much
+-- and place the samples back at their original positions. The plot
+-- still clips both the stroke and the area during a glide.
+local function area(plot: kui.Props, runs: {kui.SeriesRun}, w: number, foot: number, fill: kui.Color, opacity: number, slide: number, above: number)
+  local layer = drawing(function(p: kui.Recorder)
+    for _, pts in ipairs(runs) do
+      p:area(pts, foot + above, fill, slide, above)
     end
-  end
-  return out
+  end)
+  plot[#plot + 1] = canvas {
+    width = w + slide, height = foot + above, float = { anchor = "parent", dx = -slide, dy = -above },
+    layers = { layer }, opacity = opacity, role = "none",
+  }
 end
 
--- The area under a line through `pts` down to `h`, as polygons: a
--- polygon takes eight points, so each is six of the line's over the
--- baseline, the next starting where it ended. A path through them all is
--- rasterized again on every tick of a live chart, whole: with C96's
--- linear raster still about 0.6 ms a frame more for 300 points and 7 ms
--- for 100,000 rows (two points a pixel), where polygons cost a quad each.
---
--- Two polygons meeting along an edge each ramp it over a pixel, so a
--- pixel on it was covered three quarters, not whole: a faint seam at
--- every chunk's end, sliding as a live window moved. The point a chunk
--- ends on is moved to the nearest whole *device* pixel of the window,
--- where the ramp gives each pixel to one side whole — under half a pixel,
--- beneath the line's own width. `ox` is the plot's left edge in the
--- window and `scale` the display's (`env.scale`, C127): a whole logical
--- pixel is a whole device one at 1 and 2 only, and at 1.5 the seams were
--- fainter, not gone. A point with a neighbour within half a pixel stays
--- where it is.
-local function area(plot: kui.Props, pts: {{number}}, h: number, bg: kui.Color, opacity: number, ox: number, scale: number)
-  local n = #pts
-  local start = pts[1]
-  local i = 1
-  while i < n do
-    local j = math.min(i + 5, n)
-    local stop = pts[j]
-    if j < n then
-      local x = math.floor((stop[1] + ox) * scale + 0.5) / scale - ox
-      local prev = j - 1 == i and start or pts[j - 1]
-      if x > prev[1] and x < pts[j + 1][1] then stop = { x, stop[2] } end
-    end
-    local poly: {{number}} = { start }
-    for k = i + 1, j - 1 do poly[k - i + 1] = pts[k] end
-    poly[#poly + 1] = stop
-    poly[#poly + 1] = { stop[1], h }
-    poly[#poly + 1] = { start[1], h }
-    plot[#plot + 1] = polygon { points = poly, bg = bg, opacity = opacity }
-    start, i = stop, j
+-- Padding and tick rounding must never turn finite samples into infinite
+-- bounds. At a floating-point limit we can still expand the other end.
+local function expanded(lo: number, hi: number, lower: number, upper: number): number, number
+  if lower > -math.huge and hi - lower < math.huge then lo = math.min(lo, lower) end
+  if upper < math.huge and upper - lo < math.huge then hi = math.max(hi, upper) end
+  return lo, hi
+end
+
+local function nonempty_range(lo: number, hi: number): number, number
+  if lo > hi then return 0, 1 end
+  if lo == hi then
+    local pad = math.max(1.0, math.abs(lo * 1.0) * 1e-15)
+    return expanded(lo, hi, lo - pad, hi + pad)
   end
+  return lo, hi
+end
+
+-- As in the native projection, opposite finite extremes can span more
+-- than a double. Halve both sides of the ratio before subtracting.
+local function fraction(v: number, lo: number, hi: number): number
+  if hi - lo == math.huge then
+    return (v * 0.5 - lo * 0.5) / (hi * 0.5 - lo * 0.5)
+  end
+  return (v - lo) / (hi - lo)
 end
 
 local function range_of(ys: {number}, from: integer, to: integer): number, number
@@ -366,9 +366,7 @@ local function range_of(ys: {number}, from: integer, to: integer): number, numbe
       if y > hi then hi = y end
     end
   end
-  if lo > hi then return 0, 1 end
-  if lo == hi then return lo - 1, hi + 1 end
-  return lo, hi
+  return nonempty_range(lo, hi)
 end
 
 -- A chart's scale and readout between frames.
@@ -387,6 +385,8 @@ local record ChartState
   gb0: number
   t0: number
   ygen: integer
+  -- When the current glide box opened, even if its scale jumped.
+  glide_opened: number
   over: boolean
   row: integer
   key_row: integer
@@ -399,6 +399,10 @@ local record ChartState
   every: number
   gen: integer
 end
+
+-- Keep derived native buffers out of saved state. Forgetting the chart
+-- releases the key, and independently panned charts never share a cache.
+local reductions: {ChartState:kui.SeriesCache} = setmetatable({}, { __mode = "k" })
 
 function M.sparkline(c: Ctx, p: P): kui.Node
   local w, h = (p.width or 80) as number, (p.height or 18) as number
@@ -419,8 +423,7 @@ function M.sparkline(c: Ctx, p: P): kui.Node
       lo, hi = held_lo, held_hi
     else
       local pad = span * 0.1
-      local padded_lo, padded_hi = lo - pad, hi + pad
-      if padded_hi - padded_lo < math.huge then lo, hi = padded_lo, padded_hi end
+      lo, hi = expanded(lo, hi, lo - pad, hi + pad)
       st.spark_channel, st.spark_field = ch.id, field
       st.spark_lo, st.spark_hi = lo, hi
     end
@@ -480,110 +483,25 @@ local function num(v: any): number
   return tonumber(v)
 end
 
--- The first row in [lo, hi) whose x is at least `t`, x sorted ascending,
--- by `ch:get`: the x column never crosses into Lua whole.
-local function lower_row(ch: kui.Channel, field: string, lo: integer, hi: integer, t: number): integer
+-- First x >= t, or strictly > t for a closed window's upper edge.
+-- The sorted x column never crosses into Lua whole.
+local function lower_row(ch: kui.Channel, field: string, lo: integer, hi: integer, t: number, after?: boolean, origin?: number, halve?: boolean): integer
   while lo < hi do
     local mid = (lo + hi) // 2
     local x = num(ch:get(mid, field)) or 0
-    if x < t then lo = mid + 1 else hi = mid end
+    if origin then x = distance(x, origin, halve) end
+    if x < t or (after and x == t) then lo = mid + 1 else hi = mid end
   end
   return lo
 end
 
--- Series `field` over rows [from, to) as lines in a w×h plot, from the
--- channel's own reduction (C95): a bucket of rows per two px, and in each
--- the first, the least and the greatest in row order, and the last — the
--- line every row would draw. x for a row is placed along its bucket from
--- the x reduction's first and last (the buckets are equal row counts, not
--- equal x spans, so rows evenly spaced in x land where they would). A
--- value that is not a number (NaN) breaks the line: the result is a list
--- of runs, each two points or more.
--- A stretch of rows reduced in buckets of equal row counts, and its x.
-local record Seg
-  from: integer
-  to: integer
-  buckets: integer
-  rx: kui.ChannelReduction
-end
-
--- The stretches rows [from, to) are reduced in, a bucket per two px of a
--- plot `w` wide: buckets of `k` rows whose edges sit on whole multiples
--- of `k` — the first reaching back before `from`, drawn left of the plot
--- and cut by its clip — and the rows past the last full one as a bucket of
--- their own. Buckets counted from `from` moved with every row a live
--- window slid by, so each tick bucketed the line afresh and its spikes
--- came and went; on whole multiples, a slide by a row moves nothing but
--- the ends.
-local function segments(ch: kui.Channel, xf: string, from: integer, to: integer, w: number): {Seg}
-  local segs: {Seg} = {}
-  if to <= from then return segs end
-  local buckets = math.max(1, math.floor(w / 2))
-  local k = math.max(1, (to - from + buckets - 1) // buckets)
-  local start = (from // k) * k
-  local full = start + ((to - start) // k) * k
-  if full > start then
-    local nb = (full - start) // k
-    segs[#segs + 1] = { from = start, to = full, buckets = nb, rx = ch:reduce(xf, start, full, nb) }
-  end
-  if to > full then
-    segs[#segs + 1] = { from = full, to = to, buckets = 1, rx = ch:reduce(xf, full, to, 1) }
-  end
-  return segs
-end
-
-local function reduced_runs(ch: kui.Channel, segs: {Seg}, field: string, x0: number, x1: number,
-                            y0: number, y1: number, w: number, h: number): {{{number}}}
-  local runs: {{{number}}} = {}
-  local sx = w / math.max(x1 - x0, 1e-12)
-  local sy = h / math.max(y1 - y0, 1e-12)
-  local base = h + y0 * sy
-  local run: {{number}} = {}
-  local n = 0
-  for _, seg in ipairs(segs) do
-  local rx = seg.rx
-  local ry = ch:reduce(field, seg.from, seg.to, seg.buckets)
-  -- One loop, no closure, table or sort a bucket: it runs on every tick
-  -- of a live chart, a bucket per two px (or a row, for fewer rows).
-  local xfs, xls, xfr, xlr = rx.first, rx.last, rx.first_row, rx.last_row
-  local yfr, ymnr, ymxr, ylr = ry.first_row, ry.min_row, ry.max_row, ry.last_row
-  local yf, ymn, ymx, yl = ry.first, ry.min, ry.max, ry.last
-  for i = 1, #yf do
-    local fr, lr = xfr[i], xlr[i]
-    local xa, xb = xfs[i], xls[i]
-    local k = lr > fr and (xb - xa) / (lr - fr) or 0
-    -- first, then the least and the greatest in row order, then last;
-    -- a row met again (a bucket of one row) is not drawn twice.
-    local r1, v1 = yfr[i], yf[i]
-    local r2, v2, r3, v3 = ymnr[i], ymn[i], ymxr[i], ymx[i]
-    if r3 < r2 then r2, v2, r3, v3 = r3, v3, r2, v2 end
-    local r4, v4 = ylr[i], yl[i]
-    for j = 1, 4 do
-      local row, v: integer, number
-      if j == 1 then row, v = r1, v1
-      elseif j == 2 then row, v = r2, v2
-      elseif j == 3 then row, v = r3, v3
-      else row, v = r4, v4 end
-      local again = (j > 1 and row == r1) or (j > 2 and row == r2) or (j > 3 and row == r3)
-      if not again then
-        if v ~= v then
-          -- Not a number: the line breaks here.
-          if n >= 2 then runs[#runs + 1] = run end
-          run, n = {}, 0
-        else
-          n = n + 1
-          run[n] = { (xa + (row - fr) * k - x0) * sx, base - v * sy }
-        end
-      end
-    end
-  end
-  end
-  if n >= 2 then runs[#runs + 1] = run end
-  return runs
-end
-
 -- How long a range takes to glide to the next, in ms.
 local GLIDE_MS = 240
+
+-- The fraction of the entering transform still on screen (cubic ease-out).
+local function glide_remaining(now: number, start: number): number
+  return (1 - math.min(1, math.max(0, (now - start) * 1000 / GLIDE_MS))) ^ 3
+end
 
 -- The y range's glide (C149). The lines are drawn for the new range at
 -- once, in a box keyed by the glide that enters stretched and moved
@@ -604,22 +522,26 @@ local GLIDE_MS = 240
 local function glide(c: Ctx, lo: number, hi: number, h: number): string, {string:number}, number
   local st = ctx.state(c, function(): ChartState return {} end)
   local now = c.env.now or 0
-  local a, b = -h / (hi - lo), h + lo * h / (hi - lo)
+  local a, b = -h / (hi - lo), h + lo / (hi - lo) * h
   st.ygen = st.ygen or 0
   if not st.ga or now <= 0 or ctx.reduced(c) then
     st.ga, st.gb, st.ga0, st.gb0, st.t0 = a, b, a, b, -math.huge
     return "glide" .. st.ygen, nil, h
   end
   if a ~= st.ga or b ~= st.gb then
-    local k = math.min(1, (now - st.t0) * 1000 / GLIDE_MS)
-    local e = 1 - (1 - k) ^ 3
+    local e = 1 - glide_remaining(now, st.t0)
     st.ga0, st.gb0 = st.ga0 + (st.ga - st.ga0) * e, st.gb0 + (st.gb - st.gb0) * e
     st.ga, st.gb, st.t0, st.ygen = a, b, now, st.ygen + 1
+    st.glide_opened = now
     -- A range that grew or shrank past twice over jumps: the stroke is
     -- drawn through the stretch, and a line glided from a range a
     -- hundredth of the new one was a smeared band for the whole glide.
     local ratio = st.ga0 / st.ga
-    if not (ratio >= 0.5 and ratio <= 2) then
+    -- Equal spans can still be billions of pixels apart. With no
+    -- overlap there is nothing to glide through the plot, and extending
+    -- the fill to the old baseline could exceed the drawing bounds.
+    local offset = st.gb0 - ratio * st.gb
+    if not (ratio >= 0.5 and ratio <= 2 and offset < h and offset + ratio * h > 0) then
       st.ga0, st.gb0, st.t0 = a, b, -math.huge
       return "glide" .. st.ygen, nil, h
     end
@@ -633,15 +555,20 @@ local function glide(c: Ctx, lo: number, hi: number, h: number): string, {string
   local sy = st.ga0 / st.ga
   local dy = st.gb0 - sy * st.gb
   local foot = h
-  if sy > 0 and sy < 1 then foot = math.max(h, (h - dy) / sy) end
+  if sy > 0 then foot = math.max(h, (h - dy) / sy) end
   return key, { scale_y = sy, dy = dy }, foot
 end
 
--- The row of rows [lo, hi) whose x is nearest `t`.
-local function nearest_row(ch: kui.Channel, xf: string, lo: integer, hi: integer, t: number): integer
-  local r = lower_row(ch, xf, lo, hi, t)
+-- Search relative to the axis origin. Adding the pointer offset to
+-- an absolute nanosecond timestamp would lose the low bits.
+local function nearest_row(ch: kui.Channel, xf: string, lo: integer, hi: integer, origin: number, t: number, halve: boolean): integer
+  local r = lower_row(ch, xf, lo, hi, t, false, origin, halve)
   if r >= hi then return hi - 1 end
-  if r > lo and t - (num(ch:get(r - 1, xf)) or t) < (num(ch:get(r, xf)) or t) - t then return r - 1 end
+  if r > lo then
+    local before = distance(num(ch:get(r - 1, xf)) or origin, origin, halve)
+    local after = distance(num(ch:get(r, xf)) or origin, origin, halve)
+    if t - before < after - t then return r - 1 end
+  end
   return r
 end
 
@@ -650,10 +577,13 @@ local function said_of(ch: kui.Channel, xf: string, at: integer, series: {P}, fm
                        y_unit: string): string, {string}
   local xv = num(ch:get(at, xf)) or 0
   local title: string
+  local integer_x = math.tointeger(xv)
   if fmt == "clock" then
     title = os.date("%H:%M:%S", math.floor(xv + 0.5)) as string
   elseif fmt == "ago" then
     title = math.abs(xv) < 1e-9 and "now" or (with_unit(string.format("%.4g", math.abs(xv)), x_unit) .. " ago")
+  elseif integer_x then
+    title = with_unit(tostring(integer_x), x_unit)
   else
     -- Enough places for a window zoomed in on a large x: "%.4g" read
     -- 35,702.2 as "3.57e+04".
@@ -667,6 +597,10 @@ local function said_of(ch: kui.Channel, xf: string, at: integer, series: {P}, fm
     end
   end
   return title, said
+end
+
+local function series_color(k: integer, s: P): kui.Color
+  return (s.color as kui.Color) or ("$kitSeries" .. ((k - 1) % 6 + 1))
 end
 
 function M.line_chart(c: Ctx, p: P): kui.Node
@@ -684,26 +618,55 @@ function M.line_chart(c: Ctx, p: P): kui.Node
   local x0 = n > 0 and (num(ch:get(0, xf)) or 0) or 0
   local x1 = n > 0 and (num(ch:get(n - 1, xf)) or 1) or 1
   if p.window and n > 0 then
-    x0 = x1 - (p.window as number)
-    from = lower_row(ch, xf, 0, n, x0)
+    local duration = math.tointeger(p.window as number) or (p.window as number)
+    -- Compare the sample's age with the requested window. Subtracting a
+    -- fractional duration from a large epoch can round to an earlier row.
+    from = lower_row(ch, xf, 0, n, -duration, false, x1)
+    x1 = math.tointeger(x1) or x1
+    x0 = x1 - duration
+    -- Test precision at the left edge. It can still have fractional
+    -- ticks when the last sample has crossed the integer-only boundary.
+    if duration > 0 and x1 is integer and math.abs(x0 * 1.0) >= 2^52 then
+      x0 = x1 - math.floor(duration)
+    end
+    -- Saturate at the leftmost representable coordinate on underflow.
+    if duration > 0 and x0 > x1 then x0 = math.mininteger end
+    x0 = math.max(x0, MIN_FINITE)
   end
-  -- A window the host holds, shared with another view's axis (a
-  -- timeline's): the rows in it, and the one either side so the line
-  -- runs to the edges.
+  -- An explicit window uses the same visible rows for scale, keyboard
+  -- and pointer. Interpolation can need a neighbour outside either edge.
+  local drawn_to = to
   if (p.x_min ~= nil or p.x_max ~= nil) and n > 0 then
     x0 = (p.x_min or x0) as number
     x1 = (p.x_max or x1) as number
-    from = math.max(0, lower_row(ch, xf, 0, n, x0) - 1)
-    to = math.min(n, lower_row(ch, xf, from, n, x1) + 1)
+    if p.x_min ~= nil then from = lower_row(ch, xf, 0, n, x0) end
+    to = lower_row(ch, xf, from, n, x1, true)
+    drawn_to = to
+    if to < n and (to == from or num(ch:get(to - 1, xf)) ~= x1) then drawn_to = to + 1 end
   end
-  if x1 <= x0 then x1 = x0 + 1 end
+  -- A host may send integral bounds as doubles. Keep the same exact
+  -- origin for subtraction in hit testing as in the native projection.
+  x0, x1 = math.tointeger(x0) or x0, math.tointeger(x1) or x1
+  if x1 <= x0 then
+    local pad = math.max(1, math.abs(x0 * 1.0) * 2.23e-16)
+    if x0 + pad < math.huge then x1 = x0 + pad else x0, x1 = x0 - pad, x0 end
+  end
+  -- Match the native projection. If the difference overflows, work in
+  -- half units for every offset, including binary searches and ticks.
+  local span = distance(x1, x0)
+  local halve = span == math.huge
+  if halve then span = distance(x1, x0, true) end
+  -- Use the endpoints when regular tick arithmetic would overflow or
+  -- cannot resolve the spacing of integer timestamps.
+  local exact_labels = halve or (x0 is integer and x1 is integer and
+    span < math.max(math.abs(x0 * 1.0), math.abs(x1 * 1.0)) * 1e-14)
   local st = ctx.state(c, function(): ChartState return {} end)
   -- The glide (a live window's): drawn one sample behind and slid left
   -- between samples, so it scrolls rather than steps. A sample landing
   -- starts a slide of the plot's content from one sample's width right
   -- of its place to its place, over the time samples have been coming
   -- in — a keyframe cycle of the core's, keyed by the sample, so the
-  -- frames between two samples run no view and lay nothing out. The
+  -- frames between samples can replay unless a hover tracks the slide. The
   -- content the slide starts from is what the last one ended on: the
   -- window one sample back. Off under reduced motion, with no frame
   -- clock, and for a window that did not move (a paused feed, a fixed
@@ -717,17 +680,25 @@ function M.line_chart(c: Ctx, p: P): kui.Node
       if st.t_landed and gap > 0 and gap < 5 then
         st.every = st.every and st.every * 0.7 + gap * 0.3 or gap
       end
-      st.step_x, st.t_landed, st.gen = x1 - st.x_last, now, (st.gen or 0) + 1
+      st.step_x, st.t_landed, st.gen = distance(x1, st.x_last), now, (st.gen or 0) + 1
     elseif st.x_last and x1 < st.x_last then
       st.step_x, st.every, st.t_landed = nil, nil, nil
     end
     st.x_last = x1
-    if st.step_x and st.every and not ctx.reduced(c) then
-      slide = st.step_x / (x1 - x0) * w
+    -- The projected lines keep one plot width of overscan. A larger
+    -- jump has no overlapping window to slide from, so show it at once.
+    if st.step_x and st.step_x <= span and st.every and not ctx.reduced(c) then
+      slide = st.step_x / span * w
       -- A little under the measured pace: a sample early by a few ms
       -- would cut the slide short (a jump), where one late holds still.
       slide_ms = st.every * 1000 * 0.95
+    else
+      -- A sample shown immediately must stay put if the window widens
+      -- or reduced motion turns off while the feed is paused.
+      st.step_x = nil
     end
+  else
+    st.x_last, st.step_x, st.every, st.t_landed = nil, nil, nil, nil
   end
   -- What is drawn starts at a row left of everything the plot shows, so
   -- the line and its area both cross the plot's left edge and its clip
@@ -741,41 +712,57 @@ function M.line_chart(c: Ctx, p: P): kui.Node
   -- end — showed there: the area went before the line, and jumped back
   -- with each sample.
   local drawn_from = math.max(0, from - 1)
-  if slide > 0 then drawn_from = math.max(0, lower_row(ch, xf, 0, n, x0 - st.step_x) - 1) end
-  -- The value range: one bucket over the window per series.
-  local lo, hi = math.huge, -math.huge
-  for _, s in ipairs(series) do
-    if to > from then
-      local whole = ch:reduce(s.field as string, from, to, 1)
-      local a, b = whole.min[1], whole.max[1]
-      if a and a == a and a < lo then lo = a end
-      if b and b == b and b > hi then hi = b end
-    end
+  local slide_origin = x0
+  if slide > 0 then
+    slide_origin = math.max(distance(x0, st.step_x), MIN_FINITE)
+    drawn_from = math.max(0, lower_row(ch, xf, 0, n, slide_origin) - 1)
   end
-  if lo == hi then lo, hi = lo - 1, hi + 1 end
-  if lo > hi then lo, hi = 0, 1 end
+  -- The y range excludes the extra rows used to draw across the clip.
+  -- Reuse the aligned interior for both the range and the projected lines.
+  local buckets = reductions[st]
+  if not buckets then
+    buckets = series_cache()
+    reductions[st] = buckets
+  end
+  -- Zoomed between two samples, there is a line to show but no sample
+  -- to select. Use its two endpoints for a fallback scale in this case.
+  local between = from == to and from > 0 and to < n
+  local has_lines = (to > from or between) and #series > 0
+  local lo, hi = math.huge, -math.huge
+  if has_lines then
+    local fields: {string} = {}
+    for k, s in ipairs(series) do fields[k] = s.field as string end
+    local a, b = buckets:update(ch, { x = xf, fields = fields,
+      from = between and from - 1 or from, to = between and to + 1 or to,
+      drawn_from = drawn_from, drawn_to = drawn_to, width = w })
+    if a == a then lo, hi = a, b end
+  end
+  lo, hi = nonempty_range(lo, hi)
   if lo > 0 and lo < (hi - lo) then lo = 0 end
   -- Four steps, fewer in a short plot: a label a step under the top one
   -- in a lane 52 px tall was drawn over it.
-  local step = nice((hi - lo) / math.max(1, math.min(4, math.floor(h / 24))))
-  lo = math.floor(lo / step) * step
-  hi = math.ceil(hi / step) * step
+  -- A step below one unit in the last place cannot advance a tick.
+  local count = math.max(1, math.min(4, math.floor(h / 24)))
+  local raw = (hi - lo) / count
+  if raw == math.huge then raw = hi / math.max(2, count) - lo / math.max(2, count) end
+  local step = nice(math.max(raw, math.max(math.abs(lo), math.abs(hi)) * 2.23e-16))
+  if step == math.huge or step == 0 then step = math.max(math.abs(lo), math.abs(hi)) end
+  -- At adjacent representable values the divisions can round to
+  -- the same integer. Tick rounding must never shrink the data range.
+  lo, hi = expanded(lo, hi, math.floor(lo / step) * step, math.ceil(hi / step) * step)
   -- A pixel of the range, which the lines keep clear of the plot's edges.
   local inset_v = (hi - lo) / math.max(h - 2, 1)
+  local line_lo, line_hi = expanded(lo, hi, lo - inset_v, hi + inset_v)
   local y_unit = str(p.y_unit)
   local faint, rule = ref(c, "faint"), ref(c, "rule")
   -- The gutter is as wide as the widest label of the range.
   local gutter = 0.0
-  do
-    local v = lo
-    while v <= hi + step / 2 do
-      gutter = math.max(gutter, label_w(c, with_unit(tick_number(v, step, math.max(math.abs(lo), math.abs(hi))), y_unit)))
-      v = v + step
-    end
-  end
   -- What is drawn glides to the new range rather than jumping to it: the
   -- box the lines are in, carried by the core (C149).
   local glide_key, glide_from, foot = glide(c, lo, hi, h)
+  -- At the start of a shrinking range the old peak can still be
+  -- visible above the new top. Include that part in the fill's clip.
+  local above = glide_from and math.max(0, glide_from.dy / glide_from.scale_y) or 0
 
   -- Its laid-out rect is kept for `layout_of` because it declares
   -- `on_layout`, and a width that moves is an event that redraws it.
@@ -806,6 +793,12 @@ function M.line_chart(c: Ctx, p: P): kui.Node
     return t
   end
   local moving = sliding("slide")
+  -- A y-only revision opens a new glide box, so the slide inside it
+  -- gets a new key too. Start that cycle at the sample's original time
+  -- to keep the strokes in phase with the ticks and the pointer.
+  if slide > 0 and st.glide_opened and st.glide_opened > st.t_landed then
+    moving.delay = -math.min(slide_ms, (st.glide_opened - st.t_landed) * 1000)
+  end
   -- The ticks and the keyboard's crosshair slide with the lines but do
   -- not glide with them: a box of their own, sliding in step.
   local marks = sliding("marks")
@@ -823,10 +816,11 @@ function M.line_chart(c: Ctx, p: P): kui.Node
   do
     local top = math.max(math.abs(lo), math.abs(hi))
     local v = math.ceil(lo / step - 1e-9) * step
-    while v <= hi + step * 1e-6 do
+    while math.abs(v) < math.huge and v <= hi + step * 1e-6 do
       local s = with_unit(tick_number(v, step, top), y_unit)
       ys[#ys + 1], ylabels[#ylabels + 1] = v, s
       gutter = math.max(gutter, label_w(c, s))
+      if v + step <= v then break end
       v = v + step
     end
   end
@@ -838,8 +832,8 @@ function M.line_chart(c: Ctx, p: P): kui.Node
   -- fades the others in and out (C149).
   local fade: {string:number} = glide_from and { opacity = 0 } or nil
   for i, v in ipairs(ys) do
-    local y = h - (v - lo) / (hi - lo) * h
-    local vk = string.format("%.12g", v)
+    local y = h - fraction(v, lo, hi) * h
+    local vk = string.format(step < math.abs(v) * 1e-11 and "%.17g" or "%.12g", v)
     -- A box of no size at the line's height, the line in its space: a
     -- width that eased would ease every resize too.
     plot[#plot + 1] = column { key = "g" .. vk, float = { anchor = "parent", dy = y },
@@ -860,72 +854,109 @@ function M.line_chart(c: Ctx, p: P): kui.Node
   -- the ticks reach back a sample too and slide with the line, cut by
   -- the axis' edges rather than kept inside them.
   local fmt = str(p.x_format) or "number"
-  local tick_at, tick_label, tick_w = x_ticks(c, x0, x1, w, fmt, str(p.x_unit))
-  if slide > 0 and #tick_at >= 2 then
-    tick_at, tick_label = tick_labels(x0 - st.step_x, x1, tick_at[2] - tick_at[1], fmt, str(p.x_unit))
+  local tick_at, tick_label, tick_w: {number}, {string}, {number}
+  if exact_labels then
+    tick_at = { x0, x1 }
+    tick_label = { with_unit(tostring(x0), str(p.x_unit)), with_unit(tostring(x1), str(p.x_unit)) }
+    tick_w = { label_w(c, tick_label[1]), label_w(c, tick_label[2]) }
+  else
+    tick_at, tick_label, tick_w = x_ticks(c, x0, x1, w, fmt, str(p.x_unit))
+  end
+  if slide > 0 and #tick_at >= 2 and not exact_labels then
+    tick_at, tick_label = tick_labels(slide_origin, x1, tick_at[2] - tick_at[1], fmt, str(p.x_unit))
     tick_w = {}
     for i, s in ipairs(tick_label) do tick_w[i] = label_w(c, s) end
   end
   local axis: kui.Props = { width = "grow", height = 14, clip = slide > 0 }
   local axis_moving = sliding("axis")
-  local placed: {number} = {}
-  local shown: {boolean} = {}
-  for i, tx in ipairs(tick_at) do
-    local px = (tx - x0) / (x1 - x0) * w
-    marks[#marks + 1] = line { from = { px, h - 4 }, to = { px, h }, width = 1, color = faint }
-    placed[i] = slide > 0 and px - tick_w[i] / 2 or math.max(0, math.min(w - tick_w[i], px - tick_w[i] / 2))
-    shown[i] = true
-  end
-  local nt = #tick_at
-  local function touch(a: integer, b: integer): boolean
-    return placed[a] + tick_w[a] + 4 > placed[b]
-  end
-  if slide == 0 and nt >= 2 and touch(1, 2) then
-    local edge = (tick_at[1] - x0) / (x1 - x0) * w < 1
-    if edge and nt > 2 then shown[2] = false else shown[1] = false end
-  end
-  if slide == 0 and nt >= 3 and shown[nt - 1] and touch(nt - 1, nt) then
-    local edge = (x1 - tick_at[nt]) / (x1 - x0) * w < 1
-    if edge then shown[nt - 1] = false else shown[nt] = false end
-  end
-  for i = 1, nt do
-    if shown[i] then
-      axis_moving[#axis_moving + 1] = row { key = "x" .. i, width = tick_w[i],
-        float = { anchor = "parent", dx = placed[i], dy = 0 },
-        text(tick_label[i], { size = "$kitChartSize", family = "$kitData", color = faint, max_lines = 1 }) }
+  -- The marks share a parent with the keyboard crosshair. Keep just the
+  -- ticks and the rows below them, leaving the crosshair free to move.
+  local ticks: P = { at = tick_at, x0 = x0, x1 = x1, w = w, color = faint }
+  marks[1] = memo("ticks", { ticks = ticks, h = h }, function(): kui.Props
+    local lines: kui.Props = {}
+    for i, tx in ipairs(tick_at) do
+      local px = distance(tx, x0, halve) / span * w
+      lines[i] = line { from = { px, h - 4 }, to = { px, h }, width = 1, color = faint }
     end
-  end
-  axis[#axis + 1] = column(axis_moving)
-  local legend: kui.Props = { gap = 12, cross_align = "center" }
-  -- Buckets on whole multiples of their row count, the x reductions shared by every series.
-  local segs = segments(ch, xf, drawn_from, to, w)
-  -- The lines a pixel in from the plot's top and foot: a value on the
-  -- range's edge was drawn on the plot's, and its clip cut the stroke in
-  -- half.
-  local line_lo, line_hi = lo - inset_v, hi + inset_v
-  for k, s in ipairs(series) do
-    local color: kui.Color = (s.color as kui.Color) or ("$kitSeries" .. ((k - 1) % 6 + 1))
-    local runs = reduced_runs(ch, segs, s.field as string, x0, x1, line_lo, line_hi, w, h)
-    for _, run in ipairs(runs) do
-    local pts = clip_run(run, w)
-    if k == 1 and p.area == true and #pts >= 2 then
-      -- The series' colour faded: a skin's own as its area token, a
-      -- host's integer with the alpha folded in, anything else (a token
-      -- of the host's) at an opacity.
-      local fill: kui.Color = "$kitArea" .. ((k - 1) % 6 + 1)
-      local opacity: number = nil
-      local own = s.color
-      if own is integer then
-        fill = skin.faded(own, skin.AREA_ALPHA)
-      elseif own then
-        fill, opacity = color, skin.AREA_ALPHA
+    return lines
+  end)
+  axis_moving[1] = memo("labels", { ticks = ticks, labels = tick_label, widths = tick_w,
+    sliding = slide > 0 }, function(): kui.Props
+    local rows: kui.Props = {}
+    local placed: {number} = {}
+    local shown: {boolean} = {}
+    for i, tx in ipairs(tick_at) do
+      local px = distance(tx, x0, halve) / span * w
+      placed[i] = slide > 0 and px - tick_w[i] / 2 or math.max(0, math.min(w - tick_w[i], px - tick_w[i] / 2))
+      shown[i] = true
+    end
+    local nt = #tick_at
+    local function touch(a: integer, b: integer): boolean
+      return placed[a] + tick_w[a] + 4 > placed[b]
+    end
+    if slide == 0 and nt >= 2 and touch(1, 2) then
+      local edge = distance(tick_at[1], x0, halve) / span * w < 1
+      if edge and nt > 2 then shown[2] = false else shown[1] = false end
+    end
+    if slide == 0 and nt >= 3 and shown[nt - 1] and touch(nt - 1, nt) then
+      local edge = distance(x1, tick_at[nt], halve) / span * w < 1
+      if edge then shown[nt - 1] = false else shown[nt] = false end
+    end
+    for i = 1, nt do
+      if shown[i] then
+        rows[#rows + 1] = row { key = "x" .. i, width = tick_w[i],
+          float = { anchor = "parent", dx = placed[i], dy = 0 },
+          text(tick_label[i], { size = "$kitChartSize", family = "$kitData", color = faint, max_lines = 1 }) }
       end
-      area(moving, pts, foot, fill, opacity, r and r.x or 0, c.env.scale or 1)
     end
-    if #pts >= 2 then
-      moving[#moving + 1] = line { points = pts, width = 1.5, color = color }
+    return rows
+  end)
+  axis[#axis + 1] = column(axis_moving)
+  -- Reuse the native strokes and fill while the pointer moves. The slide
+  -- and glide are parents, so their clocks and the readout stay live.
+  -- Only the channel identity and revision cross the memo boundary, never
+  -- the samples. Token lookups are tracked by the core.
+  moving[1] = memo("series", {
+    id = ch and ch.id, rev = ch and ch.rev, x = xf, series = series, area = p.area == true,
+    first = drawn_from, last = drawn_to, x0 = x0, x1 = x1, lo = lo, hi = hi,
+    w = w, h = h, foot = foot, slide = slide, above = above,
+  }, function(): kui.Props
+    local shapes: kui.Props = {}
+    -- A floated canvas opens a layer. Keep the strokes above it, moving
+    -- with the very same slide, even when a series has gaps.
+    local strokes: kui.Props = shapes
+    if p.area == true then strokes = { width = w, height = h, float = { anchor = "parent" } } end
+    if not has_lines or drawn_to - drawn_from < 2 then return shapes end
+    -- Changing the axes only reprojects the prepared samples.
+    local axes: kui.SeriesAxes = { x_min = x0, x_max = x1, height = h,
+      y_min = line_lo, y_max = line_hi }
+    for k, s in ipairs(series) do
+      local color = series_color(k, s)
+      local runs = buckets:runs(k, axes)
+      if k == 1 and p.area == true and #runs > 0 then
+        -- The series' colour faded: a skin's own as its area token, a
+        -- host's integer with the alpha folded in, anything else (a token
+        -- of the host's) at an opacity.
+        local fill: kui.Color = "$kitArea1"
+        local opacity: number = nil
+        local own = s.color
+        if own is integer then
+          fill = skin.faded(own, skin.AREA_ALPHA)
+        elseif own then
+          fill, opacity = color, skin.AREA_ALPHA
+        end
+        area(shapes, runs, w, foot, fill, opacity, slide, above)
+      end
+      for _, pts in ipairs(runs) do
+        strokes[#strokes + 1] = line { points = pts, width = 1.5, color = color }
+      end
     end
-    end
+    if p.area == true then shapes[#shapes + 1] = column(strokes) end
+    return shapes
+  end)
+  local legend: kui.Props = { gap = 12, cross_align = "center" }
+  for k, s in ipairs(series) do
+    local color = series_color(k, s)
     legend[#legend + 1] = row { gap = 4, cross_align = "center",
       column { width = 10, height = 2, bg = color },
       ctx.muted(c, (s.name or s.field) as string) }
@@ -942,42 +973,57 @@ function M.line_chart(c: Ctx, p: P): kui.Node
   local readout = p.readout ~= false
   local focusable = p.focusable == true
   local px_at: number = nil
+  local track_motion = false
   if (readout or p.on_hover) and to > from then
     local layer: kui.Props = { key = "over", width = "grow", height = h, hoverable = true,
       float = { anchor = "parent" }, on_hover = act(c, "line_chart.over") }
     if st.over then
+      local off = 0.0
+      if slide > 0 then
+        off = slide * (1 - math.min(1, math.max(0, (now - st.t_landed) * 1000 / slide_ms)))
+      end
+      local first = off > 0 and drawn_from or from
       local at = env.pointer_in("over")
       if at and at.x >= 0 and at.x < at.w and at.y >= 0 and at.y < at.h then
-        local off = 0.0
-        if slide > 0 then
-          off = slide * (1 - math.min(1, math.max(0, (now - st.t_landed) * 1000 / slide_ms)))
-        end
+        -- Keyframes move the strokes during replay. The stationary
+        -- readout and callback bands need the current offset until the
+        -- final sample settles, even if no more pointer events arrive.
+        track_motion = off > 0
         px_at = at.x
-        st.row = nearest_row(ch, xf, drawn_from, to, x0 + (at.x - off) / w * (x1 - x0))
+        st.row = nearest_row(ch, xf, first, to, x0, (at.x - off) / w * span, halve)
       end
       if p.on_hover then
         -- A host that hears the row: bands three px wide, each naming the
         -- row at its middle and keyed by it, so a band that comes to name
         -- another row under a still pointer is a new node there, entered.
-        local bands = math.max(1, math.floor(w / 3))
-        local bw = w / bands
-        local lo_row, run_row, run_from = drawn_from, -1, 0
-        local function flush(b: integer)
-          if run_row >= 0 then
-            layer[#layer + 1] = column { key = "b" .. run_row, width = (b - run_from) * bw, height = h,
-              hoverable = true, float = { anchor = "parent", dx = run_from * bw },
-              on_hover = act(c, "line_chart.hover", { row = run_row }) }
+        -- Pointer movement changes the readout above, not these targets.
+        -- Sliding, panning and publishing a revision each remap the bands.
+        layer[1] = memo("hover_bands", {
+          id = ch.id, rev = ch.rev, x = xf, first = first, last = to,
+          x0 = x0, x1 = x1, w = w, h = h, offset = off, inst = c.inst,
+        }, function(): kui.Props
+          local targets: kui.Props = {}
+          local bands = math.max(1, math.floor(w / 3))
+          local bw = w / bands
+          local lo_row, run_row, run_from = first, -1, 0
+          local function flush(b: integer)
+            if run_row >= 0 then
+              targets[#targets + 1] = column { key = "b" .. run_row, width = (b - run_from) * bw, height = h,
+                hoverable = true, float = { anchor = "parent", dx = run_from * bw },
+                on_hover = act(c, "line_chart.hover", { row = run_row }) }
+            end
           end
-        end
-        for b = 0, bands - 1 do
-          local row = nearest_row(ch, xf, lo_row, to, x0 + (b + 0.5) * bw / w * (x1 - x0))
-          lo_row = row
-          if row ~= run_row then
-            flush(b)
-            run_row, run_from = row, b
+          for b = 0, bands - 1 do
+            local row = nearest_row(ch, xf, lo_row, to, x0, ((b + 0.5) * bw - off) / w * span, halve)
+            lo_row = row
+            if row ~= run_row then
+              flush(b)
+              run_row, run_from = row, b
+            end
           end
-        end
-        flush(bands)
+          flush(bands)
+          return targets
+        end)
       end
     end
     plot[#plot + 1] = row(layer)
@@ -991,6 +1037,7 @@ function M.line_chart(c: Ctx, p: P): kui.Node
     local at = st.key_row or (to - 1)
     if at < from then at = from end
     if at > to - 1 then at = to - 1 end
+    if st.key_row then st.key_row = at end
     local _, said = said_of(ch, xf, at, series, fmt, str(p.x_unit), y_unit)
     plot.role = "slider"
     plot.label = "line chart"
@@ -1000,7 +1047,7 @@ function M.line_chart(c: Ctx, p: P): kui.Node
     plot.on_focus = act(c, "line_chart.focus")
   end
   local pointer_row = (st.over and px_at) and st.row or nil
-  local at_row = pointer_row or st.key_row
+  local at_row = pointer_row or (focusable and to > from and st.key_row or nil)
   -- The readout box beside the plot rather than in it: a slider is one
   -- row to a screen reader, its children not read, and the box is a
   -- live region.
@@ -1009,7 +1056,7 @@ function M.line_chart(c: Ctx, p: P): kui.Node
     local xv = num(ch:get(at_row, xf)) or x0
     -- The crosshair: at the pointer's x, still while the pointer is; at
     -- the keyboard's sample, sliding with it.
-    local px = px_at or (xv - x0) / (x1 - x0) * w
+    local px = px_at or distance(xv, x0, halve) / span * w
     local layer = px_at and plot or marks
     layer[#layer + 1] = line { from = { px, 0 }, to = { px, h }, width = 1, color = faint }
     local title, said = said_of(ch, xf, at_row, series, fmt, str(p.x_unit), y_unit)
@@ -1024,11 +1071,19 @@ function M.line_chart(c: Ctx, p: P): kui.Node
     -- the gaps and the padding around them.
     local box_w = label_w(c, title)
     local pys: {number} = {}
+    -- Only the dot centres follow the line's vertical transform. Keep
+    -- the dots round and the readout box outside the stretched layer.
+    local sy, dy = 1.0, 0.0
+    if glide_from then
+      local remaining = glide_remaining(now, st.t0)
+      sy, dy = 1 + (glide_from.scale_y - 1) * remaining, glide_from.dy * remaining
+      track_motion = true
+    end
     for k, s in ipairs(series) do
       local v = num(ch:get(at_row, s.field as string))
-      local color: kui.Color = (s.color as kui.Color) or ("$kitSeries" .. ((k - 1) % 6 + 1))
+      local color = series_color(k, s)
       if v and v == v then
-        local py = h - (v - lo + inset_v) / (hi - lo + 2 * inset_v) * h
+        local py = (h - fraction(v, line_lo, line_hi) * h) * sy + dy
         pys[#pys + 1] = py
         layer[#layer + 1] = column { float = { anchor = "parent", dx = px - 3.5, dy = py - 3.5 },
           width = 7, height = 7, radius = 3.5, bg = color, border = { w = 1, color = ref(c, "panel") } }
@@ -1068,6 +1123,7 @@ function M.line_chart(c: Ctx, p: P): kui.Node
     box.float = { anchor = "parent", dx = x, dy = math.max(4, math.min(dy, h - 4 - box_h)) }
     said_box = column(box)
   end
+  if track_motion then env.request_frame_for("line_chart.readout") end
   -- The gliding box with the sliding one in it, then the ticks, under the
   -- hover layer and the readout, over the grid.
   gliding[1] = column(moving)

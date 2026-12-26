@@ -645,6 +645,119 @@ pub(crate) const WINDOW_EVENTS: &[(&str, &str, &str)] = &[
     ),
 ];
 
+/// The same projection options drive LuaLS and Teal declarations.
+type OptionFields = &'static [(&'static str, bool, &'static str, &'static str)];
+pub(crate) const SERIES_RECORDS: &[(&str, OptionFields)] = &[
+    (
+        "SeriesUpdate",
+        &[
+            ("x", true, "string", "Sorted numeric column."),
+            ("fields", true, "string[]", "Y columns in series order."),
+            ("from", true, "integer", "First visible row (0-based)."),
+            ("to", true, "integer", "Exclusive upper row."),
+            (
+                "drawn_from",
+                false,
+                "integer",
+                "Optional earlier row for overscan.",
+            ),
+            (
+                "drawn_to",
+                false,
+                "integer",
+                "Optional later exclusive row for overscan.",
+            ),
+            ("width", true, "number", ""),
+        ],
+    ),
+    (
+        "SeriesAxes",
+        &[
+            ("x_min", true, "number", ""),
+            ("x_max", true, "number", ""),
+            ("y_min", true, "number", ""),
+            ("y_max", true, "number", ""),
+            ("height", true, "number", ""),
+        ],
+    ),
+    (
+        "SeriesOptions",
+        &[
+            ("x", true, "string", "Sorted numeric column."),
+            ("from", true, "integer", "First row (0-based)."),
+            ("to", true, "integer", "Exclusive upper row."),
+            ("x_min", true, "number", ""),
+            ("x_max", true, "number", ""),
+            ("y_min", true, "number", ""),
+            ("y_max", true, "number", ""),
+            ("width", true, "number", ""),
+            ("height", true, "number", ""),
+        ],
+    ),
+];
+
+type Methods = &'static [(&'static str, &'static str, &'static str)];
+pub(crate) const DRAWING_METHODS: &[(&str, Methods)] = &[
+    (
+        "SeriesWindow",
+        &[(
+            "runs",
+            "fun(self: kui.SeriesWindow, field: string): kui.SeriesRun[]",
+            "Continuous runs of two or more points.",
+        )],
+    ),
+    (
+        "SeriesCache",
+        &[
+            (
+                "update",
+                "fun(self: kui.SeriesCache, ch: kui.Channel, opts: kui.SeriesUpdate): number, number",
+                "Visible low and high, both NaN if empty. A failed update invalidates prepared runs.",
+            ),
+            (
+                "runs",
+                "fun(self: kui.SeriesCache, series: integer, axes: kui.SeriesAxes): kui.SeriesRun[]",
+                "Project the prepared series (1-based).",
+            ),
+        ],
+    ),
+    (
+        "Recorder",
+        &[
+            (
+                "area",
+                "fun(self: kui.Recorder, points: number[][]|kui.SeriesRun, baseline: number, color: kui.Color, dx?: number, dy?: number)",
+                "Fill one run to the baseline. A token resolves in the current view.",
+            ),
+            (
+                "buffer",
+                "fun(self: kui.Recorder, image: integer, buffer: kui.SpriteBuffer, shader?: kui.VertexShader, params?: number[])",
+                "",
+            ),
+            (
+                "rect",
+                "fun(self: kui.Recorder, x: number, y: number, w: number, h: number, rgba: integer, radius?: number)",
+                "",
+            ),
+            (
+                "segment",
+                "fun(self: kui.Recorder, x: number, y: number, u: number, v: number, width: number, rgba: integer)",
+                "",
+            ),
+            (
+                "sprite",
+                "fun(self: kui.Recorder, image: integer, sx: integer, sy: integer, sw: integer, sh: integer, x: number, y: number, w: number, h: number)",
+                "",
+            ),
+            (
+                "sprites",
+                "fun(self: kui.Recorder, image: integer, frames: number[], instances: number[])",
+                "Frames contain sx,sy,sw,sh,w,h. Instances contain frame (1-based),x,y.",
+            ),
+        ],
+    ),
+];
+
 /// A `windows` entry's keys as a table: what `WindowConfig::from_value`
 /// and `WindowLifecycle::from_entry` read, typed.
 pub(crate) const WINDOW_ENTRY: Fields = &[
@@ -707,10 +820,71 @@ pub fn luals_meta() -> String {
 
     // An element's own props, on a class of its own.
     let class_of = class_of();
+    out.push_str(
+        r#"
+---@class kui.Drawing
+
+---@class kui.SpriteBuffer
+
+---@class kui.VertexShader
+
+---@param frames number[]
+---@param instances number[]
+---@return kui.SpriteBuffer
+function sprite_buffer(frames, instances) end
+
+---@param wgsl string
+---@return kui.VertexShader
+function vertex_shader(wgsl) end
+
+---Native points for line { points = run } and pen:area(run, ...).
+---@class kui.SeriesRun
+
+"#,
+    );
+    for (record, fields) in SERIES_RECORDS {
+        let _ = writeln!(out, "---@class kui.{record}");
+        for (name, required, ty, doc) in *fields {
+            let opt = if *required { "" } else { "?" };
+            let gap = if doc.is_empty() { "" } else { " " };
+            let _ = writeln!(out, "---@field {name}{opt} {ty}{gap}{doc}");
+        }
+        out.push('\n');
+    }
+    for (record, methods) in DRAWING_METHODS {
+        let _ = writeln!(out, "---@class kui.{record}");
+        for (name, signature, doc) in *methods {
+            let gap = if doc.is_empty() { "" } else { " " };
+            let _ = writeln!(out, "---@field {name} {signature}{gap}{doc}");
+        }
+        out.push('\n');
+    }
+    out.push_str(
+        r#"---Retain one aligned reduction per chart for panning.
+---@return kui.SeriesCache
+function series_cache() end
+
+---Share a projection and row interval across series of one channel revision.
+---@param ch kui.Channel
+---@param options kui.SeriesOptions
+---@return kui.SeriesWindow
+function series_window(ch, options) end
+
+---Record once in logical pixels. The recorder expires when draw returns.
+---@param draw fun(p: kui.Recorder)
+---@return kui.Drawing
+function drawing(draw) end
+
+"#,
+    );
     for e in schema::ELEMENTS.iter().filter(|e| !e.lua_own.is_empty()) {
-        let _ = writeln!(out, "---@class kui.{}: kui.Props", e.name);
+        let _ = writeln!(out, "---@class kui.{}: kui.Props", element_class(e));
         for own in e.lua_own {
-            field(&mut out, own, "any", e.doc);
+            if let Some(ty) = required_field(e, own) {
+                let _ = writeln!(out, "---@field {own} {ty}");
+            } else {
+                field(&mut out, own, "any", e.doc);
+            }
         }
         out.push('\n');
     }
@@ -788,6 +962,20 @@ pub fn luals_meta() -> String {
     out
 }
 
+pub(crate) fn element_class(e: &schema::ElementDef) -> &'static str {
+    match e.name {
+        "canvas" => "Canvas",
+        name => name,
+    }
+}
+
+pub(crate) fn required_field(e: &schema::ElementDef, name: &str) -> Option<&'static str> {
+    match (e.name, name) {
+        ("canvas", "layers") => Some("kui.Drawing[]"),
+        _ => None,
+    }
+}
+
 /// The class each constructor's table is: an element with props of its
 /// own has `kui.<element>`, every other one `kui.Props`.
 pub(crate) fn class_of() -> BTreeMap<&'static str, String> {
@@ -796,7 +984,7 @@ pub(crate) fn class_of() -> BTreeMap<&'static str, String> {
         let class = if e.lua_own.is_empty() {
             "kui.Props".to_string()
         } else {
-            format!("kui.{}", e.name)
+            format!("kui.{}", element_class(e))
         };
         for ctor in constructors(e.lua) {
             class_of.insert(ctor, class.clone());

@@ -81,6 +81,7 @@ pub(crate) enum GhostContent {
         color: Color,
     },
     Edit(Key),
+    Canvas(u32),
     Image(ImageId, crate::resources::ImageOpts),
     /// A stroke: `len` points from `first` in the ghost's own point list
     /// (relative to the node's box, like the live run's), drawn `width`
@@ -196,6 +197,7 @@ pub(crate) struct Ghost {
     /// that had them (a `LineId` indexes a list that is rebuilt every
     /// frame). Empty, and unallocated, for a subtree with no lines.
     pub points: Vec<Vec2>,
+    pub canvases: Vec<crate::canvas::Layers>,
     /// The ops of every `path` in the subtree, on the same terms.
     pub ops: Vec<crate::path::PathOp>,
     /// Where it is painted, relative to the live frame.
@@ -471,6 +473,7 @@ impl DepartStore {
         if self.held.contains(&key) {
             self.retire(key);
         }
+        let mut canvases = Vec::new();
         let mut points = Vec::new();
         let mut ops = Vec::new();
         let nodes = (root..end)
@@ -488,6 +491,11 @@ impl DepartStore {
                         GhostContent::Text { cache_key, color }
                     }
                     NodeContent::Edit(k) => GhostContent::Edit(k),
+                    NodeContent::Canvas(index) => {
+                        let slot = canvases.len() as u32;
+                        canvases.push(tree.canvases[index as usize].clone());
+                        GhostContent::Canvas(slot)
+                    }
                     NodeContent::Image(id, opts) => GhostContent::Image(id, opts),
                     // A departing grid is its box: the cells are the
                     // frame's and go with it.
@@ -562,6 +570,7 @@ impl DepartStore {
             key,
             nodes,
             points,
+            canvases,
             ops,
             place,
             clip,

@@ -472,9 +472,8 @@ Lua's \`env\`), the same thing in another
 form (a prop, a reading, a callback, a constructor option), or — in
 italics — the reason the binding has none. The reasons are the point: the
 bindings are not one surface. A Lua script is a guest in the host's frame
-([ADR 0067](adr/0067-slots-fold-into-components.md)) whose env is
-a reading, so registering, driving, pacing and reading back are the
-host's; Node's \`Ctx\` drives a headless core and its \`KuiWindow\` is
+([ADR 0067](adr/0067-slots-fold-into-components.md)) that can register
+images while the host drives, paces and reads back frames. Node's \`Ctx\` drives a headless core and its \`KuiWindow\` is
 driven by the runner, so the driver's half is on \`Ctx\` alone; and a
 Node host never paints, so the renderer's rows are C's. Odin's doors are
 kui.h's, so its column follows C's: the same function without its
@@ -729,7 +728,17 @@ const nativeBlock = [
   "// -- generated from the addon's `#[napi]` surface; edit crates/kui-node/src/lib.rs, then `npm run gen` --",
   ...parts.map((p) => {
     if (!p.cls) return p.text;
-    const body = p.cls.body.join('\n');
+    let body = p.cls.body.join('\n');
+    // drawing() lends the recorder only inside the callback. The native
+    // classes that start or seal the recording stay private to index.js.
+    if (p.cls.name === 'Recorder') {
+      const api = body.split('\n').filter(line => !/^\s*(constructor|finish|cancel)\(/.test(line));
+      return `export interface Recorder {\n${indent(api.join('\n'))}\n}`;
+    }
+    if (p.cls.name === 'Drawing') return 'export interface Drawing { readonly [drawingBrand]: true }';
+    if (p.cls.name === 'SpriteBuffer' || p.cls.name === 'VertexShader') {
+      body = ' private readonly _brand: never;\n' + body;
+    }
     members += (body.match(/^ [A-Za-z]/gm) ?? []).length;
     return `${p.cls.doc}export declare class ${p.cls.name} {\n${indent(body)}\n}`;
   }),

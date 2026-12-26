@@ -698,10 +698,13 @@ enum {
  * entry that clips nothing: what the group drew was clipped as it was
  * drawn. Groups nest. A renderer drawing them draws glyphs inside a group
  * as alpha masks. ABI 37. */
+/* KUI_QUAD_SPRITES reserves a marker for Rust and Lua canvas buffers.
+ * Hosts without the sprite draw list should skip it. */
 enum { KUI_QUAD_SOLID = 0, KUI_QUAD_GLYPH_MASK = 1, KUI_QUAD_GLYPH_COLOR = 2,
        KUI_QUAD_IMAGE = 3, KUI_QUAD_GLYPH_SUBPIXEL = 4, KUI_QUAD_SHADOW = 5,
        KUI_QUAD_SEGMENT = 6, KUI_QUAD_FRAGMENT = 7, KUI_QUAD_TEXTURE = 8,
-       KUI_QUAD_BACKDROP = 9, KUI_QUAD_GROUP_BEGIN = 10, KUI_QUAD_GROUP_END = 11 };
+       KUI_QUAD_BACKDROP = 9, KUI_QUAD_GROUP_BEGIN = 10, KUI_QUAD_GROUP_END = 11,
+       KUI_QUAD_SPRITES = 12 };
 /* How an image's texels are read between pixels (kui_image_with) */
 enum { KUI_SAMPLING_LINEAR = 0, KUI_SAMPLING_NEAREST = 1 };
 /* How an image's pixels meet its box (kui_image_with): stretched, the
@@ -4212,6 +4215,38 @@ void kui_font_remove(KuiCtx *ctx, uint64_t id);
 /* Registers a w*h RGBA image (pixels copied); returns a handle, 0 on
  * failure. Handles are stable until kui_image_remove. */
 uint64_t kui_image_add(KuiCtx *ctx, uint32_t w, uint32_t h, const uint8_t *rgba);
+
+/* Canvas drawings. Free every non-NULL new result once, even after a
+ * failed finish. Commands copy their inputs. Finish validates the complete
+ * drawing and seals it for reuse. A canvas retains the finished layers in
+ * order. The array is borrowed only for the call. Coordinates are local
+ * logical pixels, colours 0xRRGGBBAA, crops in sheet texels. */
+typedef struct KuiDrawing KuiDrawing;
+typedef struct KuiSpriteBuffer KuiSpriteBuffer;
+typedef struct KuiVertexShader KuiVertexShader;
+KuiDrawing *kui_drawing_new(void);
+bool kui_draw_rect(KuiDrawing *drawing, float x, float y, float w, float h, uint32_t rgba, float radius);
+bool kui_draw_segment(KuiDrawing *drawing, float x, float y, float u, float v, float width, uint32_t rgba);
+bool kui_draw_sprite(KuiDrawing *drawing, uint64_t image, uint32_t sx, uint32_t sy, uint32_t sw, uint32_t sh, float x, float y, float w, float h);
+/* Lengths count floats. Frames are sx,sy,sw,sh,w,h. Items are zero-based frame,x,y. */
+bool kui_draw_sprites(KuiDrawing *drawing, uint64_t image, const float *frames, size_t frames_len, const float *items, size_t items_len);
+KuiSpriteBuffer *kui_sprite_buffer_new(const float *frames, size_t frames_len, const float *items, size_t items_len);
+/* Both constructors return NULL for invalid WGSL. Check before drawing.
+ * compile also writes an owned string value on failure or NULL on success
+ * when error is supplied. Read with kui_value_as_str and free with kui_value_free. */
+KuiVertexShader *kui_vertex_shader_new(KuiStr wgsl);
+KuiVertexShader *kui_vertex_shader_compile(KuiStr wgsl, KuiValue **error);
+/* The wgpu renderer draws persistent buffers. NULL shader preserves placement.
+ * Pass up to 16 finite numbers, zero-filled if omitted. */
+bool kui_draw_buffer(KuiDrawing *drawing, uint64_t image, const KuiSpriteBuffer *buffer, const KuiVertexShader *shader, const float *params, size_t count);
+bool kui_drawing_finish(KuiDrawing *drawing);
+bool kui_canvas(KuiCtx *ctx, KuiStr key, KuiDrawing **layers, size_t count, const KuiSpec *spec);
+/* Like kui_canvas, consuming all four messages even on failure, as kui_open_with does. */
+bool kui_canvas_with(KuiCtx *ctx, KuiStr key, KuiDrawing **layers, size_t count, const KuiSpec *spec,
+                     KuiValue *on_click, KuiValue *on_drag, KuiValue *on_key, KuiValue *on_hover);
+void kui_drawing_free(KuiDrawing *drawing);
+void kui_sprite_buffer_free(KuiSpriteBuffer *buffer);
+void kui_vertex_shader_free(KuiVertexShader *shader);
 void kui_image_remove(KuiCtx *ctx, uint64_t id);
 /* Replaces an image's pixels in place (copied): the handle is unchanged, so
  * every node showing it draws the new pixels next frame; w/h may differ

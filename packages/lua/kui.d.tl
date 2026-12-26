@@ -577,6 +577,9 @@ global type kui = record
     type: string
   end
 
+  record Drawing is userdata
+  end
+
   record text is Props
     -- Plain or rich text; spans shape as one paragraph, so wrapping crosses style boundaries. A text is content plus a style and no box of its own, so the rows it reads are the style rows (`size`, `lineHeight`, `color`, `family`, `font`, `wrap`, `maxLines`, `ellipsis`, `initialLetter`, `underline`, `strikethrough`, `features`) and nothing else: a container row, an access row (`label`, `role`, `live`), `key` or `onClick` on a text is dropped with an `unknown-prop` warning naming the rows it does take — put them on the box around it. `wrap`, `maxLines` and `ellipsis` control line breaking. A span's `bg` is a background behind its glyphs alone, one rect per line it spans, so it follows the span across a wrap the way a box around a run cannot. With `bgRadius` (`bg_radius` in Lua, `KuiSpan.bg_radius` in C, `Span::bg_radius` in Rust; logical px) the background is rounded and joined into one shape with every rounded background of the same colour and radius it meets: a piece whose edge touches it exactly on the line above or below and overlaps it sideways, or that meets it end to end on its own line, in this text or another. Its corners are then convex where a line reaches past its neighbour, a fillet where it falls short, and round where nothing meets it — a selection over many rows, or over the wrapped lines of a paragraph, is one rounded outline, joined after every text of the frame is laid out and painted, so it is never a frame behind. Nothing names the shape: two that touch are one. With `bgPad` (`bg_pad` in Lua, `KuiSpan.bg_pad` in C, `Span::bg_pad` in Rust; logical px) the background reaches that far past its first and last glyphs, at the two ends of the rect it is drawn in and on each line a wrapped span covers — never between spans of one background merged into one rect, and never over another background it meets on its line: the edge they share stays, and two closer than their padding share the gap (backlog F227). Paint only: the layout, the line breaks and a hit do not move; `underline` and `strikethrough` on a span or on the whole text are lines where the face puts them. A span takes a face and a size of its own: `family` (a stock name or an installed family's, as the text's) or `font` (a handle, which wins) — inline code in `mono` inside a sans paragraph — and `size` in logical px, its line height scaled at the paragraph's ratio (`Span::family` / `Span::mono` / `Span::size` in Rust, `KuiSpan.family` with `KUI_SPAN_FAMILY`, `.font` and `.size` in C). Its glyphs are shaped in that face, so a caret, a hit, a selection and the measurement read the same glyphs and byte positions stay exact across the change; a line is as tall as its tallest span, and a span's background is its own height around its glyphs. A paragraph with a sized span is shaped whole, never in chunks. A text with no line breaks that is 4096 bytes or longer (and no `maxLines` or `ellipsis`), plain or spans alike, is shaped in ~1 KB chunks as they come on screen, so a minified bundle or a log line with a blob in it costs the screenful it shows and a keystroke into it — or a span moving along it, an editor's caret — costs the chunk it lands in; wrapped, the rows are broken from the chunks' positions, so a 100k-character paragraph costs the rows it shows. Its size is estimated from the first chunk until the rest shape (exact under monospace), and the access tree carries its value without its runs.
     value: any
@@ -630,6 +633,10 @@ global type kui = record
   record switch is Props
     -- The stock switch (`widgets::toggle_with`, ADR 0034): a track and a knob drawn from `checked`, the knob sliding across when it changes, and its label; read as a switch, on or off. The state is the app's, as a checkbox's is; the rows are the checkbox's, `mixed` aside.
     text: any
+  end
+
+  record Canvas is Props
+    layers: {Drawing}
   end
 
   record image is Props
@@ -750,6 +757,80 @@ global type kui = record
     finish: any
     -- A playback retained by node key: present = playing (once, or looped), gone = stopped; `volume` / `paused` apply live, a changed `src` restarts; a `tag` brings that message back with `sound: {phase: "ended", playback}` in it (ADR 0047). Draws nothing. `finish` changes what *gone* means: the node's removal releases the playback rather than stopping it, so a one-shot plays to its end and the view need not know the asset's length to declare the node for it (a loop still stops on removal — there is no end to reach — and a paused playback released has nothing to finish). Without it, the way to play a sound whole is to hold the node declared until the `tag`'s `ended` message arrives. A released playback is not free: it holds one of the device's 128 voices until its file ends, and the 129th play is refused — reported as a `playback-refused` warning and, for a `tag`, `phase: "refused"` rather than a wait that never returns. In the app's units, voices held = sound length × release rate: a 1.4 s chime released four times a second holds 6 of the 128 at any moment, a 10 s ambience released once a second holds 10, and every playback still declared (a loop included) counts beside them — a `refused` `sound` event is what arriving at 128 sounds like.
     tag: any
+  end
+
+  record SpriteBuffer is userdata
+  end
+
+  record VertexShader is userdata
+  end
+
+  -- Native points for line { points = run } and pen:area(run, ...).
+  record SeriesRun is userdata
+    metamethod __len: function(self: SeriesRun): integer
+  end
+
+
+  record SeriesUpdate
+    -- Sorted numeric column.
+    x: string
+    -- Y columns in series order.
+    fields: {string}
+    -- First visible row (0-based).
+    from: integer
+    -- Exclusive upper row.
+    to: integer
+    -- Optional earlier row for overscan.
+    drawn_from: integer
+    -- Optional later exclusive row for overscan.
+    drawn_to: integer
+    width: number
+  end
+
+  record SeriesAxes
+    x_min: number
+    x_max: number
+    y_min: number
+    y_max: number
+    height: number
+  end
+
+  record SeriesOptions
+    -- Sorted numeric column.
+    x: string
+    -- First row (0-based).
+    from: integer
+    -- Exclusive upper row.
+    to: integer
+    x_min: number
+    x_max: number
+    y_min: number
+    y_max: number
+    width: number
+    height: number
+  end
+
+  record SeriesWindow is userdata
+    -- Continuous runs of two or more points.
+    runs: function(self: SeriesWindow, field: string): {SeriesRun}
+  end
+
+  record SeriesCache is userdata
+    -- Visible low and high, both NaN if empty. A failed update invalidates prepared runs.
+    update: function(self: SeriesCache, ch: Channel, opts: SeriesUpdate): number, number
+    -- Project the prepared series (1-based).
+    runs: function(self: SeriesCache, series: integer, axes: SeriesAxes): {SeriesRun}
+  end
+
+  record Recorder is userdata
+    -- Fill one run to the baseline. A token resolves in the current view.
+    area: function(self: Recorder, points: {{number}} | SeriesRun, baseline: number, color: Color, dx?: number, dy?: number)
+    buffer: function(self: Recorder, image: integer, buffer: SpriteBuffer, shader?: VertexShader, params?: {number})
+    rect: function(self: Recorder, x: number, y: number, w: number, h: number, rgba: integer, radius?: number)
+    segment: function(self: Recorder, x: number, y: number, u: number, v: number, width: number, rgba: integer)
+    sprite: function(self: Recorder, image: integer, sx: integer, sy: integer, sw: integer, sh: integer, x: number, y: number, w: number, h: number)
+    -- Frames contain sx,sy,sw,sh,w,h. Instances contain frame (1-based),x,y.
+    sprites: function(self: Recorder, image: integer, frames: {number}, instances: {number})
   end
 
   -- What `uniform_list` reads off its options; every other key is the container's.
@@ -1583,6 +1664,12 @@ global type kui = record
     theme: Theme
     metrics: Metrics
     tokens: Tokens
+    -- Registers RGBA pixels and mints an id for `<image src>`.
+    add_image: function(width: integer, height: integer, rgba: string): integer
+    -- Replaces the pixels behind a live id, keeping the id (ADR 0025).
+    update_image: function(id: integer, width: integer, height: integer, rgba: string)
+    -- Drops an image; every window's atlas lets it go (backlog AR8).
+    remove_image: function(id: integer)
     -- Registers a WGSL function and mints an id for `<fragment src>` (ADR 0015); idempotent by source, so a Lua view or extension registers its own from `env` every frame (backlog C111).
     add_fragment: function(wgsl: string): integer
     -- Registers a font file by path. Its family is then drawn by name — `family = "Name"`, or a family token's list — as an installed one is, and listed by `system_font_families`. Lua (backlog C117) answers the family's name, or nil and why; a relative path is the script's folder's (a `kui run` app's or Kit's, the app's folder; a packed app's, its extracted folder), and the same path twice is the same font, so a view may call it every frame.
@@ -1744,6 +1831,14 @@ global type kui = record
   end
 end
 
+-- Retain one aligned reduction per chart for panning.
+global series_cache: function(): kui.SeriesCache
+-- Project a sorted x column over rows [from, to), 0-based. Share the window across series.
+global series_window: function(ch: kui.Channel, options: kui.SeriesOptions): kui.SeriesWindow
+global sprite_buffer: function(frames: {number}, instances: {number}): kui.SpriteBuffer
+global vertex_shader: function(wgsl: string): kui.VertexShader
+global drawing: function(draw: function(p: kui.Recorder)): kui.Drawing
+
 global row: function(t?: kui.Props): kui.Node
 
 global column: function(t?: kui.Props): kui.Node
@@ -1825,9 +1920,13 @@ global dropdown: function(t: kui.select): kui.Node
 -- that declares none of them hears nothing.
 global edit: function(t: kui.edit): kui.Node
 
+-- canvas { layers = { scenery, actors }, width = 640, height = 360 }:
+-- immutable drawings in paint order, clipped to one node.
+global canvas: function(t: kui.Canvas): kui.Node
+
 -- image { id = handle, width = 16, sampling = "nearest", fit = "contain" }:
--- a registered image (the host registers it and passes the handle in as a
--- plain integer). `sampling` is "linear" (default) or "nearest"; `fit` is
+-- a registered image (an integer from env.add_image or the host).
+-- `sampling` is "linear" (default) or "nearest"; `fit` is
 -- "fill" (default), "contain" or "cover" -- how the pixels meet the box,
 -- which is itself the same in every mode (docs/adr/0025).
 global image: function(t: kui.image): kui.Node

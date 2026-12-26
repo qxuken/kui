@@ -108,6 +108,9 @@ pub mod anim;
 pub mod atlas;
 pub mod audio;
 pub mod calc;
+pub mod canvas;
+pub mod vertex;
+pub use vertex::VertexShader;
 pub mod captures;
 pub mod cells;
 pub mod channel;
@@ -185,6 +188,7 @@ pub use access::{
 pub use anim::{Bounce, Easing, MAX_BOUNCE, Repeat, Transition};
 pub use audio::{AudioCommand, AudioSpec, AudioStore, PlayOptions, PlaybackId, Why};
 pub use calc::{Calc, Expr as SizeExpr};
+pub use canvas::{DrawError, Drawing, Recorder, SpriteBuffer, SpriteFrame, SpriteInstance};
 pub use captures::{CaptureCommand, CaptureFormat, DevtoolsCapture};
 pub use cells::{Cell, CellGrid, CellStore, CellsId, CursorShape as CellCursor};
 pub use color::Color;

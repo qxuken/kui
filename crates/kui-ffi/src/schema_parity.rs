@@ -995,6 +995,8 @@ fn the_verb_table_names_every_c_verb_and_nothing_else() {
             "kui_progress",
             "kui_image",
             "kui_image_with",
+            "kui_canvas",
+            "kui_canvas_with",
             "kui_fragment",
             "kui_fragment_with",
             "kui_fragment_open",
@@ -1072,6 +1074,11 @@ fn the_verb_table_names_every_c_verb_and_nothing_else() {
             // A channel's builder and readers make and read data, as
             // `kui_value_*` do; the verb is `Channel::table` (ADR 0065).
             || name.starts_with("kui_channel_")
+            // Canvas values are built before placing the element.
+            || name.starts_with("kui_drawing_")
+            || matches!(name, "kui_draw_rect" | "kui_draw_segment" | "kui_draw_sprite" | "kui_draw_sprites" | "kui_draw_buffer")
+            || name.starts_with("kui_sprite_buffer_")
+            || name.starts_with("kui_vertex_shader_")
             // A size expression's builders make values, as `kui_value_*`
             // do; the rows they fill are `width` and the clamps.
             || name.starts_with("kui_size_")

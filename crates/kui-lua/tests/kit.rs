@@ -2154,12 +2154,173 @@ fn a_following_log_stays_at_its_end_the_frame_its_box_changes() {
 }
 
 #[test]
-fn a_line_charts_area_is_polygons_under_its_line_and_no_path() {
+fn chart_hover_targets_follow_the_pointer_and_remap_after_a_pan() {
+    use kui_core::{InputEvent, Vec2};
+    let mut rig = LuaRig::new(
+        r#"
+        local ch = channel { t={0,1,2,3,4,5}, y={0,1,2,3,4,5} }
+        start, hovered = 0, -1
+        function on_event(ev) if ev.kind == "picked" then hovered = ev.hover.row end end
+        function view(env)
+          return column { width=640, height="grow",
+            component("kit/line_chart", { data=ch, x="t", x_min=start, x_max=start+3,
+              on_hover={kind="picked"}, series={{field="y",name="A"}} }) }
+        end
+        "#,
+    );
+    rig.frames(4);
+    for (start, position, expected) in [(0, 0.33, 1), (0, 0.67, 2), (1, 0.67, 3), (1, 0.33, 2)] {
+        rig.app.globals().set("start", start).unwrap();
+        rig.frames(3);
+        let plot = rig
+            .node(|n| n.label.as_deref() == Some("plot"))
+            .unwrap()
+            .rect;
+        let events = rig.core.handle_input(InputEvent::CursorMoved(Vec2::new(
+            plot.x + plot.w * position,
+            plot.y + 20.,
+        )));
+        rig.route(events);
+        rig.frames(4);
+        assert!(rig.warnings.is_empty(), "{:?}", rig.warnings);
+        assert_eq!(rig.app.globals().get::<i64>("hovered").unwrap(), expected);
+    }
+}
+
+#[test]
+fn a_still_pointer_reports_the_final_row_when_a_live_chart_stops_sliding() {
+    use kui_core::{InputEvent, Vec2};
+    let mut rig = LuaRig::new(
+        r#"
+        local feeds = {}
+        for n = 4, 6 do
+          local xs = {}
+          for i = 0, n do xs[i+1] = i end
+          feeds[n] = channel { t=xs, y=xs }
+        end
+        function on_event(ev) if ev.kind == "picked" then hovered = ev.hover.row end end
+        function view(env)
+          return column { width=640, height="grow",
+            component("kit/line_chart", { data=feeds[last], x="t", window=4, gutter=40, focusable=true,
+              on_hover={kind="picked"}, series={{field="y",name="A"}} }) }
+        end
+        "#,
+    );
+    for (time, last) in [(1., 4), (1.1, 5), (1.2, 6)] {
+        rig.app.globals().set("last", last).unwrap();
+        rig.core.set_time(time);
+        rig.frames(3);
+    }
+    let plot = rig
+        .node(|n| n.label.as_deref() == Some("plot"))
+        .unwrap()
+        .rect;
+    let events = rig.core.handle_input(InputEvent::CursorMoved(Vec2::new(
+        plot.x + plot.w * 0.5,
+        plot.y + 20.,
+    )));
+    rig.route(events);
+    for (time, row) in [(1.22, 3), (1.28, 4), (1.4, 4)] {
+        rig.core.set_time(time);
+        rig.frames(3);
+        assert_eq!(readout(&mut rig), Some(format!("{row}, A {row}")));
+        assert_eq!(rig.app.globals().get::<i64>("hovered").unwrap(), row);
+    }
+    assert!(rig.warnings.is_empty(), "{:?}", rig.warnings);
+}
+
+#[test]
+fn a_line_chart_replays_its_area_on_hover_and_rebuilds_when_geometry_or_skin_changes() {
+    use kui_core::{InputEvent, QuadKind, Vec2};
+    let kit = kit::extension().unwrap();
+    let lua = kit.lua().clone();
+    // Count real recordings, so an identical picture rebuilt on every
+    // pointer move would still fail this test.
+    lua.load(
+        r#"
+        local draw = drawing
+        recordings = 0
+        function drawing(f)
+          recordings = recordings + 1
+          return draw(f)
+        end
+        "#,
+    )
+    .exec()
+    .unwrap();
+    let count = || lua.globals().get::<usize>("recordings").unwrap();
+    let mut exts = Extensions::new();
+    exts.push_as("kit", Box::new(kit)).unwrap();
+    let mut r = Rig {
+        core: Core::new(),
+        exts,
+    };
+    let cols = |middle| {
+        vec![
+            ("t".into(), Column::F64(vec![0., 1., 2.])),
+            ("v".into(), Column::F64(vec![0., middle, 10.])),
+        ]
+    };
+    let mut chart = kit::LineChart::new(
+        Channel::table(cols(2.)).unwrap(),
+        "t",
+        vec![kit::Series::new("v", "Value")],
+    )
+    .area(true);
+    let frame = |r: &mut Rig, chart: &kit::LineChart, skin| {
+        r.frame(|ui| {
+            kit::Settings::new().skin(skin).place(ui);
+            chart.place(ui);
+        });
+        assert!(r.core.take_warnings().is_empty());
+        r.core
+            .output()
+            .0
+            .quads
+            .iter()
+            .find(|q| q.kind == QuadKind::Fragment)
+            .unwrap()
+            .color
+    };
+    let skin = kit::Skin::Neutral;
+    for _ in 0..3 {
+        frame(&mut r, &chart, skin);
+    }
+    let n = count();
+    assert!(n > 0);
+    for x in [250., 800.] {
+        let ev = r
+            .core
+            .handle_input(InputEvent::CursorMoved(Vec2::new(x, 80.)));
+        r.exts.route(ev, |_| {});
+        frame(&mut r, &chart, skin);
+        assert_eq!(count(), n);
+    }
+    // Same bounds and sample count, first a different revision, then
+    // another channel at the same revision.
+    chart.data = chart.data.publish(cols(8.)).unwrap();
+    frame(&mut r, &chart, skin);
+    assert_eq!(count(), n + 1);
+    chart.data = Channel::table(cols(1.)).unwrap().publish(cols(3.)).unwrap();
+    frame(&mut r, &chart, skin);
+    assert_eq!(count(), n + 2);
+    chart.x_min = Some(0.25);
+    frame(&mut r, &chart, skin);
+    assert_eq!(count(), n + 3);
+    chart.height = Some(220.);
+    let neutral = frame(&mut r, &chart, skin);
+    assert_eq!(count(), n + 4);
+    let ledger = frame(&mut r, &chart, kit::Skin::Ledger);
+    assert_ne!(ledger, neutral);
+}
+
+#[test]
+fn a_line_charts_area_is_one_canvas_of_polygons_under_its_line() {
     // The area was one path through every point, rasterized again on every
     // tick. Polygons of eight points each cost a quad apiece, and together
     // they cover the plot's width; a single path, linear since C96, still
     // rasterizes the plot-wide mask each tick and benched slower.
-    let (core, w) = lua_app(
+    let (mut core, w) = lua_app(
         r#"
         local cols = { t = {}, a = {} }
         for i = 1, 300 do cols.t[i], cols.a[i] = i, 50 + 30 * math.sin(i / 9) end
@@ -2178,14 +2339,32 @@ fn a_line_charts_area_is_polygons_under_its_line_and_no_path() {
         nodes.iter().all(|n| n.kind != kui_core::NodeKind::Path),
         "no path"
     );
-    let polys: Vec<_> = nodes
-        .iter()
-        .filter(|n| n.kind == kui_core::NodeKind::Polygon)
-        .collect();
+    assert_eq!(
+        nodes
+            .iter()
+            .filter(|n| n.kind == kui_core::NodeKind::Canvas)
+            .count(),
+        1
+    );
+    assert!(!nodes.iter().any(|n| n.kind == kui_core::NodeKind::Polygon));
+    let polys = kui_core::testing::quads_of(&mut core, kui_core::QuadKind::Fragment);
     assert!(
         polys.len() > 10,
         "the area is cut into polygons: {}",
         polys.len()
+    );
+    let quads = &core.output().0.quads;
+    let last_fill = quads
+        .iter()
+        .rposition(|q| q.kind == kui_core::QuadKind::Fragment)
+        .unwrap();
+    let first_stroke = quads
+        .iter()
+        .position(|q| q.kind == kui_core::QuadKind::Segment && q.border_w == 1.5)
+        .unwrap();
+    assert!(
+        last_fill < first_stroke,
+        "the fill must not tint the stroke"
     );
     let line = nodes
         .iter()
@@ -2202,9 +2381,8 @@ fn a_line_charts_area_is_polygons_under_its_line_and_no_path() {
         (left - line.x).abs() <= 2.0 && (right - (line.x + line.w)).abs() <= 2.0,
         "the area spans the line: {left}..{right} vs {line:?}"
     );
-    // Two polygons each ramp the edge they share, so a pixel on it is
-    // covered three quarters and the fill shows a seam there: every chunk
-    // but the first starts on a whole pixel (its box is a pixel out).
+    // At this sample spacing each cut can snap to a whole pixel.
+    // The fragment box extends one pixel beyond its vertices.
     let off: Vec<f32> = polys
         .iter()
         .map(|p| p.rect.x + 1.0)
@@ -2215,10 +2393,9 @@ fn a_line_charts_area_is_polygons_under_its_line_and_no_path() {
 
 #[test]
 fn a_line_charts_area_chunks_meet_on_whole_device_pixels_at_a_fractional_scale() {
-    // At 1.5 a whole logical pixel is half a device one every other time,
-    // so the seams the cuts hide stayed, fainter. Kit reads the display
-    // scale (`env.scale`, C127) and cuts on whole device pixels.
-    let (core, w) = lua_app_at(
+    // At 1.5× every other whole logical pixel lands on half a device
+    // pixel. Canvas snaps cuts in device coordinates where space permits.
+    let (mut core, w) = lua_app_at(
         r#"
         local cols = { t = {}, a = {} }
         for i = 1, 300 do cols.t[i], cols.a[i] = i, 50 + 30 * math.sin(i / 9) end
@@ -2233,22 +2410,21 @@ fn a_line_charts_area_chunks_meet_on_whole_device_pixels_at_a_fractional_scale()
         1.5,
     );
     assert!(w.is_empty(), "{w:#?}");
-    let nodes = core.nodes();
-    let polys: Vec<_> = nodes
-        .iter()
-        .filter(|n| n.kind == kui_core::NodeKind::Polygon)
-        .collect();
+    let polys = kui_core::testing::quads_of(&mut core, kui_core::QuadKind::Fragment);
     assert!(
         polys.len() > 10,
         "the area is cut into polygons: {}",
         polys.len()
     );
-    let left = polys.iter().map(|p| p.rect.x).fold(f32::MAX, f32::min);
+    let left = polys
+        .iter()
+        .map(|p| p.rect.x / 1.5)
+        .fold(f32::MAX, f32::min);
     // Each chunk but the first starts where the one before ended: its box
     // is a logical pixel out, and that start lands on a whole device pixel.
     let starts: Vec<f32> = polys
         .iter()
-        .map(|p| p.rect.x + 1.0)
+        .map(|p| p.rect.x / 1.5 + 1.0)
         .filter(|x| *x > left + 1.5)
         .collect();
     assert!(starts.len() > 10);
@@ -2290,7 +2466,7 @@ fn a_charts_floats_are_cut_at_the_scroller_it_sits_in() {
             row { key = "top", label = "top", width = "grow", height = 60 },
             column { key = "list", width = "grow", height = 200, scroll_y = true,
               column { width = "grow", height = 100 },
-              component("kit/line_chart", { data = ch, x = "t", height = 160, on_hover = { kind = "hover" },
+              component("kit/line_chart", { data = ch, x = "t", height = 160, area = true, on_hover = { kind = "hover" },
                 series = { { field = "a", name = "A" } } }),
               column { width = "grow", height = 300 } } }
         end
@@ -3859,7 +4035,7 @@ fn under_reduced_motion_a_switch_knob_jumps() {
 fn a_line_chart_breaks_its_line_at_a_gap_and_keeps_its_window() {
     // The line comes from the channel's reduction (C95) now: a value that
     // is no number breaks it, and the window's start is a binary search.
-    let (core, w) = lua_app(
+    let (mut core, w) = lua_app(
         r#"
         local t, a = {}, {}
         for i = 1, 200 do t[i] = i; a[i] = 50 + 30 * math.sin(i / 9) end
@@ -3867,7 +4043,7 @@ fn a_line_chart_breaks_its_line_at_a_gap_and_keeps_its_window() {
         local ch = channel({ t = t, a = a })
         function view(env)
           return column { width = 600, height = "grow",
-            component("kit/line_chart", { data = ch, x = "t", window = 150, height = 160,
+            component("kit/line_chart", { data = ch, x = "t", window = 150, height = 160, area = true,
               series = { { field = "a", name = "A" } } }) }
         end
         "#,
@@ -3882,6 +4058,22 @@ fn a_line_chart_breaks_its_line_at_a_gap_and_keeps_its_window() {
         .collect();
     assert_eq!(runs.len(), 2, "two runs either side of the gap: {runs:?}");
     let (a, b) = (runs[0], runs[1]);
+    assert_eq!(
+        core.nodes()
+            .iter()
+            .filter(|n| n.kind == kui_core::NodeKind::Canvas)
+            .count(),
+        1
+    );
+    let gap = (a.x + a.w + b.x) * 0.5;
+    let fills = kui_core::testing::quads_of(&mut core, kui_core::QuadKind::Fragment);
+    assert!(fills.iter().any(|q| q.rect.x < gap) && fills.iter().any(|q| q.rect.x > gap));
+    assert!(
+        fills
+            .iter()
+            .all(|q| q.rect.x + q.rect.w <= gap || q.rect.x >= gap),
+        "no fill through the missing sample"
+    );
     assert!(
         a.x + a.w <= b.x + 1.0 || b.x + b.w <= a.x + 1.0,
         "side by side, not overlapping: {runs:?}"
@@ -5322,7 +5514,7 @@ fn readout_rig() -> LuaRig {
         function view(env)
           return column { width = 640, height = "grow", pad = 20, gap = 8,
             component("kit/button", { label = "Before" }),
-            component("kit/line_chart", { data = ch, x = "t", height = 160, focusable = true,
+            component("kit/line_chart", { data = ch, x = "t", height = 160, area = true, focusable = true,
               series = { { field = "a", name = "A" }, { field = "b", name = "B" } } }) }
         end
         "#,
@@ -5338,6 +5530,294 @@ fn readout(r: &mut LuaRig) -> Option<String> {
             n.live != kui_core::Live::Off && n.name.as_deref().is_some_and(|s| s.contains(", A "))
         })
         .and_then(|n| n.name.clone())
+}
+
+#[test]
+fn a_line_chart_keeps_interpolation_neighbours_out_of_the_scale_and_selection() {
+    use kui_core::{InputEvent, Role, Vec2};
+    for range in ["x_min=0.1, x_max=3.9", "x_min=1, x_max=3"] {
+        let mut r = LuaRig::new(&format!(
+            r#"
+            local ch = channel {{ t={{0,1,2,3,4}}, y={{1e10,1,2,3,-1e10}} }}
+            function view(env)
+              return column {{ width=640, height="grow",
+                component("kit/line_chart", {{ data=ch, x="t", {range}, area=true, focusable=true,
+                  y_unit="V", series={{ {{field="y", name="A"}} }} }}) }}
+            end
+            "#
+        ));
+        r.frames(4);
+        assert!(r.warnings.is_empty(), "{:#?}", r.warnings);
+        assert!(!r.core.output().0.fragments.is_empty(), "area should draw");
+        let tree = r.core.access_tree();
+        let slider = tree.nodes.iter().find(|n| n.role == Role::Slider).unwrap();
+        assert_eq!((slider.min, slider.max), (Some(1.), Some(3.)));
+        assert_eq!(slider.value.as_deref(), Some("3, A 3 V"));
+        assert!(tree.nodes.iter().any(|n| n.name.as_deref() == Some("2 V")));
+        let plot = slider.rect;
+        for (pos, expected) in [(0.01, "1, A 1 V"), (0.99, "3, A 3 V")] {
+            let ev = r.core.handle_input(InputEvent::CursorMoved(Vec2::new(
+                plot.x + pos * plot.w,
+                plot.y + plot.h / 2.,
+            )));
+            r.route(ev);
+            r.frames(3);
+            assert_eq!(readout(&mut r).as_deref(), Some(expected));
+        }
+        assert!(r.warnings.is_empty(), "{:#?}", r.warnings);
+    }
+}
+
+#[test]
+fn a_line_chart_draws_between_samples_without_exposing_invisible_rows() {
+    let mut r = LuaRig::new(
+        r#"
+        local ch = channel { t={0,1}, y={100,200} }
+        function view(env)
+          return column { width=640, height="grow",
+            component("kit/line_chart", { data=ch, x="t", x_min=0.4, x_max=0.6, area=true,
+              focusable=true, series={{field="y", name="A"}} }) }
+        end
+        "#,
+    );
+    r.frames(4);
+    assert!(r.warnings.is_empty(), "{:#?}", r.warnings);
+    assert!(!r.core.output().0.fragments.is_empty());
+    assert!(
+        !r.core
+            .access_tree()
+            .nodes
+            .iter()
+            .any(|n| n.role == kui_core::Role::Slider)
+    );
+    assert!(r.node(|n| n.label.as_deref() == Some("over")).is_none());
+}
+
+#[test]
+fn a_line_chart_snaps_between_distant_equal_width_ranges() {
+    let mut rig = LuaRig::new(
+        r#"
+        local ch = channel {t={0,1,2,3}, y={0,1,10000000000,10000000001}}
+        function view(env)
+            local first = env.now >= 2 and env.now < 3 and 2 or 0
+            return column { width=640,height="grow",
+              component("kit/line_chart",{data=ch,x="t",area=true,height=160,
+                x_min=first,x_max=first+1,series={{field="y",name="A",color=0xff0000ff}}})}
+        end
+        "#,
+    );
+    for time in [1., 1.1, 2., 2.1, 3., 3.1] {
+        rig.core.set_time(time);
+        rig.frames(1);
+        assert!(rig.warnings.is_empty(), "{:?}", rig.warnings);
+        assert!(!rig.core.output().0.fragments.is_empty());
+    }
+}
+
+#[test]
+fn a_fractional_chart_window_excludes_rows_rounded_onto_the_left_edge() {
+    let mut rig = LuaRig::new(
+        r#"
+        local t = 1700000000000000
+        local ch = channel { t={t-2,t-1,t}, y={10000,1,2} }
+        function view(env)
+          return column { width=640, height="grow",
+            component("kit/line_chart", { data=ch, x="t", window=1.9,
+              focusable=true, series={{field="y",name="A"}} }) }
+        end
+        "#,
+    );
+    rig.frames(4);
+    assert!(rig.warnings.is_empty(), "{:?}", rig.warnings);
+    let tree = rig.core.access_tree();
+    let slider = tree
+        .nodes
+        .iter()
+        .find(|n| n.role == kui_core::Role::Slider)
+        .unwrap();
+    assert_eq!((slider.min, slider.max), (Some(1.), Some(2.)));
+}
+
+#[test]
+fn chart_hover_agrees_with_projection_across_integer_precision_boundaries() {
+    for (times, bounds, expected) in [
+        (
+            "2^52-2.5,2^52-2,2^52-1.5,2^52-1,2^52",
+            "window=1.5,",
+            "4503599627370495, A 4",
+        ),
+        (
+            "math.maxinteger-4,math.maxinteger-3,math.maxinteger-2,math.maxinteger-1,math.maxinteger",
+            "x_min=math.maxinteger-3, x_max=2.0^63,",
+            "9223372036854775806, A 4",
+        ),
+        (
+            "T,T+1,T+2,T+3,T+4",
+            "window=1.5,",
+            "1152921504606846980, A 5",
+        ),
+        (
+            "T*1.0,(T+256)*1.0,(T+512)*1.0,(T+768)*1.0,(T+1024)*1.0",
+            "x_min=T+120, x_max=T+768,",
+            "1152921504606847488, A 3",
+        ),
+        (
+            "1700000000000,1700000000001,1700000000002,1700000000003,1700000000004",
+            "",
+            "1700000000002, A 3",
+        ),
+        (
+            "0,50000000000000000,100000000000000000,150000000000000000,200000000000000000",
+            "x_min=0.0, x_max=2e17,",
+            "100000000000000000, A 3",
+        ),
+        (
+            "math.mininteger, math.mininteger+1, math.mininteger+2, math.mininteger+3, math.mininteger+4",
+            "window=10,",
+            "-9223372036854775806, A 3",
+        ),
+        (
+            "9007199254740991,9007199254740992,9007199254740993,9007199254740994,9007199254740995",
+            "x_min=9007199254740991.0, x_max=9007199254740995,",
+            "9007199254740993, A 3",
+        ),
+        ("-1e308,-5e307,0,5e307,1e308", "", "0, A 3"),
+        (
+            "-1.7e308,-1.675e308,-1.65e308,-1.6e308,-1.5e308",
+            "window=1e308,",
+            "-1.65e+308, A 3",
+        ),
+        (
+            "-5000000000000000000,-1,0,1,5000000000000000000",
+            "",
+            "0, A 3",
+        ),
+    ] {
+        let mut rig = LuaRig::new(
+            &r#"
+            local T=1152921504606846976
+            local ch=channel{ t={TIMES}, y={1,2,3,4,5} }
+            function view(env)
+              return column{width=640,height="grow",
+                component("kit/line_chart",{data=ch,x="t",BOUNDS focusable=true,
+                  series={{field="y",name="A"}}})}
+            end
+        "#
+            .replace("TIMES", times)
+            .replace("BOUNDS", bounds),
+        );
+        rig.frames(4);
+        let plot = rig
+            .node(|n| n.label.as_deref() == Some("plot"))
+            .unwrap()
+            .rect;
+        let events = rig
+            .core
+            .handle_input(kui_core::InputEvent::CursorMoved(kui_core::Vec2::new(
+                plot.x + plot.w / 2.,
+                plot.y + plot.h / 2.,
+            )));
+        rig.route(events);
+        rig.frames(3);
+        assert!(rig.warnings.is_empty(), "{:?}", rig.warnings);
+        assert_eq!(readout(&mut rig).as_deref(), Some(expected));
+    }
+}
+
+#[test]
+fn a_line_chart_preserves_integer_timestamp_spacing_below_double_precision() {
+    for (step, bounds) in [(1i64, ""), (64, ""), (64, "x_min=t*1.0,x_max=(t+256)*1.0,")] {
+        let mut r = LuaRig::new(
+            &r#"
+        local t = 1700000000000000000
+        local ch = channel { t={t,t+STEP,t+4*STEP}, y={1,2,1} }
+        function view(env)
+          return column { width=640, height="grow",
+            component("kit/line_chart", { data=ch, x="t", area=true, focusable=true, BOUNDS
+              series={{field="y", name="A", color=0xff0000ff}} }) }
+        end
+        "#
+            .replace("STEP", &step.to_string())
+            .replace("BOUNDS", bounds),
+        );
+        r.frames(4);
+        assert!(r.warnings.is_empty(), "{:#?}", r.warnings);
+        let plot = r.node(|n| n.label.as_deref() == Some("plot")).unwrap().rect;
+        let dl = r.core.output().0;
+        let line = dl
+            .quads
+            .iter()
+            .find(|q| {
+                q.kind == kui_core::QuadKind::Segment && q.color == kui_core::Color::hex(0xff0000ff)
+            })
+            .unwrap();
+        assert!((line.segment_ends()[2] - plot.x - plot.w * 0.25).abs() < 1.);
+        assert!(!dl.fragments.is_empty());
+        let first = r
+            .core
+            .handle_input(kui_core::InputEvent::CursorMoved(kui_core::Vec2::new(
+                plot.x + plot.w * 0.05,
+                plot.y + plot.h / 2.,
+            )));
+        r.route(first);
+        r.frames(3);
+        assert_eq!(readout(&mut r).as_deref(), Some("1700000000000000000, A 1"));
+        let ev = r
+            .core
+            .handle_input(kui_core::InputEvent::CursorMoved(kui_core::Vec2::new(
+                plot.x + plot.w * 0.25,
+                plot.y + plot.h / 2.,
+            )));
+        r.route(ev);
+        r.frames(3);
+        assert_eq!(
+            readout(&mut r),
+            Some(format!("{}, A 2", 1_700_000_000_000_000_000i64 + step))
+        );
+        assert!(r.warnings.is_empty(), "{:#?}", r.warnings);
+    }
+}
+
+#[test]
+fn a_line_chart_handles_a_single_epoch_sample_and_adjacent_y_values() {
+    for (times, values) in [
+        ("1700000000000000000", "1"),
+        ("1700000000000000000,1700000000000000001", "1,2"),
+        ("0,1", "1.5,1.5000000000000002"),
+        ("0,1.7976931348623157e308", "1,2"),
+        ("-1.7976931348623157e308,0", "1,2"),
+    ] {
+        let mut r = LuaRig::new(&format!(
+            r#"
+            local ch = channel {{ t={{{times}}}, y={{{values}}} }}
+            function view(env)
+              return column {{ width=640, height="grow",
+                component("kit/line_chart", {{ data=ch, x="t", area=true, height=160,
+                  series={{ {{field="y", name="A"}} }} }}) }}
+            end
+            "#
+        ));
+        r.frames(4);
+        assert!(r.warnings.is_empty(), "{:#?}", r.warnings);
+        assert_eq!(!r.core.output().0.fragments.is_empty(), times.contains(','));
+    }
+}
+
+#[test]
+fn a_line_chart_can_fill_a_window_next_to_a_distant_outlier() {
+    let mut r = LuaRig::new(
+        r#"
+        local ch = channel { t={0,1,2}, y={1e10,0,1} }
+        function view(env)
+          return column { width=640, height="grow",
+            component("kit/line_chart", { data=ch, x="t", window=1, area=true,
+              series={{field="y", name="A"}} }) }
+        end
+        "#,
+    );
+    r.frames(4);
+    assert!(r.warnings.is_empty(), "{:#?}", r.warnings);
+    assert!(!r.core.output().0.fragments.is_empty());
 }
 
 #[test]
@@ -5621,6 +6101,45 @@ fn a_sparklines_unchanged_samples_stay_at_the_same_height_as_the_range_wobbles()
 }
 
 #[test]
+fn a_line_chart_keeps_finite_samples_when_rounding_or_padding_would_overflow() {
+    use kui_core::{Color, QuadKind, testing::quads_of};
+    for values in [
+        "1e308,1.797e308",
+        "-1.797e308,-1e308",
+        "-8e307,8e307",
+        "-1.7e308,1.7e308",
+        "1.7976931348623157e308,1.7976931348623157e308",
+    ] {
+        let mut rig = LuaRig::new(&format!(
+            r#"
+            local ch = channel {{ t={{0,1}}, y={{{values}}} }}
+            function view(env)
+              return column {{ width=640, height="grow",
+                component("kit/line_chart", {{ data=ch, x="t", height=160,
+                  series={{ {{field="y", name="A", color=0xff0000ff}} }} }}) }}
+            end
+            "#
+        ));
+        rig.frames(4);
+        assert!(rig.warnings.is_empty(), "{values}: {:?}", rig.warnings);
+        let segments = quads_of(&mut rig.core, QuadKind::Segment);
+        let line = segments
+            .iter()
+            .find(|q| q.color == Color::hex(0xff0000ff))
+            .unwrap_or_else(|| panic!("missing line for {values}"));
+        let [x0, y0, x1, y1] = line.segment_ends();
+        assert!(
+            x1 - x0 > 300. && y0.is_finite() && y1.is_finite(),
+            "{values}: {line:?}"
+        );
+        let (a, b) = values.split_once(',').unwrap();
+        if a != b {
+            assert!(y0 - y1 > 70., "{values}: {line:?}");
+        }
+    }
+}
+
+#[test]
 fn a_sparkline_keeps_its_scale_with_large_finite_values() {
     use kui_core::{QuadKind, testing::quads_of};
 
@@ -5737,10 +6256,33 @@ fn slide_of(core: &Core) -> Option<String> {
         .find_map(|n| n.label.filter(|l| l.starts_with("slide") && l.len() > 5))
 }
 
+#[test]
+fn a_live_chart_snaps_across_a_gap_and_resumes_sliding() {
+    let mut r = rig();
+    let mut ch = live_samples(None, 8);
+    for (i, n) in [8, 9, 10, 40, 41].into_iter().enumerate() {
+        ch = live_samples(Some(&ch), n);
+        r.core.set_time(i as f64 + 1.);
+        r.frame(|ui| {
+            ui.with(NodeSpec::column().size(700., 300.), |ui| {
+                kit::LineChart::new(ch.clone(), "t", vec![kit::Series::new("a", "A")])
+                    .window(10.)
+                    .area(true)
+                    .place(ui);
+            });
+        });
+        let ev = r.core.take_pending_events();
+        r.exts.route(ev, |_| {});
+        if n >= 10 {
+            assert_eq!(slide_of(&r.core).is_some(), n != 40, "latest timestamp {n}");
+        }
+    }
+}
+
 /// A live line chart scrolls between samples instead of stepping: each
 /// sample starts a slide of its content (a keyframe cycle of the core's,
 /// keyed by the sample) from a sample's width right of its place to its
-/// place, the frames between run no view (the fill is replayed), and a
+/// place. Without a pointer the frames between replay the fill, and a
 /// window that stops moving stops asking for frames once its slide ends.
 /// A pointer held still over it keeps its crosshair at the pointer while
 /// the readout names whichever sample slides under it. Under reduced
@@ -5780,6 +6322,8 @@ fn a_live_line_chart_slides_between_samples_and_its_crosshair_stays_at_a_still_p
             ch = live_samples(Some(&ch), n);
         }
         frame(&mut r, &ch, t, &mut answers);
+        frame(&mut r, &ch, t + 0.005, &mut answers);
+        assert_eq!(answers.last(), Some(&Some(FillAnswer::Replayed)));
         let plot = r
             .core
             .nodes()
@@ -5812,8 +6356,7 @@ fn a_live_line_chart_slides_between_samples_and_its_crosshair_stays_at_a_still_p
             !reduced,
             "a slide while samples come (reduced {reduced}): {slide:?}"
         );
-        // Between two samples: no view runs, and under full motion the
-        // core owes the frames of the slide.
+        // Between two samples the hovered row changes as the line moves.
         // The line's segments, where they are drawn: their mean x moves
         // left as the slide runs, and stays under reduced motion.
         let line_x = |core: &mut Core| {
@@ -5823,8 +6366,10 @@ fn a_live_line_chart_slides_between_samples_and_its_crosshair_stays_at_a_still_p
         answers.clear();
         frame(&mut r, &ch, t + 0.04, &mut answers);
         let early = line_x(&mut r.core);
+        let early_row = live_readout(&mut r.core).unwrap();
         frame(&mut r, &ch, t + 0.07, &mut answers);
         let later = line_x(&mut r.core);
+        assert_eq!(early_row == live_readout(&mut r.core).unwrap(), reduced);
         if reduced {
             assert_eq!(early, later, "nothing slides under reduced motion");
         } else {
@@ -5833,10 +6378,9 @@ fn a_live_line_chart_slides_between_samples_and_its_crosshair_stays_at_a_still_p
                 "the content slides left between samples: {early} → {later}"
             );
         }
-        assert!(
-            answers.iter().all(|a| *a == Some(FillAnswer::Replayed)),
-            "no view between samples: {answers:?}"
-        );
+        if reduced {
+            assert!(answers.iter().all(|a| *a == Some(FillAnswer::Replayed)));
+        }
         assert_eq!(
             r.core.animating(),
             !reduced,
@@ -5905,6 +6449,7 @@ fn a_live_line_chart_slides_between_samples_and_its_crosshair_stays_at_a_still_p
         // is owed.
         frame(&mut r, &ch, t + 0.5, &mut answers);
         frame(&mut r, &ch, t + 0.6, &mut answers);
+        assert_eq!(answers.last(), Some(&Some(FillAnswer::Replayed)));
         assert!(
             !r.core.animating(),
             "a paused chart asks for no frames (reduced {reduced})"
@@ -7540,4 +8085,240 @@ fn kit_retires_only_unmounted_instances_and_closed_windows() {
     assert_eq!(count(), 1);
     exts.forget_window(b.env.window.id);
     assert_eq!(count(), 0);
+}
+
+#[test]
+fn a_readout_dot_tracks_the_stroke_without_stretching_during_a_range_glide() {
+    use kui_core::{Color, InputEvent, QuadKind, Vec2};
+    let mut r = LuaRig::new(
+        r#"
+        local full = channel {t={0,1,2}, y={0,50,100}}
+        local half = channel {t={0,1,2}, y={0,50,0}}
+        function view(env)
+          return column {width=640, height="grow",
+            component("kit/line_chart", {data=shrink and half or full, x="t", gutter=50, focusable=true,
+              area=true, height=160, series={{field="y", name="A", color=0xff0000ff}}})}
+        end
+        "#,
+    );
+    r.core.set_time(1.);
+    r.frames(4);
+    let plot = r.node(|n| n.label.as_deref() == Some("plot")).unwrap().rect;
+    let px = plot.x + plot.w * 0.5;
+    let events = r.core.handle_input(InputEvent::CursorMoved(Vec2::new(
+        px,
+        plot.y + plot.h * 0.5,
+    )));
+    r.route(events);
+    r.frames(3);
+    assert_eq!(readout(&mut r).as_deref(), Some("1, A 50"));
+    r.app.globals().set("shrink", true).unwrap();
+    for t in [2., 2.08, 2.12, 2.3] {
+        r.core.set_time(t);
+        r.frames(1);
+        let dot = quads_sized(&mut r.core, 7., 7.)[0];
+        let dl = r.core.output().0;
+        let stroke = dl
+            .quads
+            .iter()
+            .find(|q| q.kind == QuadKind::Segment && q.color == Color::hex(0xff0000ff))
+            .unwrap();
+        let [_, _, x, y] = stroke.segment_ends();
+        let transform = dl.clip_of(stroke).transform;
+        let sample = transform.apply(Vec2::new(x, y));
+        assert_eq!(transform.sy < 1., t < 2.24);
+        assert_eq!(dl.clip_of(&dot).transform.sy, 1.);
+        assert!((dot.rect.x + 3.5 - px).abs() < 0.6);
+        assert!(
+            (dot.rect.y + 3.5 - sample.y).abs() < 1.,
+            "at {t}: {dot:?} {sample:?}"
+        );
+    }
+    assert!(r.warnings.is_empty(), "{:?}", r.warnings);
+}
+
+#[test]
+fn area_and_stroke_share_the_visible_top_during_a_range_glide() {
+    let mut r = LuaRig::new(
+        r#"
+        local ch = channel {t={0,1,2}, y={60,0,40}}
+        left = 0
+        function view(env)
+          return column {width=640, height="grow",
+            component("kit/line_chart", {data=ch, x="t", x_min=left, x_max=2,
+              area=true, height=160, series={{field="y", name="A", color=0xff0000ff}}})}
+        end
+    "#,
+    );
+    r.core.set_time(1.);
+    r.frames(4);
+    r.app.globals().set("left", 0.1).unwrap();
+    for t in [2., 2.12] {
+        r.core.set_time(t);
+        r.frames(1);
+        assert!(r.warnings.is_empty(), "{:?}", r.warnings);
+        let dl = r.core.output().0;
+        let stroke = dl
+            .quads
+            .iter()
+            .find(|q| {
+                q.kind == kui_core::QuadKind::Segment && q.color == kui_core::Color::hex(0xff0000ff)
+            })
+            .unwrap();
+        let area = dl
+            .quads
+            .iter()
+            .find(|q| q.kind == kui_core::QuadKind::Fragment)
+            .unwrap();
+        let clip = dl.clip_of(area);
+        let line_clip = dl.clip_of(stroke);
+        assert!(
+            line_clip.transform.sy < 1.,
+            "expected an active range glide"
+        );
+        assert!(
+            clip.visible().y <= line_clip.visible().y + 1.,
+            "fill clipped before line at {t}: {clip:?} {line_clip:?}"
+        );
+    }
+}
+
+#[test]
+fn a_y_only_revision_preserves_the_live_charts_slide_clock() {
+    use kui_core::{Color, InputEvent, QuadKind, Vec2};
+    let mut r = LuaRig::new(
+        r#"
+        local feeds = {}
+        for n = 4, 7 do
+          local t, y = {}, {}
+          for x = 0, math.min(n, 6) do
+            t[x+1], y[x+1] = x, x == 4 and (n == 7 and 50 or 100) or 0
+          end
+          feeds[n] = channel {t=t, y=y}
+        end
+        function on_event(ev) if ev.kind == "picked" then hovered = ev.hover.row end end
+        function view(env)
+          return column {width=640, height="grow",
+            component("kit/line_chart", {data=feeds[feed], x="t", window=4, gutter=50, focusable=true,
+              area=true, on_hover={kind="picked"}, series={{field="y", name="A", color=0xff0000ff}}})}
+        end
+        "#,
+    );
+    for (time, feed) in [(1., 4), (1.1, 5), (1.2, 6)] {
+        r.app.globals().set("feed", feed).unwrap();
+        r.core.set_time(time);
+        r.frames(3);
+    }
+    let plot = r.node(|n| n.label.as_deref() == Some("plot")).unwrap().rect;
+    let center = plot.x + plot.w * 0.5;
+    let events = r.core.handle_input(InputEvent::CursorMoved(Vec2::new(
+        center,
+        plot.y + plot.h * 0.5,
+    )));
+    r.route(events);
+    // The last sample started a 95 ms slide at 1.2. Change only the
+    // height of the peak at x=4, first mid-slide and then after it ends.
+    for (time, feed, expected) in [(1.26, 7, "4, A 50"), (1.55, 6, "4, A 100")] {
+        r.app.globals().set("feed", feed).unwrap();
+        r.core.set_time(time);
+        r.frames(3);
+        assert_eq!(readout(&mut r).as_deref(), Some(expected));
+        assert_eq!(r.app.globals().get::<i64>("hovered").unwrap(), 4);
+        let dl = r.core.output().0;
+        let rise = dl
+            .quads
+            .iter()
+            .find(|q| {
+                q.kind == QuadKind::Segment
+                    && q.color == Color::hex(0xff0000ff)
+                    && q.segment_ends()[1] > q.segment_ends()[3]
+            })
+            .unwrap();
+        let [_, _, x, y] = rise.segment_ends();
+        let peak = dl.clip_of(rise).transform.apply(Vec2::new(x, y));
+        let remaining = (1. - (time - 1.2) / 0.095).max(0.) as f32;
+        let wanted = center + remaining * plot.w / 4.;
+        assert!(
+            (peak.x - wanted).abs() < 1.,
+            "at {time}: {peak:?} vs {wanted}"
+        );
+    }
+    assert!(r.warnings.is_empty(), "{:?}", r.warnings);
+}
+
+#[test]
+fn sliding_at_the_leftmost_finite_time_keeps_the_axis_visible() {
+    let mut rig = LuaRig::new(
+        r#"
+        local xs = {-1.7e308, -1.65e308, -1.6e308, -1.5e308}
+        local feeds = {}
+        for i=2,4 do
+          local t = {table.unpack(xs, 1, i)}
+          feeds[i] = channel { t=t, y=t }
+        end
+        function view(env)
+          return column {width=640, height="grow",
+            component("kit/line_chart", {data=feeds[last], x="t", x_unit="s",
+              window=1e308, series={{field="y", name="A"}}})}
+        end
+        "#,
+    );
+    for (t, last) in [(1., 2), (1.1, 3), (1.2, 4), (1.5, 4)] {
+        rig.core.set_time(t);
+        rig.app.globals().set("last", last).unwrap();
+        rig.frames(3);
+        assert!(rig.warnings.is_empty(), "{:?}", rig.warnings);
+        assert!(
+            rig.core
+                .nodes()
+                .iter()
+                .any(|n| n.text.as_deref().is_some_and(|s| s.ends_with(" s"))),
+            "no x labels at {t}"
+        );
+    }
+}
+
+#[test]
+fn a_paused_chart_never_restarts_a_skipped_or_cancelled_slide() {
+    let mut r = rig();
+    let normal = r.core.env.system;
+    let mut ch = live_samples(None, 8);
+    for (time, n, window, reduced, slides) in [
+        (1., 8, Some(10.), false, false),
+        (1.1, 9, Some(10.), false, false),
+        (1.2, 10, Some(10.), false, true),
+        // The jump lands immediately. Widening the window later is not a new sample.
+        (1.3, 40, Some(10.), false, false),
+        (2., 40, Some(50.), false, false),
+        (2.1, 41, Some(50.), false, true),
+        // Cancelling a slide by either route also leaves the sample at rest.
+        (2.2, 41, Some(50.), true, false),
+        (3., 41, Some(50.), false, false),
+        (3.1, 42, Some(50.), false, true),
+        (3.2, 42, None, false, false),
+        (4., 42, Some(50.), false, false),
+    ] {
+        if n != ch.len() {
+            ch = live_samples(Some(&ch), n);
+        }
+        if reduced {
+            reduce_motion(&mut r.core);
+        } else {
+            r.core.set_system(normal);
+        }
+        r.core.set_time(time);
+        r.frame(|ui| {
+            ui.with(NodeSpec::column().size(700., 300.), |ui| {
+                let mut chart =
+                    kit::LineChart::new(ch.clone(), "t", vec![kit::Series::new("a", "A")]);
+                if let Some(span) = window {
+                    chart = chart.window(span);
+                }
+                chart.place(ui);
+            });
+        });
+        let events = r.core.take_pending_events();
+        r.exts.route(events, |_| {});
+        assert_eq!(slide_of(&r.core).is_some(), slides, "at {time}");
+    }
 }
