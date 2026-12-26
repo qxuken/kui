@@ -8,7 +8,7 @@ use std::sync::{
 use std::time::Duration;
 
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
-use cpal::{Device, Host, SampleFormat, SupportedStreamConfig};
+use cpal::{Device, Host, SupportedStreamConfig};
 pub use cpal::{Error, ErrorKind};
 use kira::backend::cpal::cpal;
 
@@ -248,21 +248,7 @@ impl PcmStream {
                 }
             }};
         }
-        let (queue, stream) = match supported.sample_format() {
-            SampleFormat::F32 => build!(f32),
-            SampleFormat::F64 => build!(f64),
-            SampleFormat::I8 => build!(i8),
-            SampleFormat::I16 => build!(i16),
-            SampleFormat::I24 => build!(cpal::I24),
-            SampleFormat::I32 => build!(i32),
-            SampleFormat::I64 => build!(i64),
-            SampleFormat::U8 => build!(u8),
-            SampleFormat::U16 => build!(u16),
-            SampleFormat::U24 => build!(cpal::U24),
-            SampleFormat::U32 => build!(u32),
-            SampleFormat::U64 => build!(u64),
-            _ => return Err(ErrorKind::UnsupportedConfig.into()),
-        };
+        let (queue, stream) = super::pcm::with_format!(supported.sample_format(), build);
         stream.play()?;
         Ok(Self {
             _stream: stream,

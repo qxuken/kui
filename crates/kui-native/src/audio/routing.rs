@@ -43,7 +43,7 @@ impl OutputRoute {
 
 pub(super) enum Playback {
     System(kira::DefaultBackend),
-    Opening(cpal::Device, cpal::StreamConfig),
+    Opening(cpal::Device, cpal::SupportedStreamConfig),
     Selected {
         _stream: cpal::Stream,
         failed: Arc<OnceLock<Error>>,
@@ -71,8 +71,8 @@ impl Backend for Playback {
             }
             Target::Device(id) => {
                 let device = stream::resolve(Direction::Output, Some(&id))?;
-                let config = device.default_output_config()?.config();
-                Ok((Self::Opening(device, config), config.sample_rate))
+                let config = device.default_output_config()?;
+                Ok((Self::Opening(device, config), config.sample_rate()))
             }
         }
     }
@@ -83,20 +83,48 @@ impl Backend for Playback {
             Self::Opening(device, config) => {
                 let failed = Arc::new(OnceLock::new());
                 let report = failed.clone();
-                let channels = config.channels;
-                let stream = device.build_output_stream(
-                    *config,
-                    move |data: &mut [f32], _| {
-                        renderer.on_start_processing();
-                        renderer.process(data, channels);
-                    },
-                    move |e| {
-                        if !matches!(e.kind(), ErrorKind::Xrun | ErrorKind::RealtimeDenied) {
-                            let _ = report.set(e);
-                        }
-                    },
-                    Some(Duration::from_secs(5)),
-                )?;
+                let channels = config.channels();
+                let on_error = move |e: Error| {
+                    if !matches!(e.kind(), ErrorKind::Xrun | ErrorKind::RealtimeDenied) {
+                        let _ = report.set(e);
+                    }
+                };
+                let timeout = Some(Duration::from_secs(5));
+                // Kira renders f32. Render directly into float hardware
+                // buffers and convert other formats in preallocated blocks.
+                macro_rules! build {
+                    ($ty:ty) => {{
+                        let mut scratch = vec![0.; 256 * channels as usize];
+                        device.build_output_stream(
+                            config.config(),
+                            move |data: &mut [$ty], _| {
+                                renderer.on_start_processing();
+                                for block in data.chunks_mut(scratch.len()) {
+                                    let samples = &mut scratch[..block.len()];
+                                    renderer.process(samples, channels);
+                                    for (out, &sample) in block.iter_mut().zip(samples.iter()) {
+                                        *out = super::pcm::encode(sample);
+                                    }
+                                }
+                            },
+                            on_error,
+                            timeout,
+                        )?
+                    }};
+                }
+                let stream = if config.sample_format() == cpal::SampleFormat::F32 {
+                    device.build_output_stream(
+                        config.config(),
+                        move |data: &mut [f32], _| {
+                            renderer.on_start_processing();
+                            renderer.process(data, channels);
+                        },
+                        on_error,
+                        timeout,
+                    )?
+                } else {
+                    super::pcm::with_format!(config.sample_format(), build)
+                };
                 stream.play()?;
                 *self = Self::Selected {
                     _stream: stream,

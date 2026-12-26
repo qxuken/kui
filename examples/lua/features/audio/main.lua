@@ -63,7 +63,16 @@ end
 function update(msg)
   local m = model
   if msg.kind == "stop" then stop()
-  elseif msg.kind == "refresh" then stop() refresh(m)
+  elseif msg.kind == "refresh" then
+    stop("Finding devices…")
+    local result = {kind = "devices"}
+    m.opening = result
+    kui.spawn(function()
+      refresh(result)
+      kui.dispatch(result)
+    end)
+  elseif msg.kind == "devices" and msg == m.opening then
+    m.opening, m.input, m.output, m.note = nil, msg.input, msg.output, msg.note
   elseif msg.kind == "select" then
     stop()
     m[msg.device].id = msg.change.value

@@ -11,6 +11,39 @@ use cpal::Sample;
 use kira::backend::cpal::cpal;
 use rtrb::{Consumer, Producer, RingBuffer};
 
+// Dispatch once when opening the device. Both Kira and raw streams
+// support the same hardware formats.
+macro_rules! with_format {
+    ($format:expr, $build:ident) => {{
+        use cpal::SampleFormat;
+        match $format {
+            SampleFormat::F32 => $build!(f32),
+            SampleFormat::F64 => $build!(f64),
+            SampleFormat::I8 => $build!(i8),
+            SampleFormat::I16 => $build!(i16),
+            SampleFormat::I24 => $build!(cpal::I24),
+            SampleFormat::I32 => $build!(i32),
+            SampleFormat::I64 => $build!(i64),
+            SampleFormat::U8 => $build!(u8),
+            SampleFormat::U16 => $build!(u16),
+            SampleFormat::U24 => $build!(cpal::U24),
+            SampleFormat::U32 => $build!(u32),
+            SampleFormat::U64 => $build!(u64),
+            _ => Err(Error::new(ErrorKind::UnsupportedConfig))?,
+        }
+    }};
+}
+pub(super) use with_format;
+
+pub(super) fn encode<T: cpal::SizedSample + cpal::FromSample<f32>>(sample: f32) -> T {
+    // dasp's integer conversions (especially I24) require [-1, 1).
+    T::from_sample(if T::FORMAT.is_float() {
+        sample
+    } else {
+        sample.min(1.0_f32.next_down())
+    })
+}
+
 enum End {
     Input(Consumer<f32>),
     Output(Producer<f32>),
@@ -187,12 +220,6 @@ where
 {
     let (tx, mut rx) = RingBuffer::new(channels * capacity_frames);
     let (queue, mut meter) = Meter::new(channels, End::Output(tx));
-    // dasp's integer conversions (especially I24) require [-1, 1).
-    let ceiling = if T::FORMAT.is_float() {
-        1.0
-    } else {
-        1.0_f32.next_down()
-    };
     let mut playback_end = cpal::StreamInstant::ZERO;
     (queue, move |data, info| {
         let frames = data.len() / channels;
@@ -214,11 +241,8 @@ where
                 .playback_pending
                 .store(time.callback < playback_end, Relaxed);
             for (i, x) in chunk.into_iter().enumerate() {
-                data[i] = T::from_sample(
-                    meter
-                        .sample(i, if x.is_finite() { x.clamp(-1., 1.) } else { 0. })
-                        .min(ceiling),
-                );
+                let sample = if x.is_finite() { x.clamp(-1., 1.) } else { 0. };
+                data[i] = encode(meter.sample(i, sample));
             }
             read = n;
         }
