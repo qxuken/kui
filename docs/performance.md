@@ -39,7 +39,7 @@ commit, nothing but version strings, read `deep_nesting_64_levels` 25%
 slower and `list_10k_rows_virtual` 15% slower than the commit before it,
 and built with one codegen unit the two agreed within 1%. So read a row
 against another row of the same run, not against a row of a table taken
-at another version. `bench-check.nu` has built both its sides with one
+at another version. `cargo xtask bench-check` has built both its sides with one
 unit since 2026-10-11, after the alpha.55 tag, and the table it prints is
 in one-unit medians, which on the Windows machine read a few percent
 under a lucky 16-unit build's: one unit inlines more.
@@ -181,7 +181,7 @@ non-box replay doors still clone normally. The journal box gains a spare
 event pointer and an optional node index, not another allocation; the
 ordinary `NodeSpec` size and clone implementation are unchanged.
 
-`bench-check.nu 32234fb5` passes all nine guarded core rows. The largest
+`cargo xtask bench-check 32234fb5` passes all nine guarded core rows. The largest
 increase in the full suite was `deep_nesting_64_levels` at +6.1%; run
 alone it read +1.9% with ±2.1% spread. Other guarded increases were at
 most 2.6%. The isolated filter run's script exit is a missing-guards
@@ -227,7 +227,7 @@ diagnostics, focus and accessibility still update every frame.
 `screen_phases` reads begin ~8 µs, placement ~100 µs and finish ~95 µs
 for replay, against finish ~140 µs fresh. The original F284 projection
 of ~100 µs for the entire frame remains a projection, not this result.
-Both complete `bench-check.nu 5a794ae9` runs pass all nine core guards.
+Both complete `cargo xtask bench-check 5a794ae9` runs pass all nine core guards.
 Deep nesting was the largest increase: +2.5% in the first run, +4.7% on
 the final code. Other final guarded rows were within 1%, with a worst
 run-to-run spread of 2.4%. These are not claims that every non-replay
@@ -396,7 +396,7 @@ the bisect, both profiles, the padding experiments and both fixes in
 test with a bound on it, so the next inline field has a number to fail against
 rather than a release audit to wait for. A fat struct is not the only way to
 lose a frame, though, so there is a second guard for the case that test cannot
-see: `nu scripts/bench-check.nu` benches HEAD against the previous `v*` tag in a
+see: `cargo xtask bench-check` benches HEAD against the previous `v*` tag in a
 worktree and fails if one of eight frame benches is more than 10% slower
 (`KUI_BENCH=stream` reads another bench file's rows, unjudged). Both sides are
 built with one codegen unit, so the comparison is between the two refs' code
@@ -692,7 +692,7 @@ Radeon went from 120.0 to 239.8 fps. Median working set went from
 104.8 to 104.9 MiB and private commit from 158.7 to 159.2 MiB.
 
 Editing latency (`cargo bench -p kui-core --bench editing`, divan since
-the alpha.60 pre-tag pass, so `KUI_BENCH=editing nu scripts/bench-check.nu`
+the alpha.60 pre-tag pass, so `KUI_BENCH=editing cargo xtask bench-check`
 reads it): a keystroke into a focused multiline editor — the edit, then
 the full frame it causes, warm caches. Measured 2026-10-22 on a loaded M3
 Pro (an earlier hand-read of the old bench, on the same machine idle, put
@@ -726,10 +726,10 @@ per node.
 
 Layout solver, atlas packer, key scheme, event dispatch, editing,
 measurement, layout events, diagnostics and the Lua binding are covered by
-tests (`cargo test --workspace`; `nu scripts/test.nu` runs the same binaries
+tests (`cargo test --workspace`; `cargo xtask test` runs the same binaries
 side by side, `--node` adds Node's); `npm test` in `packages/kui` covers the
 Node encoder and the corpus scenes. The smoke round
-(`cargo run -p kui-devtools --bin smoke`) opens eight windows at a time. [CHANGELOG.md](../CHANGELOG.md)
+(`cargo xtask smoke`) opens eight windows at a time. [CHANGELOG.md](../CHANGELOG.md)
 lists per release what was added and, separately, what an app can delete.
 
 **Frame allocation tests.** Run the declaration and frame checks with

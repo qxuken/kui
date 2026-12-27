@@ -14,6 +14,7 @@
 import { execFileSync } from 'node:child_process';
 import { readFileSync, writeFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
+import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 // The addon is built before it is loaded: the schema tables below come from
@@ -22,7 +23,9 @@ import { fileURLToPath } from 'node:url';
 // docs/props.md one `npm run gen` late while index.d.ts's `#[napi]` half,
 // read from the type defs the build writes, was current (found while
 // building backlog C17).
-const defsPath = new URL('../../target/napi-type-defs/kui-node', import.meta.url);
+const defsPath = process.env.KUI_NAPI_DEFS
+  ? join(process.env.KUI_NAPI_DEFS, 'kui-node')
+  : new URL('../../target/napi-type-defs/kui-node', import.meta.url);
 let defsSrc;
 try {
   defsSrc = readFileSync(defsPath, 'utf8');
@@ -482,7 +485,7 @@ kui.h's, so its column follows C's: the same function without its
 Each binding's own test pins its column both ways: every spelling here is
 a door there, and every door there is a row here — so a verb added to one
 binding is a row with its other cells, or a red test. Odin's is pinned by
-its generator (\`nu scripts/odin.nu gen --check\`).
+its generator (\`cargo xtask odin gen --check\`).
 
 ${tableOf(
   ['verb', 'C', 'Odin', 'Node', 'Lua', 'description'],
@@ -664,7 +667,7 @@ const menuBlock = [
 // ------------------------------------------------------- the addon surface --
 // napi-rs derives a TypeScript signature for every `#[napi]` item from the
 // Rust one and writes them out; crates/kui-node's build.rs points it at
-// target/napi-type-defs, so any build of the addon leaves them there. That
+// target/napi-type-defs or a private directory for cargo xtask gen. That
 // file is the authority for the generated region of index.d.ts: `Ctx` and
 // `KuiWindow` are 39 shared methods each, generated in Rust by one
 // `core_methods!` list, and this keeps the copy a JS user actually reads from

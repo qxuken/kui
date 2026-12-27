@@ -13,14 +13,14 @@ test that drives its `update` and checks the state, and a picture script.
 | [field-notes](field-notes/) | Notes with checklists in notebooks, kept in sqlite: search, pin, sort, autosave, a confirm before deleting. Lua. | [note](field-notes/shots/field-notes-note.png) · [checklist](field-notes/shots/field-notes-checklist.png) · [search](field-notes/shots/field-notes-search.png) · [delete](field-notes/shots/field-notes-delete.png) · [empty](field-notes/shots/field-notes-empty.png) · [error](field-notes/shots/field-notes-error.png) |
 | [preferences](preferences/) | A settings window (Tidewater, a pretend sync client): sections, every input kind, validation, search across settings, save and revert over TOML. Lua. | [general](preferences/shots/preferences-general.png) · [sync](preferences/shots/preferences-sync.png) · [network](preferences/shots/preferences-network.png) · [invalid](preferences/shots/preferences-invalid.png) · [a bad name](preferences/shots/preferences-named.png) · [notifications](preferences/shots/preferences-notifications.png) · [advanced](preferences/shots/preferences-advanced.png) · [search](preferences/shots/preferences-search.png) · [nothing found](preferences/shots/preferences-nothing.png) · [reverted, with Undo](preferences/shots/preferences-reverted.png) · [reset](preferences/shots/preferences-reset.png) |
 
-Every picture names its skin in `test/shots.nuon`: each sample is shown
+Every picture names its skin in `test/shots.json`: each sample is shown
 in Ledger, Neutral and Phosphor, in the dark appearance unless the entry
 says `appearance: "light"`.
 
 ```bash
 kui run addons/kit/samples/relay                       # any of the four
 cd addons/kit/samples/relay && kui test  # its test; a nonzero exit means a failure
-nu addons/kit/samples/shots.nu                          # every sample's shots/ again (or name some)
+cargo xtask shots                          # every sample's shots/ again (or name some)
 cargo test -p kui-cli --test run sample                 # all four tests, and Watchtower's types
 ```
 

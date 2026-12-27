@@ -13,7 +13,7 @@
 //                                            `cargo build -p kui-node` is never
 //                                            shadowed by a stale release one
 //   - prebuilds/<platform>-<arch>/kui_node.node   a hand-staged package
-//                                            (scripts/collect-prebuild.nu); the
+//                                            (cargo xtask collect-prebuild); the
 //                                            published package has carried no
 //                                            prebuilds/ since the platform
 //                                            packages took them
@@ -91,8 +91,9 @@ function fromPlatformPackage() {
 }
 
 const mtime = (p) => statSync(p).mtimeMs;
+const cargoTarget = process.env.KUI_CARGO_TARGET_DIR || path.join(__dirname, '..', '..', 'target');
 const cargoBuilds = names
-  ? ['release', 'debug'].map((profile) => path.join(__dirname, '..', '..', 'target', profile, names))
+  ? ['release', 'debug'].map((profile) => path.join(cargoTarget, profile, names))
   : [];
 const inRepo = cargoBuilds.filter(existsSync).sort((a, b) => mtime(b) - mtime(a));
 const staged = path.join(__dirname, 'prebuilds', platform, 'kui_node.node');

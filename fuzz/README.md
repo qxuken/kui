@@ -34,9 +34,9 @@ Nightly Rust and cargo-fuzz, on Linux (WSL on Windows) or macOS:
 
 ```sh
 mise install --locked
-mise exec -- nu scripts/toolchain.nu fuzz # install fuzz/rust-toolchain.toml's nightly
-mise exec -- nu scripts/fuzz.nu run scenes --time 600 # one target, ten minutes
-mise exec -- nu scripts/fuzz.nu all --time 300        # every target, five minutes each
+mise exec -- cargo xtask toolchain fuzz # install fuzz/rust-toolchain.toml's nightly
+mise exec -- cargo xtask fuzz run scenes --time 600 # one target, ten minutes
+mise exec -- cargo xtask fuzz all --time 300        # every target, five minutes each
 ```
 
 The `fuzz` workflow (`.github/workflows/fuzz.yml`) runs the same script
@@ -52,7 +52,7 @@ A crash lands in `fuzz/artifacts/<target>/`. Minimize it into a
 regression named after the backlog item that fixes it:
 
 ```sh
-nu scripts/fuzz.nu keep scenes fuzz/artifacts/scenes/crash-<hash> fz7
+cargo xtask fuzz keep scenes fuzz/artifacts/scenes/crash-<hash> fz7
 ```
 
 ## What is kept
@@ -82,5 +82,5 @@ sequence a thread of its own: `reuse::set_fresh` does not empty the
 kept slot.
 
 The target binaries need libFuzzer, so they sit behind the `libfuzzer`
-feature, which only `scripts/fuzz.nu` turns on: a workspace build never
+feature, which only `cargo xtask fuzz` turns on: a workspace build never
 compiles them.

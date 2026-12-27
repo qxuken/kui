@@ -30,5 +30,5 @@ footer, `tabs`, `segmented` with counts and alerts, `search`, `switch`,
 
 ```bash
 cd addons/kit/samples/watchtower && kui test
-nu addons/kit/samples/shots.nu watchtower
+cargo xtask shots watchtower
 ```

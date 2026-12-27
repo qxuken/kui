@@ -64,7 +64,7 @@ headless = ["lua_panel", "lua_kit_spike"]
 name = "bench"
 path = "../../examples/lua/tools/bench.rs"
 
-# Writes packages/lua's type files (`nu scripts/gen.nu` runs it).
+# Writes packages/lua's type files (`cargo xtask gen` runs it).
 [[example]]
 name = "lua-types"
 path = "../../examples/lua/tools/types.rs"

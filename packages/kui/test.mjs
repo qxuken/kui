@@ -10255,7 +10255,7 @@ test('addExtension reports why a library is not a plugin, and keeps nothing', ()
 });
 
 // The whole round trip needs a real plugin, which needs a C compiler, so it
-// runs only where `cargo run -p kui-devtools --bin cbuild` has been run. The C
+// runs only where `cargo xtask cbuild` has been run. The C
 // half of the same check is examples/c/features/slots/host.c's --headless, which CI runs.
 test('a C extension draws the component the view places, and its emit comes back as the view\'s message', (t) => {
   // Where both build scripts leave it, whichever profile was built: on
@@ -10264,7 +10264,7 @@ test('a C extension draws the component the view places, and its emit comes back
   const name = process.platform === 'win32' ? 'panel.dll' : 'panel.so';
   const root = join(dirname(fileURLToPath(import.meta.url)), '..', '..');
   const plugin = ['debug', 'release']
-    .map((p) => join(root, 'target', p, name))
+    .map((p) => join(process.env.KUI_CARGO_TARGET_DIR || join(root, 'target'), p, name))
     .find(existsSync);
   if (!plugin) {
     t.skip(`build examples/c first (no target/*/${name})`);

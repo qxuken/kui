@@ -228,7 +228,7 @@ or icon fails them until its note, guideline or name is written.
 | `M0.md` | The spike that came first: its findings and numbers. |
 
 ```bash
-nu scripts/gen.nu --skip lua,node,odin,book
+cargo xtask gen --skip lua,node,odin,book
 ```
 
 runs both generators (the wrappers, then `build.lua`); `--check` fails on a

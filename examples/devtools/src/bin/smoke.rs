@@ -4,15 +4,15 @@
 //! manifests and owns the `--headless` contract, so the round cannot drift
 //! between a unix host and the Windows runner, which has no bash.
 //!
-//!     cargo run -p kui-devtools --bin smoke                    # windowed: every example, both bases
-//!     cargo run -p kui-devtools --bin smoke -- --frames 300    # longer, for pacing bugs
-//!     cargo run -p kui-devtools --bin smoke -- --only fragment,enter_exit
-//!     cargo run -p kui-devtools --bin smoke -- --release       # the profile that ships
-//!     cargo run -p kui-devtools --bin smoke -- --base light    # one base only
-//!     cargo run -p kui-devtools --bin smoke -- --node          # the Node windows too
-//!     cargo run -p kui-devtools --bin smoke -- --headless      # every headless drive, what CI runs
-//!     cargo run -p kui-devtools --bin smoke -- --headless --list
-//!     cargo run -p kui-devtools --bin smoke -- --jobs 1           # one at a time
+//!     cargo xtask smoke                    # windowed: every example, both bases
+//!     cargo xtask smoke --frames 300    # longer, for pacing bugs
+//!     cargo xtask smoke --only fragment,enter_exit
+//!     cargo xtask smoke --release       # the profile that ships
+//!     cargo xtask smoke --base light    # one base only
+//!     cargo xtask smoke --node          # the Node windows too
+//!     cargo xtask smoke --headless      # every headless drive, what CI runs
+//!     cargo xtask smoke --headless --list
+//!     cargo xtask smoke --jobs 1           # one at a time
 //!
 //! **In parallel.** `--jobs N` runs N at once: by default eight windows,
 //! and as many headless drives as there are cores. A window wholly
@@ -149,6 +149,11 @@ fn parse(args: &[String]) -> Result<Opts, String> {
         }
     }
     Ok(o)
+}
+
+fn example_dir(profile: &str) -> PathBuf {
+    let target = std::env::var_os("CARGO_TARGET_DIR").unwrap_or_else(|| "target".into());
+    PathBuf::from(target).join(profile).join("examples")
 }
 
 fn main() -> ExitCode {
@@ -398,9 +403,9 @@ fn windowed(opts: &Opts) -> Result<Vec<String>, String> {
         opts.only.clone()
     };
     let (profile, dir): (&str, PathBuf) = if opts.release {
-        ("release", "target/release/examples".into())
+        ("release", example_dir("release"))
     } else {
-        ("dev", "target/debug/examples".into())
+        ("dev", example_dir("debug"))
     };
     if opts.build {
         println!("building {profile} examples...");
@@ -555,7 +560,7 @@ fn headless(opts: &Opts) -> Result<Vec<String>, String> {
     });
     let exe_suffix = if cfg!(windows) { ".exe" } else { "" };
     for (krate, name) in &pairs {
-        let mut cmd = Command::new(format!("target/debug/examples/{name}{exe_suffix}"));
+        let mut cmd = Command::new(example_dir("debug").join(format!("{name}{exe_suffix}")));
         cmd.arg("--headless");
         jobs.push(Job {
             label: format!("{krate:<12} {name:<14}"),

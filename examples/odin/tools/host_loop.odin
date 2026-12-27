@@ -3,10 +3,10 @@
 // draw, then input and drain again - with nothing from the runner. It
 // links against either library the release ships: the one with the runner
 // and the one without (-define:KUI_CORE=true in the pack), which
-// pack-ffi.nu's verify links it against.
+// cargo xtask pack-ffi's verify links it against.
 //
-//   nu scripts/odin.nu run host_loop      exit 0 on a clean loop
-//   nu scripts/odin.nu test               runs it with --headless
+//   cargo xtask odin run host_loop      exit 0 on a clean loop
+//   cargo xtask odin test               runs it with --headless
 package host_loop
 
 import "core:fmt"

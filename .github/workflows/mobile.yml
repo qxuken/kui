@@ -11,6 +11,8 @@ on:
       - 'crates/kui-wgpu/**'
       - 'crates/kui-access/**'
       - 'examples/rust/apps/mobile/**'
+      - 'xtask/src/host.rs'
+      - '.cargo/config.toml'
       - 'third_party/winit/**'
       - '.github/workflows/mobile.yml'
       - 'scripts/ci-tested-tree.sh'
@@ -25,6 +27,8 @@ on:
       - 'crates/kui-wgpu/**'
       - 'crates/kui-access/**'
       - 'examples/rust/apps/mobile/**'
+      - 'xtask/src/host.rs'
+      - '.cargo/config.toml'
       - 'third_party/winit/**'
       - '.github/workflows/mobile.yml'
       - 'scripts/ci-tested-tree.sh'
@@ -75,12 +79,12 @@ jobs:
           xcrun simctl bootstatus "$udid" -b
           echo "UDID=$udid" >> "$GITHUB_ENV"
       - name: Check composition and field switching
-        run: KUI_EDITING_REGRESSION=1 examples/rust/apps/mobile/run-ios-sim.sh "$UDID"
+        run: KUI_EDITING_REGRESSION=1 cargo xtask mobile ios "$UDID"
       - name: Check a standalone iOS project
-        run: python3 examples/rust/apps/mobile/regression/downstream.py aarch64-apple-ios-sim
+        run: cargo xtask mobile downstream aarch64-apple-ios-sim
       - name: Check the bottom editor, rotation and draft restoration
         run: |
-          examples/rust/apps/mobile/run-ios-sim.sh "$UDID"
+          cargo xtask mobile ios "$UDID"
           xcodebuild test -project examples/rust/apps/mobile/regression/ios/MobileChecks.xcodeproj \
             -scheme MobileChecks -destination "platform=iOS Simulator,id=$UDID" \
             -resultBundlePath "$RUNNER_TEMP/mobile.xcresult" -parallel-testing-enabled NO
@@ -125,7 +129,7 @@ jobs:
           export CC_aarch64_linux_android="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android28-clang"
           export AR_aarch64_linux_android="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-ar"
           cargo check --locked -p kui-mobile-spike --target aarch64-linux-android --features editing-regression
-          python3 examples/rust/apps/mobile/regression/downstream.py aarch64-linux-android
+          cargo xtask mobile downstream aarch64-linux-android
       - name: Add Android SDK commands to PATH
         run: |
           echo "$ANDROID_HOME/cmdline-tools/latest/bin" >> "$GITHUB_PATH"
@@ -177,9 +181,9 @@ jobs:
           KUI_ANDROID_TARGET: x86_64-linux-android
         run: |
           export ANDROID_NDK_ROOT="$ANDROID_NDK_HOME"
-          KUI_EDITING_REGRESSION=1 examples/rust/apps/mobile/run-android-emulator.sh
-          examples/rust/apps/mobile/run-android-emulator.sh
-          examples/rust/apps/mobile/regression/android/run.sh
+          KUI_EDITING_REGRESSION=1 cargo xtask mobile android
+          cargo xtask mobile android
+          cargo xtask mobile android-test
       - name: Capture the emulator on failure
         if: failure()
         run: |

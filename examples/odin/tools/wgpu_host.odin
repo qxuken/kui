@@ -28,12 +28,12 @@
 // the pointer and the keys reach kui through kui/glfw's install; Escape, when kui.keyboard_wants says the
 // keyboard is not the UI's, closes it. --frames N quits after N frames.
 //
-//   nu scripts/odin.nu run wgpu_host                  offscreen, exit 0 on a clean draw
-//   nu scripts/odin.nu run wgpu_host -- --window      the window
-//   nu scripts/odin.nu test                           runs it with --headless
+//   cargo xtask odin run wgpu_host                  offscreen, exit 0 on a clean draw
+//   cargo xtask odin run wgpu_host -- --window      the window
+//   cargo xtask odin test                           runs it with --headless
 //
 // It needs vendor:wgpu's library for this platform; Odin ships one for
-// macOS and Windows, and scripts/odin.nu skips this example where the
+// macOS and Windows, and cargo xtask odin skips this example where the
 // compiler has none (Linux, unless one is unpacked there, as CI does).
 package wgpu_host
 

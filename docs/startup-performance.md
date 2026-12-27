@@ -101,8 +101,8 @@ The first four bundled pairs had unusually long file preparation times on both b
 Use the [startup probe](../scripts/startup-cost.rs) from the repository root. It launches ten fresh native processes and prints microseconds per stage, faces added, families visible and first-frame quads. The session includes the first installed-font scan. The optional directory and family exercise the bundled-font path. The timer excludes process creation, printing and final family enumeration. Use separate target directories for different revisions.
 
 ```sh
-sh scripts/startup-cost.sh
-sh scripts/startup-cost.sh /path/to/IosevkaNavcon .IosevkaNavcon
+cargo xtask startup-cost
+cargo xtask startup-cost /path/to/IosevkaNavcon .IosevkaNavcon
 cargo test --locked -p kui-core --test fonts --test tokens --test named_family
 cargo test --locked -p kui-native --lib system::fonts
 ```
@@ -111,7 +111,7 @@ The [Core test](../crates/kui-core/tests/fonts.rs) exercises a family token decl
 
 ### Paired app launches
 
-The [app driver](../scripts/startup-apps.nu) generates both fixtures, alternates the two executables and saves a log per process and a `pairs.csv` with signed deltas. It reports the three medians in milliseconds. Replaying the recorded inputs through this driver reproduced all 48 Kawoosh and 24 Carnet pairs. The historical phase and allocation columns used additional instrumentation in the disposable builds.
+The [app driver](../xtask/src/startup.rs) generates both fixtures, alternates the two executables and saves a log per process and a `pairs.csv` with signed deltas. It reports the three medians in milliseconds. Replaying the recorded inputs through this driver reproduced all 48 Kawoosh and 24 Carnet pairs. The historical phase and allocation columns used additional instrumentation in the disposable builds.
 
 Use disposable copies of Kawoosh `c61d5940` and Carnet `4e1c333` on a graphical desktop. In each root Cargo manifest, replace the pinned Kui dependencies with paths to the corresponding crates of the revision under test. Set `CARGO_PROFILE_RELEASE_LTO=false` and `CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16`. Build twice with the same app source paths, keeping a copy of each executable. Keep the app trees present while measuring because the Kawoosh probe loads fonts relative to its manifest.
 
@@ -139,6 +139,6 @@ fn frame_probe() {
 For Carnet, insert `if self.seen >= 2 { self.finished = true; }` just before `if self.finished {` in `src/app_native_perf.rs`. Build with `cargo build --release -p carnet`. The driver reads the first two rows of the native performance recording.
 
 ```sh
-nu scripts/startup-apps.nu kawoosh /path/to/perf-before /path/to/perf-after target/kawoosh-pairs --pairs 48
-nu scripts/startup-apps.nu carnet /path/to/carnet-before /path/to/carnet-after target/carnet-pairs --pairs 24
+cargo xtask startup-apps kawoosh /path/to/perf-before /path/to/perf-after target/kawoosh-pairs --pairs 48
+cargo xtask startup-apps carnet /path/to/carnet-before /path/to/carnet-after target/carnet-pairs --pairs 24
 ```

@@ -104,6 +104,10 @@ first.
 
 ## Developing
 
+Run `cargo xtask --help` from the checkout for the task list. The
+[private xtask crate](xtask/README.md) drives local development and CI.
+For a quick Rust-only run, try `cargo xtask test -p kui-core --no-artifacts`.
+
 The checkout pins Node in `.node-version`, Rust in `rust-toolchain.toml`
 and the fuzz nightly in `fuzz/rust-toolchain.toml`. mise reads those files;
 the remaining build and release tools are in `mise.toml`, with downloads
@@ -111,9 +115,8 @@ and checksums for the four supported platforms in `mise.lock`.
 
 ```sh
 mise install --locked
-mise run bindings-setup
-mise run test
-mise run release-prep
+cargo xtask gen --check
+cargo xtask test --bindings --node
 ```
 
 Use `mise exec -- <command>` without shell activation. The C compiler,

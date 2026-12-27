@@ -25,5 +25,5 @@ Kit here: `switch`, `slider`, `select`, `radio_group`, `segmented`,
 
 ```bash
 cd addons/kit/samples/preferences && kui test    # a temp TOML file, saved and read back
-nu addons/kit/samples/shots.nu preferences
+cargo xtask shots preferences
 ```

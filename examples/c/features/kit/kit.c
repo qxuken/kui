@@ -7,7 +7,7 @@
  * KuiChildrenFn, called with the group it wants built.
  *
  * Run:
- *   cargo run -p kui-devtools --bin cbuild -- --run   # builds and runs it
+ *   cargo xtask cbuild --run   # builds and runs it
  *   ./target/debug/kit --headless                     # a frame, a press, asserts
  *   ./target/debug/kit                                # a window
  */

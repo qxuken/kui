@@ -1,7 +1,7 @@
 //! `--shot` and `--record`: the example drawn headlessly and kept as a
 //! file, with `kui_native::capture` for the pixels and the runner's own
 //! encoder for the file (ADR 0054). What the book's Examples part shows
-//! (`nu scripts/book-examples.nu pictures`).
+//! (`cargo xtask book-examples`).
 //!
 //! A picture is pinned so that a rerun draws the same pixels: a bare core
 //! with no dock, the light theme unless `--dark` says otherwise, kui's own

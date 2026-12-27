@@ -46,7 +46,7 @@
 //! without which its symbols are in the binary but not in the dynamic
 //! symbol table the loader reads - and this crate's `build.rs` passes it
 //! for the examples here. A host outside this crate passes its own;
-//! `cargo run -p kui-devtools --bin cbuild` builds the plugin side.
+//! `cargo xtask cbuild` builds the plugin side.
 //!
 //! Windows cannot work that way: a DLL may not leave an import unresolved,
 //! so the plugin names the module each `kui_*` comes from and takes that

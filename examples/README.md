@@ -22,7 +22,7 @@ colliding.
 [The published book](https://kui-book.qxuken.dev) has a page for every
 Rust example outside `tutorial/`, with its whole source, so a reader sees
 one without a checkout. Adding, renaming or removing one means a rerun of
-`nu scripts/book-examples.nu`; `check` in CI fails until then.
+`cargo xtask book-examples`; `check` in CI fails until then.
 
 The Rust files belong to four different crates but share this one tree,
 so each crate's `Cargo.toml` names its examples with an explicit `path`,
@@ -119,8 +119,8 @@ script reads rather than a list somebody keeps:
 
 | Channel | Enrolled by | Run by |
 |---|---|---|
-| **windowed** | being an `[[example]]` of `kui-native` | `cargo run -p kui-devtools --bin smoke` ([`devtools/src/bin/smoke.rs`](devtools/src/bin/smoke.rs)), on every platform: 120 frames under `KUI_SMOKE_FRAMES`, on both bases; `--node` adds the Node windows |
-| **headless** | `[package.metadata.kui] headless = [...]` in the crate's `Cargo.toml`; `npm run smoke` for Node; the round in `cbuild` | `cargo run -p kui-devtools --bin smoke -- --headless`, which CI runs |
+| **windowed** | being an `[[example]]` of `kui-native` | `cargo xtask smoke` ([`devtools/src/bin/smoke.rs`](devtools/src/bin/smoke.rs)), on every platform: 120 frames under `KUI_SMOKE_FRAMES`, on both bases; `--node` adds the Node windows |
+| **headless** | `[package.metadata.kui] headless = [...]` in the crate's `Cargo.toml`; `npm run smoke` for Node; the round in `cbuild` | `cargo xtask smoke --headless`, which CI runs |
 | **by hand** | the *By hand* column below | the round before a tag; results into `### Native verification` in the CHANGELOG |
 
 Two tests in the devtools crate pin the mirrors: every `[[example]]` is linked
@@ -231,8 +231,8 @@ scripts beside it in `11_extensions/`, and it has tests too.
 ## C — [`c/`](c)
 
 Three programs over one [`common.h`](c/common.h) and the slots story,
-built by `cargo run -p kui-devtools --bin cbuild`
-([`devtools/src/bin/cbuild.rs`](devtools/src/bin/cbuild.rs); `-- --run`
+built by `cargo xtask cbuild`
+([`devtools/src/bin/cbuild.rs`](devtools/src/bin/cbuild.rs); `--run`
 runs the round it otherwise prints, which is what CI does), the same tool
 on every platform. Everything lands in `target/<profile>/`, beside the
 library the hosts link.
@@ -249,7 +249,7 @@ library the hosts link.
 | [`tools/wgpu_host.c`](c/tools/wgpu_host.c) | kui's frame drawn on a wgpu-native device of the host's own through `kui_wgpu.h` (kui.h's "Drawing it yourself"): the host's pass, cleared to its world, with `kui_wgpu_draw` inside, offscreen, the pixels read back and checked - the atlas by its dirty rect, a texture-backed image left out - with the single shader and, where the adapter has dual-source blending, the dual one and subpixel text. Built where a wgpu-native is found (`WGPU_NATIVE_DIR`, or the one Odin ships) | ✓ `wgpu_host`; no GPU adapter is a skip unless `KUI_REQUIRE_GPU` |
 
 ```bash
-cargo run -p kui-devtools --bin cbuild -- --run   # ABI check, the artifacts, the round
+cargo xtask cbuild --run   # ABI check, the artifacts, the round
 ./target/debug/counter                   # the counter app, C as the host
 ./target/debug/host                      # a C host with the C panel inside it
 cargo run -p kui-ffi --example c_panel   # the same panel in a Rust host
@@ -277,7 +277,7 @@ panel is three languages deep.
 | [`features/kit/spike.rs`](lua/features/kit/spike.rs) + [`scene.rs`](lua/features/kit/scene.rs) | `cargo run -p kui-lua --example lua_kit_spike` | Kit ([`addons/kit`](../addons/kit)) from Rust through the `kui-kit` wrappers: a toolbar, a table of 100,000 rows and a trace waterfall of 18,000 spans from channels, every event arriving as the app's own message; its budgets are `cargo bench -p kui-lua --bench kit` | ✓ `lua_kit_spike --headless` |
 | [`tutorial/tasks/`](lua/tutorial/tasks/main.lua) | `kui run examples/lua/tutorial/tasks` | The book's runner chapter: a whole app in Lua on Kit and the `kui` runner — arguments, a JSON file, a task, a headless test (`kui run test --headless` in its folder, which the runner's suite runs) | |
 | [`tools/bench.rs`](lua/tools/bench.rs) | `cargo run -p kui-lua --example bench --release` | Frontend-lowering shootout: the same ~900-node view from Rust and from Lua | |
-| [`tools/types.rs`](lua/tools/types.rs) | `cargo run -p kui-lua --example lua-types -- packages/lua` | Writes the Lua DSL's type files, `kui.lua` for lua-language-server and `kui.d.tl` for Teal, from the schema — what `nu scripts/gen.nu` commits under [`packages/lua`](../packages/lua) | |
+| [`tools/types.rs`](lua/tools/types.rs) | `cargo run -p kui-lua --example lua-types -- packages/lua` | Writes the Lua DSL's type files, `kui.lua` for lua-language-server and `kui.d.tl` for Teal, from the schema — what `cargo xtask gen` commits under [`packages/lua`](../packages/lua) | |
 
 ## Node — [`node/`](node)
 
@@ -318,22 +318,22 @@ loads it.
 The binding is [`packages/odin`](../packages/odin): `kui/c`, kui.h
 mirrored, and `kui`, the typed layer generated from kui.h and the prop
 schema with the elements written by hand. One file a program, built and
-run by [`scripts/odin.nu`](../scripts/odin.nu) against this checkout's
+run by [`cargo xtask odin`](../xtask/src/odin.rs) against this checkout's
 `libkui_ffi` (`odin` from PATH, or `ODIN=`).
 
 | Example | Shows | Headless |
 |---|---|---|
 | [`apps/counter.odin`](odin/apps/counter.odin) | The counter from Odin, the same shape as the other three: state, a typed message union, a context menu as a modal float | ✓ `--headless`, the Rosetta drive, and a typed message's round trip |
 | [`features/slots/panel.odin`](odin/features/slots/panel.odin) | Odin as the *extension*: the same panel as the C and Lua ones, a shared library linked against nothing, loaded by the Odin, C and Rust hosts alike | through its hosts |
-| [`features/slots/host.odin`](odin/features/slots/host.odin) | Odin as the host of an extension, the twin of `c/features/slots/host.c`: loads the Odin panel, or the C one, under `todos` and declares its slot | ✓ `--headless`, and `nu scripts/odin.nu slots` for every language pair |
+| [`features/slots/host.odin`](odin/features/slots/host.odin) | Odin as the host of an extension, the twin of `c/features/slots/host.c`: loads the Odin panel, or the C one, under `todos` and declares its slot | ✓ `--headless`, and `cargo xtask odin slots` for every language pair |
 | [`features/kit/kit.odin`](odin/features/kit/kit.odin) | Kit from Odin through the generated `kit` package, the twin of `c/features/kit/kit.c`, its events read with the generated `With_` types | ✓ `--headless` |
-| [`tools/conformance.odin`](odin/tools/conformance.odin) | `tools/conformance.c` through the typed layer: every scene of the corpus rebuilt through package `kui`'s `Spec` and doors, its report diffed byte for byte against the reference | ✓ against `KUI_CONFORMANCE`, or a reference `odin.nu test` makes |
+| [`tools/conformance.odin`](odin/tools/conformance.odin) | `tools/conformance.c` through the typed layer: every scene of the corpus rebuilt through package `kui`'s `Spec` and doors, its report diffed byte for byte against the reference | ✓ against `KUI_CONFORMANCE`, or a reference `cargo xtask odin test` makes |
 | [`tools/surface.odin`](odin/tools/surface.odin) | `tools/surface.c` through the typed layer, plus what the C binding walks in its other programs: every door of package `kui` called and checked | ✓ |
-| [`tools/wgpu_host.odin`](odin/tools/wgpu_host.odin) | `tools/wgpu_host.c` on `vendor:wgpu` and `kui/wgpu`: kui drawn with the host's own device, offscreen and checked; `--window` is a GLFW window whose world is the clear colour, kui over it in the host-loop order, a click on the world (where `pointer_wants` is false) changing its colour, keys through `kui/glfw`. Skipped by `odin.nu` where `vendor:wgpu` has no library | ✓ `--headless`, offscreen |
+| [`tools/wgpu_host.odin`](odin/tools/wgpu_host.odin) | `tools/wgpu_host.c` on `vendor:wgpu` and `kui/wgpu`: kui drawn with the host's own device, offscreen and checked; `--window` is a GLFW window whose world is the clear colour, kui over it in the host-loop order, a click on the world (where `pointer_wants` is false) changing its colour, keys through `kui/glfw`. Skipped by `cargo xtask odin` where `vendor:wgpu` has no library | ✓ `--headless`, offscreen |
 
 ```bash
-nu scripts/odin.nu run counter      # the window
-nu scripts/odin.nu test             # every example's --headless self-check
-nu scripts/odin.nu slots            # the Odin panel in the C and Rust hosts, the C panel in the Odin one
-nu scripts/odin.nu gen              # regenerate the binding from kui.h and the schema
+cargo xtask odin run counter      # the window
+cargo xtask odin test             # every example's --headless self-check
+cargo xtask odin slots            # the Odin panel in the C and Rust hosts, the C panel in the Odin one
+cargo xtask odin gen              # regenerate the binding from kui.h and the schema
 ```

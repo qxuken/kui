@@ -56,6 +56,6 @@
     "gen": "node gen-types.mjs",
     "prepack": "node prepack.mjs",
     "test": "node --test test.mjs presentation.test.mjs presentation-native.test.mjs",
-    "prepublishOnly": "node -e \"if(!require('./package.json').optionalDependencies){console.error('@qxuken/kui is published from its staged copy, which names the platform packages: nu scripts/npm-platform-packages.nu, then npm publish in dist/npm/kui (docs/releasing.md)');process.exit(1)}\""
+    "prepublishOnly": "node -e \"if(!require('./package.json').optionalDependencies){console.error('@qxuken/kui is published from its staged copy, which names the platform packages: cargo xtask npm-platform-packages, then npm publish in dist/npm/kui (docs/releasing.md)');process.exit(1)}\""
   }
 }

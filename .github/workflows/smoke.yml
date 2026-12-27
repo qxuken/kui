@@ -7,7 +7,7 @@
 # (the corpus and text tests are worth re-running on a second set of system
 # fonts, too). Then the two rounds `cargo test` never reaches:
 #
-#   * the windowed round (`cargo run -p kui-devtools --bin smoke --
+#   * the windowed round (`cargo xtask smoke
 #     --windowed`), which opens every windowed example for 120 frames on
 #     the runner's own adapter - the layer where three Windows crashes were
 #     found in one round on 2026-09-08 that every headless test passed;
@@ -135,7 +135,7 @@ jobs:
       - name: Smoke the examples in a window
         if: ${{ !cancelled() && !inputs.http_only }}
         timeout-minutes: 40
-        run: cargo run -p kui-devtools --bin smoke -- --windowed ${{ runner.os == 'Windows' && '--frames 30 --jobs 2' || '--jobs 1' }}
+        run: cargo xtask smoke --windowed ${{ runner.os == 'Windows' && '--frames 30 --jobs 2' || '--jobs 1' }}
 
       # Needs a C compiler: Xcode's clang on macOS, Visual Studio's `cl` or
       # LLVM's `clang-cl` on Windows; the tool says so and fails if it finds
@@ -144,4 +144,4 @@ jobs:
       # kui_ext_abi-less mutant that has to be refused for the right reason.
       - name: Build and run the C examples
         if: ${{ !cancelled() && !inputs.http_only }}
-        run: cargo run -p kui-devtools --bin cbuild -- --run
+        run: cargo xtask cbuild --run

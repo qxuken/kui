@@ -3,8 +3,8 @@
 // props structs, a proc each, and the event's data read back with the
 // generated With_ types. The twin of examples/c/features/kit/kit.c.
 //
-//   nu scripts/odin.nu test             runs this --headless
-//   nu scripts/odin.nu run kit          a window
+//   cargo xtask odin test             runs this --headless
+//   cargo xtask odin run kit          a window
 package kit_host
 
 import "core:fmt"

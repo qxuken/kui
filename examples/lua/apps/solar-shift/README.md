@@ -130,7 +130,7 @@ from the repository root. Keep the window visible. Python 3 uses only its
 standard library.
 
 ```sh
-python3 scripts/sprite-cost.py
+cargo xtask sprite-cost
 ```
 
 The script checks that both modes produce byte-identical PNGs at ticks
@@ -200,8 +200,7 @@ garbage collection. Both figures include the whole runner process.
 
 ### CPU comparison
 
-Run `sh scripts/canvas-cost.sh` from the repository root with Nushell
-installed. It checks that all three views produce identical packed
+Run `cargo xtask canvas-cost` from the repository root. It checks that all three views produce identical packed
 instances each frame. For 10,000 moving rectangles, the median of three
 p50 measurements on the same machine was 14.376 ms for fresh nodes,
 10.711 ms for reused nodes and 0.986 ms for a canvas. Each run warms

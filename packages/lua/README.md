@@ -2,7 +2,7 @@
 
 The view DSL a [kui-lua](../../crates/kui-lua) script writes in, described
 for the tools that check one. Both files are generated from kui-core's
-schema and the prelude, never edited: `nu scripts/gen.nu` writes them, and
+schema and the prelude, never edited: `cargo xtask gen` writes them, and
 kui-lua's tests fail while they are stale.
 
 | File | For | Written by |

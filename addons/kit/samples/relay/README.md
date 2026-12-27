@@ -26,5 +26,5 @@ Kit here: `split` (both ways), `tabs` with trailing groups, `list`,
 
 ```bash
 cd addons/kit/samples/relay && kui test    # real requests through update(); exit code = failures
-nu addons/kit/samples/shots.nu relay                        # shots/*.png from fixtures/shot.lua and test/shots.nuon
+cargo xtask shots relay                        # shots/*.png from fixtures/shot.lua and test/shots.json
 ```

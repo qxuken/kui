@@ -12,7 +12,7 @@
 //                       per C struct the doors use, and one door per C
 //                       function the hand-written files do not call
 //
-// `nu scripts/odin.nu gen` runs the whole chain.
+// `cargo xtask odin gen` runs the whole chain.
 package gen
 
 import "core:fmt"

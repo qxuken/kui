@@ -4,7 +4,7 @@
 // `docs/adr/...` — copied under the same paths, so a citation read out of
 // `node_modules` resolves where it points (backlog F18) — and the book's
 // chapters as text under `docs/book/` (ADR 0071; Kit's component reference
-// is `kit/reference.md`, which scripts/gen.nu copies). `npm pack` and
+// is `kit/reference.md`, which cargo xtask gen copies). `npm pack` and
 // `npm publish` run this; the copies are git-ignored.
 import { cpSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';

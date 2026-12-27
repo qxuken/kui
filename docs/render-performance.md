@@ -4,11 +4,11 @@
 
 The [application audit](app-performance.md) follows these measurements through Carnet, Kawoosh, editor access, C snapshots and image uniforms.
 
-From the checkout root, run the [offscreen workload](../scripts/render-cost.rs) with the pinned Rust toolchain and Nushell. The optional Git revision builds a second, compatible renderer against the current core and dependencies. Comparison mode also needs tar. Without a revision the script measures only the checkout and prints capture hashes.
+From the checkout root, run the [offscreen workload](../scripts/render-cost.rs) with the pinned Rust toolchain. The optional Git revision builds a second, compatible renderer against the current core and dependencies. Comparison mode also needs tar. Without a revision the script measures only the checkout and prints capture hashes.
 
 ```sh
-KUI_MAPPED_FRAMES=1 sh scripts/render-cost.sh 7424cc5b
-KUI_MAPPED_FRAMES=0 sh scripts/render-cost.sh 7424cc5b
+KUI_MAPPED_FRAMES=1 cargo xtask render-cost 7424cc5b
+KUI_MAPPED_FRAMES=0 cargo xtask render-cost 7424cc5b
 ```
 
 Both GPU columns are wall-clock durations in microseconds. Submit starts before `render_to` and ends when submission returns. Total includes the subsequent blocking device wait. These measurements exclude presentation and vsync. The target is offscreen RGBA8. The synthetic mask cases stress command encoding using a dummy atlas texel. Text rows use shaped text and actual glyphs.

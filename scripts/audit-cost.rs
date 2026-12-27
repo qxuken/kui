@@ -1,4 +1,4 @@
-//! Warm CPU workloads. Use scripts/audit-cost.sh at the repository root.
+//! Warm CPU workloads. Use cargo xtask audit-cost at the repository root.
 //! Count requested bytes on the driving thread, excluding the sample storage.
 use kui_core::{
     Color, Core, EditKey, EditOptions, InputEvent, Keyframe, NodeSpec, Size, Span, TextStyle,

@@ -4,9 +4,9 @@
  * links against either library the release ships: the one with the runner
  * (the kui-ffi archive's lib/<platform>/shared, static) and the one
  * without (the kui-ffi-core archive's lib/<platform>/shared), which
- * pack-ffi.nu's verify links it against.
+ * cargo xtask pack-ffi's verify links it against.
  *
- *     cargo run -p kui-devtools --bin cbuild -- --run   builds and runs it
+ *     cargo xtask cbuild --run   builds and runs it
  */
 #include <stdlib.h>
 #include "../common.h"

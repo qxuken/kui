@@ -1,5 +1,5 @@
 //! Offscreen wall time, including submission and a blocking GPU wait.
-//! Use scripts/render-cost.sh from the checkout root.
+//! Use cargo xtask render-cost from the checkout root.
 use kui_core::{
     Clip, Color, Core, DisplayList, Keyframe, NodeSpec, Quad, QuadKind, Rect, Size, Transition,
     atlas::GlyphAtlas,

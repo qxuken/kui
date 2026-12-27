@@ -30,11 +30,11 @@ is comparatively small and does not duplicate the full text/runtime stack.
 
 ## What is currently shipped
 
-[web-counter.nu](../scripts/web-counter.nu) copies the Canvas compiler output
+[cargo xtask web-counter](../xtask/src/web.rs) copies the Canvas compiler output
 directly, and runs wasm-bindgen for its Rust WebGPU variant.
-[web-runner.nu](../scripts/web-runner.nu) ships a direct-copy WASI Lua module
+[cargo xtask web-runner](../xtask/src/web.rs) ships a direct-copy WASI Lua module
 plus a separate bindgen-processed packed renderer.
-[book-build.nu](../scripts/book-build.nu) assembles these paths for the book.
+[cargo xtask book-build](../xtask/src/web.rs) assembles these paths for the book.
 None runs wasm-opt, and the root Cargo manifest has no release-profile override.
 
 | Artifact / selected build | Raw bytes | gzip-9 bytes |
@@ -275,7 +275,7 @@ cargo build --locked --release -p kui-web --example counter --target wasm32-unkn
 cargo build --locked --release -p kui-book-web --lib --target wasm32-unknown-unknown
 cargo build --locked --release -p kui-book-web --lib --target wasm32-unknown-unknown --features rust-wgpu
 wasm-bindgen --target web --no-typescript --out-dir OUT --out-name gallery-wgpu INPUT.wasm
-WASI_SDK_PATH=SDK nu -c 'use scripts/wasi-build.nu; wasi-build build kui-web-lua'
+WASI_SDK_PATH=SDK cargo xtask wasi-build kui-web-lua
 cargo build --locked --release -p kui-web --example packed_renderer --target wasm32-unknown-unknown --features rust-wgpu,packed-gpu
 wasm-bindgen --target web --no-typescript --out-dir OUT --out-name runner-gpu INPUT.wasm
 ```
@@ -323,7 +323,7 @@ reproduction procedure and measured results.
 ## Implementation follow-up (2026-11-13)
 
 The dedicated `web-release` profile now uses the measured fat-LTO / one-unit /
-`s` combination. [web-build.nu](../scripts/web-build.nu) centralizes Cargo build
+`s` combination. [xtask/src/web.rs](../xtask/src/web.rs) centralizes Cargo build
 and output paths, exact tool resolution, and `-Oz --strip-debug
 --strip-producers`. All three shipping entrypoints use it, including the
 book's Lua module and the runner's separate GPU module. Bindgen runs before
@@ -348,11 +348,11 @@ the packed archive was inspected as well as the staged sites.
 
 Validation completed:
 
-- `nu scripts/web-build-test.nu`: real Binaryen produces executable stripped
+- `cargo xtask web-build-test`: real Binaryen produces executable stripped
   output; in-place processing works; invalid inputs fail without replacing
   existing output or publishing a new file; temporary files are cleaned; paths
   with spaces and a custom Cargo target directory work. CI runs this test.
-- Complete `web-counter.nu` and `book-build.nu` builds, including creation and
+- Complete `cargo xtask web-counter` and `cargo xtask book-build` builds, including creation and
   consumption of the packed runner ZIP.
 - Existing notes smoke suite on Chromium, Firefox, and WebKit Canvas; Chrome
   WebGPU; touch flows with both renderers; all four renderer-failure/recovery
@@ -543,7 +543,7 @@ successful roundtrip. `python3 scripts/compress-fonts.py --check` verifies
 decoded equality, completion, and absence of trailing data without rewriting
 anything. It deliberately does not compare the compressed bitstream, so an
 equivalent result from another liblzma version does not look stale. Web
-builds run this check before Cargo or output staging; `scripts/gen.nu` also
+builds run this check before Cargo or output staging; `cargo xtask gen` also
 includes it. The Rust tests exercise the actual shipping decoder independently
 of Python.
 
@@ -776,12 +776,12 @@ the requirements in this chat. No further size optimization was adopted.
 
 ### Standards review
 
-One confirmed failure was found and fixed. Previously `web-counter.nu` ran
+One confirmed failure was found and fixed. Previously `cargo xtask web-counter` ran
 wasm-bindgen directly in the output directory and only then optimized the
 generated Wasm. An optimizer failure therefore left new, unoptimized output
 in place of the previous bundle, despite the helper's preservation guarantee.
 
-The shared [bindgen helper](../scripts/web-build.nu) now generates and
+The shared [bindgen helper](../xtask/src/web.rs) now generates and
 optimizes everything in a temporary directory before publishing it. Both
 browser and packed-runner builds use it. The regression test uses real
 wasm-bindgen and Binaryen, then forces a failing optimizer/CLI and checks that
@@ -849,7 +849,7 @@ Post-review verification completed:
   existing ignored tests/doctests**. No rendering reference was regenerated.
 - The book browser smoke suite passes **61 checks**. Notes interaction flows
   pass on Chromium, Firefox, and WebKit Canvas and Chrome WebGPU.
-- The expanded `web-build-test.nu` passes success, invalid-input, in-place,
+- The expanded `cargo xtask web-build-test` passes success, invalid-input, in-place,
   custom-target-directory, bindgen/optimizer failure preservation, and cleanup
   cases. Core/shaper all-targets Clippy with warnings denied, formatting, and
   diff checks pass.
