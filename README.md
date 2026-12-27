@@ -47,9 +47,16 @@ Every release so far is an alpha. A requirement like `"0.1.0-alpha.34"`
 is a floor that admits every later alpha; `Cargo.lock` keeps the version
 you tested, and `"=0.1.0-alpha.34"` pins it in the manifest.
 
-macOS and Windows need nothing beyond a Rust toolchain. On Linux the build
-wants `pkg-config` and the ALSA and Hunspell headers (`libasound2-dev` and `libhunspell-dev` on Debian and
-Ubuntu). A window loads the rest at run time: `libxkbcommon` (plus
+macOS and Windows need nothing beyond a Rust toolchain.
+On Linux, install `pkg-config` and the development packages for ALSA,
+Hunspell, Fontconfig and FreeType. On Debian and Ubuntu these are
+`libasound2-dev`, `libhunspell-dev`, `libfontconfig-dev` and `libfreetype-dev`.
+
+Linux apps using the default accessibility features from crates.io
+should also apply the [AccessKit patch](third_party/accesskit/README.md#using-kui-from-cratesio)
+in their workspace root to use zbus 6.9 or later.
+
+A window also loads `libxkbcommon` (plus
 `libxkbcommon-x11` on X11), the X11 client libraries (`libX11`,
 `libXcursor`, `libXrandr`, `libXi`) or `libwayland-client`, and
 `libvulkan` with a driver or `libEGL`. A missing one fails when the window

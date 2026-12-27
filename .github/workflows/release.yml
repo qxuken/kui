@@ -203,6 +203,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends pkg-config libasound2-dev libhunspell-dev \
+            libfontconfig-dev libfreetype-dev \
             desktop-file-utils shared-mime-info libglib2.0-bin
 
       - name: Build and collect the Node addon
@@ -403,10 +404,11 @@ jobs:
         with:
           tools: rust node npm odin gh
 
-      - name: Install ALSA
+      - name: Install Linux system dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends libasound2-dev libhunspell-dev
+          sudo apt-get install -y --no-install-recommends libasound2-dev libhunspell-dev \
+            libfontconfig-dev libfreetype-dev
 
       - uses: actions/download-artifact@v8
         with:
@@ -550,10 +552,11 @@ jobs:
         with:
           tools: rust node npm
 
-      - name: Install ALSA
+      - name: Install Linux system dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends libasound2-dev libhunspell-dev
+          sudo apt-get install -y --no-install-recommends libasound2-dev libhunspell-dev \
+            libfontconfig-dev libfreetype-dev
 
       - uses: actions/download-artifact@v8
         with:
@@ -629,7 +632,8 @@ jobs:
       - name: Install publishing system dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends pkg-config libhunspell-dev libasound2-dev \
+          sudo apt-get install -y --no-install-recommends pkg-config libasound2-dev libhunspell-dev \
+            libfontconfig-dev libfreetype-dev \
             fonts-dejavu-core mesa-vulkan-drivers libvulkan1
           mkdir -p -m 700 "$RUNNER_TEMP/xdg"
           echo "XDG_RUNTIME_DIR=$RUNNER_TEMP/xdg" >> "$GITHUB_ENV"

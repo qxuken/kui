@@ -18,11 +18,14 @@ pub fn bindings() -> Result<Vec<(&'static str, PathBuf)>> {
     let find = |name: &str| cmd("mise").args(["where", name]).text().map(PathBuf::from);
     let wgpu = find("wgpu-native")?;
     let odin = find("odin")?;
-    if cfg!(target_os = "linux") {
+    // Odin's vendor:wgpu looks up the static library relative to its own
+    // package. The Linux and macOS archives omit it.
+    if cfg!(any(target_os = "linux", target_os = "macos")) {
         copy(
             wgpu.join("lib"),
             odin.join(format!(
-                "vendor/wgpu/lib/wgpu-linux-{}-release/lib",
+                "vendor/wgpu/lib/wgpu-{}-{}-release/lib",
+                env::consts::OS,
                 env::consts::ARCH
             )),
         )?;

@@ -51,8 +51,15 @@ chapter's program carries its tests, and `cargo test` runs them.
 
 ## Linux
 
-The build wants `pkg-config` and the ALSA and Hunspell headers
-(`libasound2-dev` and `libhunspell-dev` on Debian and Ubuntu). A window loads the rest at run time: `libxkbcommon`
+On Linux, install `pkg-config` and the development packages for ALSA,
+Hunspell, Fontconfig and FreeType. On Debian and Ubuntu these are
+`libasound2-dev`, `libhunspell-dev`, `libfontconfig-dev` and `libfreetype-dev`.
+
+Linux apps using the default accessibility features from crates.io
+should also apply the [AccessKit patch](https://github.com/qxuken/kui/blob/main/third_party/accesskit/README.md#using-kui-from-cratesio)
+in their workspace root to use zbus 6.9 or later.
+
+A window also loads `libxkbcommon`
 for the keyboard, the X11 or Wayland client libraries, and Vulkan or
 EGL for the GPU. A missing one fails when the window opens, with the
 library's name in the error.

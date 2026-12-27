@@ -2,7 +2,10 @@
 
 kui's library for C and Odin on {platform}: `libkui_ffi`, with default features, so `kui_run` (the windowed runner) is in, shared and static.
 `BUILD.txt` names the target, the toolchain and, on Linux, the glibc it
-needs (2.28 or newer). `include/` holds the C headers: `kui.h`, and,
+needs (2.28 or newer). Linux builds of the runner also link Fontconfig
+and FreeType for Wayland window titles. Install both runtime libraries
+for the shared build and their development packages for static linking.
+`include/` holds the C headers: `kui.h`, and,
 header-only, `kui_glfw.h` and `kui_sdl3.h` (GLFW's or SDL3's keys and
 pointer) and `kui_wgpu.h` (kui's frame on a WebGPU device of your own).
 `kui/` is the Odin package, with `kui/glfw`, `kui/sdl3` and `kui/wgpu`

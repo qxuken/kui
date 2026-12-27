@@ -47,8 +47,15 @@ automatic fallback waits for the files it needs before returning text
 metrics. Prepared snapshots are shared across sessions. An unchanged
 rescan reuses both prepared snapshots and queued work.
 
-On Linux the build needs `pkg-config` and the ALSA and Hunspell headers
-(`libasound2-dev` and `libhunspell-dev` on Debian and Ubuntu). A window loads `libxkbcommon`, the X11 or Wayland
+On Linux, install `pkg-config` and the development packages for ALSA,
+Hunspell, Fontconfig and FreeType. On Debian and Ubuntu these are
+`libasound2-dev`, `libhunspell-dev`, `libfontconfig-dev` and `libfreetype-dev`.
+
+Linux apps using the default accessibility features from crates.io
+should also apply the [AccessKit patch](https://github.com/qxuken/kui/blob/main/third_party/accesskit/README.md#using-kui-from-cratesio)
+in their workspace root to use zbus 6.9 or later.
+
+A window loads `libxkbcommon`, the X11 or Wayland
 client libraries and Vulkan or EGL at run time. macOS and Windows need only
 a Rust toolchain.
 

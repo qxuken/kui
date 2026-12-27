@@ -89,7 +89,7 @@ rustc-hash = "2"
 cosmic-text-tests = { path = "crates/kui-cosmic-text-tests", package = "kui-cosmic-text-tests" }
 # Dependencies shared by the embedded shaper and its private test harness.
 bitflags = "2.10"
-fontdb = { version = "0.23", default-features = false, features = ["std", "memmap"] }
+fontdb = { version = "0.24", default-features = false, features = ["std", "memmap"] }
 # HarfRust 0.12 and Skrifa 0.44 share read-fonts 0.41 with Swash's
 # rasterizer. Update these together to avoid two font-parser generations.
 harfrust = { version = "0.12", default-features = false, features = ["std"] }
@@ -110,7 +110,11 @@ wgpu = "30"
 # WGSL validation for `fragment` sources at registration (ADR 0015); the
 # same naga wgpu pins, so a windowed app links one copy.
 naga = { version = "30", default-features = false, features = ["wgsl-in"] }
-winit = "0.30"
+# Keep Wayland title text without the ab_glyph dependency on ttf-parser.
+# Crossfont needs Fontconfig and FreeType on Linux.
+winit = { version = "0.30", default-features = false, features = [
+    "rwh_06", "x11", "wayland", "wayland-dlopen", "wayland-csd-adwaita-crossfont",
+] }
 # Publishable backend for mobile. Its pin follows the upstream winit fork,
 # which has its own version and license.
 mobile-winit = { package = "kui-winit", path = "third_party/winit", version = "=0.30.13-kui.1", default-features = false, features = ["rwh_06"] }
