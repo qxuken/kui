@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-exclude = ["third_party/winit"]
+exclude = ["third_party/winit", "third_party/accesskit"]
 members = [
     "xtask",
     "crates/kui-value",
@@ -39,6 +39,10 @@ members = [
     # Private upstream tests for the shaper embedded in kui-core.
     "crates/kui-cosmic-text-tests",
 ]
+
+[patch.crates-io]
+# Use the zbus 6 adapter until AccessKit publishes one. See third_party/accesskit.
+accesskit_unix = { path = "third_party/accesskit/unix" }
 
 [workspace.package]
 version = "0.1.0-alpha.92"

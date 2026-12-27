@@ -67,7 +67,7 @@ apple-native-keyring-store = { version = "1", features = ["keychain"] }
 [target.'cfg(windows)'.dependencies]
 windows-native-keyring-store = { version = "1", default-features = false }
 
-# The Secret Service over zbus, already in the tree through rfd's portal:
-# no libdbus to link, so a Linux runner still builds anywhere.
+# The Secret Service uses the same zbus 6 as the Unix accessibility bridge.
+# There is no system libdbus to link.
 [target.'cfg(all(unix, not(target_os = "macos")))'.dependencies]
-zbus-secret-service-keyring-store = { version = "1", features = ["crypto-rust"] }
+zbus-secret-service-keyring-store = { version = "2", features = ["crypto-rust"] }

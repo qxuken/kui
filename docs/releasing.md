@@ -558,13 +558,15 @@ commit-triggered check would only find it the next time someone happened to
 push. `--deny warnings` means an unmaintained or unsound crate fails the same
 as a vulnerability; the only way to accept one is an entry in
 [.cargo/audit.toml](../.cargo/audit.toml) with a comment saying what pulls it in
-and what would let the line be deleted. Two decisions stand today:
-`ttf-parser`
-([RUSTSEC-2026-0192](https://rustsec.org/advisories/RUSTSEC-2026-0192)),
-unmaintained, reached through cosmic-text's `fontdb`; and `zvariant`,
-`zvariant_derive` and `zbus_names` (RUSTSEC-2026-0370 to 0372),
-unmaintained since zbus 6 folded them in, reached on Linux only through
-AccessKit's AT-SPI bridge, which still requires zbus 5.
+and what would let the line be deleted. The remaining exception covers the
+unmaintained `ttf-parser` dependency of cosmic-text's `fontdb`
+([RUSTSEC-2026-0192](https://rustsec.org/advisories/RUSTSEC-2026-0192)).
+
+The [temporary AccessKit Unix patch](../third_party/accesskit/README.md)
+keeps workspace builds on zbus 6.9 or later. Cargo only applies the patch
+from the root workspace. Applications consuming kui through crates.io
+resolve their own Unix accessibility dependencies. Check the downstream
+lockfile when preparing a Linux release.
 
 Yanked crates fail it too. On Forgejo's runner the job passed `--no-yanked`,
 because one sparse-index request per crate timed out there and a timed-out
