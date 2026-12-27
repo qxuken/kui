@@ -1066,6 +1066,10 @@ fn the_verb_table_names_every_c_verb_and_nothing_else() {
             // An animation encoder dropped unwritten: C's half of a Rust
             // `AnimationEncoder` going out of scope, likewise.
             "kui_animation_encoder_free",
+            // Drop glue for the immutable values created by the canvas verbs.
+            "kui_drawing_free",
+            "kui_sprite_buffer_free",
+            "kui_vertex_shader_free",
         ];
         name.starts_with("kui_value_")
             // Map constructors, formerly header-only (backlog F283):
@@ -1074,11 +1078,6 @@ fn the_verb_table_names_every_c_verb_and_nothing_else() {
             // A channel's builder and readers make and read data, as
             // `kui_value_*` do; the verb is `Channel::table` (ADR 0065).
             || name.starts_with("kui_channel_")
-            // Canvas values are built before placing the element.
-            || name.starts_with("kui_drawing_")
-            || matches!(name, "kui_draw_rect" | "kui_draw_segment" | "kui_draw_sprite" | "kui_draw_sprites" | "kui_draw_buffer")
-            || name.starts_with("kui_sprite_buffer_")
-            || name.starts_with("kui_vertex_shader_")
             // A size expression's builders make values, as `kui_value_*`
             // do; the rows they fill are `width` and the clamps.
             || name.starts_with("kui_size_")

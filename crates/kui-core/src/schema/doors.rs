@@ -113,6 +113,78 @@ pub const DOORS: &[Door] = &[
         doc: "The pixels behind a handle, for a renderer meeting a texture quad.",
     },
     Door {
+        rust: "Drawing::record",
+        c: As("`kui_drawing_new`, record commands, then `kui_drawing_finish`"),
+        odin: As("`drawing_new`, record commands, then `drawing_finish`"),
+        node: Is("kui.drawing"),
+        lua: As("`drawing(function(p) … end)`"),
+        doc: "Records an immutable layer for one or more canvases. A failed command rejects the whole drawing.",
+    },
+    Door {
+        rust: "Recorder::rounded_rect",
+        c: Is("kui_draw_rect"),
+        odin: Is("draw_rect"),
+        node: As("`pen.rect(x, y, w, h, rgba, radius)`"),
+        lua: As("`p:rect(x, y, w, h, rgba, radius)`"),
+        doc: "Fills a rectangle in canvas coordinates. A zero radius gives the square corners of `Recorder::rect`.",
+    },
+    Door {
+        rust: "Recorder::segment",
+        c: Is("kui_draw_segment"),
+        odin: Is("draw_segment"),
+        node: As("`pen.segment(x, y, u, v, width, rgba)`"),
+        lua: As("`p:segment(x, y, u, v, width, rgba)`"),
+        doc: "Strokes a line between two points in the drawing.",
+    },
+    Door {
+        rust: "Recorder::area",
+        c: No("area recording is available in Rust and Lua"),
+        odin: No(ODIN_IS_C),
+        node: No("area recording is available in Rust and Lua"),
+        lua: As("`p:area(points, baseline, color [, dx [, dy]])`"),
+        doc: "Fills the area between an ordered run of points and a horizontal baseline.",
+    },
+    Door {
+        rust: "Recorder::sprite",
+        c: Is("kui_draw_sprite"),
+        odin: Is("draw_sprite"),
+        node: As("`pen.sprite(id, sx, sy, sw, sh, x, y, w, h)`"),
+        lua: As("`p:sprite(id, sx, sy, sw, sh, x, y, w, h)`"),
+        doc: "Draws a crop of a registered image at a destination rectangle.",
+    },
+    Door {
+        rust: "Recorder::sprites",
+        c: Is("kui_draw_sprites"),
+        odin: Is("draw_sprites"),
+        node: As("`pen.sprites(id, frames, instances)`"),
+        lua: As("`p:sprites(id, frames, instances)`"),
+        doc: "Records ordered sprite placements from one sheet. Flat arrays use the layout of `Recorder::sprites_flat`. Lua frame numbers start at one, all others at zero.",
+    },
+    Door {
+        rust: "SpriteBuffer::new",
+        c: Is("kui_sprite_buffer_new"),
+        odin: Is("sprite_buffer_new"),
+        node: Is("kui.SpriteBuffer"),
+        lua: As("`sprite_buffer(frames, instances)`"),
+        doc: "Creates reusable sprite geometry. `SpriteBuffer::from_flat` accepts the flat arrays used by the bindings.",
+    },
+    Door {
+        rust: "VertexShader::new",
+        c: As("`kui_vertex_shader_new` or `kui_vertex_shader_compile` for diagnostics"),
+        odin: As("`vertex_shader_new` or `vertex_shader_compile` for diagnostics"),
+        node: Is("kui.VertexShader"),
+        lua: As("`vertex_shader(wgsl)`"),
+        doc: "Validates a WGSL vertex function for a sprite buffer.",
+    },
+    Door {
+        rust: "Recorder::buffer",
+        c: Is("kui_draw_buffer"),
+        odin: Is("draw_buffer"),
+        node: As("`pen.buffer(id, buffer, shader, params)`"),
+        lua: As("`p:buffer(id, buffer [, shader [, params]])`"),
+        doc: "Places reusable sprite geometry with an optional vertex shader and up to 16 parameters.",
+    },
+    Door {
         rust: "Core::parse_path",
         c: Is("kui_path_parse"),
         odin: Is("path_parse"),
@@ -2110,6 +2182,14 @@ pub const DOORS: &[Door] = &[
         doc: "Prepare the visible y range and reuse aligned reduction buckets while the chart pans.",
     },
     Door {
+        rust: "Launcher::audio_output",
+        c: No("the C runner uses the system output for UI sounds"),
+        odin: No(ODIN_IS_C),
+        node: No("the Node runner uses the system output for UI sounds"),
+        lua: As("`kui.audio.set_output(id)` in the windowed desktop runner"),
+        doc: "Returns the route for UI sounds. `OutputRoute::set` selects a device when playback and fades have finished. Omit the device to restore the system output.",
+    },
+    Door {
         rust: "Launcher::extensions",
         c: As("`kui_ctx_extension_count` / `kui_ctx_extension_namespace`, one at a time"),
         odin: As("`ctx_extension_count` / `ctx_extension_namespace`, one at a time"),
@@ -2521,6 +2601,8 @@ mod tests {
         // `Ui`'s methods live in `ui.rs` and beside the core state they
         // reach, in `impl Ui` blocks under `runtime/` (the recording's).
         let ui = read(root.join("ui.rs")) + &runtime;
+        let canvas = read(root.join("canvas.rs"));
+        let vertex = read(root.join("vertex.rs"));
         let series = read(root.join("channel/series.rs"));
         let session = read(root.join("session.rs"));
         let tokens = read(root.join("tokens.rs"));
@@ -2555,6 +2637,8 @@ mod tests {
                 "Theme" => &theme,
                 "slot" => &slot,
                 "Channel" => &channel,
+                "Drawing" | "Recorder" | "SpriteBuffer" => &canvas,
+                "VertexShader" => &vertex,
                 "SeriesWindow" | "SeriesCache" => &series,
                 "Menu" => &menu,
                 "gpu" => &gpu,
