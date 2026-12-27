@@ -21,7 +21,7 @@ should also follow the [AccessKit instructions](../third_party/accesskit/README.
 
 ```toml
 # Cargo.toml
-kui-native = "0.1.0-alpha.93"  # `use kui_native::…`; `cargo add kui-native` writes it
+kui-native = "0.1.0-alpha.94"  # `use kui_native::…`; `cargo add kui-native` writes it
 ```
 
 crates.io has had them since 0.1.0-alpha.33; every earlier version is on

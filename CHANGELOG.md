@@ -21,6 +21,41 @@ listed under both (backlog F61, from the alpha.12 field reports: the list
 is what the release knows it broke, and a fix it did not think of as one
 was the first bare bump to break an app in five releases).
 
+## 0.1.0-alpha.94 (2026-12-28)
+
+**What breaks.**
+
+- Linux builds with the windowed runner now need the Fontconfig and
+  FreeType development packages (`libfontconfig-dev` and `libfreetype-dev`
+  on Debian and Ubuntu). Install both runtime libraries on machines
+  running the Linux binaries.
+
+**What you can delete.**
+
+- Remove the `RUSTSEC-2026-0192` audit exception once your lockfile
+  no longer includes the `ttf-parser` crate.
+  Kui now uses fontdb 0.24 for font discovery and Crossfont for Wayland
+  window titles.
+
+**What changed.**
+
+- The workspace passes `cargo audit --deny warnings` with no ignored
+  advisories. Linux apps using Kui from crates.io still need the
+  [AccessKit patch](https://github.com/qxuken/kui/blob/v0.1.0-alpha.94/third_party/accesskit/README.md#using-kui-from-cratesio)
+  in their root manifest to use zbus 6.9 or later.
+- The Odin binding now targets `dev-2026-11a`. The bindings setup installs
+  the pinned wgpu-native library into Odin's vendor directory on macOS
+  and Linux.
+
+### Native verification
+
+On an Apple M3 Pro, the Rust and Node suite passed 4,029 tests with 28
+ignored. All 59 Rust and 13 Node examples drew 120 frames in each of the
+light and dark themes. All 43 headless checks, 106 macOS accessibility
+checks and 11 C checks passed. C and Odin matched the reference on all
+68 scenes. Both GPU blending modes passed with the pinned November Odin
+compiler and wgpu-native 29.0.1.1.
+
 ## 0.1.0-alpha.93 (2026-12-27)
 
 **What breaks.**
