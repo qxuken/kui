@@ -43,6 +43,11 @@ path = "../../examples/web/notes.rs"
 crate-type = ["cdylib"]
 
 [[example]]
+name = "canvas_clip"
+path = "../../examples/web/canvas_clip.rs"
+crate-type = ["cdylib"]
+
+[[example]]
 name = "packed_renderer"
 path = "../../examples/web/packed_renderer.rs"
 crate-type = ["cdylib"]

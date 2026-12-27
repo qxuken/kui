@@ -178,10 +178,15 @@ function painter(canvas, restoreCanvas) {
       clipped = false;
     },
     clip(x, y, w, h, tl, tr, br, bl) {
-      ctx.save();
+      // The outer clip, transform and inner clip share one reset_clip.
+      if (!clipped) ctx.save();
       round(x, y, w, h, tl, tr, br, bl);
       ctx.clip();
       clipped = true;
+    },
+    transform(xx, yx, xy, yy, tx, ty) {
+      // Compose with the staging canvas's offset for partial repaints.
+      ctx.transform(xx, yx, xy, yy, tx, ty);
     },
     solid(x, y, w, h, tl, tr, br, bl, r, g, b, a, border, rr, rg, rb, ra) {
       round(x, y, w, h, tl, tr, br, bl);
