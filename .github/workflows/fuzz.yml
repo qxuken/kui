@@ -73,7 +73,8 @@ jobs:
       - name: Install system dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends fonts-dejavu-core pkg-config libasound2-dev libhunspell-dev
+          sudo apt-get install -y --no-install-recommends fonts-dejavu-core pkg-config libasound2-dev libhunspell-dev \
+            libfontconfig-dev libfreetype-dev
 
       - name: Install the pinned fuzz nightly
         run: cargo xtask toolchain fuzz --github-env "$GITHUB_ENV"

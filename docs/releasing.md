@@ -16,8 +16,8 @@ linux-arm64, darwin-arm64 and win32-x64 — as exact-version
 overrides it, and an in-repo `cargo build` is found when no platform
 package is installed); and, on the tag's GitHub release, the runner as
 `kui-<version>-<platform>.tar.gz` (`.zip` on Windows) with `install.sh`,
-`install.ps1` and a `SHA256SUMS` over every asset. A Rust project needs
-nothing but the dependency:
+`install.ps1` and a `SHA256SUMS` over every asset. For Rust, add the dependency below. Linux consumers
+should also follow the [AccessKit instructions](../third_party/accesskit/README.md#using-kui-from-cratesio).
 
 ```toml
 # Cargo.toml
@@ -558,15 +558,15 @@ commit-triggered check would only find it the next time someone happened to
 push. `--deny warnings` means an unmaintained or unsound crate fails the same
 as a vulnerability; the only way to accept one is an entry in
 [.cargo/audit.toml](../.cargo/audit.toml) with a comment saying what pulls it in
-and what would let the line be deleted. The remaining exception covers the
-unmaintained `ttf-parser` dependency of cosmic-text's `fontdb`
-([RUSTSEC-2026-0192](https://rustsec.org/advisories/RUSTSEC-2026-0192)).
+and what would let the line be deleted. The workspace currently has
+no advisory exceptions. Wayland window titles use Crossfont, so Linux
+builds need Fontconfig and FreeType development files. Check the Linux
+release artifacts on a clean system with both runtime libraries installed.
 
 The [temporary AccessKit Unix patch](../third_party/accesskit/README.md)
-keeps workspace builds on zbus 6.9 or later. Cargo only applies the patch
-from the root workspace. Applications consuming kui through crates.io
-resolve their own Unix accessibility dependencies. Check the downstream
-lockfile when preparing a Linux release.
+keeps workspace builds on zbus 6.9 or later. Cargo only applies patches
+from the root workspace. Before a Linux release, check a fresh crates.io
+consumer using the [downstream instructions](../third_party/accesskit/README.md#using-kui-from-cratesio).
 
 Yanked crates fail it too. On Forgejo's runner the job passed `--no-yanked`,
 because one sparse-index request per crate timed out there and a timed-out

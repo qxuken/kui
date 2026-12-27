@@ -5,6 +5,42 @@ requires zbus 6.9.0 or later. The released AccessKit Unix adapter and its
 AT-SPI dependencies require zbus 5. The workspace patches `accesskit_unix`
 for both `kui-access` and `accesskit_winit` to keep Unix accessibility enabled.
 
+## Using Kui from crates.io
+
+Cargo only reads patches from the root manifest of the application being
+built. A Linux app using `kui-native` 0.1.0-alpha.93 with default features
+can therefore resolve zbus 5.19 through `accesskit_winit`, even though
+this repository uses zbus 6.9. The same issue affects the Unix platform
+bridge in `kui-access`.
+
+Add this entry to your application's **workspace root** `Cargo.toml`.
+If it already has a `[patch.crates-io]` table, add just the second line.
+The revision pins the adapter to the Kui alpha.93 release.
+
+```toml
+[patch.crates-io]
+accesskit_unix = { git = "https://github.com/qxuken/kui", rev = "f1bcf5311e34c0af2bd5b684df2234c0d33395fe" }
+```
+
+Refresh the lockfile and check the dependency tree for your Linux target.
+
+```sh
+cargo update -p accesskit_unix
+cargo tree --locked --target x86_64-unknown-linux-gnu -i zbus
+cargo audit
+```
+
+Use your actual target triple when building for another architecture.
+Check that the adapter comes from the pinned Kui revision and that every
+zbus version is at least 6.9.0. If Cargo reports several versions, use
+`-i zbus@<version>` for each to identify its users. Another dependency
+may need a separate upgrade. Commit the updated `Cargo.lock`.
+
+This patch addresses RUSTSEC-2026-0724. Alpha.93 can still report the
+unmaintained `ttf-parser` dependency. Once the released adapters use a
+fixed zbus, remove the patch, repeat the commands and verify the result
+before committing the new lockfile.
+
 ## Source and changes
 
 These are the sources of `accesskit_unix` 0.24.2 and
