@@ -21,6 +21,60 @@ listed under both (backlog F61, from the alpha.12 field reports: the list
 is what the release knows it broke, and a fix it did not think of as one
 was the first bare bump to break an app in five releases).
 
+## 0.1.0-alpha.93 (2026-12-27)
+
+**What breaks.**
+
+- Rust code that matches every variant of `Content`, `NodeContent` or
+  `NodeKind` needs a `Canvas` arm. Custom renderers need a
+  `QuadKind::Sprites` arm and a `sprite_draws` field in `DisplayList`
+  literals. `QuadKind::ALL` now has 13 entries.
+- Kit charts leave gaps at non-finite samples and exclude them from
+  ranges and hover values. Hovering over closely spaced integer
+  timestamps can now select a different row.
+
+**What you can delete.**
+
+- Replace a node per sprite with a recorded drawing. Keep static layers
+  when another layer changes. On wgpu, reuse a `SpriteBuffer` and change
+  shader parameters each frame without sending the geometry again.
+- For a chart backed by a channel, use `SeriesWindow` or `SeriesCache`
+  in Rust or Lua to split lines at gaps and reuse reduced samples while
+  panning. You can remove the code that copies whole columns into Lua.
+- The desktop runner can list audio devices, stream PCM and report peak
+  and RMS levels per channel. The [Lua recorder](https://github.com/qxuken/kui/tree/v0.1.0-alpha.93/examples/lua/features/audio)
+  shows how to do this without a separate audio helper.
+
+**What changed.**
+
+- A canvas stacks drawings in one clipped node with a single input and
+  accessibility target. Rust, Lua, Node, C and Odin can record drawings.
+  Custom renderers can use `uv[0]` to look up a sprite draw in
+  `DisplayList::sprite_draws`. C hosts without that list should skip
+  `KUI_QUAD_SPRITES`.
+- The browser's Canvas 2D renderer applies transformed clips during
+  partial repaints. On GPUs with dual-source blending, sprites blend
+  like ordinary image quads.
+- `kui.audio.set_output(id)` routes UI sounds after current sounds and
+  stop fades finish. Each PCM stream can use its own device. Rust hosts
+  can select the UI output through `Launcher::audio_output`.
+- Contributors can run `cargo xtask` for the build, test and release
+  commands that previously required Nushell.
+
+### Native verification
+
+On an Apple M3 Pro, 59 Rust and 13 Node examples each drew 120 frames
+in both light and dark themes. All 43 headless smoke jobs, 106 macOS
+accessibility checks and 11 C checks passed. The Rust and Node suites
+passed 4,029 tests with 28 ignored. Three of those ignored tests passed
+separately on a real audio output using silent playback.
+
+C and Odin matched the reference on all 68 scenes. The pinned October
+Odin compiler skipped the optional wgpu host without a bundled library
+and crashed compiling it with the library supplied. The full Odin round,
+including both GPU blending modes, passed with Odin `a22aa1984` and
+wgpu-native 29.0.1.1.
+
 ## 0.1.0-alpha.92 (2026-12-21)
 
 **What breaks.**
