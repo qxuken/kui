@@ -16,7 +16,7 @@ ODIN_ROOT = { value = "{{ tools?.odin?.path or '' }}", tools = true }
 odin = "github:odin-lang/Odin"
 mdbook = "github:rust-lang/mdBook"
 wgpu-native = "github:gfx-rs/wgpu-native"
-cargo-audit = "cargo:cargo-audit"
+cargo-audit = "github:rustsec/rustsec"
 cargo-fuzz = "cargo:cargo-fuzz"
 cargo-zigbuild = "cargo:cargo-zigbuild"
 npm = "npm:npm"
@@ -27,12 +27,23 @@ binaryen = "github:WebAssembly/binaryen"
 [tools]
 mdbook = "0.5.4"
 npm = "11.21.1"
-cargo-audit = "0.22.2"
 cargo-fuzz = "0.13.2"
 cargo-zigbuild = "0.23.3"
 zig = "0.17.0"
 gh = "2.102.0"
 actionlint = "1.7.12"
+
+# Use RustSec's release archives so the audit job doesn't rebuild the
+# auditor from its own lockfile on every cold cache.
+[tools.cargo-audit]
+version = "0.23.0"
+version_prefix = "cargo-audit/v"
+bin_path = "."
+strip_components = 1
+platforms.linux-x64.asset_pattern = "cargo-audit-x86_64-unknown-linux-gnu-*.tgz"
+platforms.linux-arm64.asset_pattern = "cargo-audit-aarch64-unknown-linux-gnu-*.tgz"
+platforms.macos-arm64.asset_pattern = "cargo-audit-aarch64-apple-darwin-*.tgz"
+platforms.windows-x64.asset_pattern = "cargo-audit-x86_64-pc-windows-msvc-*.zip"
 
 [tools.odin]
 version = "dev-2026-10"

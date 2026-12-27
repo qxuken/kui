@@ -92,9 +92,63 @@ url = "https://github.com/WebAssembly/binaryen/releases/download/version_133/bin
 url_api = "https://api.github.com/repos/WebAssembly/binaryen/releases/assets/580050907"
 
 [[tools.cargo-audit]]
-version = "0.22.2"
-backend = "cargo:cargo-audit"
-specifiers = ["0.22.2"]
+version = "0.23.0"
+backend = "github:rustsec/rustsec"
+specifiers = ["0.23.0"]
+
+[tools.cargo-audit.options]
+asset_pattern = "cargo-audit-aarch64-unknown-linux-gnu-*.tgz"
+version_prefix = "cargo-audit/v"
+
+[tools.cargo-audit."platforms.linux-arm64"]
+checksum = "sha256:00eff3158429b9629abe8748e971f29f99ee53d4cff54a25072cbb15167bdda8"
+checksum_source = "mise-versions"
+url = "https://github.com/rustsec/rustsec/releases/download/cargo-audit/v0.23.0/cargo-audit-aarch64-unknown-linux-gnu-v0.23.0.tgz"
+url_api = "https://api.github.com/repos/rustsec/rustsec/releases/assets/731640864"
+
+[[tools.cargo-audit]]
+version = "0.23.0"
+backend = "github:rustsec/rustsec"
+specifiers = ["0.23.0"]
+
+[tools.cargo-audit.options]
+asset_pattern = "cargo-audit-x86_64-unknown-linux-gnu-*.tgz"
+version_prefix = "cargo-audit/v"
+
+[tools.cargo-audit."platforms.linux-x64"]
+checksum = "sha256:b77993532b253fcbf550996d7716465ec3d734d4e74e7f87bfb65a19add0fb59"
+checksum_source = "mise-versions"
+url = "https://github.com/rustsec/rustsec/releases/download/cargo-audit/v0.23.0/cargo-audit-x86_64-unknown-linux-gnu-v0.23.0.tgz"
+url_api = "https://api.github.com/repos/rustsec/rustsec/releases/assets/731640338"
+
+[[tools.cargo-audit]]
+version = "0.23.0"
+backend = "github:rustsec/rustsec"
+specifiers = ["0.23.0"]
+
+[tools.cargo-audit.options]
+asset_pattern = "cargo-audit-aarch64-apple-darwin-*.tgz"
+version_prefix = "cargo-audit/v"
+
+[tools.cargo-audit."platforms.macos-arm64"]
+checksum = "sha256:84101204e5b8013c9a8d7251766aebdef3e7fa1a3ef040cde44d65b48b8c4056"
+url = "https://github.com/rustsec/rustsec/releases/download/cargo-audit/v0.23.0/cargo-audit-aarch64-apple-darwin-v0.23.0.tgz"
+url_api = "https://api.github.com/repos/rustsec/rustsec/releases/assets/731649369"
+
+[[tools.cargo-audit]]
+version = "0.23.0"
+backend = "github:rustsec/rustsec"
+specifiers = ["0.23.0"]
+
+[tools.cargo-audit.options]
+asset_pattern = "cargo-audit-x86_64-pc-windows-msvc-*.zip"
+version_prefix = "cargo-audit/v"
+
+[tools.cargo-audit."platforms.windows-x64"]
+checksum = "sha256:aafeb61206730029601a72e669a12231f8674427e6248d02f6cb382cb36d56b4"
+checksum_source = "mise-versions"
+url = "https://github.com/rustsec/rustsec/releases/download/cargo-audit/v0.23.0/cargo-audit-x86_64-pc-windows-msvc-v0.23.0.zip"
+url_api = "https://api.github.com/repos/rustsec/rustsec/releases/assets/731651972"
 
 [[tools.cargo-fuzz]]
 version = "0.13.2"
