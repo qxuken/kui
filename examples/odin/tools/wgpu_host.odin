@@ -32,9 +32,9 @@
 //   cargo xtask odin run wgpu_host -- --window      the window
 //   cargo xtask odin test                           runs it with --headless
 //
-// It needs vendor:wgpu's library for this platform; Odin ships one for
-// macOS and Windows, and cargo xtask odin skips this example where the
-// compiler has none (Linux, unless one is unpacked there, as CI does).
+// Run cargo xtask bindings-setup on macOS and Linux to install the pinned
+// library for vendor:wgpu. Odin ships the Windows library. The Odin round
+// skips this example when the library is missing.
 package wgpu_host
 
 import "base:runtime"

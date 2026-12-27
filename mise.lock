@@ -246,60 +246,59 @@ backend = "npm:npm"
 specifiers = ["11.21.1"]
 
 [[tools.odin]]
-version = "dev-2026-10"
+version = "dev-2026-11a"
 backend = "github:odin-lang/Odin"
-specifiers = ["dev-2026-10"]
+specifiers = ["dev-2026-11a"]
 
 [tools.odin.options]
 asset_pattern = "odin-linux-arm64-*.tar.gz"
 
 [tools.odin."platforms.linux-arm64"]
-checksum = "sha256:99c43e9670a285901d6cfee5f56197b74c7d6f7c537b35ecba0c1b44ac2e4df8"
+checksum = "sha256:5bdba22447ea46a99765235e401c2ad83930f967f987aab1531ed76c3aa7ea3b"
 checksum_source = "mise-versions"
-url = "https://github.com/odin-lang/Odin/releases/download/dev-2026-10/odin-linux-arm64-dev-2026-10.tar.gz"
-url_api = "https://api.github.com/repos/odin-lang/Odin/releases/assets/615726758"
+url = "https://github.com/odin-lang/Odin/releases/download/dev-2026-11a/odin-linux-arm64-dev-2026-11a.tar.gz"
+url_api = "https://api.github.com/repos/odin-lang/Odin/releases/assets/705909343"
 
 [[tools.odin]]
-version = "dev-2026-10"
+version = "dev-2026-11a"
 backend = "github:odin-lang/Odin"
-specifiers = ["dev-2026-10"]
+specifiers = ["dev-2026-11a"]
 
 [tools.odin.options]
 asset_pattern = "odin-linux-amd64-*.tar.gz"
 
 [tools.odin."platforms.linux-x64"]
-checksum = "sha256:c3c8b095621fd0c75f7f73e3a0829f1b4d45324225f20ba11ed8dc4da310a8ab"
+checksum = "sha256:65c9f6e97d6f8a30930e151f270ce5aeaa98fe8b2ba49fe067394e2af04f7618"
 checksum_source = "mise-versions"
-url = "https://github.com/odin-lang/Odin/releases/download/dev-2026-10/odin-linux-amd64-dev-2026-10.tar.gz"
-url_api = "https://api.github.com/repos/odin-lang/Odin/releases/assets/615726879"
+url = "https://github.com/odin-lang/Odin/releases/download/dev-2026-11a/odin-linux-amd64-dev-2026-11a.tar.gz"
+url_api = "https://api.github.com/repos/odin-lang/Odin/releases/assets/705909133"
 
 [[tools.odin]]
-version = "dev-2026-10"
+version = "dev-2026-11a"
 backend = "github:odin-lang/Odin"
-specifiers = ["dev-2026-10"]
+specifiers = ["dev-2026-11a"]
 
 [tools.odin.options]
 asset_pattern = "odin-macos-arm64-*.tar.gz"
 
 [tools.odin."platforms.macos-arm64"]
-checksum = "sha256:b276c6ac87c3eea17446a6ca9080089b6e9f492057fb773591775ee49d92a1cf"
-checksum_source = "mise-versions"
-url = "https://github.com/odin-lang/Odin/releases/download/dev-2026-10/odin-macos-arm64-dev-2026-10.tar.gz"
-url_api = "https://api.github.com/repos/odin-lang/Odin/releases/assets/615726666"
+checksum = "sha256:fa10eee280c8786758e3ff0b8fdd9355e1c9447b1f0b8c72764e25ee4ebc3e22"
+url = "https://github.com/odin-lang/Odin/releases/download/dev-2026-11a/odin-macos-arm64-dev-2026-11a.tar.gz"
+url_api = "https://api.github.com/repos/odin-lang/Odin/releases/assets/705909810"
 
 [[tools.odin]]
-version = "dev-2026-10"
+version = "dev-2026-11a"
 backend = "github:odin-lang/Odin"
-specifiers = ["dev-2026-10"]
+specifiers = ["dev-2026-11a"]
 
 [tools.odin.options]
 asset_pattern = "odin-windows-amd64-*.zip"
 
 [tools.odin."platforms.windows-x64"]
-checksum = "sha256:b6b2e426a8b6f147b74ec7e18bef8df27cf40fe16193159df7ca09a0cc0c2011"
+checksum = "sha256:259effedf2997293c8fa4a5e497496f8ebce9f826652d9dd353a9dd2113c31fd"
 checksum_source = "mise-versions"
-url = "https://github.com/odin-lang/Odin/releases/download/dev-2026-10/odin-windows-amd64-dev-2026-10.zip"
-url_api = "https://api.github.com/repos/odin-lang/Odin/releases/assets/615725640"
+url = "https://github.com/odin-lang/Odin/releases/download/dev-2026-11a/odin-windows-amd64-dev-2026-11a.zip"
+url_api = "https://api.github.com/repos/odin-lang/Odin/releases/assets/705909538"
 
 [[tools.rust]]
 version = "1.100.1"

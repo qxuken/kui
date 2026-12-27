@@ -46,7 +46,7 @@ platforms.macos-arm64.asset_pattern = "cargo-audit-aarch64-apple-darwin-*.tgz"
 platforms.windows-x64.asset_pattern = "cargo-audit-x86_64-pc-windows-msvc-*.zip"
 
 [tools.odin]
-version = "dev-2026-10"
+version = "dev-2026-11a"
 bin_path = "."
 strip_components = 1
 platforms.linux-x64.asset_pattern = "odin-linux-amd64-*.tar.gz"

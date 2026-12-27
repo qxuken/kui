@@ -81,10 +81,12 @@ with its key, parent, depth, kind, label and rect.
 
 `odin` comes from PATH, or set `ODIN` (and `ODIN_ROOT` to its directory
 if your environment points it at another Odin). The binding is checked
-on Odin dev-2026-10, CI's pin, and builds on dev-2026-09; dev-2026-04
-rejects `run`'s `teardown = nil`. A compiler newer than the pin can take
-what the pin refuses, so check on the pin before pushing. The
-examples link `kui_ffi` as a system library with `-L` and an rpath into
+with the CI pin `dev-2026-11a`. On macOS and Linux, run
+`mise exec -- cargo xtask bindings-setup` before `cargo xtask odin test`
+to include the GPU host example. This puts the pinned wgpu-native
+library where the mise installation of Odin expects it.
+
+The examples link `kui_ffi` as a system library with `-L` and an rpath into
 `target/<profile>`; on Windows with `/LIBPATH` and `kui_ffi.dll.lib`, and
 cargo xtask odin copies `kui_ffi.dll` into `target/odin` beside them, since Windows
 has no rpath. Outside this repository, pass your own
