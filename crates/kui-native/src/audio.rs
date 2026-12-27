@@ -95,6 +95,9 @@ mod backend {
         pending: Vec<(AudioCommand, SharedResources)>,
         decoded: HashMap<SoundId, StaticSoundData>,
         playing: HashMap<PlaybackId, StaticSoundHandle>,
+        /// An explicit stop retires the playback ID immediately. Its fade
+        /// still needs the same device until Kira finishes rendering it.
+        fading: Vec<StaticSoundHandle>,
         /// Stops applied to a handle that was still playing, drained by
         /// `apply` — including the ones a `flush_pending` produced.
         truncated: Vec<Truncated>,
@@ -135,6 +138,7 @@ mod backend {
                 pending: Vec::new(),
                 decoded: HashMap::new(),
                 playing: HashMap::new(),
+                fading: Vec::new(),
                 truncated: Vec::new(),
                 refused: Vec::new(),
             }
@@ -318,13 +322,16 @@ mod backend {
                         }
                     }
                     AudioCommand::Stop { playback, fade_ms } => {
-                        if let Some(mut h) = self.playing.remove(&playback) {
+                        if let Some(mut h) = self.playing.remove(&playback)
+                            && h.state() != PlaybackState::Stopped
+                        {
                             // Whether the sound was still running is what
                             // the core is missing; ask before stopping.
-                            if h.state() != PlaybackState::Stopped {
-                                self.truncated.push((playback, h.position()));
-                            }
+                            self.truncated.push((playback, h.position()));
                             h.stop(tween(fade_ms));
+                            if fade_ms > 0.0 {
+                                self.fading.push(h);
+                            }
                         }
                     }
                     AudioCommand::SetVolume {
@@ -360,7 +367,7 @@ mod backend {
         }
 
         /// Playbacks that finished on their own since the last poll
-        /// (stopped ones were already forgotten by `Stop`). Also where a
+        /// (explicitly stopped sounds never report an end). Also where a
         /// command that waited for the device starts, since the driver
         /// polls while anything is active.
         pub fn poll_ended(&mut self) -> Vec<PlaybackId> {
@@ -368,8 +375,10 @@ mod backend {
             if let Some(error) = self.manager().and_then(|m| m.backend_mut().failure()) {
                 eprintln!("kui: selected audio device failed ({error})");
                 self.device = Device::Failed;
+                self.fading.clear();
                 self.refused.extend(self.playing.drain().map(|(id, _)| id));
             }
+            self.fading.retain(|h| h.state() != PlaybackState::Stopped);
             let ended: Vec<PlaybackId> = self
                 .playing
                 .iter()
@@ -403,11 +412,12 @@ mod backend {
             }
         }
 
-        /// Whether any playback is live or waiting on the device to open,
+        /// Whether any playback is live, fading out or waiting to open,
         /// or an answer is waiting for the next `apply`. Keep polling while
         /// it is true.
         pub fn active(&self) -> bool {
             !self.playing.is_empty()
+                || !self.fading.is_empty()
                 || !self.pending.is_empty()
                 || !self.refused.is_empty()
                 || !self.truncated.is_empty()
@@ -423,7 +433,7 @@ mod backend {
                     Device::Open(_) => AudioDevice::Open,
                     Device::Failed => AudioDevice::Failed,
                 },
-                live: (self.playing.len() + self.pending.len()) as u32,
+                live: (self.playing.len() + self.fading.len() + self.pending.len()) as u32,
             }
         }
     }
@@ -471,9 +481,7 @@ mod backend {
             assert!(matches!(audio.device, Device::Closed));
         }
 
-        #[test]
-        #[ignore = "requires an audio output device, writes silence only"]
-        fn losing_a_selected_device_releases_the_loop_without_switching_to_speakers() {
+        fn silent_loop_on_selected_output() -> (Audio, kui_core::Core, PlaybackId, String) {
             let id = devices(Direction::Output)
                 .unwrap()
                 .into_iter()
@@ -487,17 +495,58 @@ mod backend {
             let playback = core.play(sound, kui_core::PlayOptions::default().looped());
             audio.apply(core.take_audio_commands(), &core.resources);
             let deadline = std::time::Instant::now() + Duration::from_secs(5);
-            while audio.opening() && std::time::Instant::now() < deadline {
+            while audio.env().device == AudioDevice::Opening && std::time::Instant::now() < deadline
+            {
                 std::thread::sleep(Duration::from_millis(10));
+                assert!(audio.poll_ended().is_empty());
             }
-            audio.poll_ended();
-            assert!(audio.playing.contains_key(&playback));
+            assert_eq!(audio.env().device, AudioDevice::Open);
+            assert_eq!(audio.env().live, 1);
+            (audio, core, playback, id)
+        }
+
+        #[test]
+        #[ignore = "requires an audio output device, writes silence only"]
+        fn switching_output_waits_for_a_stop_fade_without_reporting_ended() {
+            let (mut audio, mut core, playback, _) = silent_loop_on_selected_output();
+            audio.output_route().set(None).unwrap();
+            core.stop(playback, 250.);
+            let answer = audio.apply(core.take_audio_commands(), &core.resources);
+            assert!(matches!(&answer.truncated[..], [(id, _)] if *id == playback));
+            assert!(audio.active(), "a fading sound still uses the device");
+            assert_eq!(audio.env().live, 1);
+            audio.close();
+            audio.warm();
+            assert_eq!(audio.env().device, AudioDevice::Open);
+
+            let deadline = std::time::Instant::now() + Duration::from_secs(5);
+            while audio.active() && std::time::Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(10));
+                assert!(audio.poll_ended().is_empty());
+            }
+            assert!(!audio.active());
+            assert_eq!(audio.env().live, 0);
+            audio.warm();
+            assert_eq!(audio.env().device, AudioDevice::Opening);
+        }
+
+        #[test]
+        #[ignore = "requires an audio output device, writes silence only"]
+        fn losing_a_selected_device_releases_the_loop_without_switching_to_speakers() {
+            let (mut audio, mut core, playback, id) = silent_loop_on_selected_output();
+            // An explicitly stopped loop must not become a refusal, or
+            // keep us polling a dead device for the remainder of its fade.
+            let sound = core.add_sound(super::super::blip(48_000, 440.0, 50.0, 0.0));
+            let fading = core.play(sound, kui_core::PlayOptions::default().looped());
+            core.stop(fading, 2_000.);
+            audio.apply(core.take_audio_commands(), &core.resources);
+            assert_eq!(audio.env().live, 2);
             let Playback::Selected { failed, .. } = audio.manager().unwrap().backend_mut() else {
                 panic!("explicit selection used the system route");
             };
             // Simulate the error callback without disturbing the actual hardware.
             failed.set(ErrorKind::DeviceNotAvailable.into()).unwrap();
-            audio.poll_ended();
+            assert!(audio.poll_ended().is_empty());
             let answer = audio.apply(vec![], &core.resources);
             assert_eq!(answer.refused, [playback]);
             assert!(!audio.active());
