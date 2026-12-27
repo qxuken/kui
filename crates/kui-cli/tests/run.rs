@@ -5733,6 +5733,46 @@ fn runner_exiting_early_cannot_claim_an_unwritten_capture() {
 }
 
 #[test]
+fn solar_shift_reuses_its_images_after_a_watch_reload() {
+    let game = include_str!("../../../examples/lua/apps/solar-shift/main.lua");
+    let probe = r#"
+local draw = view
+local reloaded = registrations ~= nil
+registrations = registrations or 0
+function view(env)
+  local proxy = setmetatable({add_image = function(...)
+    registrations = registrations + 1
+    return env.add_image(...)
+  end}, {__index=env})
+  local tree = draw(proxy)
+  if reloaded then
+    print("registrations=" .. registrations)
+    kui.exit()
+  elseif not scheduled then
+    scheduled = true
+    kui.timer.after(150, function() kui.fs.append("main.lua", "\n-- save\n") end)
+  end
+  return tree
+end
+"#;
+    let dir = app(
+        "watch-solar-shift",
+        &[("main.lua", &format!("{game}\n{probe}"))],
+    );
+    std::fs::write(
+        dir.join("sprites.png"),
+        include_bytes!("../../../examples/lua/apps/solar-shift/sprites.png"),
+    )
+    .unwrap();
+    let result = kui(&dir, &["run", "--headless", "--watch"], 15);
+    let log = out(&result);
+    assert!(
+        result.status.success() && log.contains("registrations=2"),
+        "{log}"
+    );
+}
+
+#[test]
 fn runner_reload_preserves_live_workers_and_replaces_timer_subscriptions() {
     let dir = app(
         "watch-worker",

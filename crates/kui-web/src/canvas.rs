@@ -33,6 +33,7 @@ unsafe extern "C" {
     );
     fn reset_clip();
     fn clip(x: f32, y: f32, w: f32, h: f32, tl: f32, tr: f32, br: f32, bl: f32);
+    fn transform(xx: f32, yx: f32, xy: f32, yy: f32, tx: f32, ty: f32);
     fn solid(
         x: f32,
         y: f32,
@@ -122,7 +123,7 @@ impl Painter {
         {
             None
         } else {
-            let Some(bounds) = changed_bounds(&self.quads, &list.quads) else {
+            let Some(bounds) = changed_bounds(&self.quads, &list.quads, &list.clips) else {
                 return;
             };
             Some(bounds)
@@ -148,7 +149,7 @@ impl Painter {
             }
             for quad in &list.quads {
                 if let Some(damage) = damage {
-                    let overlap = quad.rect.intersect(&damage);
+                    let overlap = screen_bounds(quad, &list.clips).intersect(&damage);
                     if overlap.w == 0.0 || overlap.h == 0.0 {
                         continue;
                     }
@@ -160,6 +161,16 @@ impl Painter {
                         let c = &list.clips[current_clip as usize];
                         let [tl, tr, br, bl] = c.radius;
                         clip(c.rect.x, c.rect.y, c.rect.w, c.rect.h, tl, tr, br, bl);
+                        // The inherited clip stays in framebuffer space. Cut
+                        // the local clip and paint through the same turn.
+                        if c.turned() {
+                            let t = c.transform;
+                            let [xx, xy, yx, yy] = t.matrix();
+                            transform(xx, yx, xy, yy, t.tx, t.ty);
+                            let [tl, tr, br, bl] = c.inner_radius;
+                            let r = c.inner;
+                            clip(r.x, r.y, r.w, r.h, tl, tr, br, bl);
+                        }
                     }
                 }
                 let rect = quad.rect;
@@ -262,7 +273,18 @@ fn same_quad(a: &Quad, b: &Quad) -> bool {
         && a.border_color == b.border_color
 }
 
-fn changed_bounds(before: &[Quad], after: &[Quad]) -> Option<Rect> {
+// A changed clip table already triggers a full redraw. For partial
+// repaints this table projects both the old and the new quad positions.
+fn screen_bounds(quad: &Quad, clips: &[Clip]) -> Rect {
+    let clip = &clips[quad.clip as usize];
+    if clip.turned() {
+        clip.shown(quad.rect)
+    } else {
+        quad.rect
+    }
+}
+
+fn changed_bounds(before: &[Quad], after: &[Quad], clips: &[Clip]) -> Option<Rect> {
     let prefix = before
         .iter()
         .zip(after)
@@ -278,7 +300,7 @@ fn changed_bounds(before: &[Quad], after: &[Quad]) -> Option<Rect> {
     let bounds = before[..before.len() - suffix]
         .iter()
         .chain(&after[..after.len() - suffix])
-        .map(|quad| quad.rect)
+        .map(|quad| screen_bounds(quad, clips))
         .reduce(|a, b| a.union(&b))?;
     // Leave one pixel for edge coverage when a quad lands between pixels.
     let x = bounds.x.floor() - 1.0;

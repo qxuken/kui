@@ -593,7 +593,7 @@ local function said_of(ch, xf, at, series, fmt, x_unit,
    local said = { title }
    for _, s in ipairs(series) do
       local v = num(ch:get(at, s.field))
-      if v and v == v then
+      if v and math.abs(v) < math.huge then
          said[#said + 1] = ((s.name or s.field)) .. " " .. with_unit(string.format("%.4g", v), y_unit)
       end
    end
@@ -1083,7 +1083,7 @@ ctx.data(c, title, { size = "$kitSizeLabel", color = ref(c, "muted"), max_lines 
       for k, s in ipairs(series) do
          local v = num(ch:get(at_row, s.field))
          local color = series_color(k, s)
-         if v and v == v then
+         if v and math.abs(v) < math.huge then
             local py = (h - fraction(v, line_lo, line_hi) * h) * sy + dy
             pys[#pys + 1] = py
             layer[#layer + 1] = column({ float = { anchor = "parent", dx = px - 3.5, dy = py - 3.5 },

@@ -55,6 +55,8 @@ fn sprite_main(
 
 // The clip and tint are shared by the entire draw. Read them directly
 // instead of interpolating identical values for every sprite fragment.
+override KUI_PREMULTIPLY: bool = false;
+
 @fragment
 fn sprite_fragment(input: VsOut) -> @location(0) vec4<f32> {
     let canvas = sprite_draw.canvas;
@@ -67,5 +69,6 @@ fn sprite_fragment(input: VsOut) -> @location(0) vec4<f32> {
     pixel.inner = canvas.inner;
     pixel.inner_radii = canvas.inner_radii;
     let s = shade(pixel);
-    return vec4<f32>(s.color, s.coverage.x);
+    let rgb = select(s.color, s.color * s.coverage, KUI_PREMULTIPLY);
+    return vec4<f32>(rgb, s.coverage.x);
 }

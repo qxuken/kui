@@ -88,6 +88,15 @@ pyftsubset NotoSansSymbols2-Regular.ttf --unicodes=U+21E7,U+2318,U+2325,U+2326,U
 
 ### Browser smoke test
 
+To check transformed Canvas 2D clipping and partial redraws in Chromium,
+run these commands with Playwright installed. This test serves its own
+Wasm fixture through Playwright and needs no local server.
+
+```sh
+cargo build --locked -p kui-web --target wasm32-unknown-unknown --example canvas_clip
+node examples/web/canvas-smoke.mjs
+```
+
 With the local server running and Playwright installed, run
 `node examples/web/notes-smoke.mjs`. The test covers Chromium, Firefox
 and WebKit, including reuse of tinted glyphs and partial redraws during

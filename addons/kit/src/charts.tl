@@ -592,7 +592,7 @@ local function said_of(ch: kui.Channel, xf: string, at: integer, series: {P}, fm
   local said: {string} = { title }
   for _, s in ipairs(series) do
     local v = num(ch:get(at, s.field as string))
-    if v and v == v then
+    if v and math.abs(v) < math.huge then
       said[#said + 1] = ((s.name or s.field) as string) .. " " .. with_unit(string.format("%.4g", v), y_unit)
     end
   end
@@ -1082,7 +1082,7 @@ function M.line_chart(c: Ctx, p: P): kui.Node
     for k, s in ipairs(series) do
       local v = num(ch:get(at_row, s.field as string))
       local color = series_color(k, s)
-      if v and v == v then
+      if v and math.abs(v) < math.huge then
         local py = (h - fraction(v, line_lo, line_hi) * h) * sy + dy
         pys[#pys + 1] = py
         layer[#layer + 1] = column { float = { anchor = "parent", dx = px - 3.5, dy = py - 3.5 },

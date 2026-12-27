@@ -5533,6 +5533,43 @@ fn readout(r: &mut LuaRig) -> Option<String> {
 }
 
 #[test]
+fn a_line_chart_treats_infinity_as_a_gap_in_the_plot_and_readout() {
+    use kui_core::{Color, InputEvent, QuadKind, Vec2, testing::quads_of};
+    for missing in ["math.huge", "-math.huge"] {
+        let mut r = LuaRig::new(&format!(
+            r#"
+            local ch = channel {{ t={{0,1,2,3,4}}, a={{7,7,7,7,7}}, b={{1,2,{missing},3,4}} }}
+            function view(env)
+              return column {{ width=640, height="grow",
+                component("kit/line_chart", {{ data=ch, x="t", height=160, area=true, focusable=true,
+                  series={{ {{field="b",name="B",color=0xff0000ff}}, {{field="a",name="A"}} }} }}) }}
+            end
+            "#
+        ));
+        r.frames(4);
+        assert!(r.warnings.is_empty(), "{:#?}", r.warnings);
+        let segments = quads_of(&mut r.core, QuadKind::Segment);
+        assert_eq!(
+            segments
+                .iter()
+                .filter(|q| q.color == Color::hex(0xff0000ff))
+                .count(),
+            2,
+            "one finite segment on either side of the gap"
+        );
+        let plot = r.node(|n| n.label.as_deref() == Some("plot")).unwrap().rect;
+        let ev = r.core.handle_input(InputEvent::CursorMoved(Vec2::new(
+            plot.x + plot.w / 2.,
+            plot.y + plot.h / 2.,
+        )));
+        r.route(ev);
+        r.frames(3);
+        assert_eq!(readout(&mut r).as_deref(), Some("2, A 7"));
+        assert!(r.warnings.is_empty(), "{:#?}", r.warnings);
+    }
+}
+
+#[test]
 fn a_line_chart_keeps_interpolation_neighbours_out_of_the_scale_and_selection() {
     use kui_core::{InputEvent, Role, Vec2};
     for range in ["x_min=0.1, x_max=3.9", "x_min=1, x_max=3"] {
