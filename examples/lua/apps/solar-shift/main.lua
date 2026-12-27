@@ -6,7 +6,11 @@ local frames = tonumber(kui.args[3]) or 360
 local mode = bench and (kui.args[4] or "bulk") or "stars"
 assert(mode=="single" or mode=="bulk" or mode=="stars" or mode=="gpu", "expected single, bulk, gpu or stars")
 local sw, sh, pixels = kui.images.load("sprites.png")
-local sheet, sky, exhaust, last_flame
+-- Watch reloads keep globals and image registrations in the same VM.
+-- Keep their handles separate from the simulation state reset on retry.
+solar_images = solar_images or {}
+local sheet, exhaust = solar_images.sheet, solar_images.exhaust
+local sky, last_flame
 local W, H, scale
 local previous, ticks = nil, 0
 local floor, sin = math.floor, math.sin
@@ -236,10 +240,15 @@ function view(env)
     swarm_buffer=nil
     seeds(math.max(1,floor(W-12)),math.max(1,H*.83-8))
   end
-  if not sheet then
-    sheet=env.add_image(sw,sh,pixels)
+  if pixels then
+    if sheet then
+      env.update_image(sheet,sw,sh,pixels)
+    else
+      sheet=env.add_image(sw,sh,pixels)
+      exhaust=env.add_image(14,5,flames[1])
+      solar_images.sheet,solar_images.exhaust=sheet,exhaust
+    end
     pixels=nil
-    exhaust=env.add_image(14,5,flames[1])
   end
   local s=model
   if not pose and (bench or s.phase=="play") then
