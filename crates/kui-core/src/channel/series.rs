@@ -68,6 +68,38 @@ fn times(channel: &Channel, x: usize, b: &Bucket) -> Times {
     [b.first_row, b.min_row, b.max_row, b.last_row].map(|row| sample_x(channel, x, row))
 }
 
+// Channel reductions keep infinities. In a plot they are missing samples,
+// just like NaNs. A hidden finite peak may be none of the four retained
+// rows, so revisit only affected buckets before caching their geometry.
+fn finite_bucket(channel: &Channel, field: usize, mut b: Bucket) -> Bucket {
+    if !b.min.is_infinite() && !b.max.is_infinite() {
+        return b;
+    }
+    let rows = b.first_row..=b.last_row;
+    b.first = f64::NAN;
+    b.last = f64::NAN;
+    b.min = f64::NAN;
+    b.max = f64::NAN;
+    for row in rows {
+        let Some(v) = channel.get(row, field).as_f64().filter(|v| v.is_finite()) else {
+            continue;
+        };
+        if b.first.is_nan() {
+            (b.first, b.first_row) = (v, row);
+            (b.min, b.min_row) = (v, row);
+            (b.max, b.max_row) = (v, row);
+        }
+        if v < b.min {
+            (b.min, b.min_row) = (v, row);
+        }
+        if v > b.max {
+            (b.max, b.max_row) = (v, row);
+        }
+        (b.last, b.last_row) = (v, row);
+    }
+    b
+}
+
 /// One snapshot and projection shared by all lines in a plot. Rows are
 /// sorted by x. Coordinates are local logical pixels, with y increasing
 /// down the screen.
@@ -137,8 +169,8 @@ impl SeriesWindow {
         &self.channel
     }
 
-    /// Each continuous run contains at least two points. Like
-    /// [`Channel::reduce`], skip NaNs inside a bucket and break at an
+    /// Each continuous run contains at least two points.
+    /// Skip nonfinite y samples inside a bucket and break at an
     /// entirely missing bucket. Keep a plot width of overscan for slides.
     pub fn runs(&self, column: usize) -> Result<Vec<Vec<Vec2>>, ChannelError> {
         let mut cache = SeriesCache::default();
@@ -387,7 +419,7 @@ impl CachedColumn {
 
 impl SeriesCache {
     /// Prepare x and the listed y columns and return their combined visible
-    /// y bounds (NaN, NaN for no values). The drawn interval contains
+    /// finite y bounds (NaN, NaN for no finite values). The drawn interval contains
     /// the visible interval and may extend either edge for interpolation
     /// or sliding. Only complete aligned buckets from the same revision
     /// and column may be reused. An error invalidates all prepared runs.
@@ -439,9 +471,12 @@ impl SeriesCache {
             .resize_with(fields.len(), CachedColumn::default);
         for (column, &index) in self.columns.iter_mut().zip(fields) {
             let buckets = &mut column.buckets;
-            let timed = |values: Bucket| TimedBucket {
-                times: times(channel, x, &values),
-                values,
+            let timed = |bucket| {
+                let values = finite_bucket(channel, index, bucket);
+                TimedBucket {
+                    times: times(channel, x, &values),
+                    values,
+                }
             };
             let mut append_from = full.start;
             if reusable && column.index == index && !buckets.is_empty() && !overlap.is_empty() {
@@ -504,15 +539,12 @@ impl SeriesCache {
                         continue;
                     }
                     channel.reduce_into(index, from, to, 1, &mut self.scratch)?;
-                    let values = self.scratch[0];
+                    let bucket = timed(self.scratch[0]);
                     if from >= start && to <= stop {
-                        lo = lo.min(values.min);
-                        hi = hi.max(values.max);
+                        lo = lo.min(bucket.values.min);
+                        hi = hi.max(bucket.values.max);
                     }
-                    column.edges.push(Edge {
-                        slot,
-                        bucket: timed(values),
-                    });
+                    column.edges.push(Edge { slot, bucket });
                     from = to;
                 }
             }
@@ -695,6 +727,40 @@ mod tests {
         );
         let vertical = runs(0.0..1., tiny);
         assert_eq!(vertical[0][..2], [origin, Vec2::new(0., -4096.)]);
+    }
+
+    #[test]
+    fn auto_range_keeps_finite_peaks_in_whole_and_split_buckets() {
+        // One bucket. Its ordinary extrema are both infinite. On the
+        // inner interval neither finite peak is its first or last value.
+        let ch = channel(vec![
+            50.,
+            f64::INFINITY,
+            3.,
+            9.,
+            1.,
+            4.,
+            f64::NEG_INFINITY,
+            -50.,
+        ]);
+        let mut cache = SeriesCache::default();
+        for (visible, expected) in [(0..8, (-50., 50.)), (1..7, (1., 9.)), (0..8, (-50., 50.))] {
+            assert_eq!(
+                cache.update(&ch, 0, &[1], visible, 0..8, 2.).unwrap(),
+                expected
+            );
+        }
+        let (lo, hi) = cache.update(&ch, 0, &[1], 1..7, 1..7, 2.).unwrap();
+        assert_eq!((lo, hi), (1., 9.));
+        // Alignment retains row 0 for interpolation outside the visible
+        // range. With an eight-pixel height, y = 9 - sample.
+        let runs = cache.runs(0, 2.0..5., lo..hi, 8.).unwrap();
+        assert_eq!(
+            runs[0].iter().map(|p| p.y).collect::<Vec<_>>(),
+            [-41., 6., 0., 8., 5.]
+        );
+        let empty = cache.update(&ch, 0, &[1], 1..2, 0..8, 2.).unwrap();
+        assert!(empty.0.is_nan() && empty.1.is_nan());
     }
 
     #[test]
