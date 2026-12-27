@@ -6,7 +6,7 @@
 // the reference kui-core wrote. A tool, not an example.
 //
 //   cargo run -p kui-native --no-default-features --features conformance --example conformance-dump -- target/conformance.txt
-//   nu scripts/odin.nu run conformance [target/conformance.txt]
+//   cargo xtask odin run conformance [target/conformance.txt]
 //
 // The reference path is the first argument, else KUI_CONFORMANCE, else
 // target/conformance.txt. It is generated, never checked in: the quad

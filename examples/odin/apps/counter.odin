@@ -3,8 +3,8 @@
 // state; a click arrives in `on_event` as a message and moves the state; a
 // right-click asks for a menu the next frame declares as a modal float.
 //
-//   nu scripts/odin.nu run counter              opens a window
-//   nu scripts/odin.nu run counter --headless   no window: clicks +1 by its
+//   cargo xtask odin run counter              opens a window
+//   cargo xtask odin run counter --headless   no window: clicks +1 by its
 //       name, right-clicks the card for the menu, dismisses it with Escape,
 //       and exits non-zero on a wrong answer - the Rosetta drive every
 //       counter runs.

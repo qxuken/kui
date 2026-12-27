@@ -14,7 +14,7 @@ On Apple Silicon with Xcode, boot an iPhone simulator, then run from the checkou
 
 ```sh
 rustup target add aarch64-apple-ios-sim
-examples/rust/apps/mobile/run-ios-sim.sh
+cargo xtask mobile ios
 ```
 
 With multiple simulators booted, pass the simulator UDID to the script.
@@ -47,7 +47,7 @@ rustup target add aarch64-linux-android
 cargo install cargo-apk --locked
 export ANDROID_HOME="$HOME/Library/Android/sdk"
 export ANDROID_NDK_ROOT="$ANDROID_HOME/ndk/27.2.12479018"
-examples/rust/apps/mobile/run-android-emulator.sh
+cargo xtask mobile android
 ```
 
 ## Run the Tasks pack
@@ -60,8 +60,8 @@ embed that archive in the Tasks executable, install it under
 pack_dir=$(mktemp -d)
 cargo run --locked -p kui-cli -- pack examples/lua/tutorial/tasks --format kui --out "$pack_dir"
 export KUI_TASKS_PACK="$pack_dir/tasks-1.0.0.kui"
-examples/rust/apps/mobile/run-ios-sim.sh "$UDID"
-examples/rust/apps/mobile/run-android-emulator.sh
+cargo xtask mobile ios "$UDID"
+cargo xtask mobile android
 ```
 
 Tap **New task**, type with the software keyboard and tap **Add** while the
@@ -120,10 +120,10 @@ exits on the first failure. After all trials it checks that one intentional
 tap increments the counter once.
 
 ```sh
-swift examples/rust/apps/mobile/touch-smoke.swift ios "$UDID" 3 --rotate
-swift examples/rust/apps/mobile/touch-smoke.swift android "$ANDROID_SERIAL" --rotate
-swift examples/rust/apps/mobile/touch-smoke.swift android "$ANDROID_SERIAL" --keyboard 30
-swift examples/rust/apps/mobile/touch-smoke.swift android "$ANDROID_SERIAL" --flicks 30
+cargo xtask mobile touch ios "$UDID" 3 --rotate
+cargo xtask mobile touch android "$ANDROID_SERIAL" --rotate
+cargo xtask mobile touch android "$ANDROID_SERIAL" --keyboard 30
+cargo xtask mobile touch android "$ANDROID_SERIAL" --flicks 30
 cargo test -p kui-native --lib mobile_touch
 ```
 
@@ -135,8 +135,8 @@ failure. Run the launch script again without the flag to restore the normal
 scrolling example.
 
 ```sh
-KUI_EDITING_REGRESSION=1 examples/rust/apps/mobile/run-ios-sim.sh "$UDID"
-KUI_EDITING_REGRESSION=1 examples/rust/apps/mobile/run-android-emulator.sh
+KUI_EDITING_REGRESSION=1 cargo xtask mobile ios "$UDID"
+KUI_EDITING_REGRESSION=1 cargo xtask mobile android
 ```
 
 The driver invokes UIKit’s active text responder or Android’s served input
@@ -159,8 +159,8 @@ notification. The touch smoke covers tapping the software keys.
 Install the interactive trial on the booted device with either command.
 
 ```sh
-KUI_CANDIDATE_TRIAL=1 examples/rust/apps/mobile/run-ios-sim.sh "$UDID"
-KUI_CANDIDATE_TRIAL=1 examples/rust/apps/mobile/run-android-emulator.sh
+KUI_CANDIDATE_TRIAL=1 cargo xtask mobile ios "$UDID"
+KUI_CANDIDATE_TRIAL=1 cargo xtask mobile android
 ```
 
 Tap **Start trial** before each case. It resets the field to `say d|rain now`
@@ -199,7 +199,7 @@ Install the regular example first. Run these checks from the repository root.
 xcodebuild test -project examples/rust/apps/mobile/regression/ios/MobileChecks.xcodeproj \
   -scheme MobileChecks -destination "platform=iOS Simulator,id=$UDID" \
   -derivedDataPath target/mobile-spike/ios-checks -parallel-testing-enabled NO
-examples/rust/apps/mobile/regression/android/run.sh
+cargo xtask mobile android-test
 ```
 
 The iOS test activates Increment, edits the bottom note in both orientations
@@ -215,7 +215,7 @@ swipe regression. It sends genuine virtual touchscreen input to TalkBack and
 checks that touching Increment focuses the button and swiping right focuses Note.
 
 ```sh
-KUI_TALKBACK_REGRESSION=1 examples/rust/apps/mobile/regression/android/run.sh
+KUI_TALKBACK_REGRESSION=1 cargo xtask mobile android-test
 ```
 
 ### Navigation and gesture interruption
@@ -224,8 +224,8 @@ Build the shared navigation trial with the `navigation-trial` feature. Its
 draft uses a separate file in the app's private storage.
 
 ```sh
-KUI_NAVIGATION_TRIAL=1 examples/rust/apps/mobile/run-ios-sim.sh "$UDID"
-KUI_NAVIGATION_TRIAL=1 examples/rust/apps/mobile/run-android-emulator.sh
+KUI_NAVIGATION_TRIAL=1 cargo xtask mobile ios "$UDID"
+KUI_NAVIGATION_TRIAL=1 cargo xtask mobile android
 ```
 
 1. Open the note, open its editor and type a few characters. On Android,
@@ -250,7 +250,7 @@ Boot an iPad simulator and install the tablet variant. The simulator used for
 the two-window check was the 13-inch iPad Pro (M5) with display scale 2.
 
 ```sh
-KUI_IPAD_SCENES=1 examples/rust/apps/mobile/run-ios-sim.sh "$IPAD_UDID"
+KUI_IPAD_SCENES=1 cargo xtask mobile ios "$IPAD_UDID"
 ```
 
 Choose **Open B in New Window** in Note A. Use iPadOS window controls or the
@@ -259,7 +259,7 @@ field and numbered list. With the keyboard dismissed, the following check
 swipes B and verifies that a visible paragraph in A stays at the same height.
 
 ```sh
-swift examples/rust/apps/mobile/touch-smoke.swift ios "$IPAD_UDID" 2 --windows
+cargo xtask mobile touch ios "$IPAD_UDID" 2 --windows
 ```
 
 With A and B side by side, run the cold-launch regression on the same simulator.
@@ -271,7 +271,7 @@ drafts. It briefly drags the other window's title to give it keyboard focus
 without moving its caret.
 
 ```sh
-swift examples/rust/apps/mobile/touch-smoke.swift ios "$IPAD_UDID" 2 --restore-windows
+cargo xtask mobile touch ios "$IPAD_UDID" 2 --restore-windows
 ```
 
 To check editing, type distinct text in A and B, resize A, close it, and keep

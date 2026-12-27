@@ -1,11 +1,11 @@
 # Web counter
 
 Run from the repository root with mise, the pinned Rust toolchain,
-Nushell, and Python 3. The setup flag installs the checksum-locked Binaryen release,
+and Python 3. The setup flag installs the checksum-locked Binaryen release,
 Rust's Wasm targets, and the `wasm-bindgen` CLI version in Cargo.lock:
 
 ```sh
-nu scripts/web-counter.nu --install-tools
+cargo xtask web-counter --install-tools
 ```
 
 Open [the counter](http://127.0.0.1:8080/). Use **−1**, **+1** and
@@ -31,10 +31,10 @@ JS/Wasm pair; there is no fallback to unoptimized output. Publication of the
 whole site is not transactional: after a failed build, rerun it before serving
 or publishing that output directory.
 
-The same pipeline covers `nu scripts/book-build.nu --install-tools` and
-`nu scripts/web-runner.nu --install-tools`, including their Lua/WASI modules.
+The same pipeline covers `cargo xtask book-build --install-tools` and
+`cargo xtask web-runner --install-tools`, including their Lua/WASI modules.
 Those builds additionally require the WASI SDK (`WASI_SDK_PATH`), as before.
-Run `nu scripts/web-build-test.nu` to check post-processing and failure handling.
+Run `cargo xtask web-build-test` to check post-processing and failure handling.
 
 The desktop and web examples share the [counter's view and event handler](../rust/apps/counter/app.rs).
 The browser supplies monotonic time, pointer events and the canvas size.

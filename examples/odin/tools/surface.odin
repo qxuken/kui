@@ -3,8 +3,8 @@
 // runtime through the door an Odin app would use, and what comes back is
 // checked. A self-test of the binding, not an example.
 //
-//   nu scripts/odin.nu run surface        exit 0 on a clean walk
-//   nu scripts/odin.nu test               runs it with --headless, ignored
+//   cargo xtask odin run surface        exit 0 on a clean walk
+//   cargo xtask odin test               runs it with --headless, ignored
 //
 // It walks what surface.c walks, in its order: measurement, keyed nodes and
 // animation, hover and keyboard focus, editors, accessibility, images,

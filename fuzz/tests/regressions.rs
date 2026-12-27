@@ -4,7 +4,7 @@
 //! without anyone running a fuzzer.
 //!
 //! `regressions/` holds what a fuzzer crashed on, minimized
-//! (`scripts/fuzz.nu keep`), named after the backlog item that fixed it;
+//! (`cargo xtask fuzz keep`), named after the backlog item that fixed it;
 //! `seeds/` the starting inputs a run grows its corpus from.
 
 use std::panic::{AssertUnwindSafe, catch_unwind};

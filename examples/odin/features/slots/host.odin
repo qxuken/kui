@@ -9,7 +9,7 @@
 // placed in its column, a press on it arriving as the host's on_press with
 // Event.from naming who raised it.
 //
-//   nu scripts/odin.nu test                      builds the Odin panel and runs this --headless
+//   cargo xtask odin test                      builds the Odin panel and runs this --headless
 //   ./target/odin/host                           a window, with target/odin/panel.so
 //   ./target/odin/host --headless target/debug/panel.so   the C panel (cbuild builds it)
 //
@@ -30,7 +30,7 @@ import kui "../../../../packages/odin/kui"
 NS :: "todos"
 PANEL :: NS + "/panel"
 
-// Where `nu scripts/odin.nu` leaves the Odin panel.
+// Where `cargo xtask odin` leaves the Odin panel.
 DEFAULT_PLUGIN :: "target/odin/panel.dll" when ODIN_OS == .Windows else "target/odin/panel.so"
 
 Host :: struct {
@@ -130,7 +130,7 @@ load :: proc(plugin: string) -> ^kui.Ui {
 	if !kui.ctx_add_extension(ui, NS, plugin) {
 		why, _ := kui.ctx_extension_error(ui)
 		fmt.eprintln("kui:", why)
-		fmt.eprintln("build it first: nu scripts/odin.nu test (the Odin panel) or cargo run -p kui-devtools --bin cbuild (the C one)")
+		fmt.eprintln("build it first: cargo xtask odin test (the Odin panel) or cargo xtask cbuild (the C one)")
 		kui.free_ui(ui)
 		return nil
 	}

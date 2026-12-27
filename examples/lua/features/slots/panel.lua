@@ -10,7 +10,7 @@
 -- panel again in C, loaded with env.add_extension and placed with
 -- `component`, which makes this frame three languages deep -- a Rust host, a
 -- Lua extension, and a C extension the Lua one put there. Build the plugin
--- with `cargo run -p kui-devtools --bin cbuild`; without it this file is
+-- with `cargo xtask cbuild`; without it this file is
 -- exactly what it was.
 
 -- Where `cbuild` leaves it, dev before release. On Windows this is the

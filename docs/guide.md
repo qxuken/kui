@@ -133,11 +133,11 @@ cargo run -p kui-native --example transition     # features/: transition, easing
 cargo run -p kui-native --example enter_exit     # features/: toasts that slide in and back out
 cargo run -p kui-native --example theme          # features/: every Theme role over every stock widget
 cargo run -p kui-native --example counter -- --headless   # the drive, no window
-cargo run -p kui-devtools --bin cbuild && ./target/debug/counter   # the same app from C, every platform
+cargo xtask cbuild && ./target/debug/counter   # the same app from C, every platform
 cargo run -p kui-ffi --example c_panel    # a Rust host + a dlopened C panel
 cargo run -p kui-lua --example lua_panel  # a Rust host + a Lua panel sharing one frame
-cargo run -p kui-devtools --bin smoke     # every windowed example, 120 frames, both bases
-cargo run -p kui-devtools --bin smoke -- --headless   # every headless drive, what CI runs
+cargo xtask smoke     # every windowed example, 120 frames, both bases
+cargo xtask smoke --headless   # every headless drive, what CI runs
 ```
 
 The same app from Node with JSX — build the addon with

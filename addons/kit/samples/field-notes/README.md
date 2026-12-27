@@ -24,5 +24,5 @@ Kit here: `split` (nested), `list`, `search`, `segmented`, `text_field`
 
 ```bash
 cd addons/kit/samples/field-notes && kui test    # a temp sqlite file, edited and read back
-nu addons/kit/samples/shots.nu field-notes
+cargo xtask shots field-notes
 ```

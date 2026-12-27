@@ -4,7 +4,7 @@
  * as data and moves the state; a right-click asks for a menu the next
  * frame declares as a `modal` float; nothing else happens.
  *
- *   cargo run -p kui-devtools --bin cbuild   # builds libkui_ffi + this file
+ *   cargo xtask cbuild   # builds libkui_ffi + this file
  *   ./target/debug/counter          # opens a window (winit + wgpu)
  *   ./target/debug/counter --headless
  *       no window: builds a frame, clicks +1 by its quad, right-clicks

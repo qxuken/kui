@@ -19,7 +19,7 @@
  * contract being C in the first place.
  *
  * Run:
- *   cargo run -p kui-devtools --bin cbuild -- --run   # every platform
+ *   cargo xtask cbuild --run   # every platform
  *   ./target/debug/host --headless        # no window: a frame, a click, asserts
  *   ./target/debug/host                   # a window
  *   ./target/debug/host --headless path/to/plugin
@@ -68,10 +68,10 @@
 
 #if defined(_WIN32)
 #define DEFAULT_PLUGIN PLUGIN_DIR "panel.dll"
-#define BUILD_HINT "cargo run -p kui-devtools --bin cbuild"
+#define BUILD_HINT "cargo xtask cbuild"
 #else
 #define DEFAULT_PLUGIN PLUGIN_DIR "panel.so"
-#define BUILD_HINT "cargo run -p kui-devtools --bin cbuild"
+#define BUILD_HINT "cargo xtask cbuild"
 #endif
 
 typedef struct {

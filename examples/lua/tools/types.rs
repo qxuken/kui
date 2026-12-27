@@ -5,7 +5,7 @@
 //!
 //!     cargo run -p kui-lua --example lua-types -- packages/lua
 //!
-//! `nu scripts/gen.nu` runs it with every other generator, and kui-lua's
+//! `cargo xtask gen` runs it with every other generator, and kui-lua's
 //! `tests/types.rs` fails while the copies committed under `packages/lua`
 //! are not what it writes.
 

@@ -26,7 +26,7 @@ On an Apple Silicon Mac with Xcode, boot an iPhone simulator. Run
 
 ```sh
 rustup target add aarch64-apple-ios-sim
-examples/rust/apps/mobile/run-ios-sim.sh "$UDID"
+cargo xtask mobile ios "$UDID"
 ```
 
 If tapping the field shows the caret without the software keyboard, use
@@ -50,7 +50,7 @@ Set `ANDROID_SERIAL` to the emulator's serial if more than one device is listed.
 The launch script builds, signs and installs the debug APK.
 
 ```sh
-examples/rust/apps/mobile/run-android-emulator.sh
+cargo xtask mobile android
 ```
 
 ## Check typing, scrolling and saved data
@@ -79,7 +79,7 @@ Set up the [book's WASI tools](setup.md#building-this-book), then build the
 browser runner from this checkout and pack the same Tasks project with it.
 
 ```sh
-nu scripts/web-runner.nu --out "$pack_dir/kui-web.zip"
+cargo xtask web-runner --out "$pack_dir/kui-web.zip"
 cargo run --locked -p kui-cli -- pack examples/lua/tutorial/tasks \
   --format web --runner "$pack_dir/kui-web.zip" --out "$pack_dir/web"
 python3 -m http.server 8000 --bind 127.0.0.1 --directory "$pack_dir/web"
@@ -130,7 +130,7 @@ Use the scene example on a booted iPad simulator.
 
 ```sh
 KUI_TASKS_PACK= KUI_IPAD_SCENES=1 \
-  examples/rust/apps/mobile/run-ios-sim.sh "$IPAD_UDID"
+  cargo xtask mobile ios "$IPAD_UDID"
 ```
 
 Choose **Open B in New Window** and arrange A and B side by side. The app

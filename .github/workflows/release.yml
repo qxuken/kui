@@ -12,7 +12,7 @@
 #   kui-ffi-<version>-<platform>.tar.gz (kui-ffi-<version>-win32-x64.zip)
 #       libkui_ffi for one platform with the runner, shared and static,
 #       with the C headers and the Odin package (the layout is
-#       scripts/pack-ffi.nu's)
+#       cargo xtask pack-ffi's)
 #   kui-ffi-core-<version>-<platform>.tar.gz (.zip for win32-x64)
 #       the slim one: without the runner, shared only, the same headers
 #       and package (backlog F278: until alpha.72 a C and an Odin archive
@@ -20,7 +20,7 @@
 #       again over all four platforms)
 #   kui-<version>-<platform>.tar.gz (kui-<version>-win32-x64.zip)
 #       the runner, one file `kui` (`kui.exe`) per platform
-#       (scripts/pack-runner.nu, ADR 0068)
+#       (cargo xtask pack-runner, ADR 0068)
 #   kui-desktop-<version>-<platform>.dmg / .exe / .tar.gz
 #       Kui.app, the Windows setup program or the Linux desktop installer
 #   kui-<version>-web.zip
@@ -35,7 +35,7 @@
 # crates.io holds its version, so a pack that fails must not hold the
 # publish back, and a re-run of `packs` alone finishes it. `npm-stage`
 # writes the npm packages from the build legs' artifacts
-# (scripts/npm-platform-packages.nu) and installs them on linux-x64 as a
+# (cargo xtask npm-platform-packages) and installs them on linux-x64 as a
 # user would, and `publish` puts up exactly those tarballs: the eight
 # platform packages (@qxuken/kui-<platform>, the addon; @qxuken/kui-cli-
 # <platform>, the runner) before the two that name them (@qxuken/kui,
@@ -83,7 +83,7 @@
 # lives 30 minutes and is revoked when the job ends. A trusted publisher is
 # set on a crate that exists, so a crate crates.io has never held (one
 # split out of kui-core, say) is published once by hand first
-# (docs/releasing.md); `publish-crates.nu --trusted` names it before
+# (docs/releasing.md); `cargo xtask publish-crates crates-io --trusted` names it before
 # anything goes out.
 #
 # npmjs: each of the ten packages trusts this workflow as
@@ -96,7 +96,7 @@
 # never held is published once by hand first (docs/releasing.md says how);
 # `publish` checks all ten exist before it publishes anything. Until alpha.67 a stage-only
 # NPM_TOKEN staged the version and a maintainer approved it by hand
-# (scripts/npm-approve.nu, still the way to finish a version staged by hand).
+# (cargo xtask npm-approve, still the way to finish a version staged by hand).
 name: release
 
 on:
@@ -165,7 +165,7 @@ jobs:
     # The addon and libkui_ffi are built in one job, into one target dir:
     # the library reuses nearly all of the addon's tree. Measured on an M3
     # Pro, cold, 2026-10-22: the addon 180 crates in 47 s, the library
-    # after it 18 more in 25 s. pack-ffi.nu's stripped debug info costs
+    # after it 18 more in 25 s. cargo xtask pack-ffi's stripped debug info costs
     # nothing there, since cargo applies `strip` when it links.
     strategy:
       fail-fast: false
@@ -190,12 +190,12 @@ jobs:
       - name: Install pinned project tools
         uses: ./.github/actions/setup-tools
         with:
-          tools: ${{ runner.os == 'Linux' && 'rust node nu odin zig cargo-zigbuild' || runner.os == 'macOS' && 'rust node nu odin' || 'rust node nu' }}
+          tools: ${{ runner.os == 'Linux' && 'rust node odin zig cargo-zigbuild' || runner.os == 'macOS' && 'rust node odin' || 'rust node' }}
 
       - name: Install the platform target
         run: rustup target add "${{ matrix.target }}"
 
-      # zig links the addon against glibc 2.28 (the `.2.28` suffix below)
+      # zig links the addon against glibc 2.28
       # whatever the runner's own glibc is. Both tools come from mise.lock.
       - name: Install Linux system dependencies
         if: runner.os == 'Linux'
@@ -205,33 +205,8 @@ jobs:
           sudo apt-get install -y --no-install-recommends pkg-config libasound2-dev libhunspell-dev \
             desktop-file-utils shared-mime-info libglib2.0-bin
 
-      # Tag-only target caches cannot seed the next tag. Leave space for
-      # main's Linux and Windows dependency caches instead.
-      - name: Build kui-node (Linux, glibc 2.28 floor)
-        if: runner.os == 'Linux'
-        run: cargo zigbuild -p kui-node --release --target "${{ matrix.target }}.2.28"
-
-      - name: Build kui-node
-        if: runner.os != 'Linux'
-        shell: bash
-        run: cargo build -p kui-node --release --target "${{ matrix.target }}"
-
-      # What scripts/collect-prebuild.nu does, in the shell every runner
-      # has, so the build legs need no Nushell: the cdylib goes to the
-      # path packages/kui/native.cjs looks up, named after Node's
-      # process.platform-process.arch.
-      - name: Collect prebuild
-        shell: bash
-        run: |
-          set -eu
-          case "${{ matrix.target }}" in
-            *windows*) src=kui_node.dll ;;
-            *apple*)   src=libkui_node.dylib ;;
-            *)         src=libkui_node.so ;;
-          esac
-          mkdir -p "packages/kui/prebuilds/${{ matrix.prebuild }}"
-          cp "target/${{ matrix.target }}/release/$src" "packages/kui/prebuilds/${{ matrix.prebuild }}/kui_node.node"
-          ls -l "packages/kui/prebuilds/${{ matrix.prebuild }}/kui_node.node"
+      - name: Build and collect the Node addon
+        run: cargo xtask build-release addon "${{ matrix.prebuild }}"
 
       - uses: actions/upload-artifact@v7
         with:
@@ -240,7 +215,7 @@ jobs:
           if-no-files-found: error
 
       # The C library, beside the addon and from the same target dir:
-      # scripts/pack-ffi.nu builds this platform natively (through
+      # cargo xtask pack-ffi builds this platform natively (through
       # cargo-zigbuild at glibc 2.28 on Linux, as the addon is) and lays
       # it out in target/pack/kui-pack-<version>-<platform>/.
       # The runner (ADR 0068), from the same target dir as the addon, which
@@ -257,17 +232,9 @@ jobs:
       # `cargo-zigbuild rustc` (not `cargo zigbuild rustc`: `zigbuild` is its
       # build verb) passes the flag to the final link alone, so no dependency is
       # rebuilt for it.
-      - name: Build the runner (Linux, glibc 2.28 floor)
-        if: runner.os == 'Linux'
-        run: |
-          cargo-zigbuild rustc -p kui-cli --bin kui --release --target "${{ matrix.target }}.2.28" \
-            -- -C link-arg=-Wl,--allow-shlib-undefined
-
       - &build-runner
         name: Build the runner
-        if: runner.os != 'Linux'
-        shell: bash
-        run: cargo build -p kui-cli --release --target "${{ matrix.target }}"
+        run: cargo xtask build-release runner "${{ matrix.prebuild }}"
 
       # Sign before packaging: GitHub releases and npm use the same bytes.
       # Dispatch runs exercise signing too; missing secrets fail closed.
@@ -283,7 +250,7 @@ jobs:
           APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
           APPLE_APP_PASSWORD: ${{ secrets.APPLE_APP_PASSWORD }}
         run: |
-          python3 scripts/pack-desktop.py darwin-arm64 "target/${{ matrix.target }}/release/kui" \
+          cargo xtask pack-desktop darwin-arm64 "target/${{ matrix.target }}/release/kui" \
             --sign --out "$RUNNER_TEMP/desktop"
 
       - &notary-logs
@@ -315,7 +282,7 @@ jobs:
           exe=kui
           [ "$RUNNER_OS" = Windows ] && exe=kui.exe
           "target/${{ matrix.target }}/release/$exe" -V
-          nu scripts/pack-runner.nu "${{ matrix.prebuild }}"
+          cargo xtask pack-runner "${{ matrix.prebuild }}"
 
       - uses: actions/upload-artifact@v7
         with:
@@ -327,7 +294,7 @@ jobs:
       - name: Package the Linux desktop app and smoke-test the installer
         if: runner.os == 'Linux'
         run: |
-          python3 scripts/pack-desktop.py "${{ matrix.prebuild }}" "target/${{ matrix.target }}/release/kui" \
+          cargo xtask pack-desktop "${{ matrix.prebuild }}" "target/${{ matrix.target }}/release/kui" \
             --out "$RUNNER_TEMP/desktop"
 
       - &install-windows
@@ -336,7 +303,7 @@ jobs:
         shell: pwsh
         run: |
           if (!(Test-Path "${env:ProgramFiles(x86)}\NSIS\makensis.exe")) { choco install nsis -y --no-progress }
-          python scripts/pack-desktop.py win32-x64 "target/${{ matrix.target }}/release/kui.exe" --out "$env:RUNNER_TEMP/desktop"
+          cargo xtask pack-desktop win32-x64 "target/${{ matrix.target }}/release/kui.exe" --out "$env:RUNNER_TEMP/desktop"
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           $installer = Get-Item "$env:RUNNER_TEMP/desktop/kui-desktop-*-win32-x64.exe"
           ./scripts/test-desktop-windows.ps1 -Installer $installer.FullName
@@ -358,8 +325,8 @@ jobs:
           set -eu
           zig=
           [ "$RUNNER_OS" = Linux ] && zig=--zig
-          nu scripts/pack-ffi.nu --platforms "${{ matrix.prebuild }}" $zig
-          nu scripts/pack-ffi.nu --platforms "${{ matrix.prebuild }}" $zig --no-runner
+          cargo xtask pack-ffi --platforms "${{ matrix.prebuild }}" $zig
+          cargo xtask pack-ffi --platforms "${{ matrix.prebuild }}" $zig --no-runner
 
       # The pack linked and run on the platform it is for, as a user would
       # take it out of the release: the C counter and the Odin one, each
@@ -368,15 +335,15 @@ jobs:
       # archive's. `bundle --partial` with this platform's packs alone
       # writes this platform's two archives, as `packs` writes them for the
       # release.
-      # Not on Windows, which has no cc (pack-ffi.nu's `verify` says so).
+      # Not on Windows, which has no cc (cargo xtask pack-ffi's `verify` says so).
       - name: Verify the pack
         if: runner.os != 'Windows'
         shell: bash
         run: |
           set -eu
-          nu scripts/pack-ffi.nu bundle --partial
+          cargo xtask pack-ffi bundle --partial
           for t in target/pack/release/kui-*-${{ matrix.prebuild }}.tar.gz; do
-            nu scripts/pack-ffi.nu verify "$t"
+            cargo xtask pack-ffi verify "$t"
           done
 
       - uses: actions/upload-artifact@v7
@@ -434,7 +401,7 @@ jobs:
       - name: Install pinned project tools
         uses: ./.github/actions/setup-tools
         with:
-          tools: rust node npm nu odin gh
+          tools: rust node npm odin gh
 
       - name: Install ALSA
         run: |
@@ -454,17 +421,17 @@ jobs:
       - name: Bundle
         run: |
           set -eu
-          ver=$(nu -c 'open Cargo.toml | get workspace.package.version')
+          ver=$(cargo xtask version)
           cd target/pack
           for t in kui-pack-*.tar.gz; do tar -xzf "$t"; done
           cd ../..
-          nu scripts/pack-ffi.nu bundle
+          cargo xtask pack-ffi bundle
           for k in ffi ffi-core; do
             for p in linux-x64 linux-arm64 darwin-arm64; do
               test -f "target/pack/release/kui-$k-$ver-$p.tar.gz" || { echo "missing kui-$k-$ver-$p.tar.gz" >&2; exit 1; }
             done
             test -f "target/pack/release/kui-$k-$ver-win32-x64.zip" || { echo "missing kui-$k-$ver-win32-x64.zip" >&2; exit 1; }
-            nu scripts/pack-ffi.nu verify "target/pack/release/kui-$k-$ver-linux-x64.tar.gz"
+            cargo xtask pack-ffi verify "target/pack/release/kui-$k-$ver-linux-x64.tar.gz"
           done
           ls -l target/pack/release
 
@@ -487,7 +454,7 @@ jobs:
           name: kui-browser-runner
           path: ${{ runner.temp }}/browser-runner
 
-      # SHA256SUMS over every asset (pack-ffi.nu's own covered the C and
+      # SHA256SUMS over every asset (cargo xtask pack-ffi's own covered the C and
       # Odin archives only), then the linux-x64 runner installed the way a user
       # installs it: install.sh against these files laid out as a mirror
       # (KUI_MIRROR=file://…, the release's v<version>/ layout, with the
@@ -495,7 +462,7 @@ jobs:
       - name: Runner assets
         run: |
           set -eu
-          ver=$(nu -c 'open Cargo.toml | get workspace.package.version')
+          ver=$(cargo xtask version)
           for p in linux-x64 linux-arm64 darwin-arm64; do
             test -f "target/pack/release/kui-$ver-$p.tar.gz" || { echo "missing runner $p" >&2; exit 1; }
           done
@@ -505,7 +472,7 @@ jobs:
           done
           mv "$RUNNER_TEMP/browser-runner/book-runner.zip" "target/pack/release/kui-$ver-web.zip"
           cp scripts/install/install.sh scripts/install/install.ps1 target/pack/release/
-          nu scripts/pack-runner.nu sums target/pack/release
+          cargo xtask pack-runner sums target/pack/release
           mirror="$RUNNER_TEMP/mirror"
           mkdir -p "$mirror"
           ln -s "$PWD/target/pack/release" "$mirror/v$ver"
@@ -564,7 +531,7 @@ jobs:
   # The ten npm packages, from the build legs' artifacts: the addon and the
   # runner each into a package per platform, and the two main packages
   # naming those four as exact-version optionalDependencies
-  # (scripts/npm-platform-packages.nu). Then installed from the tarballs on
+  # (cargo xtask npm-platform-packages). Then installed from the tarballs on
   # this runner (linux-x64) as a user installs them: the addon must load
   # out of @qxuken/kui-linux-x64 and `kui` must run out of
   # @qxuken/kui-cli-linux-x64. The other platforms' packages are not yet
@@ -581,7 +548,7 @@ jobs:
       - name: Install pinned project tools
         uses: ./.github/actions/setup-tools
         with:
-          tools: node npm nu
+          tools: rust node npm
 
       - name: Install ALSA
         run: |
@@ -602,13 +569,13 @@ jobs:
       - name: Stage
         run: |
           set -eu
-          nu scripts/npm-platform-packages.nu --addons "$RUNNER_TEMP/addons" --runners "$RUNNER_TEMP/runners" --out dist/npm --pack
+          cargo xtask npm-platform-packages --addons "$RUNNER_TEMP/addons" --runners "$RUNNER_TEMP/runners" --out dist/npm --pack
           ls -l dist/npm
 
       - name: Install as a user would
         run: |
           set -eu
-          ver=$(nu -c 'open Cargo.toml | get workspace.package.version')
+          ver=$(cargo xtask version)
           npm_dir="$PWD/dist/npm"
           app="$RUNNER_TEMP/app"
           mkdir -p "$app"
@@ -647,7 +614,6 @@ jobs:
       contents: read
       id-token: write
     env:
-      NPMJS_REGISTRY: https://registry.npmjs.org/
       WGPU_BACKEND: vulkan
     steps:
       - uses: actions/checkout@v7
@@ -657,11 +623,9 @@ jobs:
       - name: Install pinned project tools
         uses: ./.github/actions/setup-tools
         with:
-          tools: rust node npm nu
+          tools: rust node npm
           cache: 'false'
 
-      # The repository's scripts are Nushell; the release tarball runs on
-      # the runner as it is.
       - name: Install publishing system dependencies
         run: |
           sudo apt-get update
@@ -673,7 +637,7 @@ jobs:
           npm --version
 
       - name: Tag matches the manifests
-        run: nu scripts/check-version.nu "${GITHUB_REF_NAME#v}"
+        run: cargo xtask check-version "${GITHUB_REF_NAME#v}"
 
       # Every artifact the pattern matches lands in <path>/<artifact
       # name>/, which is exactly the prebuilds layout. The pattern is what
@@ -683,7 +647,7 @@ jobs:
           pattern: '{linux,darwin,win32}-*'
           path: packages/kui/prebuilds
 
-      # No target dir exists in this job, so native.cjs must find the addon
+      # No local addon is built in this job, so native.cjs must find the addon
       # under prebuilds/ (its fallback for a hand-staged package) - the
       # parity tests then exercise the shipped binary. What is published is
       # npm-stage's tarballs, which carry the same files.
@@ -709,21 +673,7 @@ jobs:
       # crates, so a missing one stops the release while nothing is out
       # and the tag can still move.
       - name: npm packages exist on npmjs
-        run: |
-          set -eu
-          missing=
-          for n in kui kui-cli kui-linux-x64 kui-linux-arm64 kui-darwin-arm64 kui-win32-x64 \
-                   kui-cli-linux-x64 kui-cli-linux-arm64 kui-cli-darwin-arm64 kui-cli-win32-x64; do
-            # The dist-tags, not `npm view`: the packument it reads is
-            # cached and answers 404 for minutes after a first publish.
-            if ! npm dist-tag ls "@qxuken/$n" --registry "$NPMJS_REGISTRY" 2>/dev/null | grep -q '^latest: '; then
-              missing="$missing @qxuken/$n"
-            fi
-          done
-          if [ -n "$missing" ]; then
-            echo "::error::not on npmjs yet:$missing - run 'nu scripts/npm-bootstrap.nu --trust' from a login on npmjs (placeholders, then this workflow as each one's trusted publisher; docs/releasing.md), then re-run this job"
-            exit 1
-          fi
+        run: cargo xtask npm-preflight dist/npm
 
       # The token for the step below, through trusted publishing (see the
       # top of this file): asked for last, so its 30 minutes start here,
@@ -740,7 +690,7 @@ jobs:
         env:
           # cargo reads crates.io's token from CARGO_REGISTRY_TOKEN.
           CARGO_REGISTRY_TOKEN: ${{ steps.crates-io.outputs.token }}
-        run: nu scripts/publish-crates.nu crates-io --trusted
+        run: cargo xtask publish-crates crates-io --trusted
 
       # Published live, through trusted publishing (see the top of this
       # file): npm finds the OIDC environment itself, takes no token and
@@ -748,7 +698,7 @@ jobs:
       # packages first, so that @qxuken/kui and @qxuken/kui-cli never name
       # a version npmjs does not hold. Each goes out under its dist-tag
       # (`alpha` for a prerelease, `latest` for a plain version), then
-      # scripts/npm-approve.nu's `latest` rule: a prerelease also takes
+      # cargo xtask npm-approve's `latest` rule: a prerelease also takes
       # `latest` when it sorts highest among the versions npmjs holds, so a
       # bare `npm install @qxuken/kui` resolves, and a stable release's
       # `latest` is never taken back by an alpha after it. A re-run finds
@@ -756,66 +706,10 @@ jobs:
       #
       # A version staged by hand (`npm stage publish`, the fallback in
       # docs/releasing.md) holds its slot and makes the publish fail: approve
-      # it (npm-approve.nu) or reject it. `npm stage list` cannot tell from
+      # it (cargo xtask npm-approve) or reject it. `npm stage list` cannot tell from
       # here, since the stage commands take no OIDC.
       - name: npm publish (npmjs)
-        run: |
-          set -eu
-          ver=$(node -p 'require("./packages/kui/package.json").version')
-          tag=latest
-          case "$ver" in *-*) tag="${ver#*-}"; tag="${tag%%.*}";; esac
-          NPM_ROOT="$(npm root -g)"
-          publish_one() {
-            name="$1"
-            tgz="$2"
-            test -f "$tgz" || { echo "missing $tgz" >&2; return 1; }
-            if [ "$(npm view "$name@$ver" version --registry "$NPMJS_REGISTRY" 2>/dev/null || true)" = "$ver" ]; then
-              echo "$name@$ver is already live on npmjs"
-            else
-              npm publish "$tgz" --registry "$NPMJS_REGISTRY" --tag "$tag" --access public
-            fi
-            [ "$tag" = latest ] && return 0
-            # Read off the dist-tags, not `npm view`'s cached packument, which
-            # can trail a publish by minutes (npm-approve.nu says how that
-            # was found); the new version is added to the list for the same
-            # reason.
-            latest=$(npm dist-tag ls "$name" --registry "$NPMJS_REGISTRY" | sed -n 's/^latest: //p')
-            if [ "$latest" = "$ver" ]; then
-              echo "$name: latest is $ver already"
-              return 0
-            fi
-            versions=$(npm view "$name" versions --json --registry "$NPMJS_REGISTRY")
-            highest=$(VERSIONS="$versions" VER="$ver" NPM_ROOT="$NPM_ROOT" node -e '
-              const semver = require(require.resolve("semver", { paths: [process.env.NPM_ROOT + "/npm/node_modules"] }));
-              const all = [].concat(JSON.parse(process.env.VERSIONS), process.env.VER).filter((v) => semver.valid(v));
-              process.stdout.write(all.sort(semver.rcompare)[0]);
-            ')
-            if [ "$highest" != "$ver" ]; then
-              echo "$name: latest left alone: $highest sorts above $ver (latest is ${latest:-unset})"
-              return 0
-            fi
-            # A refused tag does not stop the rest: the versions go up, and
-            # the step fails at the end naming what is left. alpha.68's
-            # stopped at the first platform package, whose trusted publisher
-            # had no "Allow npm dist-tag", with nine packages unpublished.
-            if ! npm dist-tag add "$name@$ver" latest --registry "$NPMJS_REGISTRY"; then
-              echo "::warning::$name@$ver is live but its latest tag was refused; tick \"Allow npm dist-tag\" on its trusted publisher (npmjs.com), then: npm dist-tag add $name@$ver latest"
-              untagged="$untagged $name"
-              return 0
-            fi
-            npm dist-tag ls "$name" --registry "$NPMJS_REGISTRY"
-          }
-          untagged=
-          for p in linux-x64 linux-arm64 darwin-arm64 win32-x64; do
-            publish_one "@qxuken/kui-$p" "dist/npm/qxuken-kui-$p-$ver.tgz"
-            publish_one "@qxuken/kui-cli-$p" "dist/npm/qxuken-kui-cli-$p-$ver.tgz"
-          done
-          publish_one "@qxuken/kui" "dist/npm/qxuken-kui-$ver.tgz"
-          publish_one "@qxuken/kui-cli" "dist/npm/qxuken-kui-cli-$ver.tgz"
-          if [ -n "$untagged" ]; then
-            echo "::error::published, but latest still names an older version on:$untagged"
-            exit 1
-          fi
+        run: cargo xtask npm-publish
 
   # The last step: once the crates and npm packages are live (`publish`)
   # and the release holds every asset (`packs`), the tag's GitHub release

@@ -87,7 +87,7 @@ The control kept the same line count and keystrokes. It replaced the first six f
 
 ## Core and input
 
-Run `sh scripts/audit-cost.sh` from the checkout root. Copy the same [probe](../scripts/audit-cost.rs), shell script and [rustc-deps.nu](../scripts/rustc-deps.nu) into an older compatible checkout to compare. Give each checkout a separate target directory so Cargo rebuilds the intended sources. Eight warmup iterations precede 101 samples in each process. The allocator counts driving-thread allocation and reallocation requests including the full requested size of a reallocation. Live memory and bytes requested measure different things.
+Run `cargo xtask audit-cost` from the checkout root. For an older compatible checkout, copy the [probe](../scripts/audit-cost.rs) and [xtask crate](../xtask), add the workspace member and Cargo alias from .cargo/config.toml, then run `cargo check -p xtask` once to update the lockfile. Give each checkout a separate target directory so Cargo rebuilds the intended sources. Eight warmup iterations precede 101 samples in each process. The allocator counts driving-thread allocation and reallocation requests including the full requested size of a reallocation. Live memory and bytes requested measure different things.
 
 The initial comparison below gives the median of five process-level p50 / p95 / p99 values in µs. The two builds ran in alternating blocks. The last two columns show allocation requests and requested bytes. A single value was unchanged.
 
@@ -145,7 +145,7 @@ The C node query now retains only the returned strings. Run queries keep a separ
 
 ## Renderer
 
-Run `KUI_MAPPED_FRAMES=1 sh scripts/render-cost.sh f3fccf7b` and repeat with `KUI_MAPPED_FRAMES=0`. The [paired workload](../scripts/render-cost.rs) compares captured pixels, alternates the two renderers on one device, discards five warmups and measures 61 samples per renderer. Each table entry is the median of seven run medians in microseconds. Total time includes a blocking wait for GPU completion.
+Run `KUI_MAPPED_FRAMES=1 cargo xtask render-cost f3fccf7b` and repeat with `KUI_MAPPED_FRAMES=0`. The [paired workload](../scripts/render-cost.rs) compares captured pixels, alternates the two renderers on one device, discards five warmups and measures 61 samples per renderer. Each table entry is the median of seven run medians in microseconds. Total time includes a blocking wait for GPU completion.
 
 | Upload path and workload | Submit before | Submit after | Total before | Total after |
 | --- | ---: | ---: | ---: | ---: |
@@ -168,7 +168,7 @@ A texture bind already records its last prepared frame. The renderer now remembe
 
 ## Regression checks
 
-Use `nu scripts/test.nu --node -j 4` for the workspace, Node and the C examples. Run `nu scripts/odin.nu test` for Odin. The focused checks below exercise the changed paths without thresholds on wall time.
+Use `cargo xtask test --node -j 4` for the workspace, Node and the C examples. Run `cargo xtask odin test` for Odin. The focused checks below exercise the changed paths without thresholds on wall time.
 
 ```sh
 cargo test --locked -p kui-core --test access_text --test access_clip --test text_budget --test text_hit --test cycle_culled

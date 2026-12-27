@@ -15,7 +15,7 @@
 // kui_* stays undefined and resolves from the host at load. So the one
 // target/odin/panel.so loads into every host:
 //
-//   nu scripts/odin.nu test                     builds it; host.odin drives it
+//   cargo xtask odin test                     builds it; host.odin drives it
 //   ./target/odin/host target/odin/panel.so     an Odin host, a window
 //   ./target/debug/host --headless target/odin/panel.so          the C host
 //   cargo run -p kui-ffi --example c_panel -- --headless target/odin/panel.so

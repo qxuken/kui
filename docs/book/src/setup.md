@@ -78,9 +78,9 @@ with [mdBook](https://rust-lang.github.io/mdBook/) from `docs/book` in a
 checkout of [the repository](https://github.com/qxuken/kui):
 
 ```bash
-mise install --locked rust nu mdbook node npm
+mise install --locked rust mdbook node npm
 export WASI_SDK_PATH=/path/to/wasi-sdk
-nu scripts/book-build.nu --install-tools
+cargo xtask book-build --install-tools
 python3 -m http.server 8080 --bind 127.0.0.1 --directory target/book
 ```
 

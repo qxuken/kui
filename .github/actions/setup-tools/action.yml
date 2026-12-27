@@ -30,7 +30,7 @@ runs:
         cache: ${{ inputs.cache }}
     - if: inputs.bindings == 'true'
       shell: bash
-      run: nu scripts/toolchain.nu bindings --github-env "$GITHUB_ENV"
+      run: cargo xtask toolchain bindings --github-env "$GITHUB_ENV"
     - if: inputs.wasi == 'true'
       shell: bash
       run: |

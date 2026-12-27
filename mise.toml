@@ -13,7 +13,6 @@ ODIN = "odin"
 ODIN_ROOT = { value = "{{ tools?.odin?.path or '' }}", tools = true }
 
 [tool_alias]
-nu = "github:nushell/nushell"
 odin = "github:odin-lang/Odin"
 mdbook = "github:rust-lang/mdBook"
 wgpu-native = "github:gfx-rs/wgpu-native"
@@ -26,7 +25,6 @@ actionlint = "github:rhysd/actionlint"
 binaryen = "github:WebAssembly/binaryen"
 
 [tools]
-nu = "0.116.1"
 mdbook = "0.5.4"
 npm = "11.21.1"
 cargo-audit = "0.22.2"
@@ -67,12 +65,12 @@ platforms.windows-x64.asset_pattern = "binaryen-version_*-x86_64-windows.tar.gz"
 
 [tasks.bindings-setup]
 description = "Prepare the pinned wgpu-native library for C and Odin checks"
-run = "nu scripts/toolchain.nu bindings"
+run = "cargo xtask bindings-setup"
 
 [tasks.test]
 description = "Run the workspace and Node tests"
-run = "nu scripts/toolchain.nu test"
+run = "cargo xtask test --bindings --node"
 
 [tasks.release-prep]
 description = "Check formatting and every generated file"
-run = "nu scripts/release-prep.nu"
+run = "cargo xtask release-prep"

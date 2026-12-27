@@ -8,11 +8,11 @@
 # run once found is kept under fuzz/regressions/ and replayed on stable by
 # `cargo test --workspace`, so every test run - ci.yml's on every push, a
 # release round - holds every fixed crash fixed without a fuzzer in it
-# (fuzz/Cargo.toml, scripts/fuzz.nu). Run this after work on a parser, a
+# (fuzz/Cargo.toml, cargo xtask fuzz). Run this after work on a parser, a
 # decoder or encoder, the Node wire or the input and edit paths, and before
 # a release when there is an hour to spare.
 #
-# A run is `nu scripts/fuzz.nu` with the inputs below, the same script a
+# A run is `cargo xtask fuzz` with the inputs below, the same script a
 # workstation runs (WSL on Windows; libFuzzer on Windows MSVC is not one to
 # trust). Each target's corpus - what the runs grew - is carried from run to
 # run in the cache, keyed by run and restored from the newest, so a run
@@ -23,7 +23,7 @@
 # is what is left when the upload is not - so a crash reproduces anywhere:
 #
 #   base64 -d > crash <<< '<the line>'
-#   nu scripts/fuzz.nu keep <target> crash <backlog-id>
+#   cargo xtask fuzz keep <target> crash <backlog-id>
 #
 # `keep` minimizes it into fuzz/regressions/<target>/, where the fix's
 # commit checks it in.
@@ -40,7 +40,7 @@ on:
         description: Seconds per target
         default: "600"
       targets:
-        description: Targets, space-separated (see nu scripts/fuzz.nu list); empty for all
+        description: Targets, space-separated (see cargo xtask fuzz list); empty for all
         default: ""
       jobs:
         description: libFuzzer workers per target (each a process of up to ~1 GB)
@@ -64,7 +64,7 @@ jobs:
       - name: Install pinned project tools
         uses: ./.github/actions/setup-tools
         with:
-          tools: rust node nu cargo-fuzz
+          tools: rust node cargo-fuzz
 
       # A font, because `scenes` shapes and draws real text. The image
       # already has the C++ compiler libfuzzer-sys builds libFuzzer with.
@@ -76,7 +76,7 @@ jobs:
           sudo apt-get install -y --no-install-recommends fonts-dejavu-core pkg-config libasound2-dev libhunspell-dev
 
       - name: Install the pinned fuzz nightly
-        run: nu scripts/toolchain.nu fuzz --github-env "$GITHUB_ENV"
+        run: cargo xtask toolchain fuzz --github-env "$GITHUB_ENV"
 
       - name: Restore the corpus
         uses: actions/cache/restore@v6
@@ -94,11 +94,11 @@ jobs:
         run: |
           set -eu
           if [ -z "$FUZZ_TARGETS" ]; then
-            nu scripts/fuzz.nu all --time "$FUZZ_SECONDS" --jobs "$FUZZ_JOBS"
+            cargo xtask fuzz all --time "$FUZZ_SECONDS" --jobs "$FUZZ_JOBS"
           else
             failed=
             for t in $FUZZ_TARGETS; do
-              nu scripts/fuzz.nu run "$t" --time "$FUZZ_SECONDS" --jobs "$FUZZ_JOBS" \
+              cargo xtask fuzz run "$t" --time "$FUZZ_SECONDS" --jobs "$FUZZ_JOBS" \
                 || failed="$failed $t"
             done
             if [ -n "$failed" ]; then

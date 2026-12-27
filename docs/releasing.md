@@ -82,10 +82,10 @@ wants the version it tested writes that version exactly (`"@qxuken/kui":
 "0.1.0-alpha.8"`) and commits its lockfile; the lockfile is what holds either
 way, and without one a range reinstalls as whatever is newest.
 
-To cut a release: `nu scripts/release-prep.nu 0.1.0-alpha.2`, on any of the
+To cut a release: `cargo xtask release-prep 0.1.0-alpha.2`, on any of the
 machines. It refuses a dirty tree, runs `cargo fmt` and every generator a
-check diffs (`nu scripts/gen.nu`: the Lua type files under `packages/lua`,
-`npm run gen` for the two `.d.ts` files and `docs/props.md`, `odin.nu gen`,
+check diffs (`cargo xtask gen`: the Lua type files under `packages/lua`,
+`npm run gen` for the two `.d.ts` files and `docs/props.md`, `cargo xtask odin gen`,
 the book's Examples part) and stops, with the regenerated files left in
 the tree to commit, if any of them changes anything.
 alpha.59 is why: a `schema::DOORS` row went out without its
@@ -94,7 +94,7 @@ and its `publish` never ran while GitHub's had already put the version
 on crates.io. `--skip odin` leaves steps out by name (a machine with
 no Odin), and the summary says so;
 without a version it runs the checks alone. Then it runs
-`scripts/set-version.nu` (workspace version, the `kui-*` dependency
+`cargo xtask set-version` (workspace version, the `kui-*` dependency
 requirements, package.json and the changelog's open `(unreleased)`
 heading move together — registries refuse a version that already
 exists), which it requires to read `## <version> (unreleased)` first,
@@ -120,7 +120,7 @@ release pipeline:
   the platform itself (`ubuntu-24.04` and `ubuntu-24.04-arm` through
   cargo-zigbuild for a glibc 2.28 floor, `macos-15` for arm64 — Intel
   Macs have had no prebuild since alpha.41 — and `windows-2025`) of the
-  addon and of the runner (`kui-cli`, packed by `scripts/pack-runner.nu`
+  addon and of the runner (`kui-cli`, packed by `cargo xtask pack-runner`
   into its release asset and asked `kui -V` on its own platform), then
   `publish`, which verifies the tag against the manifests and the
   changelog heading, runs the parity tests against the four shipped
@@ -128,11 +128,11 @@ release pipeline:
   crates to crates.io in dependency order and publishes the ten npm
   packages on npmjs, the eight platform packages before `@qxuken/kui` and
   `@qxuken/kui-cli`. What it publishes is `npm-stage`'s: that job writes
-  the ten from the legs' artifacts (`scripts/npm-platform-packages.nu`,
+  the ten from the legs' artifacts (`cargo xtask npm-platform-packages`,
   into `dist/npm/`), packs them, and installs them on linux-x64 as a user
   would — the addon must load out of `@qxuken/kui-linux-x64` and `npx kui`
   run out of `@qxuken/kui-cli-linux-x64` — before `publish` starts. Each
-  build leg also packs `libkui_ffi` for its platform (`scripts/pack-ffi.nu`, from
+  build leg also packs `libkui_ffi` for its platform (`cargo xtask pack-ffi`, from
   the same target dir: the addon's tree is the library's but for 18
   crates) and, off Windows, links and runs the C and Odin counters
   against it shared and static, and the C and Odin host loops against
@@ -267,7 +267,7 @@ name GitHub, `qxuken/kui` and `release.yml` as its trusted publisher, with
 no environment. `publish` runs `rust-lang/crates-io-auth-action`, which
 trades GitHub's OIDC token (the job's `id-token: write`) for a crates.io
 token that lives 30 minutes and is revoked when the job ends, then
-`publish-crates.nu crates-io --trusted`. What that needs and how it fails:
+`cargo xtask publish-crates crates-io --trusted`. What that needs and how it fails:
 
 - A trusted publisher is set on a crate crates.io holds, so a crate it has
   never held — one split out of `kui-core`, as `kui-value` and
@@ -294,7 +294,7 @@ token that lives 30 minutes and is revoked when the job ends, then
   was published from merged `main` on 2026-11-13. Its crates.io trusted
   publisher is configured for GitHub owner `qxuken`, repository `kui`,
   workflow `release.yml`, with no environment. It follows `kui-lua` in
-  `publish-crates.nu`; subsequent tagged releases publish it through
+  `cargo xtask publish-crates`; subsequent tagged releases publish it through
   OIDC.
 - `kui-native`'s mobile feature depends on the independently versioned
   `kui-winit` fork. [Version 0.30.13-kui.1](https://crates.io/crates/kui-winit/0.30.13-kui.1)
@@ -341,9 +341,9 @@ it fails:
   missing ones, while the tag can still move. The first release with
   per-platform packages (0.1.0-alpha.68, or whichever carries ADR 0068)
   needs the eight new names (and `@qxuken/kui-cli`) put up once by hand
-  beforehand, which is [`scripts/npm-bootstrap.nu`](../scripts/npm-bootstrap.nu):
+  beforehand, which is [`cargo xtask npm-bootstrap`](../xtask/src/npm.rs):
   from a login on npmjs with 2FA (npm 11.15 or newer, `@qxuken` and the
-  default registry both npmjs), `nu scripts/npm-bootstrap.nu --trust`
+  default registry both npmjs), `cargo xtask npm-bootstrap --trust`
   publishes a `0.0.0-bootstrap.0` placeholder of every name npmjs lacks
   and gives each `release.yml` as its trusted publisher (`npm trust
   github`; npm opens the browser for 2FA and npmjs offers to skip it for
@@ -352,12 +352,12 @@ it fails:
   went out without it and stopped at the first `latest` it moved. Then
   tag, within two days. The tag's run publishes the
   real versions with provenance and moves `latest` off the placeholders;
-  after it, `nu scripts/npm-bootstrap.nu --deprecate` from a login on
+  after it, `cargo xtask npm-bootstrap --deprecate` from a login on
   npmjs deprecates them and drops their `bootstrap` tag (by hand: it
   needs the account, not the workflow). Done 2026-10-25 for the
   nine names: placeholders published and trusted. Or by
   hand: the ten tarballs packed from a `workflow_dispatch` run's build
-  artifacts (`nu scripts/npm-platform-packages.nu --pack`, as "To rebuild
+  artifacts (`cargo xtask npm-platform-packages --pack`, as "To rebuild
   the staged copies" below says), the nine new ones published from them platform packages first
   (`npm publish ./qxuken-kui-cli-linux-x64-<version>.tgz --tag alpha
   --access public`, …), then each given a trusted publisher as above; the
@@ -372,8 +372,8 @@ fallbacks below) goes live, logged in on npmjs (`npm login`) with npm 11.15
 or newer (`npm install -g npm@11`):
 
 ```bash
-nu scripts/npm-approve.nu              # the version package.json names; npmjs's approval opens in the browser
-nu scripts/npm-approve.nu --dry-run    # say what it would do
+cargo xtask npm-approve              # the version package.json names; npmjs's approval opens in the browser
+cargo xtask npm-approve --dry-run    # say what it would do
 ```
 
 It finds the stage, approves it and then applies CI's `latest` rule, without
@@ -434,7 +434,7 @@ done
 stages with the maintainer's login instead of the runner's OIDC, which
 changes nothing about what is staged: the binaries are the ones the run
 built and `npm-stage` installed (only the provenance is missing). Then
-`nu scripts/npm-approve.nu`, which approves all ten in publish order, the
+`cargo xtask npm-approve`, which approves all ten in publish order, the
 platform packages before the two that name them. Never publish
 `packages/kui` or `packages/kui-cli` straight out of the repository: they
 carry no `optionalDependencies` (those are written at staging time, so an
@@ -443,21 +443,21 @@ package), and their `prepublishOnly` refuses. To rebuild the staged copies
 from a run's artifacts instead, `gh run download <run-id> -R qxuken/kui -D
 packages/kui/prebuilds -n linux-x64 -n linux-arm64 -n darwin-arm64 -n
 win32-x64`, `gh run download <run-id> -R qxuken/kui -D target/pack/runner
--p 'kui-runner-*'`, then `nu scripts/npm-platform-packages.nu --pack`.
+-p 'kui-runner-*'`, then `cargo xtask npm-platform-packages --pack`.
 
 When `packs` cannot finish (and a re-run does not help), the runner's
 release assets are the run's four `kui-runner-<platform>` artifacts:
 download them into one directory with `install.sh` and `install.ps1`
-beside them, `nu scripts/pack-runner.nu sums <dir>` (it covers every
+beside them, `cargo xtask pack-runner sums <dir>` (it covers every
 file there, so add the C and Odin archives first if they are to be in
 it), and `gh release upload v<version> <dir>/* --clobber`. The C and Odin
-archives come from the run's four `kui-ffi-<platform>` artifacts: unpack
-every tarball in them into `target/pack/`, then `nu scripts/pack-ffi.nu
-bundle` writes all ten to `target/pack/release/`. `gh run view
+archives come from the run's four `kui-pack-<platform>` artifacts: unpack
+every tarball in them into `target/pack/`, then `cargo xtask pack-ffi
+bundle` writes all eight to `target/pack/release/`. `gh run view
 <run-id> -R qxuken/kui` lists where each job stands.
 
 When the runner cannot publish the crates at all (alpha.17's tag job once
-hung in checkout), `nu scripts/publish-crates.nu crates-io` from a machine
+hung in checkout), `cargo xtask publish-crates crates-io` from a machine
 with the tag checked out and a crates.io token publishes whatever crates.io
 is missing, in dependency order; the npm half is the run's `npm-packages`
 artifact, staged by hand as above.
@@ -487,7 +487,7 @@ F241). Read the last smoke run on main before tagging all the same: a red
 one there is a release that will stop.
 
 It does one thing more, and it is the only automated check in the repo that
-opens a window: `cargo run -p kui-devtools --bin smoke`
+opens a window: `cargo xtask smoke`
 ([examples/devtools/src/bin/smoke.rs](../examples/devtools/src/bin/smoke.rs))
 runs every windowed example on the runner's own adapter (a hosted runner
 has no GPU, so whatever software one the platform offers) for 120 frames apiece, on
@@ -503,7 +503,7 @@ found three crashes and a dead feature that the headless suite passes straight
 through (backlog W3–W6). Which example is in which round — windowed,
 headless, by hand — is enrolled from the manifests and the example itself
 rather than a list somebody keeps ([ADR 0021](adr/0021-one-subject-per-example.md));
-`smoke -- --headless` runs the headless round, which CI does, and
+`cargo xtask smoke --headless` runs the headless round, which CI does, and
 `--headless --list` prints it. Open the C hosts (`counter`, `host`) straight
 after `cbuild`, or run `cbuild` again after the headless round: that round
 rebuilds `kui_ffi.dll` as kui-lua's runner-less dependency over the one the
@@ -513,7 +513,7 @@ hosts were linked against, and they then fail to start with
 The fuzz targets ([fuzz/](../fuzz/README.md)) are on no release path
 either, and nothing runs them unasked: the `fuzz` workflow
 ([fuzz.yml](../.github/workflows/fuzz.yml)) is started by hand, and
-`nu scripts/fuzz.nu all` is the same run on a workstation. What they
+`cargo xtask fuzz all` is the same run on a workstation. What they
 once found is replayed by every test run (`fuzz/regressions/`, under
 `cargo test --workspace`). Before a tag that touched a parser,
 the image decoder or encoders, the Node wire, paths, text or the input
@@ -533,10 +533,7 @@ leave the tag behind.
 Before tagging, run the macOS accessibility audit by hand:
 
 ```bash
-cargo build -p kui-native --example accessibility
-swiftc -O -o target/ax-audit scripts/ax-audit.swift
-./target/debug/examples/accessibility &
-target/ax-audit $!
+cargo xtask ax-audit
 ```
 
 106 checks over roles, names, values, the text protocol, the actions and the
@@ -590,7 +587,7 @@ build, run these commands from the workspace root.
 
 ```sh
 cargo build --locked --release -p kui-cli
-python3 scripts/pack-desktop.py darwin-arm64 target/release/kui
+cargo xtask pack-desktop darwin-arm64 target/release/kui
 ```
 
 To check the Windows installer and notarize a real macOS app and DMG

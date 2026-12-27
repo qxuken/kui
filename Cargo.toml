@@ -2,6 +2,7 @@
 resolver = "3"
 exclude = ["third_party/winit"]
 members = [
+    "xtask",
     "crates/kui-value",
     "crates/kui-channel",
     "crates/kui-core",
@@ -33,7 +34,7 @@ members = [
     "examples/rust/apps/mobile",
     "examples/rust/apps/mobile/tasks",
     # The fuzz targets (cargo-fuzz) and the stable replay of what they
-    # found; see fuzz/Cargo.toml and scripts/fuzz.nu. Never published.
+    # found; see fuzz/Cargo.toml and cargo xtask fuzz. Never published.
     "fuzz",
     # Private upstream tests for the shaper embedded in kui-core.
     "crates/kui-cosmic-text-tests",
@@ -52,7 +53,7 @@ categories = ["gui"]
 
 [workspace.dependencies]
 # No `registry` key: the kui crates resolve from crates.io, which is where
-# they publish (scripts/publish-crates.nu), and crates.io refuses a
+# they publish (cargo xtask publish-crates), and crates.io refuses a
 # dependency from any other registry.
 kui-value = { path = "crates/kui-value", version = "0.1.0-alpha.92" }
 kui-channel = { path = "crates/kui-channel", version = "0.1.0-alpha.92" }
@@ -137,7 +138,7 @@ debug = true
 
 # Browser artifacts only; native release builds retain their speed-oriented
 # defaults. Keep names here for size profiling, then strip the distributed
-# copy in scripts/web-build.nu (after wasm-bindgen where applicable).
+# copy in xtask/src/web.rs (after wasm-bindgen where applicable).
 [profile.web-release]
 inherits = "release"
 opt-level = "s"

@@ -48,12 +48,12 @@ every binding's counter runs, is
 ## Running it
 
 ```sh
-nu scripts/odin.nu run counter              # builds libkui_ffi, opens the window
-nu scripts/odin.nu test                     # every example's --headless self-check
-nu scripts/odin.nu check                    # regenerate, then vet everything
-nu scripts/odin.nu gen                      # regenerate from kui.h and the schema
-nu scripts/odin.nu gen --check              # fail if a rerun would change anything
-nu scripts/odin.nu slots                    # the extension contract across Odin, C and Rust
+cargo xtask odin run counter              # builds libkui_ffi, opens the window
+cargo xtask odin test                     # every example's --headless self-check
+cargo xtask odin check                    # regenerate, then vet everything
+cargo xtask odin gen                      # regenerate from kui.h and the schema
+cargo xtask odin gen --check              # fail if a rerun would change anything
+cargo xtask odin slots                    # the extension contract across Odin, C and Rust
 ```
 
 ## Containers, and a layout that looks wrong
@@ -86,7 +86,7 @@ rejects `run`'s `teardown = nil`. A compiler newer than the pin can take
 what the pin refuses, so check on the pin before pushing. The
 examples link `kui_ffi` as a system library with `-L` and an rpath into
 `target/<profile>`; on Windows with `/LIBPATH` and `kui_ffi.dll.lib`, and
-odin.nu copies `kui_ffi.dll` into `target/odin` beside them, since Windows
+cargo xtask odin copies `kui_ffi.dll` into `target/odin` beside them, since Windows
 has no rpath. Outside this repository, pass your own
 `-extra-linker-flags`, or `-define:KUI_LIB=<name>`.
 
@@ -127,15 +127,15 @@ winit for `run` as well, so a program that also links wgpu-native's
 `duplicate symbol '_rust_eh_personality'` and, on macOS,
 `RawWindowMetalLayer`'s classes. `-define:KUI_SHARED=true` with the rpath
 above keeps each library's copies to itself. The library without the
-runner (the `kui-ffi-core` archive, or `nu scripts/pack-ffi.nu
+runner (the `kui-ffi-core` archive, or `cargo xtask pack-ffi
 --no-runner`) drops wgpu and winit for a host with its own window, but
 not the standard library.
 
-The Linux and macOS packs are checked as packed, by `nu scripts/pack-ffi.nu
+The Linux and macOS packs are checked as packed, by `cargo xtask pack-ffi
 verify` on each release's runners: the counter built against each kind,
 the static one with no flags at all, and run `--headless`. The Windows
 pack is built there and not yet run. To build the library yourself
-instead, `nu scripts/pack-ffi.nu` writes one platform's pack,
+instead, `cargo xtask pack-ffi` writes one platform's pack,
 `target/pack/kui-ffi-<version>-<platform>/`, with `include/kui.h`, the
 dynamic and static library together in `lib/`, and `link.txt`:
 
@@ -192,7 +192,7 @@ hears as the message it passed in that prop. Build with
 then links no kui at all, and every `kui_*` resolves from whichever host
 loads it, as `panel.c` does.
 
-`nu scripts/odin.nu slots` runs the contract across languages, each pair's
+`cargo xtask odin slots` runs the contract across languages, each pair's
 `--headless` drive: the panel placed and replayed, a click on it routed
 to it and not the host, and its `on_toggle` back as the host's own
 message, about the panel's instance. The pairs are the Odin host
@@ -267,7 +267,7 @@ for what the C binding leaves to its other programs (the drawing
 elements, tokens, announcements, a dismissed popup, the OS appearance, the
 extension doors' refusals). Between it and the counter, every generated
 door and every hand-written one is called, and what comes back is
-checked: `nu scripts/odin.nu test`.
+checked: `cargo xtask odin test`.
 
 ## Why it cannot drift silently
 
@@ -282,7 +282,7 @@ checked: `nu scripts/odin.nu test`.
   nothing (a renamed field, a removed function, a typo) stops the
   generator as stale.
 - `gen --check` fails when the checked-in output is not what a rerun
-  writes, the way `book-examples.nu --check` does.
+  writes, the way `cargo xtask book-examples --check` does.
 - The scene corpus holds what the doors *do*:
   [`tools/conformance.odin`](../../examples/odin/tools/conformance.odin)
   rebuilds every scene of `kui_core::conformance` through `Spec` and the

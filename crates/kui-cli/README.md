@@ -631,7 +631,7 @@ Open the local server or deploy the contents of `dist` to a static HTTPS
 host. The packer resolves the runner version from `kui.config.lua`,
 downloads and verifies the release's web runner, and caches it. If the
 pinned version has no published web runner, build the matching source
-checkout with the WASI SDK and `nu scripts/web-runner.nu --install-tools`,
+checkout with the WASI SDK and `cargo xtask web-runner --install-tools`,
 then pass the resulting ZIP with `--runner`.
 Use `web` on its own in a pack command. Teal modules
 are translated to Lua source during packing.

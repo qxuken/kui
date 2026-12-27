@@ -3,9 +3,9 @@
 //! kui_ffi and the C examples against it, after checking that
 //! `include/kui.h` still describes the structs Rust actually lays out.
 //!
-//!     cargo run -p kui-devtools --bin cbuild              # build, print the round
-//!     cargo run -p kui-devtools --bin cbuild -- --run     # and run the round it prints
-//!     cargo run -p kui-devtools --bin cbuild -- --release
+//!     cargo xtask cbuild              # build, print the round
+//!     cargo xtask cbuild --run     # and run the round it prints
+//!     cargo xtask cbuild --release
 //!
 //! Everything lands in `target/<profile>/`, beside the libkui_ffi the hosts
 //! link and the `c_panel` a plugin is loaded by, so nothing is written into
@@ -227,7 +227,11 @@ fn build_and_round(release: bool, run: bool) -> Result<(), String> {
     } else {
         ("dev", "debug")
     };
-    let bin = format!("target/{profile_dir}");
+    let target = std::env::var("CARGO_TARGET_DIR").unwrap_or_else(|_| "target".into());
+    let target = Path::new(&target);
+    let cwd = std::env::current_dir().map_err(|e| e.to_string())?;
+    let target = target.strip_prefix(&cwd).unwrap_or(target);
+    let bin = format!("{}/{profile_dir}", target.display());
     let ex = format!("{bin}/examples");
     let cc = Cc::find()?;
     println!("compiler: {}", cc.name);
@@ -354,7 +358,6 @@ fn build_and_round(release: bool, run: bool) -> Result<(), String> {
     // build of a crate depending on kui-ffi without `runner` rewrote that
     // file under the hosts. On Windows the link is against the import
     // library.
-    let cwd = std::env::current_dir().map_err(|e| e.to_string())?;
     // `extra` are compile flags, before the source; `ld` is what the link
     // takes after it - where a static archive has to be for a unix linker
     // to pull from it.
@@ -562,13 +565,13 @@ fn build_and_round(release: bool, run: bool) -> Result<(), String> {
         },
         Step {
             exe: format!("{bin}/{}", exe_name("host")),
-            args: vec![s("--headless")],
+            args: vec![s("--headless"), format!("{bin}/panel.{plugin_ext}")],
             note: "C on both sides: the panel placed, the click routed, the emit back, the toolbar slot's chip heard",
             must_fail: None,
         },
         Step {
             exe: format!("{ex}/{}", exe_name("c_panel")),
-            args: vec![s("--headless")],
+            args: vec![s("--headless"), format!("{bin}/panel.{plugin_ext}")],
             note: "the Rust host, loading the same plugin from the other side",
             must_fail: None,
         },
@@ -617,20 +620,20 @@ fn build_and_round(release: bool, run: bool) -> Result<(), String> {
     if !run {
         println!("next:");
         for step in &round {
-            println!("  ./{} {}", step.exe, step.args.join(" "));
+            println!("  {} {}", step.exe, step.args.join(" "));
             println!("      # {}", step.note);
         }
         println!("  # or pass --run to have this tool run them");
         println!();
         println!(
-            "  ./{}/{}              # with a window",
+            "  {}/{}              # with a window",
             bin,
             exe_name("counter")
         );
-        println!("  ./{}/{}     # with a window", ex, exe_name("c_panel"));
+        println!("  {}/{}     # with a window", ex, exe_name("c_panel"));
         if access_host {
             println!(
-                "  ./{}/{} & swift scripts/ax-host-audit.swift $!   # read by the AX API (macOS)",
+                "  {}/{} & swift scripts/ax-host-audit.swift $!   # read by the AX API (macOS)",
                 bin,
                 exe_name("access_host")
             );
@@ -639,7 +642,7 @@ fn build_and_round(release: bool, run: bool) -> Result<(), String> {
     }
 
     for step in &round {
-        println!("+ ./{} {}", step.exe, step.args.join(" "));
+        println!("+ {} {}", step.exe, step.args.join(" "));
         let out = Command::new(PathBuf::from(&step.exe))
             .args(&step.args)
             .output()

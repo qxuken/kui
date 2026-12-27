@@ -2,7 +2,7 @@
 //! applying it and the full frame it causes, warm caches — and the edit
 //! alone at the largest.
 //!
-//! Divan, so `scripts/bench-check.nu` reads it (`KUI_BENCH=editing`). It
+//! Divan, so `cargo xtask bench-check` reads it (`KUI_BENCH=editing`). It
 //! printed a table of its own until the alpha.60 pre-tag pass, where the
 //! 100 000-line apply had tripled (RG156) and only a hand-read of that
 //! table showed it.

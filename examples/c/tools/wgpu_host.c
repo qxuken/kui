@@ -24,7 +24,7 @@
  * It calls only the core library (no kui_run, no capture), so it links
  * against the release's no-runner library as well.
  *
- *     cargo run -p kui-devtools --bin cbuild -- --run   builds and runs it
+ *     cargo xtask cbuild --run   builds and runs it
  *
  * cbuild builds it where it finds a wgpu-native: WGPU_NATIVE_DIR (holding
  * include/ and lib/), else the one Odin ships in vendor/wgpu/lib. With no

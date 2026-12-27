@@ -3,7 +3,7 @@
 //!
 //!     cargo run -p kui-core --example schema-dump -- target/odin/schema.json
 //!
-//! The Odin binding's generator reads it (`nu scripts/odin.nu gen`): the
+//! The Odin binding's generator reads it (`cargo xtask odin gen`): the
 //! `PROPS` and `CUSTOM` rows become its `Spec`, the enum name lists its
 //! enums, the `DOORS` rows its verbs, and the element, event, theme, metric
 //! and env tables are what it checks its hand-written half against. The

@@ -80,7 +80,7 @@ pub use gui::{audio, testing};
 /// element, event, warning, env fact, theme role and door, in each
 /// binding's spelling — [`howto`](docs::howto), the task index, and
 /// [`adr`](docs::adr), the design records listed and linked. Copies of
-/// `docs/` in the repository that `scripts/gen.nu` writes and checks.
+/// `docs/` in the repository that `cargo xtask gen` writes and checks.
 ///
 /// The pages are written for GitHub and the npm package as much as for
 /// rustdoc: a `<A-u>` in their prose, or a Rust fragment shown rather than

@@ -19,7 +19,7 @@
 //! press arrives as the host's `on_press` with `from` naming the provider.
 //!
 //! Run:
-//!   cargo run -p kui-devtools --bin cbuild   # target/debug/panel.so (panel.dll on Windows)
+//!   cargo xtask cbuild   # target/debug/panel.so (panel.dll on Windows)
 //!   cargo run -p kui-ffi --example c_panel   # a window
 //!   cargo run -p kui-ffi --example c_panel -- --headless
 //!
@@ -163,7 +163,7 @@ const PLUGIN_EXT: &str = if cfg!(target_os = "windows") {
 } else {
     "so"
 };
-const BUILD_HINT: &str = "cargo run -p kui-devtools --bin cbuild -- --run";
+const BUILD_HINT: &str = "cargo xtask cbuild --run";
 
 /// One frame, built the way the windowed runner builds it: the host's view
 /// with the extensions as the filler, so the component it places is drawn

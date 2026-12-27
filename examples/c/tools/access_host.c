@@ -5,7 +5,7 @@
  * else asking the platform, finds the two buttons and the checkbox by
  * name; a press from it is a click here, and its focus is kui's focus.
  *
- *     cargo run -p kui-devtools --bin cbuild          builds it where GLFW is found
+ *     cargo xtask cbuild          builds it where GLFW is found
  *     ./target/debug/access_host                      the window, until it is closed
  *     ./target/debug/access_host --seconds 30         or for 30 seconds
  *     ./target/debug/access_host --check              attach and detach, and exit

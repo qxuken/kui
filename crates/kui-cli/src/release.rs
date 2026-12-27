@@ -260,7 +260,7 @@ pub fn web_runner(
         return Err(format!(
             "{base}/SHA256SUMS lists no browser runner for kui {version} ({asset}). \
              To pack with this pin, build the runner from the matching source checkout \
-             with scripts/web-runner.nu and pass its ZIP to --runner."
+             with cargo xtask web-runner and pass its ZIP to --runner."
         ));
     }
     let bytes = fetch_verified(&base, &asset, &sums)?;

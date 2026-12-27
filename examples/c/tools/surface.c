@@ -8,7 +8,7 @@
  * `every_entry_point_is_called` holds the claim: a prototype no C program
  * calls is a red test there (backlog AR46).
  *
- *   cargo run -p kui-devtools --bin cbuild -- --run   # what CI runs; or
+ *   cargo xtask cbuild --run   # what CI runs; or
  *   ./target/debug/surface          # exit 0 on a clean walk
  *
  * It walks measurement, keyed nodes and animation, hover and keyboard

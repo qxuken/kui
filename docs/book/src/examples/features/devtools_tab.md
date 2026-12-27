@@ -1,6 +1,6 @@
 # `features/devtools_tab.rs`
 
-<!-- Written by scripts/book-examples.nu; the source is included when the book is built. -->
+<!-- Written by cargo xtask book-examples; the source is included when the book is built. -->
 
 <a data-kui-example="480" href="../../live/gallery.html?example=features/devtools_tab">Live devtools_tab example</a>
 

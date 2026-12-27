@@ -2,7 +2,7 @@
 //! lua-language-server and the `kui.d.tl` for Teal — are what the crate
 //! writes today, so a script's author who copies them, rather than calling
 //! `luals_meta()` or `teal_decls()` from Rust, gets the DSL this version
-//! parses. `nu scripts/gen.nu` writes them again.
+//! parses. `cargo xtask gen` writes them again.
 
 use std::path::Path;
 
@@ -21,7 +21,7 @@ fn the_committed_type_files_are_current() {
     }
     assert!(
         stale.is_empty(),
-        "packages/lua/{} is stale: run `nu scripts/gen.nu`",
+        "packages/lua/{} is stale: run `cargo xtask gen`",
         stale.join(", packages/lua/")
     );
 }

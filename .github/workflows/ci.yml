@@ -108,12 +108,10 @@ jobs:
     steps:
       - uses: actions/checkout@v7
 
-      # The repository's scripts are Nushell, so one script runs on every
-      # platform a workstation or runner has.
       - name: Install pinned project tools
         uses: ./.github/actions/setup-tools
         with:
-          tools: rust node npm nu odin mdbook wgpu-native actionlint binaryen
+          tools: rust node npm odin mdbook wgpu-native actionlint binaryen
           bindings: 'true'
           wasi: 'true'
 
@@ -122,7 +120,7 @@ jobs:
       # published book without it (or failing to build). Needs nothing but
       # the checkout, so it runs first and fails in seconds.
       - name: Book examples are listed
-        run: nu scripts/book-examples.nu --check
+        run: cargo xtask book-examples --check
 
       # A hosted runner has about 14 GB free, and this job's target dir
       # (the test build, the release addon, the examples) does not fit
@@ -191,30 +189,26 @@ jobs:
           restore-keys: check-${{ runner.os }}-${{ hashFiles('rust-toolchain.toml') }}-
 
       - name: Workflow syntax
-        run: actionlint -shellcheck= -pyflakes=
+        run: cargo xtask check workflows
 
       - name: Format
-        run: cargo fmt --all --check
+        run: cargo xtask check fmt
 
       - name: Clippy
-        run: cargo clippy --workspace --all-targets -- -D warnings
+        run: cargo xtask check clippy
 
       - name: Native system adapter without the runner
-        run: cargo check --locked -p kui-native --no-default-features --lib
+        run: cargo xtask check native
 
       - name: Portable core
         run: |
-          CLIPPY_CONF_DIR="$PWD/crates/kui-core" cargo clippy --locked --no-deps -p kui-core --lib -- -D clippy::disallowed_methods
           rustup target add wasm32-unknown-unknown
-          cargo check --locked -p kui-core --no-default-features --target wasm32-unknown-unknown --lib
-          nu scripts/portable-core-smoke.nu
+          cargo xtask check core
 
       # Native builds see an empty kui-web library; check both browser
       # renderers and the packed renderer on their actual target.
       - name: Browser host
-        run: |
-          cargo check --locked -p kui-web --target wasm32-unknown-unknown --lib
-          cargo check --locked -p kui-web --target wasm32-unknown-unknown --all-features --lib
+        run: cargo xtask check web
 
       # Covers the Rust and Lua adapters over the scene corpus
       # (crates/kui-core/src/conformance.rs): kui-core asserts the scenes
@@ -236,8 +230,8 @@ jobs:
       # The steps themselves compile under `cargo test` above.
       - name: Book
         run: |
-          nu scripts/book-build.nu --install-tools --out-dir "$RUNNER_TEMP/book"
-          nu scripts/web-build-test.nu
+          cargo xtask book-build --install-tools --out-dir "$RUNNER_TEMP/book"
+          cargo xtask web-build-test
 
       - name: Upload the tested browser runner
         if: inputs.upload_browser_runner
@@ -253,7 +247,7 @@ jobs:
       # The C, Odin and Node adapters below diff their own scenes against it.
       - name: Conformance reference report
         run: |
-          cargo run -p kui-native --no-default-features --features conformance --example conformance-dump -- target/conformance.txt
+          cargo xtask conformance
           echo "KUI_CONFORMANCE=$(pwd)/target/conformance.txt" >> "$GITHUB_ENV"
 
       # A wgpu-native release, unpacked where cbuild looks first
@@ -289,8 +283,8 @@ jobs:
       # the round that needs a report built by another step.
       - name: C examples (header ABI check + the header walk + the C round)
         run: |
-          cargo run -p kui-devtools --bin keytables -- --check
-          cargo run -p kui-devtools --bin cbuild -- --run
+          cargo xtask keytables --check
+          cargo xtask cbuild --run
           ./target/debug/conformance target/conformance.txt
 
       # The Odin binding (packages/odin, experimental): kui/c and the typed
@@ -305,14 +299,14 @@ jobs:
       # panel in the Odin host - and reuses what the C round above built.
       # vendor:wgpu finds its library under the compiler's own vendor dir,
       # and the Linux release carries none: the wgpu-native above goes
-      # there, so wgpu_host.odin is checked and driven too (odin.nu skips
+      # there, so wgpu_host.odin is checked and driven too (cargo xtask odin skips
       # it, saying so, where the library is missing).
       - name: Odin binding (generated, vetted, driven, and across languages)
         run: |
-          nu scripts/odin.nu gen --check
-          nu scripts/odin.nu check
-          nu scripts/odin.nu test
-          nu scripts/odin.nu slots
+          cargo xtask odin gen --check
+          cargo xtask odin check
+          cargo xtask odin test
+          cargo xtask odin slots
 
       # npm test covers both the encoder tests and the Node adapter over
       # the corpus, which needs KUI_CONFORMANCE to run (it skips without
@@ -321,26 +315,16 @@ jobs:
       # job where the adapter is meant to run, KUI_CONFORMANCE_REQUIRED
       # turns that skip into a failure.
       #
-      # The `cargo build` below is what the tests load. It has to be its own
-      # invocation: a build that also builds kui-node's tests unifies its
-      # `napi/noop` dev-dependency feature into the cdylib, and Node refuses
-      # that addon ("Module did not self-register"); native.cjs skips such a
-      # candidate and says why, but the release build still has to happen,
-      # or there is nothing good to fall back to.
+      # Node generation builds kui-node --release separately from its tests.
+      # That keeps the napi/noop dev feature out of the loadable addon and
+      # isolates the type definitions from other builds in this job.
       - name: Node addon tests
         env:
           KUI_CONFORMANCE_REQUIRED: "1"
         run: |
-          cargo build -p kui-node --release
+          cargo xtask gen --check --only node
           cd packages/kui
           npm test
-          # Three generated files: the TS prop types and docs/props.md come
-          # from the schema, and index.d.ts's addon surface from the `#[napi]`
-          # attributes (napi-rs derives it; the cargo build above left it in
-          # target/napi-type-defs). A stale file means someone changed PROPS
-          # or the addon's API without running `npm run gen`.
-          npm run gen
-          git diff --exit-code -- jsx-runtime.d.ts index.d.ts ../../docs/props.md
 
       # The .d.ts is only exercised by a type checker; the examples are
       # what uses every app-facing type (messages, events, props), and
@@ -363,26 +347,15 @@ jobs:
       # The windowed examples are its `--windowed` half, on a machine with a
       # display (smoke.yml).
       - name: The headless round
-        run: cargo run -p kui-devtools --bin smoke -- --headless
+        run: cargo xtask smoke --headless
 
       # examples/node depends on packages/kui by `file:` path, so its
       # lockfile keeps a copy of that manifest version - and `npm ci` above
       # neither validates nor rewrites it. Compare the two files directly
-      # rather than regenerating and diffing; scripts/set-version.nu writes
+      # rather than regenerating and diffing; cargo xtask set-version writes
       # both, so they diverge only when a manifest is edited by hand.
       - name: The examples lockfile matches the linked package
-        run: |
-          node -e '
-            const want = require("./packages/kui/package.json").version;
-            const lock = "./examples/node/package-lock.json";
-            const got = require(lock).packages?.["../../packages/kui"]?.version;
-            if (got !== want) {
-              console.error(`${lock} records ${got}, packages/kui is ${want}` +
-                "\n(cd examples/node && npm install --package-lock-only)");
-              process.exit(1);
-            }
-            console.log(`examples lockfile matches packages/kui at ${want}`);
-          '
+        run: cargo xtask check node-lock
 
       # Everything above this line is a check; everything below is the
       # cache write, on a push to main only.
@@ -393,11 +366,10 @@ jobs:
       # workspace's artifacts beside the last. Only the workspace's own
       # artifacts go - the dependency builds, which are the reason the cache
       # exists, stay - and the steps above recompile the workspace from
-      # source on every run regardless. scripts/prune-target.nu's header
-      # says what accumulated and how it is found.
+      # source on every run regardless.
       - name: Prune the target dir
         if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.cargo-cache.outputs.cache-hit != 'true'
-        run: nu scripts/prune-target.nu
+        run: cargo xtask prune-target
 
       # `cache-hit` is the exact key: when Cargo.lock has not moved, the
       # entry under this key is already the one that would be written.

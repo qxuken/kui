@@ -4,7 +4,7 @@
 // kui_access_attach on its NSView. Before F269 such a window showed the
 // platform its traffic lights and its title and nothing else.
 //
-//   cargo run -p kui-devtools --bin cbuild
+//   cargo xtask cbuild
 //   ./target/debug/access_host & swift scripts/ax-host-audit.swift $!; wait $!
 //
 // It asks only the OS, never kui: the controls by name, a press on Harvest

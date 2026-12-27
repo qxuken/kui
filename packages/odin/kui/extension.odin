@@ -40,7 +40,7 @@ import c "c"
 //
 // Build it with -build-mode:shared -define:KUI_PLUGIN=true: on macOS and
 // Linux that links no kui at all, and every kui_* resolves from the host at
-// load (`nu scripts/odin.nu` builds examples/odin/features/slots/panel.odin
+// load (`cargo xtask odin` builds examples/odin/features/slots/panel.odin
 // this way).
 
 // The context a plugin's call runs in: the default one, a fresh temp

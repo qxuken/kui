@@ -573,7 +573,7 @@ kui.h's, so its column follows C's: the same function without its
 Each binding's own test pins its column both ways: every spelling here is
 a door there, and every door there is a row here — so a verb added to one
 binding is a row with its other cells, or a red test. Odin's is pinned by
-its generator (`nu scripts/odin.nu gen --check`).
+its generator (`cargo xtask odin gen --check`).
 
 | verb | C | Odin | Node | Lua | description |
 |---|---|---|---|---|---|

@@ -8,7 +8,7 @@
 -- Run from the repo root: lua addons/kit/build.lua
 -- `--check` type-checks and fails on a stale lua/ without writing it.
 
-local here = (arg[0]:match("^(.*)/[^/]*$") or ".") .. "/"
+local here = (arg[0]:gsub("\\", "/"):match("^(.*)/[^/]*$") or ".") .. "/"
 local repo = here .. "../../"
 package.path = repo .. "crates/kui-lua/tests/tl/?.lua;" .. package.path
 local tl = require("tl")
@@ -26,12 +26,16 @@ end
 
 local function modules()
   local list = {}
-  local p = io.popen('ls "' .. here .. 'src"')
+  local windows = package.config:sub(1, 1) == "\\"
+  local dir = here .. "src"
+  local command = windows and ('dir /b "' .. dir:gsub("/", "\\") .. '"') or ('ls "' .. dir .. '"')
+  local p = assert(io.popen(command))
   for name in p:lines() do
     local m = name:match("^(.+)%.tl$")
     if m then list[#list + 1] = m end
   end
-  p:close()
+  assert(p:close(), "failed to list " .. dir)
+  assert(#list > 0, "no Teal modules in " .. dir)
   table.sort(list)
   return list
 end
