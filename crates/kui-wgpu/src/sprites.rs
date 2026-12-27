@@ -108,6 +108,12 @@ fn pipeline(
     format: wgpu::TextureFormat,
     shader: &VertexShader,
 ) -> wgpu::RenderPipeline {
+    // Match the ordinary image pipeline's rounding at fractional edges.
+    // Image coverage is scalar, so premultiplied alpha gives the same
+    // result as dual-source output without a second blend source.
+    let premultiply = device
+        .features()
+        .contains(wgpu::Features::DUAL_SOURCE_BLENDING);
     let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
         label: Some("kui.sprite_vertex"),
         source: wgpu::ShaderSource::Wgsl(shader.module_source().into()),
@@ -129,12 +135,16 @@ fn pipeline(
             module: &module,
             entry_point: Some("sprite_fragment"),
             compilation_options: wgpu::PipelineCompilationOptions {
-                constants: &[("KUI_KIND", 3.)],
+                constants: &[("KUI_KIND", 3.), ("KUI_PREMULTIPLY", f64::from(premultiply))],
                 ..Default::default()
             },
             targets: &[Some(wgpu::ColorTargetState {
                 format,
-                blend: Some(wgpu::BlendState::ALPHA_BLENDING),
+                blend: Some(if premultiply {
+                    wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING
+                } else {
+                    wgpu::BlendState::ALPHA_BLENDING
+                }),
                 write_mask: wgpu::ColorWrites::ALL,
             })],
         }),

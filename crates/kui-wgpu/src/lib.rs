@@ -4748,7 +4748,9 @@ mod tests {
         core.set_opacity_groups(true);
         let sheet = core
             .resources
-            .add_image(2, 1, vec![255, 0, 0, 255, 0, 255, 0, 160]);
+            // Fractional coverage of non-primary colors exposes a different
+            // rounding order if only one path premultiplies in the shader.
+            .add_image(2, 1, vec![255, 55, 111, 255, 89, 255, 228, 160]);
         let frames = [0, 1].map(|x| SpriteFrame {
             src: [x, 0, 1, 1],
             size: Size::new(4., 4.),
@@ -4762,10 +4764,10 @@ mod tests {
                 };
                 4096
             ];
-            rows[0].position = Vec2::new(-1., 1.);
+            rows[0].position = Vec2::new(-1., 1.125);
             rows[4095] = SpriteInstance {
                 frame: 1,
-                position: Vec2::new(1., 2.),
+                position: Vec2::new(1.25, 2.125),
             };
             p.sprites(sheet, frames, rows);
             p.rect(Rect::new(3., 2., 1., 1.), Color::WHITE);
