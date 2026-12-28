@@ -81,6 +81,7 @@ pub mod perf;
 mod reframe;
 /// A slot replayed by its host (ADR 0045).
 pub(crate) mod replay;
+mod timers;
 pub(crate) use menu_api::MenuSurface;
 pub use menu_api::{MenuPopupAnswer, MenuPopupSubmenu};
 mod menubar_api;
@@ -224,14 +225,14 @@ pub struct Core {
     /// mentions themes still follows the OS.
     theme_source: ThemeSource,
     /// `theme_source` resolved against `env.system`, re-resolved at the
-    /// start of every frame. Read by the stock widgets, by the core's own
+    /// start of every frame. Read by the built-in controls, by the core's own
     /// chrome (ring, scrollbar, selection) and by any view that asks.
     theme: Theme,
     /// Moves whenever the resolved palette comes out different from what
     /// it was: what a kept fill's read of the palette is compared by, so a
     /// replay compares one integer, not a palette (backlog C64).
     theme_gen: u64,
-    /// The sizes the stock widgets are built from: the
+    /// The sizes the built-in controls are built from: the
     /// palette's other axis, set by the app or
     /// [`Metrics::default`](crate::metrics::Metrics::default).
     metrics: crate::metrics::Metrics,
@@ -737,6 +738,7 @@ pub struct Core {
     /// at or after it, and read by a driver through `next_frame_at` as a
     /// deadline to wake for rather than a frame to draw now.
     frame_due: Option<f64>,
+    timers: Vec<timers::Timer>,
     /// Exits named for a removal (`set_exit`, backlog F136), by key: read
     /// by the departures of the frame that finishes next, over the exit
     /// the kept frame declared, and cleared when it finishes.
@@ -750,7 +752,7 @@ pub struct Core {
     ime_rect: Option<Rect>,
     /// A custom editor's caret as of the last frame: the `line` under the
     /// focused sink that declares `caret`, and the offset it declares.
-    /// What the blink clock is armed on when no stock
+    /// What the blink clock is armed on when no built-in
     /// editor is focused; `None` with nothing to blink.
     sink_caret: Option<(Key, u32)>,
     /// Whether that line declared its caret `caret_solid` — a block caret
@@ -761,7 +763,7 @@ pub struct Core {
     /// Bumped whenever `sink_caret` changes between frames — the caret
     /// moved, or focus came to or left a custom editor — so the driver
     /// re-arms the blink solid, the way `EditStore::caret_stamp` does for
-    /// the stock editor. The two are summed in `caret_stamp`.
+    /// the built-in editor. The two are summed in `caret_stamp`.
     sink_caret_stamp: u64,
     /// Events raised by the frame driver's own reports rather than by input
     /// — a changed viewport becoming a `resize`. Drained alongside the
@@ -1174,7 +1176,7 @@ impl Core {
         self.set_theme_source(ThemeSource::Derived);
     }
 
-    /// The sizes the stock widgets are built from — the palette's other
+    /// The sizes the built-in controls are built from — the palette's other
     /// axis ([`crate::metrics`]). [`Metrics::default`](crate::metrics::Metrics::default) until
     /// the app sets one; nothing in the OS is followed. Noted for a fill
     /// being kept, as [`Self::theme`] is.
@@ -1404,7 +1406,7 @@ impl Core {
         self.diag.raise(w);
     }
 
-    /// Makes `metrics` the frame's: every stock widget from the next node
+    /// Makes `metrics` the frame's: every built-in control from the next node
     /// on is built from it, and `ui.metrics()` reads it back. Logical px,
     /// before `env.scale`; a density is the app's to choose
     /// (`Metrics::compact`, `Metrics::scaled`).
@@ -1666,6 +1668,7 @@ impl Core {
             ghost_rect: Vec::new(),
             frame_requested: false,
             frame_due: None,
+            timers: Vec::new(),
             exits_named: Default::default(),
             trace: cause::Trace::default(),
             pending_reveal: Vec::new(),
@@ -1723,10 +1726,29 @@ impl Core {
         style: &TextStyle,
         max_w: Option<f32>,
     ) -> TextMetrics {
+        self.query_text(|text, sess| {
+            text.measure(content, style, &sess.resources, &mut sess.fonts, max_w)
+        })
+    }
+
+    fn query_text<T>(
+        &mut self,
+        query: impl FnOnce(&mut TextSystem, &mut crate::session::SessionState) -> T,
+    ) -> T {
+        // A measurement-only host may never start a frame. It can advance
+        // its cache immediately because it has no displayed text to keep.
+        if !self.framed {
+            self.sync_weights();
+        }
         self.note_read(|| replay::Read::Measure(self.text_rev()));
         let sess = &mut *self.session.state();
-        self.text
-            .measure(content, style, &sess.resources, &mut sess.fonts, max_w)
+        if sess.weights_rev == self.weights_rev {
+            query(&mut self.text, sess)
+        } else {
+            // Keep the current frame and its pending redraw intact. The
+            // next begin_frame will synchronize all of the window's caches.
+            query(&mut self.text.fresh_for_query(), sess)
+        }
     }
 
     /// `measure_text` for a rich-text paragraph.
@@ -1736,9 +1758,9 @@ impl Core {
         base: &TextStyle,
         max_w: Option<f32>,
     ) -> TextMetrics {
-        let sess = &mut *self.session.state();
-        self.text
-            .measure_rich(spans, base, &sess.resources, &mut sess.fonts, max_w)
+        self.query_text(|text, sess| {
+            text.measure_rich(spans, base, &sess.resources, &mut sess.fonts, max_w)
+        })
     }
 
     /// Where byte `byte` of `content` in `style` lands, wrapped at `max_w`
@@ -1758,16 +1780,16 @@ impl Core {
         max_w: Option<f32>,
         byte: usize,
     ) -> Option<Rect> {
-        self.note_read(|| replay::Read::Measure(self.text_rev()));
-        let sess = &mut *self.session.state();
-        self.text.caret_in(
-            content,
-            style,
-            &sess.resources,
-            &mut sess.fonts,
-            max_w,
-            byte,
-        )
+        self.query_text(|text, sess| {
+            text.caret_in(
+                content,
+                style,
+                &sess.resources,
+                &mut sess.fonts,
+                max_w,
+                byte,
+            )
+        })
     }
 
     /// `caret_in_text` for a rich-text paragraph: each span in its own
@@ -1779,10 +1801,9 @@ impl Core {
         max_w: Option<f32>,
         byte: usize,
     ) -> Option<Rect> {
-        self.note_read(|| replay::Read::Measure(self.text_rev()));
-        let sess = &mut *self.session.state();
-        self.text
-            .caret_in_rich(spans, base, &sess.resources, &mut sess.fonts, max_w, byte)
+        self.query_text(|text, sess| {
+            text.caret_in_rich(spans, base, &sess.resources, &mut sess.fonts, max_w, byte)
+        })
     }
 
     /// Where a point lands in the text node `key` drew: a byte offset into
@@ -1810,7 +1831,7 @@ impl Core {
     /// short where it was laid out: a text under a line budget (`ellipsis`,
     /// `max_lines`) that ended in its ellipsis or dropped lines past the
     /// budget. Answered from the frame that finished during a build, as
-    /// `text_hit` is: what a stock toggle reads to float its whole label
+    /// `text_hit` is: what a built-in toggle reads to float its whole label
     /// as a hint (backlog F184). False for a key that drew no text.
     pub fn text_cut(&self, key: Key) -> bool {
         let cut = self.text.cut(key, self.building);
@@ -2094,7 +2115,7 @@ impl Core {
         self.text.subpixel()
     }
 
-    /// Allow large streamed sprite batches to emit [`QuadKind::Sprites`](crate::QuadKind::Sprites)
+    /// Allow large streamed sprite batches to emit [`QuadKind::Sprites`]
     /// with the identity vertex shader. Enable for kui-wgpu. Off by default
     /// so hosts that draw ordinary image quads can replay the same drawings.
     pub fn set_compact_sprites(&mut self, on: bool) {
@@ -2222,6 +2243,7 @@ impl Core {
             cycle,
             depart: self.depart.animating(),
             requested: self.frame_requested
+                || self.timer_owed()
                 || self.tree.any_animate
                 || self.fonts_moved()
                 || self.submenu_waiting()
@@ -2300,10 +2322,13 @@ impl Core {
     }
 
     /// The frame-clock time a driver should next draw at for a
-    /// `request_frame_at`, `None` when nothing was asked for: what a
+    /// `request_frame_at` or a timed message, `None` when nothing was asked for: what a
     /// runner folds into the deadline it sleeps to.
     pub fn next_frame_at(&self) -> Option<f64> {
         self.frame_due
+            .into_iter()
+            .chain(self.timer_deadline())
+            .reduce(f64::min)
     }
 
     /// Starts a frame. Build the tree through the returned `Ui` (or the
@@ -2353,8 +2378,9 @@ impl Core {
         }
     }
 
-    /// The session this core draws from. Hand it to `Core::new_in` to open
-    /// another window sharing its fonts, images, sounds and glyph atlas.
+    /// The session this core draws from. Pass it to [`Core::new_in`] to
+    /// share fonts, images and sounds with another window. Each window
+    /// keeps its own shaped-text cache and glyph atlas.
     pub fn session(&self) -> &Session {
         &self.session
     }
@@ -2714,14 +2740,9 @@ impl Default for Core {
 /// runner uses to host Lua (or any other) extensions without knowing what
 /// they are. Origins are assigned by the runner.
 ///
-/// Where it draws is a slot the host declared:
-/// `slots` names
-/// the ones it fills, `view` is called once per frame for each of them
-/// with which one it is, and an extension naming none is called once
-/// after the host's view for the reserved `"root"` slot — the sequence
-/// every extension got before slots existed. `on_event` answers with
-/// replies: values the runner hands to the host's own `on_event`, with
-/// this extension's origin on them.
+/// The host places named components directly or through contribution
+/// slots. An extension with no named components draws its root after the
+/// host's view unless the host already placed it.
 pub trait Extension {
     fn name(&self) -> &str;
     /// Draws the extension's component `root` (ADR 0067): what an
@@ -2751,10 +2772,20 @@ pub trait Extension {
     /// The components this extension adds to contribution slots (ADR
     /// 0067): each names a slot and one of its own components, placed
     /// wherever a host declares that slot, beside every other extension's.
-    /// Read once, at load; a component it does not provide is a load
-    /// error. Empty by default.
+    /// Read at load, then replaceable with [`crate::Extensions::set_contributions`].
+    /// A component it does not provide is a load error. Empty by default.
     fn contributions(&self) -> &[crate::slot::Contribution] {
         &[]
+    }
+    /// A new extension sharing this one's interpreter, with its own
+    /// components and initial contributions. The host registers it under
+    /// its own namespace. Extensions without shared state return `None`.
+    fn share(
+        &self,
+        _components: Vec<String>,
+        _contributions: Vec<crate::slot::Contribution>,
+    ) -> Option<Box<dyn Extension>> {
+        None
     }
     /// Draws one component instance: `inst.name` is the component,
     /// `inst.params` the props the host passed, `inst.key` the instance's
@@ -2816,6 +2847,13 @@ impl<E: Extension + ?Sized> Extension for Box<E> {
     }
     fn contributions(&self) -> &[crate::slot::Contribution] {
         (**self).contributions()
+    }
+    fn share(
+        &self,
+        components: Vec<String>,
+        contributions: Vec<crate::slot::Contribution>,
+    ) -> Option<Box<dyn Extension>> {
+        (**self).share(components, contributions)
     }
     fn component(
         &mut self,

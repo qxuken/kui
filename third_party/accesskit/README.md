@@ -1,5 +1,7 @@
 # Temporary AccessKit Unix patch
 
+For the separate macOS scroll area fix, see the [AppKit adapter](macos/README.md).
+
 [RUSTSEC-2026-0724](https://rustsec.org/advisories/RUSTSEC-2026-0724.html)
 requires zbus 6.9.0 or later. The released AccessKit Unix adapter and its
 AT-SPI dependencies require zbus 5. The workspace patches `accesskit_unix`
@@ -69,6 +71,7 @@ cargo audit --deny warnings
 ```
 
 Once both consumers resolve a released adapter with a patched zbus,
-remove the workspace patch, its `exclude` entry and this directory.
+remove the Unix workspace patch and the `unix` and `atspi-common` directories.
+Keep the shared licenses and `exclude` entry while the macOS patch is in use.
 Refresh the lockfile and confirm the Linux dependency tree and audit
 still contain no affected zbus version.

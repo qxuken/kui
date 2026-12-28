@@ -1,6 +1,6 @@
 //! Contribution slots (ADR 0067, the new slot): a host declares a place by
 //! name and every loaded extension that contributes to it appends one of
-//! its own components there — in load order and then `order`, as siblings,
+//! its own components there — by `order`, ties in load order, as siblings,
 //! each an instance keyed by the slot, its provider and its component, with
 //! the slot's props, its events the host's messages with `from` naming who
 //! raised them.
@@ -30,6 +30,7 @@ struct Plug {
     contributions: Vec<Contribution>,
     fills: Rc<Cell<usize>>,
     seen: Seen,
+    removed: Rc<RefCell<Vec<kui_core::Key>>>,
 }
 
 fn plug(components: &[&str], contributions: Vec<Contribution>) -> Plug {
@@ -50,6 +51,9 @@ impl Extension for Plug {
     fn contributions(&self) -> &[Contribution] {
         &self.contributions
     }
+    fn unmount(&mut self, _: kui_core::WindowId, key: Option<kui_core::Key>) {
+        self.removed.borrow_mut().extend(key);
+    }
     fn view(&mut self, _inst: &Instance<'_>, _ui: &mut Ui<'_>) -> Result<(), String> {
         Ok(())
     }
@@ -65,6 +69,12 @@ impl Extension for Plug {
                 ui.slot("shell.items", &Value::Null);
             });
             return Ok(());
+        }
+        if inst.name == "configure" {
+            return ui.set_contributions(
+                inst.namespace,
+                vec![Contribution::new("app.toolbar", "save")],
+            );
         }
         let label = format!("{}:{}", inst.namespace, inst.name);
         ui.with_keyed(
@@ -375,4 +385,181 @@ fn a_slot_in_a_replayed_fill_asks_its_providers_again() {
         ["a:item", "b:item"],
         "the new plugin was"
     );
+}
+
+#[test]
+fn refresh_reorders_kept_instances_and_unmounts_only_removed_ones() {
+    let item = |name: &str| Contribution::new("app.toolbar", name);
+    let plug = plug(&["save", "open", "close"], vec![item("save"), item("open")]);
+    let fills = plug.fills.clone();
+    let removed = plug.removed.clone();
+    let mut exts = Extensions::new();
+    exts.push_as("tools/a", Box::new(plug)).unwrap();
+    let mut core = core();
+    let draw = |core: &mut Core, exts: &mut Extensions| {
+        frame(core, exts, |ui| {
+            let count = ui.slot_contributors("app.toolbar");
+            assert_eq!(toolbar(ui), count);
+        });
+    };
+    draw(&mut core, &mut exts);
+    assert_eq!(buttons(&mut core), ["tools/a:save", "tools/a:open"]);
+    assert_eq!(fills.get(), 2);
+    let slot = kui_core::Key::ROOT.str("app.toolbar").str("tools/a");
+    exts.set_contributions("tools/a", vec![item("save"), item("open").order(-1)])
+        .unwrap();
+    draw(&mut core, &mut exts);
+    assert_eq!(buttons(&mut core), ["tools/a:open", "tools/a:save"]);
+    assert_eq!(fills.get(), 2);
+    assert!(removed.borrow().is_empty());
+
+    exts.set_contributions("tools/a", vec![item("close"), item("save")])
+        .unwrap();
+    draw(&mut core, &mut exts);
+    assert_eq!(buttons(&mut core), ["tools/a:close", "tools/a:save"]);
+    assert_eq!(fills.get(), 3);
+    assert_eq!(*removed.borrow(), [slot.str("open")]);
+    assert!(
+        core.access_tree()
+            .get(slot.str("save").str("btn"))
+            .is_some()
+    );
+    exts.set_contributions("tools/a", vec![]).unwrap();
+    draw(&mut core, &mut exts);
+    assert!(buttons(&mut core).is_empty());
+    assert_eq!(removed.borrow().len(), 3);
+    assert!(core.take_warnings().is_empty());
+}
+
+#[test]
+fn preflight_controls_a_kept_wrapper_and_rechecks_only_its_count() {
+    let mut exts = Extensions::new();
+    exts.push_as("p", Box::new(plug(&["save", "open"], vec![])))
+        .unwrap();
+    let mut core = core();
+    let draw = |core: &mut Core, exts: &mut Extensions| {
+        let mut ui = core.frame_with(VIEW, 1., exts);
+        let answer = ui.memo("wrapper", &Value::Null, |ui| {
+            if ui.slot_contributors("app.toolbar") > 0 {
+                ui.with_keyed("bar", NodeSpec::row().label("toolbar"), |ui| {
+                    toolbar(ui);
+                });
+            }
+        });
+        ui.finish();
+        answer
+    };
+    assert_eq!(draw(&mut core, &mut exts), FillAnswer::NotKept);
+    assert_eq!(draw(&mut core, &mut exts), FillAnswer::Replayed);
+    let toolbar_has = |name: &str| vec![Contribution::new("app.toolbar", name)];
+    exts.set_contributions("p", toolbar_has("save")).unwrap();
+    assert_eq!(draw(&mut core, &mut exts), FillAnswer::Reads);
+    assert_eq!(buttons(&mut core), ["p:save"]);
+    exts.set_contributions("p", toolbar_has("open")).unwrap();
+    assert_eq!(draw(&mut core, &mut exts), FillAnswer::Replayed);
+    assert_eq!(buttons(&mut core), ["p:open"]);
+    exts.set_contributions("p", vec![]).unwrap();
+    assert_eq!(draw(&mut core, &mut exts), FillAnswer::Reads);
+    assert!(
+        core.access_tree()
+            .nodes
+            .iter()
+            .all(|n| n.name.as_deref() != Some("toolbar"))
+    );
+    assert!(buttons(&mut core).is_empty());
+}
+
+#[test]
+fn duplicate_instances_are_rejected_before_registering_or_replacing_a_list() {
+    let mut exts = Extensions::new();
+    let duplicates = vec![
+        Contribution::new("bar", "save"),
+        Contribution::new("bar", "save").order(1),
+    ];
+    assert!(
+        exts.push_as("p", Box::new(plug(&["save"], duplicates.clone())))
+            .is_err()
+    );
+    let initial = vec![
+        Contribution::new("bar", "save"),
+        Contribution::new("other", "save"),
+    ];
+    exts.push_as("p", Box::new(plug(&["save"], initial)))
+        .unwrap();
+    assert!(exts.set_contributions("p", duplicates).is_err());
+    assert_eq!(exts.slot_contributors("bar"), 1);
+    assert_eq!(exts.slot_contributors("other"), 1);
+}
+
+#[test]
+fn refresh_checks_the_whole_list_and_invalidates_each_window_on_change() {
+    let mut exts = Extensions::new();
+    let initial = vec![Contribution::new("bar", "save")];
+    exts.push_as("p", Box::new(plug(&["save"], initial.clone())))
+        .unwrap();
+    let mut a = core();
+    let mut b = core();
+    b.env.window.id = kui_core::WindowId(1);
+    frame(&mut a, &mut exts, |_| {});
+    frame(&mut b, &mut exts, |_| {});
+    exts.set_contributions("p", initial).unwrap();
+    assert!(exts.set_contributions("missing", vec![]).is_err());
+    assert!(
+        exts.set_contributions("p", vec![Contribution::new("", "save")])
+            .is_err()
+    );
+    assert!(
+        exts.set_contributions(
+            "p",
+            vec![
+                Contribution::new("other", "save"),
+                Contribution::new("other", "bad")
+            ]
+        )
+        .is_err()
+    );
+    assert_eq!(exts.slot_contributors("bar"), 1);
+    assert_eq!(exts.slot_contributors("other"), 0);
+    assert!(exts.roots_unchanged());
+    exts.set_contributions("p", vec![]).unwrap();
+    assert!(!exts.roots_unchanged());
+    frame(&mut a, &mut exts, |_| {});
+    assert!(exts.roots_unchanged_for(a.env.window.id));
+    assert!(!exts.roots_unchanged_for(b.env.window.id));
+    frame(&mut b, &mut exts, |_| {});
+    assert!(exts.roots_unchanged());
+}
+
+#[test]
+fn a_drawing_provider_can_refresh_its_own_list() {
+    let mut exts = Extensions::new();
+    exts.push_as("tools", Box::new(plug(&["save", "configure"], vec![])))
+        .unwrap();
+    let mut core = core();
+    frame(&mut core, &mut exts, |ui| {
+        assert_eq!(ui.slot_contributors("app.toolbar"), 0);
+        ui.component("tools/configure", &Value::Null);
+        assert_eq!(ui.slot_contributors("app.toolbar"), 1);
+        assert_eq!(toolbar(ui), 1);
+    });
+    assert_eq!(buttons(&mut core), ["tools:save"]);
+    assert!(!exts.roots_unchanged());
+    assert!(core.take_warnings().is_empty());
+}
+
+#[test]
+fn a_provider_loaded_after_preflight_invalidates_the_retained_tree() {
+    let mut core = core();
+    let mut exts = Extensions::new();
+    frame(&mut core, &mut exts, |ui| {
+        assert_eq!(ui.slot_contributors("app.toolbar"), 0);
+        let plugin = plug(&["save"], vec![Contribution::new("app.toolbar", "save")]);
+        ui.add_extension("tools", Box::new(plugin)).unwrap();
+    });
+    assert!(!exts.roots_unchanged());
+    frame(&mut core, &mut exts, |ui| {
+        assert_eq!(ui.slot_contributors("app.toolbar"), 1);
+        assert_eq!(toolbar(ui), 1);
+    });
+    assert!(exts.roots_unchanged());
 }

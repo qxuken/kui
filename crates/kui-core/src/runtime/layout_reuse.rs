@@ -1,11 +1,12 @@
 //! Conservative layout retention for frames containing replayed content
-//! (F284). This first path reuses a complete supported layout only when
-//! all layout inputs match. Only layout computation and eligible quad
-//! generation are skipped; frame-dependent state still updates normally.
+//! (F284). Reuse a whole supported layout or one independently sized
+//! panel in a mixed frame. Both paths validate the layout declarations
+//! and text inputs. Frame-dependent state still updates normally.
 
 use super::*;
-use crate::spec::LayoutSpec;
+use crate::spec::{LayoutSpec, Sizing};
 use crate::text::LayoutTextCache;
+use std::ops::Range;
 
 // Bound retained memory independently of an app's largest fresh tree.
 const MAX_NODES: usize = 4096;
@@ -30,11 +31,22 @@ struct Input {
     layout: LayoutSpec,
 }
 
+pub(super) enum Reuse {
+    Miss,
+    Whole,
+    Panel(Range<usize>),
+}
+
 #[derive(Default)]
 pub(super) struct LayoutReuse {
     pub(super) replayed: bool,
     pub(super) refilled: bool,
     pub(super) used: bool,
+    /// Largest standalone fixed panel replayed in this build.
+    pub(super) candidate: Option<Range<usize>>,
+    /// Cached node range. None denotes the existing whole-frame path.
+    panel: Option<Range<usize>>,
+    last_origin: Option<Vec2>,
     pub(super) paint: super::paint_reuse::PaintReuse,
     paint_slots: Vec<u16>,
     paint_count: usize,
@@ -52,18 +64,27 @@ pub(super) struct LayoutReuse {
 
 impl LayoutReuse {
     pub(super) fn paint_slot(&self, i: usize) -> Option<usize> {
-        let slot = self.paint_slots[i];
+        let slot = if let Some(panel) = &self.panel {
+            if !panel.contains(&i) {
+                return None;
+            }
+            self.paint_slots[i - panel.start]
+        } else {
+            self.paint_slots[i]
+        };
         (slot != NO_PAINT).then_some(slot as usize)
     }
 
     /// Answers whether this frame's nodes go through the retained-paint
     /// cache, and readies the cache for them (F284).
-    pub(super) fn begin_paint(&mut self) -> bool {
-        let enabled = self.valid
-            && self.context.is_some()
-            && self.replayed
-            && !self.refilled
-            && self.paint_count > 0;
+    pub(super) fn begin_paint(&mut self, positions: &[Vec2]) -> bool {
+        // Quads include their absolute position and clip. Copying new runs
+        // into the cache at every step of a moving panel costs more than
+        // painting directly. Wait for a stationary frame before capturing.
+        let origin = self.panel.as_ref().map(|p| positions[p.start]);
+        let stationary = origin.is_none() || self.last_origin == origin;
+        self.last_origin = origin;
+        let enabled = self.valid && self.replayed && stationary && self.paint_count > 0;
         self.paint.begin(self.paint_count, enabled);
         enabled
     }
@@ -71,6 +92,7 @@ impl LayoutReuse {
     fn clear(&mut self) {
         self.valid = false;
         self.context = None;
+        self.panel = None;
         self.inputs.clear();
         self.layouts.clear();
         self.size.clear();
@@ -85,8 +107,57 @@ impl LayoutReuse {
 }
 
 impl Core {
-    pub(crate) fn note_layout_replay(&mut self) {
-        self.layout_reuse.replayed = true;
+    pub(crate) fn note_layout_replay(&mut self, start: usize) {
+        let cache = &mut self.layout_reuse;
+        cache.replayed = true;
+        let t = &self.tree;
+        let end = t.len();
+        // A small panel cannot pay for input checks. Do not turn every
+        // list row into a candidate, or retain more than one panel.
+        if end.saturating_sub(start) < 16
+            || end > MAX_NODES
+            || t.parent[start] != 0
+            || t.next_sibling[start] != crate::tree::NIL
+            || cache
+                .candidate
+                .as_ref()
+                .is_some_and(|r| r.len() >= end - start)
+        {
+            return;
+        }
+        let l = &t.specs[start].layout;
+        if matches!(t.content[start], NodeContent::Container)
+            && matches!(l.width, Sizing::Fixed(_))
+            && matches!(l.height, Sizing::Fixed(_))
+        {
+            cache.candidate = Some(start..end);
+        }
+    }
+
+    // A memo can include host children and nested components. Verify the
+    // final subtree boundary and contiguous text slots before slicing.
+    fn panel_text(&self, nodes: &Range<usize>) -> Option<Range<usize>> {
+        let t = &self.tree;
+        if nodes.end > t.len()
+            || t.subtree_end(nodes.start) != nodes.end
+            || t.any_calc_bound
+            || t.any_baseline
+            || t.any_wrap
+        {
+            return None;
+        }
+        let mut texts = None;
+        for node in &t.content[nodes.clone()] {
+            if let NodeContent::Text(id) = node {
+                let i = id.0 as usize;
+                let r = texts.get_or_insert(i..i);
+                if r.end != i {
+                    return None;
+                }
+                r.end += 1;
+            }
+        }
+        Some(texts.unwrap_or_default())
     }
 
     fn layout_cache_supported(&self) -> bool {
@@ -114,15 +185,26 @@ impl Core {
 
     /// Called at exactly the old `layout::compute` boundary, after root
     /// and menu geometry are set, before any layout-dependent side effects.
-    pub(super) fn reuse_layout(&mut self) -> bool {
+    pub(super) fn reuse_layout(&mut self) -> Reuse {
         self.layout_reuse.used = false;
+        let panel = if self.layout_reuse.refilled {
+            self.layout_reuse.candidate.clone()
+        } else {
+            None
+        };
         if !self.layout_reuse.replayed
-            || self.layout_reuse.refilled
+            || (self.layout_reuse.refilled && panel.is_none())
             || !self.layout_cache_supported()
         {
             self.layout_reuse.clear();
-            return false;
+            return Reuse::Miss;
         }
+        let texts = panel.as_ref().and_then(|r| self.panel_text(r));
+        if panel.is_some() && texts.is_none() {
+            self.layout_reuse.clear();
+            return Reuse::Miss;
+        }
+        let nodes = panel.clone().unwrap_or(0..self.tree.len());
         let context = Context {
             viewport: self.viewport,
             scale: self.scale,
@@ -132,11 +214,11 @@ impl Core {
             weights: self.weights_rev,
         };
         let inputs = || {
-            self.tree.specs.iter().enumerate().map(|(i, s)| Input {
+            nodes.clone().map(|i| Input {
                 key: self.tree.keys[i],
                 parent: self.tree.parent[i],
                 content: self.tree.content[i],
-                layout: s.layout,
+                layout: self.tree.specs[i].layout,
             })
         };
         let cache = &mut self.layout_reuse;
@@ -145,28 +227,35 @@ impl Core {
         }
         if cache.valid
             && cache.context == Some(context)
-            && cache.inputs.len() == self.tree.len()
+            && cache.panel == panel
+            && cache.inputs.len() == nodes.len()
             && inputs().eq(cache.inputs.iter().copied())
             && self.text.layout_cache_matches(&cache.text)
         {
-            for (s, layout) in self.tree.specs.iter_mut().zip(&cache.layouts) {
+            for (s, layout) in self.tree.specs[nodes.clone()]
+                .iter_mut()
+                .zip(&cache.layouts)
+            {
                 s.layout = *layout;
             }
-            self.tree.size.clone_from(&cache.size);
-            self.tree.pos.clone_from(&cache.pos);
-            self.tree.scroll_max.clone_from(&cache.scroll_max);
-            self.tree.line.clone_from(&cache.line);
-            self.tree.baseline.clone_from(&cache.baseline);
+            self.tree.size[nodes.clone()].copy_from_slice(&cache.size);
+            if panel.is_none() {
+                self.tree.pos.clone_from(&cache.pos);
+                self.tree.scroll_max.clone_from(&cache.scroll_max);
+                self.tree.line.clone_from(&cache.line);
+                self.tree.baseline.clone_from(&cache.baseline);
+            }
             self.text.layout_cache_restore(&cache.text);
             cache.used = true;
-            return true;
+            return panel.map_or(Reuse::Whole, Reuse::Panel);
         }
         cache.valid = false;
         cache.context = Some(context);
+        cache.panel = panel;
         cache.inputs.clear();
         cache.inputs.extend(inputs());
-        self.text.layout_cache_inputs(&mut cache.text);
-        false
+        self.text.layout_cache_inputs(&mut cache.text, texts);
+        Reuse::Miss
     }
 
     /// Save compute's output, before reveal, easing, events or other
@@ -176,21 +265,25 @@ impl Core {
         if cache.context.is_none() {
             return;
         }
+        let nodes = cache.panel.clone().unwrap_or(0..self.tree.len());
         cache.layouts.clear();
         cache
             .layouts
-            .extend(self.tree.specs.iter().map(|s| s.layout));
-        cache.size.clone_from(&self.tree.size);
-        cache.pos.clone_from(&self.tree.pos);
-        cache.scroll_max.clone_from(&self.tree.scroll_max);
-        cache.line.clone_from(&self.tree.line);
-        cache.baseline.clone_from(&self.tree.baseline);
+            .extend(self.tree.specs[nodes.clone()].iter().map(|s| s.layout));
+        cache.size.clear();
+        cache.size.extend_from_slice(&self.tree.size[nodes.clone()]);
+        if cache.panel.is_none() {
+            cache.pos.clone_from(&self.tree.pos);
+            cache.scroll_max.clone_from(&self.tree.scroll_max);
+            cache.line.clone_from(&self.tree.line);
+            cache.baseline.clone_from(&self.tree.baseline);
+        }
         self.text.layout_cache_save(&mut cache.text);
         // Paint entries include styles, clips and a retained run. Only
         // long text needs one. Every lookup still validates key and input.
         cache.paint_slots.clear();
         cache.paint_count = 0;
-        for content in &self.tree.content {
+        for content in &self.tree.content[nodes] {
             let slot = if let NodeContent::Text(tid) = content
                 && self.text.paint_cache_candidate(*tid)
             {
@@ -474,6 +567,109 @@ mod tests {
                 ui.finish();
                 assert!(!core.layout_reuse.used);
                 assert!(!core.layout_reuse.paint.enabled);
+            }
+        }
+    }
+
+    fn mixed(core: &mut Core, revision: i64, top: f32, width: f32, reference: bool) {
+        let mut ui = core.frame(Size::new(width, 560.0), 1.25);
+        ui.configure_root(NodeSpec::column().fill());
+        ui.memo("ticker", &Value::Int(revision), |ui| {
+            ui.with(NodeSpec::row().height(top).width(144.), |ui| {
+                ui.text(&format!("change {revision}"), TextStyle::new(12.0));
+            });
+        });
+        ui.memo("panel", &Value::Null, |ui| {
+            ui.with(NodeSpec::column().width(520.).height(320.).clip().radius(10.), |ui| {
+                for i in 0..13 {
+                    ui.with(NodeSpec::row().height(32.).grow_width().label(format!("item {i}"))
+                        .on_click(Value::Int(i)).hover_bg(Color::hex(0x334455ff)), |ui| {
+                        ui.text("A long line that is repeated in this panel for retained text test coverage", TextStyle::new(12.));
+                    });
+                }
+            });
+        });
+        // A sibling after the panel exercises the other range of the
+        // layout passes and a separate wrap of the panel's text.
+        ui.with(NodeSpec::column().width(135.), |ui| {
+            ui.text(
+                "A long line that is repeated in this panel for retained text test coverage",
+                TextStyle::new(12.),
+            );
+        });
+        if reference {
+            ui.core().layout_reuse.replayed = false;
+        }
+        ui.finish();
+    }
+
+    #[test]
+    fn panel_moves_with_sibling_and_keeps_live_clips_access_and_hits() {
+        let (mut a, mut b) = (Core::new(), Core::new());
+        for (revision, top) in [20., 20., 20., 20., 20., 84.5, 84.5, 20.]
+            .into_iter()
+            .enumerate()
+        {
+            for (core, reference) in [(&mut a, false), (&mut b, true)] {
+                mixed(core, revision as i64, top, 600., reference);
+            }
+            equal(&a, &b);
+            assert_eq!(a.access_tree(), b.access_tree());
+            if revision < 4 {
+                continue;
+            }
+            assert!(a.layout_reuse.used && a.layout_reuse.panel.is_some());
+            if revision == 4 {
+                assert!(a.layout_reuse.paint.reused > 0);
+            } else if revision == 5 || revision == 7 {
+                assert!(!a.layout_reuse.paint.enabled);
+            }
+            let at = top + 8.;
+            let click = |core: &mut Core, y| {
+                crate::testing::click_at(core, 24., y)
+                    .into_iter()
+                    .filter_map(|e| e.payload.get("tag").cloned())
+                    .collect::<Vec<_>>()
+            };
+            assert_eq!(click(&mut a, at), vec![Value::Int(0)]);
+            assert_eq!(click(&mut b, at), vec![Value::Int(0)]);
+            // Row 11 exists, but its clip excludes it.
+            for core in [&mut a, &mut b] {
+                assert!(click(core, at + 352.).is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn panel_respects_fonts_viewport_and_atlas_generations() {
+        let (mut a, mut b) = (Core::new(), Core::new());
+        for revision in 0..10 {
+            for (core, reference) in [(&mut a, false), (&mut b, true)] {
+                match revision {
+                    4 => core.atlas.clear(),
+                    6 => core.session.state().fonts_rev += 1,
+                    _ => {}
+                }
+                mixed(
+                    core,
+                    revision,
+                    20.,
+                    if revision >= 8 { 460. } else { 600. },
+                    reference,
+                );
+            }
+            equal(&a, &b);
+            match revision {
+                3 | 5 | 7 | 9 => assert!(a.layout_reuse.used),
+                4 => {
+                    assert!(a.layout_reuse.used);
+                    assert_eq!(a.layout_reuse.paint.reused, 0);
+                }
+                6 | 8 => {
+                    assert!(!a.layout_reuse.used);
+                    assert_eq!(a.layout_reuse.paint.reused, 0);
+                }
+                _ => {}
             }
         }
     }

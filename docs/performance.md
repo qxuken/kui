@@ -1,5 +1,9 @@
 # Performance
 
+See [Uploading changing 1080p frames](stream-upload.md) for separate staging and submission measurements.
+
+See [Font fallback and Kit memory on macOS](memory-profile.md) for the native font loader, allocator and graphics measurements.
+
 See the [December 2026 frame measurements](frame-performance.md) for replay density, unchanged editor accessibility reads and texture preparation.
 
 `cargo bench -p kui-core`, measured 2026-09-28 on an Apple M3 Pro MacBook Pro
@@ -216,9 +220,9 @@ reuse is restricted to longer plain runs with already prepared glyphs
 and no wrapping/clip/decoration side effects. A retained run checks the
 complete paint input, including atlas epoch and clip geometry/id.
 
-This is not general independent-subtree caching: the complete supported
-layout must match, and a refilled recorded panel falls back instead of
-paying to capture a layout that keeps changing. Scrollers, floats,
+In this October version the complete supported layout had to match
+and a refilled recorded panel took the normal path. See the
+[December sibling test](#one-changing-sibling) for the newer exception. Scrollers, floats,
 tables, rules, hidden nodes, position animation, exits and non-text
 resource nodes are excluded. Snapshots are limited to 4,096 nodes and
 quad storage to 32,768 quads. Hits, text placement, selection, events,
@@ -749,10 +753,53 @@ an unchanged output cannot hide stale values.
 
 Builders can run before they know their node or window. They reuse
 storage from discarded declarations on the same thread. Each property
-group keeps at most 256 boxes. Short access names can match by exact
-content during the next build. Unused names expire when the build
-finishes. Messages keep up to 64 maps per field count for zero to three
+group can reclaim up to 1,024 boxes during the next build and keeps
+at most 256 unused boxes at its end. Up to 1,024 short access names can
+match by exact content during that build. Unused names expire when the
+build finishes. See [Replay allocations](replay-allocations.md) for the
+1,000-row measurements and memory tradeoffs.
+
+Messages keep up to 64 maps per field count for zero to three
 fields. Menus keep at most 192 empty strings of at most 256 bytes.
 Interleaved windows may miss reuse. Live handlers, journal entries and
 menu labels own their data. Large inputs still work and can allocate
 normally.
+
+## One changing sibling
+
+On 2026-12-28, the [screens benchmark](../crates/kui-ffi/benches/screens.rs)
+drew a changing ticker above an unchanged 1,100 × 2,200 panel containing
+96 long text runs. The ticker changes every frame. It either remains
+32 px high or alternates between 32 and 56 px. The benchmark checks
+that only the second component replays and reads the core's layout
+and emit spans. Emit includes traversal and hit regions as well as
+quad generation. These are CPU times, with no GPU presentation.
+
+| Panel | Baseline layout | Retained layout | Baseline emit | Retained emit |
+| --- | ---: | ---: | ---: | ---: |
+| Stationary | 5 µs | 3 µs | 35 µs | 29 µs |
+| Moving | 5 µs | 3 µs | 35 µs | 35 µs |
+
+Apple M3 Pro on AC, macOS 27.2.1, Rust 1.100.1. The baseline was the
+development checkout after batch 6 on `57a82bd3` with the new benchmark.
+The comparison used the same fixture during batch 7. Five runs per
+binary alternated which ran first. Project builds paused for the
+comparison. Each cell is the median of the run medians, in whole
+microseconds, after 32 warm-up frames followed by 200 recorded frames.
+
+```sh
+CARGO_PROFILE_BENCH_DEBUG=0 cargo bench --locked -p kui-ffi --bench screens -- sibling_phases
+```
+
+For mixed frames the core considers one large replayed panel with a
+fixed width and height at the root. It keeps the largest eligible
+candidate of at least 16 nodes, checks its final range, keys, parents,
+declarations, shaped text and font and viewport context, and skips
+the four sizing passes for those nodes. It still positions the tree.
+A change of origin disables paint retention until the panel is
+stationary. Copying the quad runs on every move made emission slower
+in a preliminary run. The [reference tests](../crates/kui-core/src/runtime/layout_reuse.rs)
+compare positions, quads, clips, access trees and clicks with fresh
+layout and exercise viewport, font and atlas invalidation. In addition
+to the exclusions above, wrapping rows, baseline alignment and calculated
+clamps use the normal passes in mixed frames.

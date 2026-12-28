@@ -14,6 +14,64 @@ For the oldest phone fixtures, run cold install and launch, a flick from Increme
 
 On the API 28 image, the available AOSP keyboard committed literal `dont`. The next character landed before `rain`. A test-only commit through the served Android input connection inserted `日本`. Both kanji were visible in the field with the caret at UTF-8 byte 11 before `rain`, exercising the API 28 system font fallback. Japanese candidate selection still needs a keyboard with Japanese enabled.
 
+## Simulator checks on 2026-12-29
+
+Fresh iPhone 17 and iPhone SE (2nd generation) simulators on iOS 27.2
+passed the two-field editing probe and the [XCTest rotation and relaunch
+test](../examples/rust/apps/mobile/regression/ios/MobileChecks.swift).
+The test tapped Increment once, typed `www` in Bottom note, added `x`
+in landscape and `y` in portrait, then verified `wwwxy` after termination
+and relaunch. Both editor frames cleared the software keyboard. The
+Android 15 follow-up reran both tests on iPhone 17 with iOS 27.2.
+Both passed.
+
+On an iPad Pro 13-inch (M5) simulator running iPadOS 27.2, a local
+XCTest tapped the software keyboard in Note A, opened Note B in a new
+window and edited it. Both windows retained their own text. The two
+saved drafts contained `Draft Aw` and `Draft Bx`, with separate scene
+records. Relaunch after termination showed Note B with `Draft Bx`.
+The iPadOS 17 Split View and rename checks remain open.
+
+On Android 9 (API 28), the accessibility tree reported targets 210 pixels
+below their visible positions. After [F291](backlog/closed-2026-09.md#-f291--align-android-accessibility-bounds-with-touch-targets--verified-2026-12-29),
+a tap at the reported center of Increment counted once and a tap at the
+reported center of Note opened the editor. The typed draft
+`abcdAPI28draft` matched after force-stop and relaunch.
+
+On the Android 15 (API 35) ARM64 Google APIs emulator, the editing probe
+passed emoji replacement, composition, switching fields, reopening the
+keyboard and native spelling. Accessibility instrumentation clicked
+Increment, tapped its reported center, verified both count changes
+and focused Note. Two flicks from Increment moved the list without a
+click. A separate tap counted once.
+
+**Gboard and hardware typing (F292).** With Gboard on API 35, focus an empty Note.
+Send `a`, `b`, `c`, `d` individually with `adb shell input text` at
+half-second intervals, then send `adb shell input text API28draft`.
+Two cold starts produced `abcdAPI28draft` on screen and in the saved
+draft after the [caret fix](backlog/closed-2026-09.md#-f292--keep-the-caret-stable-during-android-hardware-typing--verified-2026-12-29).
+On a second emulator all 118 characters from 12 bursts matched on screen,
+on disk and after a cold relaunch.
+When stressing the emulator, check `adb logcat -d -s InputDispatcher:I`.
+Under heavy load Android dropped stale key events before delivery to KUI.
+
+**TalkBack startup (F293).** The
+[TalkBack check](../examples/rust/apps/mobile/regression/android/talkback.sh)
+waits for touch exploration and initial accessibility focus. Five runs
+across two Android 15 emulators with notification permission undecided
+confirmed that touching Increment focused it and swiping right focused
+Note. Spoken output still needs a listener.
+
+## Deployment floor checks
+
+The [Android launcher](../examples/rust/apps/mobile/run-android-emulator.sh) now verifies the APK signature, reports the packaged ABI and checks the API 28 minimum before installation. On a fresh Android 9 ARM64 AOSP emulator with SwiftShader, the debug-signed APK reported `arm64-v8a`, minimum 28 and target 35. The two-field probe passed composition, field switching, spelling offsets, suggestions and learning. Accessibility instrumentation activated Increment, observed the updated count and focused Note. The emulator had only the Latin keyboard and no TalkBack.
+
+That keyboard marked the existing word for suggestions between hardware key events. In an empty Note, sending `adb shell input text` once per letter of `abcd` at half-second intervals produced `dcba`. Cancelling the unchanged mark now keeps the keyboard's caret. The same sequence produced `abcd` with the caret at 4, and a single `adb shell input text API28draft` appended all ten characters in order. A separate draft matched its saved text after force-stop and relaunch. [Caret regression tests](../crates/kui-core/tests/edit_value.rs)
+
+The [iOS launcher](../examples/rust/apps/mobile/run-ios-sim.sh) checks both the executable and the bundle minimum. With Xcode 27.3 and the `ipad-scenes` feature, `xcrun vtool -show-build` reported `minos 17.0` on both ARM64 builds (device and simulator). The ad hoc signed simulator bundle enabled multiple scenes. Only iOS 27.2 simulator runtimes were installed. These local builds used Rust 1.99.1 with the installed mobile targets.
+
+Release qualification still needs the signed hardware runs and exact 17.0 runtime above. Record the build, OS, device, GPU and keyboard used, the selected Japanese candidate, the corrected text and caret, what a listener heard, and the draft restored after relaunch. On iPadOS 17, check independent navigation and rename in Split View, then [restore each scene](mobile-readiness.md#hardware-closeout).
+
 ## Runner, Kit and packs
 
 Ship a **signed app per Lua project** first. Build the existing source `.kui` archive with `kui pack`, embed it as an iOS resource or Android asset, then package and sign the app with the platform toolchain. Use the project's reverse-DNS ID for the bundle or application ID and its private data namespace. The update goes through the same distribution channel as the app. Treat a general-purpose runner that installs executable packs after launch as a separate product decision subject to the platform rules below.

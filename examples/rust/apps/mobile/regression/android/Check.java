@@ -6,6 +6,8 @@ import android.app.UiAutomation;
 import android.graphics.Rect;
 import android.os.Bundle;
 import android.os.SystemClock;
+import android.view.InputDevice;
+import android.view.MotionEvent;
 import android.view.accessibility.AccessibilityEvent;
 import android.view.accessibility.AccessibilityNodeInfo;
 import java.util.concurrent.TimeoutException;
@@ -35,7 +37,13 @@ public class Check extends Instrumentation {
         long deadline = SystemClock.uptimeMillis() + 8000;
         do {
             AccessibilityNodeInfo node = find(automation.getRootInActiveWindow(), label);
-            if (node != null && (!needsFocus || node.isFocused())) return node;
+            if (node != null && (!needsFocus || node.isFocused())) {
+                if (!talkback) return node;
+                // A touch during window activation can be consumed before the
+                // first hover event. Wait for TalkBack to focus the KUI window.
+                AccessibilityNodeInfo focus = automation.findFocus(AccessibilityNodeInfo.FOCUS_ACCESSIBILITY);
+                if (focus != null && focus.getWindowId() == node.getWindowId()) return node;
+            }
             SystemClock.sleep(100);
         } while (SystemClock.uptimeMillis() < deadline);
         throw new AssertionError("Timed out waiting for " + label + (needsFocus ? " to gain focus" : ""));
@@ -55,10 +63,38 @@ public class Check extends Instrumentation {
         }
     }
 
-    private void checkTalkBack() {
+    private Rect incrementBounds() {
         Rect bounds = new Rect();
-        waitFor("Increment", false).getBoundsInScreen(bounds);
+        AccessibilityNodeInfo button = waitFor("Increment", false);
+        // Touching an already focused button produces no new focus event.
+        if (talkback && button.isAccessibilityFocused()
+                && !button.performAction(AccessibilityNodeInfo.ACTION_CLEAR_ACCESSIBILITY_FOCUS)) {
+            throw new AssertionError("Could not clear initial focus on Increment");
+        }
+        button.getBoundsInScreen(bounds);
         if (bounds.isEmpty()) throw new AssertionError("Increment has no bounds");
+        return bounds;
+    }
+
+    private void tapIncrement() {
+        Rect bounds = incrementBounds();
+        long down = SystemClock.uptimeMillis();
+        for (int action : new int[] {MotionEvent.ACTION_DOWN, MotionEvent.ACTION_UP}) {
+            MotionEvent event = MotionEvent.obtain(down, SystemClock.uptimeMillis(), action,
+                    bounds.centerX(), bounds.centerY(), 0);
+            try {
+                event.setSource(InputDevice.SOURCE_TOUCHSCREEN);
+                if (!automation.injectInputEvent(event, true)) {
+                    throw new AssertionError("Could not inject touch at " + bounds);
+                }
+            } finally {
+                event.recycle();
+            }
+        }
+    }
+
+    private void checkTalkBack() {
+        Rect bounds = incrementBounds();
         checkGesture("touch " + bounds.centerX() + " " + bounds.centerY(), "Increment");
         automation.getRootInActiveWindow().getBoundsInScreen(bounds);
         checkGesture("swipe " + bounds.width() / 3 + " " + bounds.centerY() + " "
@@ -83,11 +119,14 @@ public class Check extends Instrumentation {
                 throw new AssertionError("Increment declined the click");
             }
             waitFor("Button taps: 1", false);
+            // ACTION_CLICK bypasses hit testing. Also exercise the advertised screen bounds.
+            tapIncrement();
+            waitFor("Button taps: 2", false);
             if (!waitFor("Note", false).performAction(AccessibilityNodeInfo.ACTION_FOCUS)) {
                 throw new AssertionError("Note declined input focus");
             }
             waitFor("Note", true);
-            result.putString("result", "PASS virtual button click, updated count and editor focus");
+            result.putString("result", "PASS virtual click, tap at reported bounds, count and editor focus");
             finish(Activity.RESULT_OK, result);
         } catch (AssertionError | RuntimeException e) {
             result.putString("error", e.toString());

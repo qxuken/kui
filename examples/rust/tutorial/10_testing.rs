@@ -1,7 +1,7 @@
 //! Step 10 — a test without a window. Builds on step 5's list by giving
 //! it a `mod tests` that drives the real `view` and `on_event` headless:
 //! clicks by label, a key, and assertions on what the frame drew.
-//! Chapter 11 of the book.
+//! See [Testing without a window](https://kui-book.qxuken.dev/testing.html).
 //!
 //! Run: cargo run -p kui-native --example tutorial_10_testing
 //! Test: cargo test -p kui-native --example tutorial_10_testing

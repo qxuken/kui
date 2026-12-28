@@ -170,6 +170,33 @@ macOS, 62 MB on Linux and 14 MB on Windows, dead-stripped from archives of
 green on macOS arm64, Linux arm64 (in a bare Debian container), Linux x64
 and Windows x64.
 
+## File jobs
+
+Keep one `files := kui.files_new(wake)` per run. It clones the runner's
+waker. Use `kui.files_new()` for a custom loop that polls on its own.
+
+```odin
+request := struct {op, path: string}{"read", "notes.txt"}
+id, err := kui.files_start(files, request)
+if id == 0 {
+    // Inspect code and message before freeing the rejected request's error.
+    kui.value_free(err)
+}
+```
+
+On each wake, drain `id, result, data := kui.files_poll(files)` until
+`id == 0`. Check `kui.as_bool(kui.get(result, "ok"))` and release the
+map with `kui.value_free`. A read or list returns an owned channel.
+The slice from `kui.channel_get_bytes(data)` is read-only and lives until
+`kui.channel_free(data)`. For a write, pass `kui.channel_bytes(bytes)`
+as the third argument to `files_start` and free that channel after submission.
+
+Use `kui.files_cancel(files, id)` to prevent an uncommitted change.
+At exit, `kui.files_shutdown(files)` drains up to five seconds before
+requesting cancellation. Poll final replies before `kui.files_free(files)`
+if their outcomes matter. See [the binding](kui/files.odin) and
+[the headless checks](../../examples/odin/tools/surface.odin).
+
 ## Extensions
 
 An Odin program can load plugins, and an Odin plugin loads into any host:

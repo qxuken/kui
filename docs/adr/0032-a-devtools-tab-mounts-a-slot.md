@@ -83,7 +83,7 @@ date: 2026-09-15
   is a node taken out of flow, sized against its anchor (the parent or
   the viewport), positioned by attach points, escaping ancestor clips,
   painted and hit-tested as a layer in opening order
-  ([ADR 0023](0023-paint-order.md)). Ghosts keep a float's place through
+  ([ADR 0023](0023-layers-stack-in-the-order-they-open.md)). Ghosts keep a float's place through
   the three-shaped `depart::Place`. A subtree that is built in one place
   and shown in another is a float whose anchor is a node elsewhere in
   the tree — an anchor kind the float does not have yet.
@@ -470,6 +470,15 @@ bindings, the harness and two examples. What differs from the text above:
    stays `set_devtools`'s. `devtools_current_tab()` reads the selection
    back by the same names — the strip's own reading, where
    `devtools_shown_tab` is the encoder's. Lua stays a guest.
+
+10. **Opening on an app tab** (F213). The main window now publishes its
+    declarations even while the panel is off. A request for `perf` keeps
+    the exact name so the app's tab wins as soon as it is declared. The
+    built-in Perf tab remains available by clicking it on the strip and
+    is the fallback if the declaration disappears. Right and bottom docks
+    can use declarations from the current view. The left dock and lazy
+    encoders read the previous view's list. On a cold start with no prior
+    declaration, the core requests a frame to draw the new content.
 
 Traps met: the *fit* passes needed a range parameter to run over a
 subtree, and `positions` too, which the scroll-into-view relayout also

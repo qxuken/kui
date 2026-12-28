@@ -41,9 +41,8 @@ use crate::slot::Instance;
 use crate::spec::SpecStorage;
 use crate::text::Span;
 
-/// A box's untouched declaration and storage borrowed back from
-/// its last replayed tree node (F283). The box was already allocated for
-/// the declaration; no per-node allocation is added to ordinary builds.
+/// An untouched declaration and storage reclaimed from its last replayed
+/// tree node (F283). Both fit in the journal's existing allocation.
 pub(crate) struct KeptSpec {
     declared: NodeSpec,
     spare: SpecStorage,
@@ -58,6 +57,25 @@ impl KeptSpec {
             spare: SpecStorage::default(),
             at: None,
         }
+    }
+
+    fn replay(&mut self, core: &mut Core, key: Key, push: impl FnOnce(&mut Core, NodeSpec)) {
+        if !self.declared.has_storage() {
+            push(core, self.declared.clone());
+            return;
+        }
+        let before = core.tree.len();
+        push(
+            core,
+            self.declared.clone_reusing(std::mem::take(&mut self.spare)),
+        );
+        // A kept room can precede the node and a tooltip can follow it.
+        // A rejected shape pushes nothing. Never take a sibling's storage.
+        self.at = core.tree.keys[before..]
+            .iter()
+            .position(|k| *k == key)
+            .map(|i| before + i);
+        core.replay_storage_pending |= self.at.is_some();
     }
 }
 
@@ -149,31 +167,31 @@ pub(crate) enum Op {
     Canvas {
         key: Key,
         layers: crate::canvas::Layers,
-        spec: Box<NodeSpec>,
+        spec: Box<KeptSpec>,
     },
     Image {
         key: Key,
         id: ImageId,
         opts: ImageOpts,
-        spec: Box<NodeSpec>,
+        spec: Box<KeptSpec>,
     },
     /// A fragment opened; a `Close` ends it.
     Fragment {
         key: Key,
         frag: FragmentRef,
         params: Vec<f32>,
-        spec: Box<NodeSpec>,
+        spec: Box<KeptSpec>,
     },
     Line {
         key: Key,
         points: Vec<Vec2>,
         stroke: Stroke,
-        spec: Box<NodeSpec>,
+        spec: Box<KeptSpec>,
     },
     Polygon {
         key: Key,
         points: Vec<Vec2>,
-        spec: Box<NodeSpec>,
+        spec: Box<KeptSpec>,
     },
     Path {
         key: Key,
@@ -181,13 +199,14 @@ pub(crate) enum Op {
         rule: FillRule,
         stroke: Option<Stroke>,
         turn: Option<Turn>,
-        spec: Box<NodeSpec>,
+        spec: Box<KeptSpec>,
     },
     Edit {
+        key: Key,
         label: Box<str>,
         initial: Box<str>,
         opts: Box<EditOptions>,
-        spec: Box<NodeSpec>,
+        spec: Box<KeptSpec>,
     },
     /// The node under `key` is named `label` for `key_of`.
     Label {
@@ -264,6 +283,9 @@ pub(crate) enum Read {
     /// Whether the text under a key was cut short (`Core::text_cut`).
     TextCut(Key, bool),
     EditText(Key, Option<String>),
+    /// A preflight can decide whether to build a slot at all. The slot
+    /// operation itself still asks for providers again on every replay.
+    SlotContributors(Box<str>, usize),
     /// The env reading handed out whole, less the clock and the caret
     /// phase it carries (see [`env_same`]).
     Env(EnvFacts),
@@ -726,9 +748,13 @@ impl Core {
         self.kept_instances.insert(kept.slot_key, kept);
     }
 
-    /// Whether every fact `reads` names still reads the same.
+    /// For whole-tree reuse the driver checks the extension registry
+    /// through `Extensions::roots_unchanged_for`. A component replay has
+    /// its filler in hand and compares the particular slot instead.
     pub(crate) fn reads_hold(&self, reads: &[Read]) -> bool {
-        reads.iter().all(|r| self.read_holds(r))
+        reads
+            .iter()
+            .all(|r| matches!(r, Read::SlotContributors(..)) || self.read_holds(r, None))
     }
 
     /// Whether every fill kept from this frame — replayed in it or run
@@ -743,8 +769,12 @@ impl Core {
     /// words for the recording (backlog F212): its kind and the node it
     /// is of, never what it read — an edit's text, the pointer's place
     /// (ADR 0058, decision 2). `None` while every one holds.
-    fn first_moved(&self, reads: &[Read]) -> Option<String> {
-        let r = reads.iter().find(|r| !self.read_holds(r))?;
+    fn first_moved(
+        &self,
+        reads: &[Read],
+        filler: Option<&dyn crate::slot::Fill>,
+    ) -> Option<String> {
+        let r = reads.iter().find(|r| !self.read_holds(r, filler))?;
         let (what, key) = match r {
             Read::Hover(k, _) => ("hover", Some(*k)),
             Read::Pressed(k, _) => ("pressed", Some(*k)),
@@ -767,6 +797,7 @@ impl Core {
             Read::TextHit(k, ..) => ("text hit", Some(*k)),
             Read::TextCut(k, _) => ("text cut", Some(*k)),
             Read::EditText(k, _) => ("edit text", Some(*k)),
+            Read::SlotContributors(..) => ("slot contributors", None),
             Read::Env(_) => ("env", None),
             Read::Measure(_) => ("fonts", None),
             Read::Svg(_) => ("SVG asset", None),
@@ -784,7 +815,7 @@ impl Core {
     }
 
     /// Whether one fact the kept fill read still reads the same.
-    fn read_holds(&self, r: &Read) -> bool {
+    fn read_holds(&self, r: &Read, filler: Option<&dyn crate::slot::Fill>) -> bool {
         match r {
             Read::Hover(k, v) => self.interaction.is_hovered(*k) == *v,
             Read::Pressed(k, v) => self.interaction.is_pressed(*k) == *v,
@@ -812,6 +843,9 @@ impl Core {
             Read::TextHit(k, p, h) => self.text_hit_raw(*k, *p) == *h,
             Read::TextCut(k, v) => self.text.cut(*k, self.building) == *v,
             Read::EditText(k, s) => self.edit.text(*k) == *s,
+            Read::SlotContributors(name, count) => {
+                filler.map_or(0, |f| f.slot_contributors(name)) == *count
+            }
             Read::Env(f) => env_same(f, &self.env_facts_raw()),
             Read::Measure(rev) => self.text_rev() == *rev,
             Read::Svg(rev) => self.svgs.revision == *rev,
@@ -839,6 +873,7 @@ impl Core {
         key: Key,
         props: &Value,
         heard: bool,
+        filler: Option<&dyn crate::slot::Fill>,
     ) -> Result<Kept, (FillAnswer, Option<String>, Buffers)> {
         let Some(kept) = self.kept_instances.remove(&key) else {
             let answer = if heard {
@@ -858,7 +893,7 @@ impl Core {
             (FillAnswer::NotReplayable, Some(why.to_owned()))
         } else if kept.params != *props {
             (FillAnswer::Params, None)
-        } else if let Some(moved) = self.first_moved(&kept.reads) {
+        } else if let Some(moved) = self.first_moved(&kept.reads, filler) {
             (FillAnswer::Reads, Some(moved))
         } else {
             return Ok(kept);
@@ -880,7 +915,7 @@ impl Core {
         filler: Option<&mut dyn crate::slot::Fill>,
         children: &mut dyn crate::slot::Children,
     ) {
-        self.note_layout_replay();
+        let start = self.tree.len();
         let origin = kept.origin;
         let mut ops = std::mem::take(&mut kept.ops);
         self.fill_instance(slot, origin, filler, children, |ui| {
@@ -888,6 +923,7 @@ impl Core {
                 replay_op(ui, op);
             }
         });
+        self.note_layout_replay(start);
         kept.ops = ops;
         kept.frame = self.frame_no;
         self.kept_instances.insert(slot.key, kept);
@@ -896,6 +932,7 @@ impl Core {
     /// At `begin_frame`: no fill is being kept yet.
     pub(crate) fn replay_begin_frame(&mut self) {
         self.layout_reuse.replayed = false;
+        self.layout_reuse.candidate = None;
         self.layout_reuse.refilled = false;
         self.recording = None;
         self.suspended.clear();
@@ -912,8 +949,18 @@ impl Core {
     pub(super) fn recycle_replayed_storage(&mut self, preserve_tree: bool) {
         for kept in self.kept_instances.values_mut() {
             for op in &mut kept.ops {
-                if let Op::Open { key, spec } = op
-                    && let Some(at) = spec.at.take()
+                let (key, spec) = match op {
+                    Op::Open { key, spec }
+                    | Op::Canvas { key, spec, .. }
+                    | Op::Image { key, spec, .. }
+                    | Op::Fragment { key, spec, .. }
+                    | Op::Line { key, spec, .. }
+                    | Op::Polygon { key, spec, .. }
+                    | Op::Path { key, spec, .. }
+                    | Op::Edit { key, spec, .. } => (key, spec),
+                    _ => continue,
+                };
+                if let Some(at) = spec.at.take()
                     && !preserve_tree
                     && self.tree.keys.get(at) == Some(key)
                 {
@@ -979,8 +1026,7 @@ impl Core {
             let open = self.stack.len() - scope.depth;
             self.diag
                 .raise(crate::diag::unbalanced_memo(scope.key, open));
-            self.stack.truncate(scope.depth);
-            self.counters.truncate(scope.depth);
+            self.discard_open_nodes(scope.depth);
         }
         // Take even on failure, so a partial journal cannot escape.
         if scope.kept
@@ -1035,22 +1081,7 @@ pub(crate) fn replay_op(ui: &mut Ui<'_>, op: &mut Op) {
     let core = ui.core();
     match op {
         Op::Open { key, spec } => {
-            if !spec.declared.has_storage() {
-                core.open_with_key(*key, spec.declared.clone());
-                return;
-            }
-            let before = core.tree.len();
-            core.open_with_key(
-                *key,
-                spec.declared.clone_reusing(std::mem::take(&mut spec.spare)),
-            );
-            // Kept rooms can insert nodes before this one. Find only in
-            // the newly appended range; never steal a sibling's storage.
-            spec.at = core.tree.keys[before..]
-                .iter()
-                .position(|k| *k == *key)
-                .map(|i| before + i);
-            core.replay_storage_pending |= spec.at.is_some();
+            spec.replay(core, *key, |core, spec| core.open_with_key(*key, spec))
         }
         Op::Close => core.close(),
         Op::Text {
@@ -1063,30 +1094,36 @@ pub(crate) fn replay_op(ui: &mut Ui<'_>, op: &mut Op) {
             borrowed.extend(spans.iter().map(|(text, s)| Span { text, ..*s }));
             core.rich_text_with_key(*key, &borrowed, *base);
         }
-        Op::Canvas { key, layers, spec } => {
-            core.canvas_with_key(*key, layers.clone(), (**spec).clone())
-        }
+        Op::Canvas { key, layers, spec } => spec.replay(core, *key, |core, spec| {
+            core.canvas_with_key(*key, layers.clone(), spec)
+        }),
         Op::Image {
             key,
             id,
             opts,
             spec,
-        } => core.image_with_key(*key, *id, *opts, (**spec).clone()),
+        } => spec.replay(core, *key, |core, spec| {
+            core.image_with_key(*key, *id, *opts, spec)
+        }),
         Op::Fragment {
             key,
             frag,
             params,
             spec,
-        } => core.fragment_with_key(*key, *frag, params, (**spec).clone()),
+        } => spec.replay(core, *key, |core, spec| {
+            core.fragment_with_key(*key, *frag, params, spec)
+        }),
         Op::Line {
             key,
             points,
             stroke,
             spec,
-        } => core.line_with_key(*key, points, stroke, (**spec).clone()),
-        Op::Polygon { key, points, spec } => {
-            core.polygon_with_key(*key, points, (**spec).clone());
-        }
+        } => spec.replay(core, *key, |core, spec| {
+            core.line_with_key(*key, points, stroke, spec)
+        }),
+        Op::Polygon { key, points, spec } => spec.replay(core, *key, |core, spec| {
+            core.polygon_with_key(*key, points, spec)
+        }),
         Op::Path {
             key,
             ops,
@@ -1094,15 +1131,18 @@ pub(crate) fn replay_op(ui: &mut Ui<'_>, op: &mut Op) {
             stroke,
             turn,
             spec,
-        } => core.path_with_key(*key, ops, *rule, *stroke, *turn, (**spec).clone()),
+        } => spec.replay(core, *key, |core, spec| {
+            core.path_with_key(*key, ops, *rule, *stroke, *turn, spec)
+        }),
         Op::Edit {
+            key,
             label,
             initial,
             opts,
             spec,
-        } => {
-            core.text_edit(label, initial, opts, (**spec).clone());
-        }
+        } => spec.replay(core, *key, |core, spec| {
+            core.text_edit(label, initial, opts, spec);
+        }),
         Op::Label { key, label } => core.note_label(*key, label),
         Op::Indexed(i) => {
             if let Some(at) = core.tree.len().checked_sub(1) {
@@ -1134,6 +1174,68 @@ pub(crate) fn replay_op(ui: &mut Ui<'_>, op: &mut Op) {
 #[cfg(test)]
 mod recycling_tests {
     use super::*;
+
+    #[test]
+    fn every_non_box_restores_its_own_declaration_into_the_previous_storage() {
+        let mut core = Core::new();
+        let image = core.resources.add_image(1, 1, vec![255; 4]);
+        let fragment = core.add_fragment(
+            "fn fragment(in: FragmentIn, params: array<vec4<f32>, 4>) -> vec4<f32> { return params[0]; }"
+        ).unwrap();
+        let path = crate::Path::new()
+            .move_to(0., 0.)
+            .line_to(10., 0.)
+            .line_to(0., 10.)
+            .close();
+        let points = [Vec2::new(0., 0.), Vec2::new(10., 0.), Vec2::new(0., 10.)];
+        let labels = [
+            "image", "canvas", "fragment", "line", "polygon", "path", "edit",
+        ];
+        let body = |ui: &mut Ui<'_>| {
+            let spec = |i: usize| {
+                NodeSpec::row()
+                    .size(20., 10.)
+                    .label(labels[i])
+                    .on_click(Value::Int(i as i64))
+            };
+            ui.image(image, spec(0));
+            ui.canvas(&[], spec(1));
+            ui.fragment(fragment, &[], spec(2));
+            ui.line(
+                points[0],
+                points[1],
+                Stroke::new(1., crate::Color::WHITE),
+                spec(3),
+            );
+            ui.polygon(&points, spec(4));
+            ui.path(&path, spec(5));
+            ui.text_edit("field", "seed", &EditOptions::default(), spec(6));
+        };
+        let mut addresses = Vec::new();
+        for frame in 0..4 {
+            let mut ui = core.frame(Size::new(200., 200.), 1.);
+            // Move the entire replay range between frames.
+            if frame % 2 == 1 {
+                ui.leaf(NodeSpec::row().label("sibling"));
+            }
+            assert_eq!(ui.memo("all", &Value::Null, body).replayed(), frame > 0);
+            ui.finish();
+            let start = 1 + frame % 2;
+            let nodes = &mut core.tree.specs[start..];
+            assert_eq!(nodes.len(), labels.len());
+            for (i, spec) in nodes.iter_mut().enumerate() {
+                assert_eq!(spec.access().label.as_deref(), Some(labels[i]));
+                assert_eq!(spec.events().on_click(), Some(&Value::Int(i as i64)));
+                let address = std::ptr::from_ref(spec.access());
+                if frame == 1 {
+                    addresses.push(address);
+                } else if frame >= 2 {
+                    assert_eq!(address, addresses[i]);
+                }
+                spec.access_mut().label = Some("resolved".into());
+            }
+        }
+    }
 
     #[test]
     fn an_exit_keeps_the_previous_trees_event_storage_intact() {

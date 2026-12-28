@@ -9,6 +9,8 @@ use super::*;
 /// `run`, because the widgets take one whether or not this build has a
 /// windowed runner.
 pub(crate) type ViewFn = extern "C" fn(user: *mut c_void, ctx: *mut KuiCtx);
+/// A host's thread-safe event-loop wake for AT-SPI.
+pub(crate) type AccessWakeFn = extern "C" fn(user: *mut c_void);
 /// A component's children builder (`kui_component`, ADR 0060): your
 /// `user`, a context borrowing the frame for the call, and the group.
 pub(crate) type ChildrenFn = extern "C" fn(user: *mut c_void, ctx: *mut KuiCtx, group: KuiStr);
@@ -1033,6 +1035,14 @@ pub struct KuiSpec {
     /// Non-zero retains the rect for `kui_layout_of` without requiring
     /// an event handler (`trackLayout`). ABI 43.
     pub track_layout: u32,
+    /// Non-zero with `on_key` focuses this sink on a primary press inside
+    /// it, preserving normal pointer selection (`keepKeyboard`). ABI 44.
+    pub keep_keyboard: u32,
+    /// Announce a list item or cell as unchecked if `checked` is zero.
+    /// Nonzero `checked` implies presence. ABI 45.
+    pub checked_set: u32,
+    /// The list or table allows selecting multiple rows. ABI 45.
+    pub multiselectable: u32,
 }
 
 /// `KuiSpec.pivot_set` bits: which of `pivot_x` / `pivot_y` hold.
@@ -1183,6 +1193,7 @@ pub const KUI_ACCESS_HAS_COLUMN_INDEX: u32 = 1 << 22;
 pub const KUI_ACCESS_HAS_ROW_COUNT: u32 = 1 << 23;
 pub const KUI_ACCESS_HAS_COLUMN_COUNT: u32 = 1 << 24;
 pub const KUI_ACCESS_CELLS_FOCUS: u32 = 1 << 25;
+pub const KUI_ACCESS_MULTISELECTABLE: u32 = 1 << 26;
 
 /// KUI_ORIENTATION_* is the position in `Orientation::ALL` plus one
 /// (0 = unset: the node is not a composite container).

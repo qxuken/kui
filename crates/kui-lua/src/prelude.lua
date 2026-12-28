@@ -259,8 +259,8 @@ end
 
 -- slot("app.toolbar", { on_run = { kind = "run" } }): a contribution slot
 -- (docs/adr/0067) — every component the loaded extensions contribute to
--- the name (their `contributes`) placed here as siblings, in load order
--- and then `order`, each with these props; their events arrive as these
+-- the name (their `contributes`) placed here as siblings by ascending
+-- `order` (ties in load order). Each gets these props. Events arrive as these
 -- messages with `at.from` naming who raised them. An empty slot draws
 -- nothing and says nothing.
 function slot(name, props)

@@ -380,14 +380,14 @@ fn a_tab_is_selected_from_the_app() {
         "the fallback until then"
     );
     frame(&mut core, &built);
-    assert_eq!(*built.borrow(), 0, "the first frame declares it");
+    assert_eq!(*built.borrow(), 1, "the first frame declares and builds it");
     assert_eq!(
         core.devtools_current_tab(),
         "syntax",
         "and now it is the one on show"
     );
     frame(&mut core, &built);
-    assert_eq!(*built.borrow(), 1, "the second builds it");
+    assert_eq!(*built.borrow(), 2, "still shown");
 
     // With the panel off the selection is kept; `set_devtools` shows it.
     let built = Rc::new(RefCell::new(0u32));
@@ -395,20 +395,20 @@ fn a_tab_is_selected_from_the_app() {
     core.set_devtools_dock(DevtoolsDock::Right);
     frame(&mut core, &built);
     assert!(
-        !core.set_devtools_tab("syntax"),
-        "off, the panel lists nothing yet — the selection is kept"
+        core.set_devtools_tab("syntax"),
+        "a declaration made while off is available before opening"
     );
     frame(&mut core, &built);
     assert_eq!(*built.borrow(), 0, "off: nothing built");
     assert!(!core.devtools());
     core.set_devtools(true);
+    assert_eq!(core.devtools_shown_tab().as_deref(), Some("syntax"));
     frame(&mut core, &built);
     assert_eq!(
         core.devtools_current_tab(),
         "syntax",
         "on: listed from its first frame"
     );
-    frame(&mut core, &built);
     assert_eq!(*built.borrow(), 1, "and the tab selected earlier is up");
 }
 
@@ -511,11 +511,11 @@ fn a_cancelled_tab_pick_and_a_stale_tab_leave_nothing_behind() {
     frame(&mut core, &built);
     assert_eq!(
         *built.borrow(),
-        runs,
-        "declared again: still not built, the panel lists it a frame later"
+        runs + 1,
+        "declared again: the panel can show it on this frame"
     );
     frame(&mut core, &built);
-    assert_eq!(*built.borrow(), runs + 1, "listed now, so shown again");
+    assert_eq!(*built.borrow(), runs + 2, "still shown");
 }
 
 /// A left dock is built before the host's view, so the body precedes the
@@ -692,6 +692,57 @@ fn an_extension_form_tab_places_a_component_when_shown() {
     let _ = Key::ROOT;
 }
 
+fn perf_frame(core: &mut Core, declare: bool) -> bool {
+    let mut built = false;
+    let mut ui = core.frame(VIEWPORT, 1.);
+    if declare {
+        ui.devtools_tab_with("perf", "App perf", |_| built = true);
+    }
+    ui.finish();
+    built
+}
+
+#[test]
+fn opening_perf_resolves_the_apps_current_declaration() {
+    for dock in [
+        DevtoolsDock::Right,
+        DevtoolsDock::Bottom,
+        DevtoolsDock::Left,
+    ] {
+        let mut core = Core::new();
+        core.set_devtools_dock(dock);
+        core.set_devtools(true);
+        assert!(core.set_devtools_tab("perf"));
+        assert_eq!(core.devtools_shown_tab(), None, "no declaration yet");
+        let built = perf_frame(&mut core, true);
+        assert!(core.owed().requested, "let a lazy encoder see the new tab");
+        if dock == DevtoolsDock::Left {
+            assert!(!built, "the dock was built before the app");
+            assert!(perf_frame(&mut core, true));
+        } else {
+            assert!(built, "build on the opening frame");
+        }
+        assert_eq!(core.devtools_shown_tab().as_deref(), Some("perf"));
+        assert!(core.key_of("kui-devtools/tab/perf").is_some());
+
+        for declare in [false, true] {
+            core.set_devtools(false);
+            assert!(!perf_frame(&mut core, declare));
+            assert_eq!(core.devtools_shown_tab(), None);
+            core.set_devtools(true);
+            assert!(core.set_devtools_tab("perf"));
+            // Node asks for the name before encoding any declarations.
+            assert_eq!(
+                core.devtools_shown_tab().as_deref(),
+                declare.then_some("perf")
+            );
+            assert_eq!(perf_frame(&mut core, declare), declare);
+            assert_eq!(core.key_of("kui-devtools/tab/perf").is_some(), declare);
+            assert_eq!(core.devtools_current_tab(), "perf");
+        }
+    }
+}
+
 /// An app's tab named as one of the panel's own — kawoosh's `perf`,
 /// declared before the panel had a Perf tab — is the one its name
 /// reaches: the panel's own stays on the strip beside it, and the name
@@ -700,33 +751,37 @@ fn an_extension_form_tab_places_a_component_when_shown() {
 fn a_declared_tab_named_as_the_panel_s_own_keeps_its_name() {
     let mut core = Core::new();
     core.set_devtools(true);
+    core.set_inspect(true);
     core.set_devtools_dock(DevtoolsDock::Right);
-    let frame = |core: &mut Core, declare: bool| {
-        let mut ui = core.frame(VIEWPORT, 1.0);
-        if declare {
-            ui.devtools_tab_with("perf", "App perf", |ui| {
-                ui.text("the app's", TextStyle::new(12.0));
-            });
-        }
-        ui.finish();
-    };
-    frame(&mut core, true);
-    frame(&mut core, true);
+    perf_frame(&mut core, true);
+    perf_frame(&mut core, true);
     assert!(core.set_devtools_tab("perf"), "listed");
-    frame(&mut core, true);
+    perf_frame(&mut core, true);
     assert_eq!(
         core.devtools_shown_tab().as_deref(),
         Some("perf"),
         "the app's"
     );
-    assert!(
-        core.key_of("kui-devtools/tab-perf").is_some(),
-        "the panel's beside it"
+    let builtin = rect_of(&core, "kui-devtools/tab-perf").unwrap();
+    click_at(
+        &mut core,
+        builtin.x + builtin.w / 2.,
+        builtin.y + builtin.h / 2.,
     );
-    frame(&mut core, false);
-    frame(&mut core, false);
+    perf_frame(&mut core, true);
+    assert_eq!(
+        core.devtools_shown_tab(),
+        None,
+        "the strip picks the built-in"
+    );
+    assert_eq!(core.devtools_current_tab(), "perf");
+    assert!(core.set_devtools_tab("perf"));
+    assert_eq!(core.devtools_shown_tab().as_deref(), Some("perf"));
+    perf_frame(&mut core, false);
+    assert_eq!(core.devtools_current_tab(), "perf", "built-in fallback");
+    perf_frame(&mut core, false);
     core.set_devtools_tab("perf");
-    frame(&mut core, false);
+    perf_frame(&mut core, false);
     assert_eq!(core.devtools_shown_tab(), None, "the panel's own now");
     assert_eq!(core.devtools_current_tab(), "perf");
 }

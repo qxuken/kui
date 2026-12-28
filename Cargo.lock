@@ -62,8 +62,6 @@ dependencies = [
 [[package]]
 name = "accesskit_macos"
 version = "0.27.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5701624bf6a11efb6d4c8e922bf44126ed96250e5faa9a7a0468c979635839a4"
 dependencies = [
  "accesskit",
  "accesskit_consumer",
@@ -2221,6 +2219,7 @@ version = "0.1.0-alpha.94"
 dependencies = [
  "cc",
  "kui-native",
+ "tempfile",
 ]
 
 [[package]]
@@ -2353,6 +2352,7 @@ dependencies = [
  "wayland-protocols",
  "wayland-protocols-plasma",
  "windows",
+ "windows-core",
  "windows-sys 0.52.0",
  "winit",
  "x11rb",

@@ -16,11 +16,11 @@ Try `kui run addons/kit/samples/presentations -- --presenter`.
 
 | crate | role | |
 |---|---|---|
-| `kui-native` | The crate most apps use: a window (winit), the GPU renderer, the stock widgets and the `App` trait | [crates.io](https://crates.io/crates/kui-native) · [docs.rs](https://docs.rs/kui-native) |
+| `kui-native` | The crate most apps use: a window (winit), the GPU renderer, the built-in controls and the `App` trait | [crates.io](https://crates.io/crates/kui-native) · [docs.rs](https://docs.rs/kui-native) |
 | `kui-core` | The bindable contract: the flat per-frame tree, the flex solver, the text stack (cosmic-text + a glyph atlas), events as data, resources, the quad display list | [crates.io](https://crates.io/crates/kui-core) · [docs.rs](https://docs.rs/kui-core) |
 | `kui-metal` | Single-pass Metal encoder for Apple GPUs on macOS | [Source](crates/kui-metal) |
 | `kui-dx11` | Default Direct3D 11 renderer on Windows, with wgpu fallback | [Source](crates/kui-dx11) |
-| `kui-wgpu` | The wgpu backend: one instanced pipeline (rounded rects, borders, glyphs), one draw call per frame | [crates.io](https://crates.io/crates/kui-wgpu) · [docs.rs](https://docs.rs/kui-wgpu) |
+| `kui-wgpu` | The wgpu backend batches compatible quads into instanced draws. Fragments, textures and sprite buffers can split a batch. | [crates.io](https://crates.io/crates/kui-wgpu) · [docs.rs](https://docs.rs/kui-wgpu) |
 | `kui-value` | Plain data on no kui core: `Value`, its JSON reader, the message conversions, Lua conversions behind `lua`; re-exported by `kui-core` | [crates.io](https://crates.io/crates/kui-value) · [docs.rs](https://docs.rs/kui-value) |
 | `kui-channel` | The data channel: named, typed columns one handle names, read from any thread, filtered, sorted and laid on lanes in Rust; re-exported by `kui-core` | [crates.io](https://crates.io/crates/kui-channel) · [docs.rs](https://docs.rs/kui-channel) |
 | `kui-trace` | The recording format: its reader and writer, the `kui-trace` tool (`dump`, `stats`, `convert`, `diff`, `synth`) and, behind `lua`, a recording as channels | [crates.io](https://crates.io/crates/kui-trace) · [docs.rs](https://docs.rs/kui-trace) |
@@ -103,11 +103,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 Put that in `src/main.rs` and `cargo run`. From a checkout of this
 repository it is `cargo run -p kui-native --example tutorial_01_hello`.
 
-That program is step one of [the kui book](https://kui-book.qxuken.dev):
-ten short chapters, each the last plus one concept (layout, messages,
-controls, lists, keys, floats, motion, effects, a test), and each a
-program under [`examples/rust/tutorial`](examples/rust/tutorial). Read it
-first.
+This window starts the [Rust tutorial](examples/README.md#tutorial)
+in [the kui book](https://kui-book.qxuken.dev). Learn layout, input,
+motion and responsive views, [draw an interactive chart](docs/book/src/canvas.md),
+test without a window and load extensions. Later chapters show how to
+build a Lua app and a presentation.
 
 ## Developing
 
@@ -135,9 +135,10 @@ CI uses the same files in locked mode.
 
 ## Documentation
 
-- **[The kui book](https://kui-book.qxuken.dev)**: the path in, one
-  concept a chapter, every code block pulled from a runnable program.
-  Its source is [docs/book](docs/book).
+- **[The kui book](https://kui-book.qxuken.dev)** includes live examples,
+  a Lua playground and [chapter sources](docs/book/src/SUMMARY.md).
+- **[Kit samples](addons/kit/samples/README.md)** include an HTTP client,
+  a dashboard, a SQLite notebook, a settings window and a presentation.
 - **API reference on docs.rs**:
   [kui-native](https://docs.rs/kui-native),
   [kui-core](https://docs.rs/kui-core),

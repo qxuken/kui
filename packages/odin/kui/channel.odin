@@ -205,3 +205,16 @@ channel_lanes_window :: proc(l: ^c.ChannelLanes, lane: int, v0, v1, min: f64, ou
 	count = int(n)
 	return
 }
+
+// Copy the input once. A write holds a reference to this channel.
+channel_bytes :: proc(data: []u8) -> ^c.Channel {
+	return c.channel_bytes(raw_data(data), uint(len(data)))
+}
+
+// Borrow read-only bytes until channel_free. False for a table.
+channel_get_bytes :: proc(ch: ^c.Channel) -> (data: []u8, ok: bool) {
+	n: uint
+	p := c.channel_get_bytes(ch, &n)
+	if p == nil do return nil, false
+	return p[:n], true
+}

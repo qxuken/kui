@@ -263,7 +263,11 @@
 ///   struct moved.
 /// - ABI 43 adds `KuiSpec.track_layout` in the 64-bit tail padding.
 ///   Recompile and zero-initialize the field to keep the default.
-pub const KUI_ABI_VERSION: u32 = 43;
+/// - ABI 44 appends `KuiSpec.keep_keyboard` (928 bytes on 64-bit, from
+///   920). Recompile hosts and zero-initialize it for the default.
+/// - ABI 45 appends `checked_set` and `multiselectable` to `KuiSpec`
+///   (936 bytes on 64-bit). Recompile and zero-initialize for defaults.
+pub const KUI_ABI_VERSION: u32 = 45;
 
 /// The ABI version this library implements ([`KUI_ABI_VERSION`]), for a
 /// host to compare for equality with the `KUI_ABI_VERSION` of the header

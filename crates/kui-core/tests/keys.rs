@@ -727,6 +727,44 @@ fn a_click_on_nothing_focusable_inside_a_sink_focuses_the_sink() {
 }
 
 #[test]
+fn keep_keyboard_focuses_the_nearest_sink_on_press_and_respects_editors() {
+    let mut core = Core::new();
+    let mut ui = core.frame(Size::new(400., 200.), 1.);
+    let row = || NodeSpec::row().size(200., 40.);
+    let pane = ui.with_keyed(
+        "pane",
+        NodeSpec::column()
+            .fill()
+            .key_sink()
+            .keep_keyboard()
+            .on_focus("pane")
+            .on_click("background"),
+        |ui| {
+            ui.leaf_keyed("chip", row().on_click("chip"));
+            ui.with_keyed("inner", row().key_sink(), |ui| {
+                ui.leaf_keyed("button", row().on_click("button"));
+            });
+            ui.text_edit("field", "hi", &EditOptions::default(), row());
+        },
+    );
+    ui.finish();
+    click_at(&mut core, 10., 100.);
+    assert_eq!(core.edit.focused(), Some(core.key_of("field").unwrap()));
+    click_at(&mut core, 10., 60.);
+    assert_eq!(
+        core.focus(),
+        Some(core.key_of("button").unwrap()),
+        "the inner sink uses the default"
+    );
+    core.set_focus(None);
+    let events = click_at(&mut core, 10., 20.);
+    assert!(events.iter().any(|e| e.key == pane
+        && e.is(EventKind::Focus)
+        && e.data().and_then(|d| d.get_str("phase")) == Some("in")));
+    assert_eq!(core.focus(), Some(pane));
+}
+
+#[test]
 fn an_editor_inside_a_sink_still_takes_the_keyboard() {
     let mut core = Core::new();
     let mut edit = None;

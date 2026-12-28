@@ -207,7 +207,7 @@ impl DynShell<'_> {
     /// no winit event carries it; the override rang the loop.
     pub(super) fn pump_text_input(&mut self, event_loop: &ActiveEventLoop) {
         #[cfg(target_os = "macos")]
-        for (view, text) in macos_text_input::take_commits() {
+        for (view, insert) in macos_text_input::take_commits() {
             let Some(i) = self
                 .panes
                 .iter()
@@ -216,7 +216,10 @@ impl DynShell<'_> {
                 continue;
             };
             let t = self.key_target(i);
-            self.dispatch(event_loop, t, InputEvent::Commit(text));
+            if let Some(event) = insert.prepare(&mut self.panes[t].core, |ev| self.app.on_input(ev))
+            {
+                self.dispatch_accepted(event_loop, t, event);
+            }
         }
         #[cfg(not(target_os = "macos"))]
         let _ = event_loop;

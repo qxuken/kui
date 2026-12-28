@@ -1610,10 +1610,10 @@ static void conf_cells(KuiCtx *ui, const Fixtures *f, int phase) {
     kui_close(ui);
 }
 
-static void conf_keys_sink(KuiCtx *ui, const char *name, uint32_t key_up) {
+static void conf_keys_sink(KuiCtx *ui, const char *name, uint32_t key_up, uint32_t keep_keyboard) {
     KuiSpec spec = {.dir = KUI_ROW, .width = {KUI_FIXED, 100}, .height = {KUI_FIXED, 24},
                     .bg = 0x1b1d27ff, .role = KUI_ROLE_GROUP, .label = KUI_STR(name),
-                    .key_up = key_up};
+                    .key_up = key_up, .keep_keyboard = keep_keyboard};
     kui_open_with(ui, KUI_STR(name), &spec, NULL, NULL, kui_value_int(1), NULL);
 }
 
@@ -1644,14 +1644,14 @@ static void conf_keys(KuiCtx *ui, const Fixtures *f, int phase) {
     (void)phase;
     KuiSpec outer = {.pad_l = 10, .pad_r = 10, .pad_t = 10, .pad_b = 10, .gap = 6};
     kui_open(ui, &outer, NULL);
-    conf_keys_sink(ui, "press", 0);
+    conf_keys_sink(ui, "press", 0, 0);
     kui_close(ui);
-    conf_keys_sink(ui, "held", 1);
+    conf_keys_sink(ui, "held", 1, 0);
     kui_close(ui);
     /* A shell over a ring: the sink hears what the button inside it does
      * not claim, and the button holds focus from the first frame
      * (docs/adr/0011-keys-bubble-to-the-enclosing-sink.md). */
-    conf_keys_sink(ui, "shell", 1);
+    conf_keys_sink(ui, "shell", 1, 1);
     KuiValue *go_tag = kui_msg("go");
     KuiSpec go = {.dir = KUI_ROW, .width = {KUI_FIXED, 80}, .height = {KUI_FIXED, 16},
                   .bg = 0x3b5bd4ff, .label = KUI_STR("Go")};
@@ -2136,7 +2136,8 @@ static void conf_virtual(KuiCtx *ui, const Fixtures *f, int phase) {
     KuiValue *rows_msg = kui_msg("rows");
     KuiSpec list = {.width = {KUI_FIXED, 120}, .height = {KUI_FIXED, 60},
                     .gap = 0, .overflow = KUI_SCROLL_Y, .bg = 0x101018ff,
-                    .role = KUI_ROLE_LIST, .label = KUI_STR("log"), .on_range = rows_msg};
+                    .role = KUI_ROLE_LIST, .label = KUI_STR("log"), .on_range = rows_msg,
+                    .multiselectable = 1};
     kui_open_keyed(ui, KUI_STR("list"), &list, NULL);
     kui_value_free(rows_msg);
     /* conformance::VIRTUAL_ROW_COUNT: how many rows the list has, built or not. */
@@ -2149,6 +2150,7 @@ static void conf_virtual(KuiCtx *ui, const Fixtures *f, int phase) {
         snprintf(name, sizeof name, "row %llu", (unsigned long long)i);
         KuiSpec row = {.width = {KUI_GROW, 1}, .height = {KUI_FIXED, 20},
                        .bg = 0x30344aff, .role = KUI_ROLE_LIST_ITEM,
+                       .checked = i == 100, .checked_set = i == 101,
                        .label = KUI_STR(name)};
         kui_open_indexed(ui, i, &row, NULL);
         kui_close(ui);
@@ -3239,11 +3241,12 @@ static void conf_run(const ConfScene *scene, const ConfEnv *env,
         uint32_t rect[4];
         const float xywh[4] = {a->x, a->y, a->w, a->h};
         memcpy(rect, xywh, sizeof rect);
-        repf(out, "node %d %016llx %s %d %d %s %s %s %s %d %08x %08x %08x %08x %s %.*s | %.*s | %.*s\n",
+        repf(out, "node %d %016llx %s %d %d %s %s %d %s %s %d %08x %08x %08x %08x %s %.*s | %.*s | %.*s\n",
              depth, (unsigned long long)a->key, role_name(a->role),
              (a->flags & KUI_ACCESS_FOCUSED) ? 1 : 0,
              (a->flags & KUI_ACCESS_DISABLED) ? 1 : 0,
-             checked, selected, orientation, live,
+             checked, selected, (a->flags & KUI_ACCESS_MULTISELECTABLE) ? 1 : 0,
+             orientation, live,
              (a->flags & KUI_ACCESS_HAS_SCROLL) ? 1 : 0,
              rect[0], rect[1], rect[2], rect[3],
              off ? actions : "-",

@@ -47,7 +47,11 @@ public final class KuiActivity extends NativeActivity {
         super.onCreate(state);
         kuiAccessView = new AccessView(this);
         kuiAccessView.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_YES);
-        addContentView(kuiAccessView, new ViewGroup.LayoutParams(-1, -1));
+        // KUI's bounds already include the window insets. AccessKit adds the
+        // host's screen origin, so use the decor rather than the inset content.
+        ViewGroup decor = (ViewGroup) getWindow().getDecorView();
+        decor.addView(kuiAccessView, ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT);
     }
 
     // AccessKit queries the previously installed delegate. View exposed its
@@ -99,6 +103,7 @@ public final class KuiActivity extends NativeActivity {
                 Editable buffer = editor.active.getEditable();
                 BaseInputConnection.removeComposingSpans(buffer);
                 editor.active.original = null;
+                editor.active.publishedMark = false;
                 if (!value.contentEquals(buffer)) buffer.replace(0, buffer.length(), value);
                 Selection.setSelection(buffer, anchor, caret);
                 ime.invalidateInput(editor);
@@ -133,6 +138,7 @@ public final class KuiActivity extends NativeActivity {
         final long owner = session;
         int batch;
         boolean dirty;
+        boolean publishedMark;
         String original;
         Connection(Editor view) {
             super(view, true);
@@ -148,10 +154,17 @@ public final class KuiActivity extends NativeActivity {
         private void publish() {
             dirty = false;
             Editable buffer = getEditable();
-            text = buffer.toString();
-            start = Selection.getSelectionStart(buffer);
-            end = Selection.getSelectionEnd(buffer);
+            int anchor = Selection.getSelectionStart(buffer), caret = Selection.getSelectionEnd(buffer);
             int lo = getComposingSpanStart(buffer), hi = getComposingSpanEnd(buffer);
+            // An IME can finish an idle composition after invalidateInput.
+            // Echoing the unchanged mirror can rewind a newer hardware edit
+            // queued on the native thread. Always send a real composition end.
+            if (!publishedMark && lo < 0 && anchor == start && caret == end
+                    && text.contentEquals(buffer)) return;
+            publishedMark = lo >= 0;
+            text = buffer.toString();
+            start = anchor;
+            end = caret;
             if (lo < 0 || hi <= lo) original = null;
             updateText(owner, text, start, end, lo, hi, original);
             getSystemService(InputMethodManager.class).updateSelection(editor, start, end, lo, hi);

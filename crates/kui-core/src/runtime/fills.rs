@@ -12,6 +12,7 @@ use crate::slot::{Children, Instance};
 #[derive(Clone)]
 pub(crate) struct FillFrame {
     key: Key,
+    component: Option<Key>,
     /// Whether the placement passed children, which the fill may ask for.
     instance: bool,
     /// The origin that placed it, and the namespace its nodes were keyed
@@ -26,6 +27,10 @@ pub(crate) struct FillFrame {
 }
 
 impl FillFrame {
+    pub(super) fn timer_instance(&self) -> Option<(Key, Key)> {
+        self.component.map(|component| (self.key, component))
+    }
+
     /// The instance this fill draws.
     pub(crate) fn key(&self) -> Key {
         self.key
@@ -137,6 +142,7 @@ impl Core {
         let first = self.tree.len() as u32;
         self.fill_frames.push(FillFrame {
             key: slot.key,
+            component: Some(Key::ROOT.str(slot.namespace).str(slot.name)),
             instance: children.is_some(),
             placer_origin: saved_origin,
             placer_ns: saved_ns,
@@ -144,6 +150,7 @@ impl Core {
             built: Vec::new(),
         });
         // The fill the host asked to keep begins here (ADR 0045).
+        self.visit_timers();
         self.begin_keeping(slot, origin);
         let span = self.perf_fill_begin(origin, slot.namespace);
 
@@ -165,8 +172,7 @@ impl Core {
                 slot.key,
                 open,
             ));
-            self.stack.truncate(depth);
-            self.counters.truncate(depth);
+            self.discard_open_nodes(depth);
         }
         self.end_keeping(slot);
         self.span_end(span);
@@ -177,6 +183,16 @@ impl Core {
         (self.ns_depth, self.ns_key) = saved_ns;
         self.label_ns = saved_label;
         self.memo_depth = saved_memo;
+    }
+
+    /// Recovery bypasses `close`, so discard the abandoned nodes' pending
+    /// tooltips too. Otherwise a stale depth hides the enclosing hint.
+    pub(super) fn discard_open_nodes(&mut self, depth: usize) {
+        self.stack.truncate(depth);
+        self.counters.truncate(depth);
+        while self.hints.last().is_some_and(|(at, _, _)| *at > depth) {
+            self.hints.pop();
+        }
     }
 
     /// The slot the nodes opened right now belong to: the fill being
@@ -256,6 +272,7 @@ impl Core {
             Some(i) => self.fill_frames[i].clone(),
             None => FillFrame {
                 key: Key::ROOT,
+                component: None,
                 instance: false,
                 placer_origin: OriginId::HOST,
                 placer_ns: (usize::MAX, Key::ROOT),
@@ -286,8 +303,7 @@ impl Core {
                 state.group_key,
                 open,
             ));
-            self.stack.truncate(state.depth);
-            self.counters.truncate(state.depth);
+            self.discard_open_nodes(state.depth);
         }
         self.tree
             .fills

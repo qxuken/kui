@@ -6,18 +6,27 @@ the implementation follow-up at the end records the subsequently adopted build
 pipeline and browser validation.
 All MB values below are decimal; exact bytes are included for reproduction.
 
-**Current decision after robustness review:** keep the web build profile and
-post-processing, build-time validation of fixed shaders, and font-library
-alignment. Embedded-font compression was reverted: its decoder/cache lifecycle
-and synchronous startup cost were not worth the extra moving parts. Fonts are
-again embedded as their original TTFs. Later compression/profiling sections
-below are historical measurements, not the current shipping configuration.
-See the [review outcome](#robustness-review-and-rollback-2026-11-13).
+## Current web builds
+
+Follow the [web examples guide](../examples/web/README.md) to build the
+counter, book or Lua runner. The [build helper](../xtask/src/web.rs) uses
+the `web-release` profile and runs `wasm-opt -Oz --strip-debug --strip-producers`
+after bindgen where needed. Run `cargo xtask web-build-test` to check the
+optimizer and its failure handling.
+
+The [browser host](../crates/kui-web/host.rs) embeds the original TTF bytes
+for Noto Sans Regular and the Symbols2 web subset. Its `session()` passes
+them to `Session::with_fonts`. The [robustness review](#robustness-review-and-rollback-2026-11-13)
+kept the build, shader and font-library changes and reverted the LZMA
+experiment. No font cache generation or runtime decompression is required.
+
+The rest of this report records the investigation, including the
+[original rollback decision](https://github.com/qxuken/kui/blob/a943f12a7a2b0e31d9a38249d7ee9408a0b142ff/docs/wasm-size.md#L806-L814).
 
 ## Findings
 
-There is substantial room to shrink the current artifacts without removing
-features. An experimental build using fat LTO, one codegen unit,
+The baseline artifacts could shrink substantially without losing features.
+An experimental build using fat LTO, one codegen unit,
 `opt-level="s"`, and Binaryen `-Oz` reduced the counter by **39.4%**, the book
 gallery by **38.9%**, and the Lua runner by **37.0%** in raw bytes. Their gzip
 savings were **21.8%, 21.6%, and 21.1%**, respectively.
@@ -28,14 +37,15 @@ enabling them on the counter adds **1,790,104 bytes**, including Naga's WGSL
 parser/validator through the devtools' polygon icons. The packed WebGPU renderer
 is comparatively small and does not duplicate the full text/runtime stack.
 
-## What is currently shipped
+## Baseline at alpha.82
 
-[cargo xtask web-counter](../xtask/src/web.rs) copies the Canvas compiler output
-directly, and runs wasm-bindgen for its Rust WebGPU variant.
-[cargo xtask web-runner](../xtask/src/web.rs) ships a direct-copy WASI Lua module
-plus a separate bindgen-processed packed renderer.
-[cargo xtask book-build](../xtask/src/web.rs) assembles these paths for the book.
-None runs wasm-opt, and the root Cargo manifest has no release-profile override.
+At the measured commit, [web-counter.nu](https://github.com/qxuken/kui/blob/167ed8d0eb87b59aae7dd5a748dbd4e906ee9fcd/scripts/web-counter.nu)
+copied the Canvas compiler output directly and ran wasm-bindgen for its
+Rust WebGPU variant. [web-runner.nu](https://github.com/qxuken/kui/blob/167ed8d0eb87b59aae7dd5a748dbd4e906ee9fcd/scripts/web-runner.nu)
+shipped a direct-copy WASI Lua module plus a separate bindgen-processed
+packed renderer. [book-build.nu](https://github.com/qxuken/kui/blob/167ed8d0eb87b59aae7dd5a748dbd4e906ee9fcd/scripts/book-build.nu)
+assembled these paths for the book. None ran wasm-opt, and the root Cargo
+manifest had no release-profile override.
 
 | Artifact / selected build | Raw bytes | gzip-9 bytes |
 | --- | ---: | ---: |
@@ -267,7 +277,9 @@ Cargo.lock; Binaryen **133**; twiggy **0.8.0**; WASI SDK **34.0 arm64-macos**;
 Node **24.22.2**. The shell's preinstalled bindgen was a different version, so
 the matching version was installed into the temporary analysis tools directory.
 
-Baseline commands, run separately so feature selections do not unify:
+These commands used the alpha.82 checkout and its
+[Nushell helper](https://github.com/qxuken/kui/blob/167ed8d0eb87b59aae7dd5a748dbd4e906ee9fcd/scripts/wasi-build.nu).
+Each build ran separately to keep features isolated.
 
 ```sh
 cargo build --locked --release -p kui-web --example counter --target wasm32-unknown-unknown
@@ -275,7 +287,7 @@ cargo build --locked --release -p kui-web --example counter --target wasm32-unkn
 cargo build --locked --release -p kui-book-web --lib --target wasm32-unknown-unknown
 cargo build --locked --release -p kui-book-web --lib --target wasm32-unknown-unknown --features rust-wgpu
 wasm-bindgen --target web --no-typescript --out-dir OUT --out-name gallery-wgpu INPUT.wasm
-WASI_SDK_PATH=SDK cargo xtask wasi-build kui-web-lua
+WASI_SDK_PATH=SDK nu -c 'use scripts/wasi-build.nu; wasi-build build kui-web-lua'
 cargo build --locked --release -p kui-web --example packed_renderer --target wasm32-unknown-unknown --features rust-wgpu,packed-gpu
 wasm-bindgen --target web --no-typescript --out-dir OUT --out-name runner-gpu INPUT.wasm
 ```
@@ -502,50 +514,45 @@ The dependency change is in [Cargo.toml](../Cargo.toml) and Cargo.lock; the only
 embedded source adaptation is the shaping invocation in
 [shape.rs](../crates/kui-core/vendor/cosmic-text/src/shape.rs).
 
-## Embedded-font follow-up (2026-11-13)
+## Reverted embedded-font experiment (2026-11-13)
 
-The browser examples, book, and Lua/WASI runner now store the two large TTFs
-as lossless LZMA streams. The shared private host decoder restores the exact
-original bytes before passing them to `Session::with_fonts`. There is no
-glyph subsetting or font-table rewriting: existing character coverage,
-ligatures, positioning, names, hints, and font matching are preserved.
+The [original experiment report](https://github.com/qxuken/kui/blob/a943f12a7a2b0e31d9a38249d7ee9408a0b142ff/docs/wasm-size.md#L505-L614)
+records the temporary decoder (`examples/web/bundled_fonts.rs`) and cache
+generator (`scripts/compress-fonts.py`). The rollback removed both before
+the report landed. The sizes and checks in this section describe the
+prototype.
+
+Browser examples, the book and the Lua/WASI runner stored the large TTFs
+as lossless LZMA streams. A private decoder restored the exact original
+bytes before passing them to `Session::with_fonts`. No glyphs or font
+tables changed.
 
 | Font payload | Original bytes | Embedded bytes |
 | --- | ---: | ---: |
 | Noto Sans Regular, counter/notes | 569,208 | 216,956 |
 | Regular + Mono, book/Lua | 1,082,044 | 373,187 |
 
-The larger hosts compress both TTFs together to share repeated font data, then
-split the decoded buffer into the two independent original faces. They embed
-only the combined stream; the smaller counter/notes embed only the Sans
-stream. This cuts the combined payload by **65.5%**. The original Regular face
-still has
-3,748 glyphs / 2,840 mapped codepoints; Mono has 3,787 / 3,367. These counts
-describe the existing bundled faces, not universal language coverage.
-The small Symbols2 and book emoji faces are unchanged, and registration order
-stays Sans, Symbols2, Mono (where used), then book emoji (where used). In
-particular, Mono's arrows, Symbols2's shortcut/symbol glyphs, and the book's
-three emoji remain available through the same fallback paths. Bold remains
-a native test fixture and is not shipped on the web.
+The larger hosts compressed both TTFs together to share repeated font data,
+then split the decoded buffer into two independent faces. They embedded
+only the combined stream. The counter and notes embedded only the Sans
+stream. The combined payload shrank by **65.5%**. Regular retained
+3,748 glyphs / 2,840 mapped codepoints and Mono 3,787 / 3,367. The small
+Symbols2 and book emoji faces stayed unchanged. Registration order stayed
+Sans, Symbols2, Mono (where used), then book emoji (where used). Mono's
+arrows, Symbols2's shortcut/symbol glyphs and the book's three emoji used
+the same fallback paths. Bold remained a native test fixture.
 
-The implementation is in [bundled_fonts.rs](../examples/web/bundled_fonts.rs).
-The output buffer is fixed to the source TTF length; the decoder's dictionary
-has a 1 MiB limit. Decoding happens once per app session, without a fetch or
-browser-specific decompression API. The source TTFs remain unchanged and are
-used only for their compile-time lengths in shipping hosts; the compiler does
-not retain their complete bytes alongside the compressed versions.
-The `lzma-rs` dependency is pinned by Cargo.lock, with no encoder linked into
-Wasm. For the public browser-host crate it is only an example dependency.
+The `lzma-rs` decoder used a fixed output buffer matching the source TTF
+length and a 1 MiB dictionary limit. It ran once per app session, without
+a fetch or browser-specific decompression API. Wasm contained no encoder
+or duplicate original TTF bytes. The browser-host crate used the decoder
+only in examples.
 
-[compress-fonts.py](../scripts/compress-fonts.py) uses Python 3's standard
-library to regenerate caches and replaces each cache atomically after a
-successful roundtrip. `python3 scripts/compress-fonts.py --check` verifies
-decoded equality, completion, and absence of trailing data without rewriting
-anything. It deliberately does not compare the compressed bitstream, so an
-equivalent result from another liblzma version does not look stale. Web
-builds run this check before Cargo or output staging; `cargo xtask gen` also
-includes it. The Rust tests exercise the actual shipping decoder independently
-of Python.
+A Python 3 helper regenerated caches with atomic replacement after a
+successful roundtrip. The build preflight and generation checks verified
+decoded equality, completion and absence of trailing data. Comparing
+decoded bytes allowed equivalent streams from different liblzma versions.
+Rust tests exercised the decoder independently of Python.
 
 Zlib/Zopfli and Brotli storage were also measured. Zlib reduced raw/gzip size
 but made Brotli downloads larger; the Brotli decoder's additional code and
@@ -580,7 +587,7 @@ The combined stream saves **675,250 raw / 159,528 gzip bytes** in the Canvas
 gallery and **678,928 raw / 158,460 gzip bytes** in the packaged runner.
 Their Brotli sizes also improve: **1,801,628 → 1,794,435** for the Canvas
 gallery and **2,189,348 → 2,179,073** for the runner. Inspections of the
-shipping modules confirm that each retains only its selected compressed
+prototype modules confirmed that each retained only its selected compressed
 stream, without the original TTFs or the other cache.
 
 In local arm64 Chrome testing, 20 alternating fresh counter instances after
@@ -590,35 +597,35 @@ network loading were excluded. This is a one-time cost on this machine,
 not a cross-device startup guarantee; decoded fonts use the same persistent
 font storage as before.
 
-Validation completed:
+### Validation before rollback
 
-- `cargo test --locked -p kui-devtools --test bundled_fonts`: three tests
-  pass, covering exact restoration of both cache layouts, malformed/truncated
+- Three Rust tests in the temporary `bundled_fonts` suite passed, covering
+  exact restoration of both cache layouts, malformed/truncated
   streams, wrong output lengths, trailing data, and fallback rendering.
-  The rendering comparison checks exact GPU instances and atlas pixels for
+  The rendering comparison checked exact GPU instances and atlas pixels for
   Latin ligatures, combining marks, Greek, Cyrillic, monospace, arrows,
   shortcut symbols, and emoji on Mac/Windows configurations at 1x and 2x.
 - Final optimized counter/notes, full book, Lua/WASI, and packaged WebGPU
-  builds pass. The book smoke suite passes **61 checks**, including Lua
+  builds passed. The book smoke suite passed **61 checks**, including Lua
   presentations, packaged tasks, and the legacy redirect.
-- Notes interaction flows pass on Chromium, Firefox, and WebKit Canvas and
-  Chrome WebGPU. Multilingual editor text crops match the uncompressed-font
-  baseline pixel for pixel on all four combinations. The comparison verifies
-  the editor's actual value after pasting and excludes animated widget chrome.
-- The build-script test verifies stale/corrupt caches stop the build before
-  Cargo or staging, and preserve an existing site. The Python cache check,
+- Notes interaction flows passed on Chromium, Firefox, and WebKit Canvas and
+  Chrome WebGPU. Multilingual editor text crops matched the uncompressed-font
+  baseline pixel for pixel on all four combinations. The comparison verified
+  the editor's actual value after pasting and excluded animated widget chrome.
+- The build-script test verified that stale or corrupt caches stopped the
+  build before Cargo or staging, preserving an existing site. The Python cache check,
   native test Clippy, changed Wasm hosts' Clippy (`--no-deps`), formatting,
-  diff checks, and a local `cargo audit --no-fetch` pass.
-- An additional dependency-inclusive Wasm Clippy run encounters three
+  diff checks, and a local `cargo audit --no-fetch` passed.
+- An additional dependency-inclusive Wasm Clippy run encountered three
   existing `arc_with_non_send_sync` diagnostics in the unchanged
-  `crates/kui-wgpu/src/lib.rs`; those do not occur in the scoped host checks.
+  `crates/kui-wgpu/src/lib.rs`. The scoped host checks had no such diagnostics.
 
-## Current profile and next candidates (2026-11-13)
+## Pre-rollback profile and next candidates (2026-11-13)
 
 Remeasured the working tree after all four follow-ups above. The Canvas
 counter with devtools and gallery were rebuilt using the existing helper and
-`web-release`; the runner was profiled from the corresponding current WASI
-build. Regenerated shipping outputs match the staged final modules exactly.
+`web-release`. The runner was profiled from the corresponding WASI build.
+Regenerated outputs matched the staged prototype modules exactly.
 Other renderer rows below are remeasurements of the staged outputs from that
 same source state, not estimates from pre-bindgen compiler inputs.
 
@@ -695,17 +702,18 @@ excluded as a robust build-policy recommendation.
 
 ### Measured next reduction: lossless Kit source storage
 
-The runner contains **331,787 bytes of readable Lua source** across the
-included Kit modules, adapter prelude, argument helper, and application
-wrapper. An isolated WASI prototype changes only the browser runner's Kit
-loader, leaving the native CLI loader and adapter prelude unchanged.
+The experimental runner contained **331,787 bytes of readable Lua source**
+across the included Kit modules, adapter prelude, argument helper, and
+application wrapper. An isolated WASI prototype changed only the browser
+runner's Kit loader, leaving the native CLI loader and adapter prelude
+unchanged.
 
-The 18 Kit sources total **291,242 bytes** and compress together to **60,182
-bytes** using the font pipeline's LZMA settings. The prototype uses the
-already-linked decoder, bounded output/dictionary sizes, a one-time source
-cache, and generated slice ranges. It preserves each original UTF-8 source
-byte, `package.preload`/`require` execution, and existing chunk names; it does
-not minify or precompile Lua, so source line numbering is preserved.
+The 18 Kit sources totalled **291,242 bytes** and compressed together to
+**60,182 bytes** using the font experiment's LZMA settings. The prototype
+reused the decoder linked in the pre-rollback build with bounded output
+and dictionary sizes, a one-time source cache and generated slice ranges.
+It preserved each original UTF-8 source byte, `package.preload`/`require`
+execution, existing chunk names and Lua line numbers.
 [Current Kit loader](../crates/kui-runner/src/kit.rs),
 [browser inclusion](../crates/kui-runner/src/app.rs)
 

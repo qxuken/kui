@@ -25,7 +25,9 @@
 ---| "tls" # The secure connection failed.
 ---| "in_use" # The address or port is taken.
 ---| "closed" # The process's stdin, the worker, the database or HTTP client has closed.
----| "busy" # The database is locked by another connection.
+---| "busy" # A file mutation overlaps or another connection has locked the database.
+---| "too_large" # A file exceeds the read limit.
+---| "cancelled" # A file job was cancelled.
 ---| "constraint" # A database constraint was violated.
 ---| "sql" # The statement is wrong: syntax, a missing table or column.
 ---| "full" # The disk or a quota is full.
@@ -660,6 +662,39 @@ function kui.yaml.try_decode(text) end
 function kui.yaml.try_encode(value) end
 
 kui.fs = {}
+---@class kui.FileRequest
+---@field op "read"|"write"|"list"|"stat"|"remove"|"mkdir"|"rename"
+---@field path string
+---@field data? string|kui.Channel Bytes to write.
+---@field to? string Rename destination.
+---@field after? integer Wait for this file job id, even if it fails.
+---@field progress? boolean Request redraws as the job advances.
+---@field create_dirs? boolean Create missing parent directories for a write.
+---@field max_bytes? integer Read limit, default 256 MiB.
+---@class kui.FileJob
+---@field id integer
+---@field cancel fun(self: kui.FileJob): boolean True when cancellation won before commit.
+---@field pending fun(self: kui.FileJob): boolean
+---@field progress fun(self: kui.FileJob): integer, integer Bytes or entries so far, total (0 if unknown).
+---Start work off the frame. Completion runs as a task.
+---@param request kui.FileRequest
+---@param complete fun(ok: boolean, result: any, code: kui.ErrorCode?)
+---@return kui.FileJob
+function kui.fs.start(request, complete) end
+---@param request kui.FileRequest
+---@param complete fun(ok: boolean, result: any, code: kui.ErrorCode?)
+---@return boolean ok
+---@return kui.FileJob|string job_or_err
+---@return kui.ErrorCode? code
+function kui.fs.try_start(request, complete) end
+---@param data kui.Channel
+---@return string bytes
+function kui.fs.bytes(data) end
+---@param data kui.Channel
+---@return boolean ok
+---@return string bytes_or_err
+---@return kui.ErrorCode? code
+function kui.fs.try_bytes(data) end
 ---@class kui.TempOpts
 ---@field prefix? string
 ---@field suffix? string

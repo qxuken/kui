@@ -6,11 +6,13 @@
 use super::{AccessSpec, AnimSpec, EventSpec, InteractSpec, Label, NodeSpec};
 use std::cell::RefCell;
 
-const MAX_BOXES: usize = 256;
-// Partition by byte length so reordering and misses search at most 32
-// candidates. Eight buckets cap the total at 256 short strings.
+// Carry a thousand-row frame across the rebuild. Idle windows keep only
+// the original small pool, even after a large view disappears.
+const MAX_BOXES: usize = 1024;
+const IDLE_BOXES: usize = 256;
+const MAX_NAMES: usize = 1024;
 const BUCKETS: usize = 8;
-const PER_BUCKET: usize = 32;
+const SEARCH: usize = 32;
 const MAX_BYTES: usize = 256;
 
 #[derive(Default)]
@@ -51,6 +53,7 @@ pub(crate) fn recycle(specs: &mut [NodeSpec]) {
         spare.names.iter_mut().for_each(Vec::clear);
         // Reverse both orders so the usual declaration takes the last
         // string and the last box without hashing or cloning an Arc.
+        let mut remaining = MAX_NAMES;
         for spec in specs.iter_mut().rev() {
             save(&mut spare.events, &mut spec.events);
             save(&mut spare.interact, &mut spec.interact);
@@ -70,7 +73,8 @@ pub(crate) fn recycle(specs: &mut [NodeSpec]) {
             .flatten()
             {
                 let bucket = &mut spare.names[name.len() % BUCKETS];
-                if name.len() <= MAX_BYTES && bucket.len() < PER_BUCKET {
+                if name.len() <= MAX_BYTES && remaining > 0 {
+                    remaining -= 1;
                     bucket.push(name);
                 }
             }
@@ -83,7 +87,14 @@ pub(crate) fn recycle(specs: &mut [NodeSpec]) {
 }
 
 pub(crate) fn finish() {
-    let _ = SPARE.try_with(|cell| cell.borrow_mut().names.iter_mut().for_each(Vec::clear));
+    let _ = SPARE.try_with(|cell| {
+        let mut spare = cell.borrow_mut();
+        spare.names.iter_mut().for_each(Vec::clear);
+        spare.events.truncate(IDLE_BOXES);
+        spare.interact.truncate(IDLE_BOXES);
+        spare.anim.truncate(IDLE_BOXES);
+        spare.access.truncate(IDLE_BOXES);
+    });
 }
 
 pub(super) fn take<T: Default>(pop: impl FnOnce(&mut Spare) -> Option<Box<T>>) -> Box<T> {
@@ -105,7 +116,8 @@ pub(super) fn label(text: impl AsRef<str> + Into<Label>) -> Label {
             let names = &mut cell.borrow_mut().names[name.len() % BUCKETS];
             // A moved row or an omitted field may change the order. Bound
             // the search even when every name in a large list changes.
-            let i = names.iter().rposition(|old| &**old == name)?;
+            let start = names.len().saturating_sub(SEARCH);
+            let i = start + names[start..].iter().rposition(|old| &**old == name)?;
             Some(names.swap_remove(i))
         })
     {
@@ -117,6 +129,31 @@ pub(super) fn label(text: impl AsRef<str> + Into<Label>) -> Label {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_large_discard_is_bounded_and_shrinks_when_the_next_build_finishes() {
+        let mut specs: Vec<_> = (0..MAX_BOXES + 100)
+            .map(|_| {
+                NodeSpec::row()
+                    .label("temporary")
+                    .hover_bg(crate::Color::WHITE)
+            })
+            .collect();
+        recycle(&mut specs);
+        SPARE.with(|spare| {
+            let spare = spare.borrow();
+            assert_eq!(spare.interact.len(), MAX_BOXES);
+            assert_eq!(spare.access.len(), MAX_BOXES);
+            assert_eq!(spare.names.iter().map(Vec::len).sum::<usize>(), MAX_NAMES);
+        });
+        finish();
+        SPARE.with(|spare| {
+            let spare = spare.borrow();
+            assert_eq!(spare.interact.len(), IDLE_BOXES);
+            assert_eq!(spare.access.len(), IDLE_BOXES);
+            assert!(spare.names.iter().all(Vec::is_empty));
+        });
+    }
 
     #[test]
     fn cloned_specs_skip_collection_until_a_builder_requests_storage() {

@@ -542,3 +542,89 @@ fn a_foreign_hit_is_reported_by_whichever_window_drains() {
     assert_eq!(codes(&b.take_warnings()), [FOREIGN_RESOURCE]);
     assert!(codes(&a.take_warnings()).is_empty(), "drained once, by b");
 }
+
+#[test]
+fn queries_see_new_fonts_while_displayed_text_keeps_its_carets_and_redraw() {
+    use kui_core::{
+        Span,
+        testing::{font_face, mono_han_face},
+    };
+    let session = Session::new();
+    let mut a = Core::new_in(&session);
+    let mut b = Core::new_in(&session);
+    let latin = a
+        .add_font_data(font_face("Latin", 400, false, false))
+        .unwrap();
+    let style = TextStyle::new(20.).font(latin);
+    let spans = [Span::new("字")];
+    let draw = |core: &mut Core| {
+        let mut ui = core.frame(Size::new(200., 100.), 2.);
+        let key = ui.child_key_indexed(0);
+        ui.rich_text(&spans, style);
+        ui.finish();
+        key
+    };
+    for core in [&mut a, &mut b] {
+        draw(core);
+        draw(core);
+        assert!(!core.animating());
+        assert_eq!(core.measure_rich_text(&spans, &style, None).width, 10.);
+        assert_eq!(core.measure_text("字", &style, None).width, 10.);
+    }
+    let key = draw(&mut b);
+    let end = "字".len();
+    let old = b.caret_rect(key, end).unwrap();
+    a.add_font_data(mono_han_face("Added")).unwrap();
+    for core in [&mut a, &mut b] {
+        assert_eq!(core.measure_rich_text(&spans, &style, None).width, 14.);
+        assert_eq!(
+            core.caret_in_rich_text(&spans, &style, None, end)
+                .unwrap()
+                .x,
+            14.
+        );
+        assert_eq!(core.caret_in_text("字", &style, None, end).unwrap().x, 14.);
+        assert_eq!(core.measure_text("字", &style, None).width, 14.);
+        assert!(core.animating(), "query must not consume a pending frame");
+    }
+    assert_eq!(b.caret_rect(key, end), Some(old));
+    draw(&mut b);
+    assert_eq!(b.caret_rect(key, end).unwrap().x, old.x + 4.);
+    assert!(!b.animating());
+    assert!(a.animating());
+}
+
+#[test]
+fn a_registration_during_build_preserves_the_text_already_declared() {
+    use kui_core::testing::{font_face, mono_han_face};
+    let session = Session::new();
+    let mut window = Core::new_in(&session);
+    let mut loader = Core::new_in(&session);
+    let latin = loader
+        .add_font_data(font_face("Latin", 400, false, false))
+        .unwrap();
+    let style = TextStyle::new(20.).font(latin);
+    let mut ui = window.frame(Size::new(200., 100.), 1.);
+    let key = ui.child_key_indexed(0);
+    ui.text("字", style);
+    assert_eq!(ui.measure_text("字", &style, None).width, 10.);
+    loader.add_font_data(mono_han_face("Added")).unwrap();
+    assert_eq!(ui.measure_text("字", &style, None).width, 14.);
+    ui.finish();
+    assert_eq!(window.caret_rect(key, "字".len()).unwrap().x, 10.);
+    assert!(window.animating());
+}
+
+#[test]
+fn a_measurement_only_host_can_register_a_font_after_a_miss() {
+    use kui_core::testing::{font_face, mono_han_face};
+    let mut core = Core::new();
+    let latin = core
+        .add_font_data(font_face("Latin", 400, false, false))
+        .unwrap();
+    let style = TextStyle::new(20.).font(latin);
+    assert_eq!(core.measure_text("字", &style, None).width, 10.);
+    core.add_font_data(mono_han_face("Added")).unwrap();
+    assert_eq!(core.measure_text("字", &style, None).width, 14.);
+    assert_eq!(core.text_cache_len(), 1);
+}

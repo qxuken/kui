@@ -2,7 +2,7 @@
 //! nothing else to install (ADR 0064).
 //!
 //!   kui run [path] [--headless] [--watch] [--size WxH] [--appearance light|dark] [--platform p] [-- app args]
-//!   kui play [run options]
+//!   kui play [topic] [run options]
 //!   kui check [path]
 //!   kui new <dir> [--docs] [--agents]
 //!   kui types [path] [--docs] [--agents]
@@ -78,7 +78,7 @@ kui — run a Lua or Teal app with Kit and a standard library
 
 usage:
   kui run [path] [options]   run the app at path (a .lua or .tl file, or a folder; default .)
-  kui play [options]         open Kit's gallery, carried in this runner (run options apply)
+  kui play [topic] [options] open the gallery or a topic (playground, minColumn, kit.table)
   kui test [path]            test apps; --ui opens the inspector, --debug pauses a visible run
   kui check [path]           type-check the app's .tl files
   kui new <dir>              start an app in dir
@@ -341,11 +341,21 @@ fn parse(argv: Vec<String>) -> Result<Args, String> {
     {
         return Err("--size needs positive dimensions".into());
     }
-    if a.cmd == "play" && path.is_some() {
-        return Err("kui play takes no path: it opens the gallery carried in this runner".into());
-    }
     if let Some(p) = path {
-        a.path = p;
+        if a.cmd == "play" {
+            let topic = p.to_string_lossy();
+            if topic.trim().is_empty()
+                || topic.contains(['/', '\\'])
+                || matches!(&*topic, "." | "..")
+            {
+                return Err(
+                    "kui play takes a topic such as playground or kit.table, not a path".into(),
+                );
+            }
+            a.rest.splice(..0, ["--topic".into(), topic.into_owned()]);
+        } else {
+            a.path = p;
+        }
     }
     if a.platform.is_some() && !a.headless {
         return Err("--platform is for --headless and --shot: a window is the OS's".into());

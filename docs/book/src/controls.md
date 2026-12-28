@@ -126,7 +126,7 @@ kept. A select built with `widgets::select_with` can declare
 
 ## Try this
 
-- Disable the checkbox while notifications are off. The stock widgets
+- Disable the checkbox while notifications are off. The built-in controls
   have a `_with` form that takes a spec: `toggle_with(.., toggle_spec(&m)
   .checked(..).disabled(!self.notify).on_click(..), None)`. Look at
   [`widgets/controls.rs`](examples/widgets/controls.md).
@@ -135,10 +135,10 @@ kept. A select built with `widgets::select_with` can declare
 
 ## Where this is decided
 
-- Every stock widget:
+- Every built-in control:
   [`kui_core::widgets`](https://docs.rs/kui-core/latest/kui_core/widgets/index.html),
   re-exported as `kui_native::widgets`.
-- The stock controls are built over the accessibility roles, so a switch
+- The built-in controls are built over the accessibility roles, so a switch
   is a `switch` to a screen reader and a Tab stop with nothing more from
   you.
 - The `change`, `submit` and `menu` events, and the handler each comes

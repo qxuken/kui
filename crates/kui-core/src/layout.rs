@@ -804,18 +804,18 @@ pub fn compute(
         Vec::new()
     };
     fit_widths(tree, text, 0..tree.len());
-    grow_widths(tree, text, viewport);
+    grow_widths(tree, text, viewport, 0..tree.len());
     fit_heights(tree, text, 0..tree.len());
-    grow_heights(tree, text, viewport);
+    grow_heights(tree, text, viewport, 0..tree.len());
     if tree.any_size_rule && height_moved(tree) {
         for &(i, min_w, max_w, min_h, max_h) in &declared_all {
             let l = &mut tree.specs[i].layout;
             (l.min_w, l.max_w, l.min_h, l.max_h) = (min_w, max_w, min_h, max_h);
         }
         fit_widths(tree, text, 0..tree.len());
-        grow_widths(tree, text, viewport);
+        grow_widths(tree, text, viewport, 0..tree.len());
         fit_heights(tree, text, 0..tree.len());
-        grow_heights(tree, text, viewport);
+        grow_heights(tree, text, viewport, 0..tree.len());
     }
     positions(tree, scroll, viewport, scale, 0..tree.len());
     if tree.any_node_float {
@@ -824,6 +824,32 @@ pub fn compute(
     if tree.any_hidden {
         collapse_hidden(tree);
     }
+}
+
+/// The retained subtree already has final sizes and resolved clamps.
+/// Its root is fixed on both axes, so the parent can neither distribute
+/// room to it nor shrink it. Run each pass in its usual order on the
+/// two remaining ranges. Always position the full tree, even on a hit:
+/// the panel can move and rounding must match a fresh frame exactly.
+pub(crate) fn compute_around(
+    tree: &mut Tree,
+    text: &mut dyn TextMeasure,
+    scroll: &mut ScrollStore,
+    viewport: Size,
+    scale: f32,
+    panel: std::ops::Range<usize>,
+) {
+    let before = 0..panel.start;
+    let after = panel.end..tree.len();
+    fit_widths(tree, text, after.clone());
+    fit_widths(tree, text, before.clone());
+    grow_widths(tree, text, viewport, before.clone());
+    grow_widths(tree, text, viewport, after.clone());
+    fit_heights(tree, text, after.clone());
+    fit_heights(tree, text, before.clone());
+    grow_heights(tree, text, viewport, before);
+    grow_heights(tree, text, viewport, after);
+    positions(tree, scroll, viewport, scale, 0..tree.len());
 }
 
 /// The clamps layout writes over, for every node that declares one: what
@@ -1315,8 +1341,13 @@ fn fit_heights(tree: &mut Tree, text: &mut dyn TextMeasure, range: std::ops::Ran
     }
 }
 
-fn grow_widths(tree: &mut Tree, text: &mut dyn TextMeasure, viewport: Size) {
-    for i in 0..tree.len() {
+fn grow_widths(
+    tree: &mut Tree,
+    text: &mut dyn TextMeasure,
+    viewport: Size,
+    range: std::ops::Range<usize>,
+) {
+    for i in range {
         if tree.parent[i] == NIL {
             if tree.any_calc_bound {
                 resolve_bounds(tree, i as u32, AxisSel::Width, viewport.w);
@@ -1328,8 +1359,13 @@ fn grow_widths(tree: &mut Tree, text: &mut dyn TextMeasure, viewport: Size) {
     }
 }
 
-fn grow_heights(tree: &mut Tree, text: &mut dyn TextMeasure, viewport: Size) {
-    for i in 0..tree.len() {
+fn grow_heights(
+    tree: &mut Tree,
+    text: &mut dyn TextMeasure,
+    viewport: Size,
+    range: std::ops::Range<usize>,
+) {
+    for i in range {
         if tree.parent[i] == NIL {
             if tree.any_calc_bound {
                 resolve_bounds(tree, i as u32, AxisSel::Height, viewport.h);

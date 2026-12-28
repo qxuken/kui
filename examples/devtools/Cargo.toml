@@ -15,3 +15,5 @@ kui-native = { workspace = true, features = ["default"] }
 # For `cbuild` on Windows: the registry lookup that finds `cl.exe` and its
 # environment, the same one every `-sys` crate uses. Already in the tree.
 cc = "1"
+# Isolate each smoke job's stderr and keep the files only on timeout.
+tempfile = "3"

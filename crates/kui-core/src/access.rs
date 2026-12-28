@@ -634,16 +634,19 @@ pub struct AccessNode {
     /// equal to `focus` without one) as run positions.
     pub anchor: Option<TextPos>,
     pub focus: Option<TextPos>,
-    /// `checked` for checkbox / radio / switch roles.
+    /// The on state of a checkbox, radio, switch, checkable list item or
+    /// cell, or a checked menu item. Plain items and cells carry None.
     pub checked: Option<bool>,
     /// A checkbox that is neither on nor off:
     /// reported as mixed whatever `checked` says.
     pub mixed: bool,
-    /// The current one of a set: every `tab` carries it, a `listItem` or a
-    /// `link` only where the view set it (an ordinary list is not a
-    /// selection, and "not selected" on every row of one is noise).
+    /// Every `tab` carries its selection state. A `listItem`, `row` or
+    /// `link` reports it only when selected to avoid extra announcements
+    /// on ordinary lists and navigation bars.
     /// None = the node has no such state.
     pub selected: Option<bool>,
+    /// Whether this list or table allows multiple selected rows.
+    pub multiselectable: bool,
     /// A disclosure's state, exactly as declared. None = it does not
     /// expand, and a reader says nothing about it.
     pub expanded: Option<bool>,
@@ -735,6 +738,7 @@ impl AccessNode {
             ("checked", Value::opt_bool(self.checked)),
             ("mixed", Value::Bool(self.mixed)),
             ("selected", Value::opt_bool(self.selected)),
+            ("multiselectable", Value::Bool(self.multiselectable)),
             ("expanded", Value::opt_bool(self.expanded)),
             ("pos_in_set", Value::opt_usize(self.pos_in_set)),
             ("set_size", Value::opt_usize(self.set_size)),
@@ -1330,9 +1334,10 @@ pub(crate) fn inputs_hash(tree: &Tree, src: &Sources<'_>) -> Option<u64> {
         focusable(tree, i).hash(&mut h);
         crate::composite::orientation(tree, i).hash(&mut h);
         ax.expanded.hash(&mut h);
-        ax.checked.hash(&mut h);
+        ax.declared_checked().hash(&mut h);
         ax.mixed.hash(&mut h);
         ax.selected.hash(&mut h);
+        ax.multiselectable.hash(&mut h);
         ax.value_text.as_deref().hash(&mut h);
         for v in [ax.value_now, ax.value_min, ax.value_max, ax.value_step] {
             v.is_some().hash(&mut h);
@@ -1452,6 +1457,7 @@ pub(crate) fn build(
             checked: None,
             mixed: false,
             selected: None,
+            multiselectable: false,
             expanded: None,
             orientation: crate::composite::orientation(tree, i),
             pos_in_set: None,
@@ -1551,7 +1557,13 @@ pub(crate) fn build(
         // declared: no role means "shows and hides something".
         let ax = spec.access();
         node.expanded = ax.expanded;
+        // Selection and checkmarks are independent. A selected row may
+        // be plain, explicitly unchecked or checked.
+        if matches!(sem.role, Role::ListItem | Role::Cell) {
+            node.checked = ax.declared_checked();
+        }
         match sem.role {
+            Role::List | Role::Table => node.multiselectable = ax.multiselectable,
             Role::Checkbox | Role::Radio | Role::Switch => {
                 node.checked = Some(ax.checked);
                 node.mixed = ax.mixed && sem.role == Role::Checkbox;
@@ -1562,7 +1574,7 @@ pub(crate) fn build(
             // selections and "not selected" on each of their nodes is the
             // noise AccessKit warns about.
             Role::Tab => node.selected = Some(ax.selected),
-            Role::ListItem | Role::Link if ax.selected => node.selected = Some(true),
+            Role::ListItem | Role::Row | Role::Link if ax.selected => node.selected = Some(true),
             // A menu row that is a setting reads as checked (the drawn
             // menu's checkmark, `widgets::menu_panel`); every other row is
             // a command and says nothing, the way a list row says nothing
@@ -2427,7 +2439,7 @@ fn hash_of(tree: &AccessTree, run_hashes: &[u64]) -> u64 {
         mix_pos(&mut mix, n.focus);
         mix(&[n.checked.map_or(2, |c| c as u8), n.mixed as u8]);
         mix(&n.step.map_or(u32::MAX, f32::to_bits).to_le_bytes());
-        mix(&[n.selected.map_or(2, |c| c as u8)]);
+        mix(&[n.selected.map_or(2, |c| c as u8), n.multiselectable as u8]);
         mix(&[n.expanded.map_or(2, |c| c as u8)]);
         mix(&n.pos_in_set.unwrap_or(usize::MAX).to_le_bytes());
         mix(&n.set_size.unwrap_or(usize::MAX).to_le_bytes());

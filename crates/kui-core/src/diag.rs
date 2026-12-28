@@ -228,7 +228,7 @@ warnings! {
     /// message alone, beside the controls.
     pub const CONTROL_INSIDE_LIVE: &str = "control-inside-live";
     /// A `radio` with no `radioGroup` above it, or a `tab` with no
-    /// `tabList` — the stock `<radio>` included. Outside its container an
+    /// `tabList` — the built-in `<radio>` included. Outside its container an
     /// item is no composite's:
     /// each one is a Tab stop of its own, the arrows, Home and End do not
     /// move the choice, and a screen reader announces no "2 of 3". Wrap the

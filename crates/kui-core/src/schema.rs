@@ -209,6 +209,8 @@ pub const P_SCALE_X: u32 = 157;
 pub const P_SCALE_Y: u32 = 158;
 pub const P_HOST_HIT: u32 = 159;
 pub const P_TRACK_LAYOUT: u32 = 160;
+pub const P_KEEP_KEYBOARD: u32 = 161;
+pub const P_MULTISELECTABLE: u32 = 162;
 
 /// The `mainAlign` / `crossAlign` rows and a float's attach points, in
 /// `Align`'s order. Append-only: the Lua and Node wires carry the index,
@@ -827,7 +829,7 @@ pub const PROPS: &[PropDef] = &[
         id: P_ACCENT,
         kind: Kind::Flag,
         apply: Apply::SpecFlag(|s| s.accent()),
-        doc: "Paint this node's background in the OS accent colour — `env.system.accent` — keeping the declared `bg` on a host that cannot tell what it is. The one prop whose paint depends on the environment, which is why it is opt-in: the same tree is a different colour on two machines, and that is the point here and a surprise anywhere else. On the stock button it does the whole job — the hover and pressed shades are derived from the accent, and the label goes black or white by its luminance, so a yellow accent is still readable — which is what `<button accent>` is for.",
+        doc: "Paint this node's background in the OS accent colour — `env.system.accent` — keeping the declared `bg` on a host that cannot tell what it is. The one prop whose paint depends on the environment, which is why it is opt-in: the same tree is a different colour on two machines, and that is the point here and a surprise anywhere else. On the built-in button it does the whole job — the hover and pressed shades are derived from the accent, and the label goes black or white by its luminance, so a yellow accent is still readable — which is what `<button accent>` is for.",
     },
     PropDef {
         name: "selectable",
@@ -1111,7 +1113,7 @@ pub const PROPS: &[PropDef] = &[
         id: P_OPENS_ON_PRESS,
         kind: Kind::Flag,
         apply: Apply::SpecFlag(|s| s.opens_on_press()),
-        doc: "The node's `onClick` arrives on the primary press rather than the release, and the press carries on into what that click opens (backlog C108) — a native pop-up button's press, drag and release. Released over a `menuItem` the frames since have drawn (the menu the click put up, its rows `role: \"menuItem\"`), the item is clicked, as a click on it would; released on the node itself, or before the pointer moved past the click slop, nothing more happens and the menu stays open for a second click; released anywhere else after moving, the `modal` the click opened is dismissed with `reason: \"outside\"`, as a press outside it would be. The release over the node is never a second click. A press on the node while its menu is open is outside the modal and closes it, as a pop-up button's does. The keyboard is unchanged: Enter and Space click it as before. The stock `select` opens this way.",
+        doc: "The node's `onClick` arrives on the primary press rather than the release, and the press carries on into what that click opens (backlog C108) — a native pop-up button's press, drag and release. Released over a `menuItem` the frames since have drawn (the menu the click put up, its rows `role: \"menuItem\"`), the item is clicked, as a click on it would; released on the node itself, or before the pointer moved past the click slop, nothing more happens and the menu stays open for a second click; released anywhere else after moving, the `modal` the click opened is dismissed with `reason: \"outside\"`, as a press outside it would be. The release over the node is never a second click. A press on the node while its menu is open is outside the modal and closes it, as a pop-up button's does. The keyboard is unchanged: Enter and Space click it as before. The built-in `select` opens this way.",
     },
     PropDef {
         name: "onHover",
@@ -1125,7 +1127,7 @@ pub const PROPS: &[PropDef] = &[
         id: P_ON_DROP,
         kind: Kind::Handler,
         apply: Apply::SpecMsg(|s, v| s.on_drop(v)),
-        doc: "Drop-zone handler (`docs/adr/0031-a-drop-zone-is-a-row-and-the-files-are-an-event.md`): files dragged in from the OS over this node arrive as this message with `drop: {phase: \"enter\" | \"move\" | \"leave\" | \"drop\", paths, x, y}` in it (ADR 0047) — `paths` the OS paths as strings, `x`/`y` the pointer in logical viewport coordinates (absent on `leave`). The zone under the files is the topmost zone by paint order: a node inside a zone is the zone's (a button in it, a field in it), and a node that is no zone and has none enclosing it is looked past, so an overlay shown on `enter` cannot make the zone lose the files. No `leave` follows a `drop`; a drop off every zone is refused by the driver. Implies hover tracking. No access row — a screen-reader user's way in is a button beside the zone. On Windows and Linux the position is the OS cursor at enter and release only, so `move` never fires there.",
+        doc: "Drop-zone handler (`docs/adr/0031-a-drop-zone-is-a-row-and-the-files-are-an-event.md`): files dragged in from the OS over this node arrive as this message with `drop: {phase: \"enter\" | \"move\" | \"leave\" | \"drop\", paths, x, y}` in it (ADR 0047) — `paths` the OS paths as strings, `x`/`y` the pointer in logical viewport coordinates (absent on `leave`). The zone under the files is the topmost zone by paint order: a node inside a zone is the zone's (a button in it, a field in it), and a node that is no zone and has none enclosing it is looked past, so an overlay shown on `enter` cannot make the zone lose the files. No `leave` follows a `drop`; a drop off every zone is refused by the driver. Implies hover tracking. No access row — a screen-reader user's way in is a button beside the zone. The desktop runner uses native drag positions on macOS, Windows (OLE) and Linux (X11 and Wayland). Linux accepts local file URIs offered for copy. A host relying on winit’s file events alone lacks drag motion.",
     },
     PropDef {
         name: "trackLayout",
@@ -1194,6 +1196,13 @@ pub const PROPS: &[PropDef] = &[
         doc: "Key sink: with key focus held, presses arrive as this message with `key: {phase: \"down\", code, …}` in it, and a composition, a commit and a reader's selection as `preedit`, `text` and `select` the same way (ADR 0047). Releases only with `keyUp` beside it. A key a focused node inside it leaves comes up to it (ADR 0011); a sink around Tab stops is a keymap over them and no Tab stop of its own, one around nothing focusable is one.",
     },
     PropDef {
+        name: "keepKeyboard",
+        id: P_KEEP_KEYBOARD,
+        kind: Kind::Flag,
+        apply: Apply::SpecFlag(|s| s.keep_keyboard()),
+        doc: "With `onKey` on this node, a primary press inside the pane focuses this key sink even when it lands on a clickable child. The child still receives its click. A selectable grid still supports drag selection, Shift-click and clearing a selection. Editors and nested key sinks keep their own keyboard handling. A toolbar’s `keepFocus` still preserves the previous focus and selection. Tab traversal is unchanged.",
+    },
+    PropDef {
         name: "keyUp",
         id: P_KEY_UP,
         kind: Kind::Flag,
@@ -1226,7 +1235,7 @@ pub const PROPS: &[PropDef] = &[
         id: P_ON_BUTTON,
         kind: Kind::Handler,
         apply: Apply::SpecMsg(|s, v| s.on_button(v)),
-        doc: "Button handler (backlog F105): a press of a non-primary button — middle, secondary, or one past those — arrives on the node as this message with `button: {phase: \"press\", button, x, y, clicks}` in it (ADR 0047), and the button is then captured by it: every pointer move while it is held arrives as phase:\"move\" and its release as phase:\"release\", on this node wherever the pointer is. `button` is `\"secondary\"`, `\"middle\"` or a further button's number (3 and up); `x`/`y` are logical viewport coordinates, and on a `cells` grid each event carries `cell: {row, col}` as a click does. Several buttons can be held at once, each its own capture, and a primary drag is untouched. `buttons` says which buttons it claims — all of them unless it narrows them. Asked of the topmost node under the pointer, and when that node claims no such button the press reaches the nearest enclosing node that does, the way a context menu's does: a disabled node's own is skipped and the walk stops at the modal boundary. A claimed secondary press is this event *instead of* a `contextmenu` event and the stock menu (a nearer `onContextMenu` still wins, being the nested declaration). Like every non-primary press it moves no focus, places no caret and touches no selection or scrollbar. For a terminal's middle-click paste, and the mouse reports a program in it asked for.",
+        doc: "Button handler (backlog F105): a press of a non-primary button — middle, secondary, or one past those — arrives on the node as this message with `button: {phase: \"press\", button, x, y, clicks}` in it (ADR 0047), and the button is then captured by it: every pointer move while it is held arrives as phase:\"move\" and its release as phase:\"release\", on this node wherever the pointer is. `button` is `\"secondary\"`, `\"middle\"` or a further button's number (3 and up); `x`/`y` are logical viewport coordinates, and on a `cells` grid each event carries `cell: {row, col}` as a click does. Several buttons can be held at once, each its own capture, and a primary drag is untouched. `buttons` says which buttons it claims — all of them unless it narrows them. Asked of the topmost node under the pointer, and when that node claims no such button the press reaches the nearest enclosing node that does, the way a context menu's does: a disabled node's own is skipped and the walk stops at the modal boundary. A claimed secondary press is this event *instead of* a `contextmenu` event and the built-in menu (a nearer `onContextMenu` still wins, being the nested declaration). Like every non-primary press it moves no focus, places no caret and touches no selection or scrollbar. For a terminal's middle-click paste, and the mouse reports a program in it asked for.",
     },
     PropDef {
         name: "buttons",
@@ -1274,7 +1283,7 @@ pub const PROPS: &[PropDef] = &[
         id: P_CURSOR,
         kind: Kind::Enum(CURSORS),
         apply: Apply::SpecEnum(|s, i| s.cursor(cursor_idx(i))),
-        doc: "The pointer shape over this node. Unset, the pointer is `text` over an editor or a `selectable` scope and `default` over everything else — an `onClick`, `focusable` or `onDrag` node included, as a native button is — so a hand (`pointer`) over a control, a `grab` over a handle (and `grabbing` while its drag runs, which the view declares as its drag state changes), a splitter's `ewResize` / `nsResize` and a `disabled` control's `notAllowed` are all declared. The stock `button` declares `pointer` itself. A captured drag keeps the dragged node's shape wherever the pointer goes.",
+        doc: "The pointer shape over this node. Unset, the pointer is `text` over an editor or a `selectable` scope and `default` over everything else — an `onClick`, `focusable` or `onDrag` node included, as a native button is — so a hand (`pointer`) over a control, a `grab` over a handle (and `grabbing` while its drag runs, which the view declares as its drag state changes), a splitter's `ewResize` / `nsResize` and a `disabled` control's `notAllowed` are all declared. The built-in `button` declares `pointer` itself. A captured drag keeps the dragged node's shape wherever the pointer goes.",
     },
     PropDef {
         name: "transition",
@@ -1400,7 +1409,7 @@ pub const PROPS: &[PropDef] = &[
         id: P_FAMILY,
         kind: Kind::Family,
         apply: Apply::StyleFamily(|t, f| t.family(f)),
-        doc: "Font family: `sans`, `serif` or `mono`, kui's own, or the name of an installed family or one loaded with `loadFontsDir` / `loadFontFile` — `\"Berkeley Mono\"` — drawn in its face in the frame that names it (ADR 0037). A name is matched as `addSystemFont` matches it and registered in the session on first sight, exactly as the font database spells it (`\"menlo\"` is not `\"Menlo\"`); the session's first registration of any font maps the installed font files once (~30 ms on a Mac, backlog DX24), which a family named in a view pays in that frame. `systemFonts()` lists the names there are. A name nothing matches shapes as sans and raises `unknown-family`. A `$name` is a family token (ADR 0049): the face its fallback list picked, the first of its names that resolves. It and `font` set the same thing, so declare one.",
+        doc: "Choose `sans`, `serif`, `mono` or a family in this session. `systemFonts()` lists the available families. Match the spelling exactly, as in `\"Menlo\"` (ADR 0037). Native sessions use a cached catalog of installed fonts. The native loader validates face metrics during discovery and prepares font bytes by file as needed. A first use can wait for that file. Portable sessions use the fonts the host supplies or the portable fallback. A name nothing matches shapes as sans and raises `unknown-family`. A `$name` is a family token (ADR 0049): the face its fallback list picked, the first of its names that resolves. It and `font` set the same thing, so declare one.",
     },
     PropDef {
         name: "font",
@@ -1489,7 +1498,7 @@ pub const PROPS: &[PropDef] = &[
         id: P_ROLE,
         kind: Kind::Enum(ROLES),
         apply: Apply::SpecEnum(|s, i| s.role(role_idx(i))),
-        doc: "What the node is to assistive technology. Unset, the core derives one (an `onClick` node is a button, an editor a text input, a scrolling box a scroll view, a plain box nothing); `none` hides the node and its subtree from the access tree — the decorative door, for what a reader need not hear: an icon beside the text that says the same, or a caption under the button it repeats. A text takes no `role` (it has no box), so `none` goes on the box around it; `ambiguous-name` points at it when a caption and its control share a name (backlog F140). Where the caption is all a control says, a `label` on the control that says what it does is the better answer. A `radio` belongs inside a `radioGroup` and a `tab` inside a `tabList`, labelled with what the choice is: the pair is a composite (`docs/adr/0007-composite-keyboard-patterns.md`) — one Tab stop for the set, the arrows, Home and End moving the choice inside it (each step is the item's click, so the choice follows focus), and a screen reader reading \"2 of 3\". A `radio` or `tab` with no container above it is a Tab stop of its own that no arrow moves, and the core warns (`item-outside-container`). `menu` holds `menuItem`s and `list` holds `listItem`s the same way. `progress` and `meter` are the read-only bars (backlog F267): their position is the value rows (`valueNow`, `valueMin`, `valueMax`, `valueText`), read and announced as a slider's are, and they take no focus; a `meter` is a level (a battery, a disk), a `progress` how far a task has got, and a `progress` with no `valueNow` is busy. The stock `progress` element draws one.",
+        doc: "What the node is to assistive technology. Unset, the core derives one (an `onClick` node is a button, an editor a text input, a scrolling box a scroll view, a plain box nothing); `none` hides the node and its subtree from the access tree — the decorative door, for what a reader need not hear: an icon beside the text that says the same, or a caption under the button it repeats. A text takes no `role` (it has no box), so `none` goes on the box around it; `ambiguous-name` points at it when a caption and its control share a name (backlog F140). Where the caption is all a control says, a `label` on the control that says what it does is the better answer. A `radio` belongs inside a `radioGroup` and a `tab` inside a `tabList`, labelled with what the choice is: the pair is a composite (`docs/adr/0007-composite-keyboard-patterns.md`) — one Tab stop for the set, the arrows, Home and End moving the choice inside it (each step is the item's click, so the choice follows focus), and a screen reader reading \"2 of 3\". A `radio` or `tab` with no container above it is a Tab stop of its own that no arrow moves, and the core warns (`item-outside-container`). `menu` holds `menuItem`s and `list` holds `listItem`s the same way. `progress` and `meter` are the read-only bars (backlog F267): their position is the value rows (`valueNow`, `valueMin`, `valueMax`, `valueText`), read and announced as a slider's are, and they take no focus; a `meter` is a level (a battery, a disk), a `progress` how far a task has got, and a `progress` with no `valueNow` is busy. The built-in `progress` element draws one.",
     },
     PropDef {
         name: "label",
@@ -1510,21 +1519,28 @@ pub const PROPS: &[PropDef] = &[
         id: P_CHECKED,
         kind: Kind::Flag,
         apply: Apply::SpecFlag(|s| s.checked(true)),
-        doc: "The on state of a `checkbox` / `radio` / `switch` role.",
+        doc: "The on state of a `checkbox`, `radio` or `switch`. On a `listItem` or `cell`, set `true` for checked or `false` for unchecked. Omit this prop for a plain item or cell. In C and Odin, set `checked_set` alongside a zero or false `checked` to declare unchecked. Checkmarks are independent of `selected`.",
     },
     PropDef {
         name: "mixed",
         id: P_MIXED,
         kind: Kind::Flag,
         apply: Apply::SpecFlag(|s| s.mixed(true)),
-        doc: "A `checkbox` that is neither on nor off — the select-all box over a list some of whose rows are selected (ADR 0034). Read as mixed by assistive technology whatever `checked` says, and drawn as a dash by the stock `<checkbox>`. Meaningful on the checkbox role alone.",
+        doc: "A `checkbox` that is neither on nor off — the select-all box over a list some of whose rows are selected (ADR 0034). Read as mixed by assistive technology whatever `checked` says, and drawn as a dash by the built-in `<checkbox>`. Meaningful on the checkbox role alone.",
     },
     PropDef {
         name: "selected",
         id: P_SELECTED,
         kind: Kind::Flag,
         apply: Apply::SpecFlag(|s| s.selected(true)),
-        doc: "The current one of a set: which `tab` a `tabList` shows, which `listItem` a list has picked, which `link` is the page you are on. A `tab` always carries the state — its siblings read as \"not selected\" — while a list row or a link carries it only where it is set, since an ordinary list or navigation bar is not a selection and a reader saying \"not selected\" on every row of it is noise.",
+        doc: "Marks the active `tab`, each selected `listItem` or table `row`, or the `link` for the current page. A tab also reports when it is unselected. Other roles report selection only when true.",
+    },
+    PropDef {
+        name: "multiselectable",
+        id: P_MULTISELECTABLE,
+        kind: Kind::Flag,
+        apply: Apply::SpecFlag(NodeSpec::multiselectable),
+        doc: "Tells assistive technology that this `list` or `table` allows multiple selected rows. Set `selected` on each picked `listItem` or `row`. The app handles selection.",
     },
     PropDef {
         name: "expanded",
@@ -1615,7 +1631,7 @@ pub const PROPS: &[PropDef] = &[
         id: P_ON_MENU,
         kind: Kind::Handler,
         apply: Apply::SpecMsg(|s, v| s.on_menu(v)),
-        doc: "A choice from a menu opened for this node — a `select`'s, or one `openMenu` named it the target of — as this message with `menu: {role, item}` in it (ADR 0047): `item` is the row's `id`, else its label. The stock right-click menu, whose roles the core performs itself, sends nothing.",
+        doc: "A choice from a menu opened for this node — a `select`'s, or one `openMenu` named it the target of — as this message with `menu: {role, item}` in it (ADR 0047): `item` is the row's `id`, else its label. The built-in right-click menu, whose roles the core performs itself, sends nothing.",
     },
     PropDef {
         name: "onSelectionRange",
@@ -1839,7 +1855,7 @@ pub const CUSTOM: &[CustomProp] = &[
         lua: "`ime_off = true` (root table)",
         c: "`kui_set_ime_off`",
         odin: "`kui.set_ime_off`",
-        doc: "Declares that this window takes the keyboard as keys, with the platform's input method off (backlog F125): no composition and no candidate window, and on a Mac no dead key waiting for the next and no press-and-hold — an input method too, so a held letter repeats instead of opening the accent picker, whatever the user's `ApplePressAndHoldEnabled` says. A `key` event's `text` is still the layout's character; what goes is everything the OS would have composed from it. What a modal editor's normal mode wants — `jjjj` is how one moves, and an IME left on eats the keymap — while its insert mode stops declaring it and gets accents, dead keys and the IME back. Frame state the way `alwaysOnTop` is, default false: declare it on every frame the mode wants it, and the frame that stops gives the input method back; the runner applies it to the window on change, never per frame, and a composition in progress when it turns off ends without a commit, as an empty `preedit`. The window's, not a node's: a stock editor focused under it composes nothing either. A popup's keys arrive through its owner, so the owner's declaration is the one they are read under. On Windows and Linux the window's IME is disabled the same way, and only that: their dead keys are the layout's, and still compose. A focused `secure` editor asks for it too, as a password field takes keys and not compositions (backlog F167), and the read-back says so. A C host with its own loop reads the ask with `kui_ime_off_get` and applies it itself.",
+        doc: "Declares that this window takes the keyboard as keys, with the platform's input method off (backlog F125): no composition and no candidate window, and on a Mac no dead key waiting for the next and no press-and-hold — an input method too, so a held letter repeats instead of opening the accent picker, whatever the user's `ApplePressAndHoldEnabled` says. A `key` event's `text` is still the layout's character; what goes is everything the OS would have composed from it. What a modal editor's normal mode wants — `jjjj` is how one moves, and an IME left on eats the keymap — while its insert mode stops declaring it and gets accents, dead keys and the IME back. Frame state the way `alwaysOnTop` is, default false: declare it on every frame the mode wants it, and the frame that stops gives the input method back; the runner applies it to the window on change, never per frame, and a composition in progress when it turns off ends without a commit, as an empty `preedit`. The window's, not a node's: a built-in editor focused under it composes nothing either. A popup's keys arrive through its owner, so the owner's declaration is the one they are read under. On Windows and Linux the window's IME is disabled the same way, and only that: their dead keys are the layout's, and still compose. A focused `secure` editor asks for it too, as a password field takes keys and not compositions (backlog F167), and the read-back says so. A C host with its own loop reads the ask with `kui_ime_off_get` and applies it itself.",
     },
     CustomProp {
         name: "windows",
@@ -2133,7 +2149,7 @@ pub struct ElementDef {
     /// The same for a Lua node table.
     pub lua_own: &'static [&'static str],
     /// The schema rows this element reads, or `None` for every one. A
-    /// composite whose look *is* its spec — the stock button, whose
+    /// composite whose look *is* its spec — the built-in button, whose
     /// padding, colours and radius are `widgets::button_spec` — cannot take
     /// the whole prop list: `dir` alone rebuilds the spec from nothing. It
     /// names the rows it reads instead, and a binding drops the rest with a
@@ -2195,7 +2211,7 @@ pub const TEXT_ROWS_LUA: &[&str] = &[
     "features",
 ];
 
-/// The rows the stock button reads (`ElementDef::jsx_rows` / `lua_rows`):
+/// The rows the built-in button reads (`ElementDef::jsx_rows` / `lua_rows`):
 /// the click, the identity (`key`, or `index` in a virtual list — declared
 /// beside `key` the index wins, as on a box), the access
 /// rows — what a button *is* and what a reader says of it — and the one
@@ -2223,7 +2239,7 @@ pub const BUTTON_ROWS_LUA: &[&str] = &[
     "accent",
 ];
 
-/// The rows a stock toggle — `checkbox`, `radio`, `switch` — reads
+/// The rows a built-in toggle — `checkbox`, `radio`, `switch` — reads
 /// (`widgets::toggle_with`): the button's access rows, its state
 /// and no layout or paint row, since its look is its spec. `mixed` means
 /// something on a checkbox alone.
@@ -2253,7 +2269,7 @@ pub const TOGGLE_ROWS_LUA: &[&str] = &[
     "max_lines",
     "ellipsis",
 ];
-/// The rows the stock slider reads (`widgets::slider_with`): the
+/// The rows the built-in slider reads (`widgets::slider_with`): the
 /// value rows, its change tag, the access rows, and its width — the one
 /// piece of its look an app sizes.
 pub const SLIDER_ROWS_JSX: &[&str] = &[
@@ -2288,7 +2304,7 @@ pub const SLIDER_ROWS_LUA: &[&str] = &[
     "min_width",
     "max_width",
 ];
-/// The rows the stock progress bar reads (`widgets::progress_with`, backlog
+/// The rows the built-in progress bar reads (`widgets::progress_with`, backlog
 /// F267): the slider's, less what moves it — no step, no change message,
 /// no `disabled` — and `role`, which makes it a `meter`.
 pub const PROGRESS_ROWS_JSX: &[&str] = &[
@@ -2367,7 +2383,7 @@ pub const ELEMENTS: &[ElementDef] = &[
         lua: "`button { label=, on_click=, key= | index=, text=, description=, tooltip=, disabled=, accent= }`",
         c: "`kui_button`, `kui_button_with`",
         odin: "`kui.button`",
-        doc: "The stock button: `widgets::button_spec(&theme, &metrics)` — the theme's accent trio as its three backgrounds, declared on the node and resolved by the core — keyed by its text (`key` overrides). It paints from the palette like every stock widget (backlog AR41): the OS's accent where the host reports one, the app's where it set or pinned one, kui's blue otherwise; the label goes black or white by the background's luminance. Its look is its spec, so the layout and paint rows are closed — declared, they are dropped with an `unknown-prop` warning naming the rows it does read — and those are the access rows: `label` when the text is not the name, `description`, `tooltip`, and `disabled` (inert, and dimmed to half). The one paint row it takes is `accent`, which on a button changes nothing (it is the accent already) and is kept for the box's sake. In Lua `label` is the name and the text both unless `text` says otherwise; in C the rows ride a `KuiSpec` whose other fields `kui_button_with` ignores. A button that needs any other row is a box with `role=\"button\"` and the same rows spelled out.",
+        doc: "The built-in button: `widgets::button_spec(&theme, &metrics)` — the theme's accent trio as its three backgrounds, declared on the node and resolved by the core — keyed by its text (`key` overrides). It paints from the palette like every built-in control (backlog AR41): the OS's accent where the host reports one, the app's where it set or pinned one, kui's blue otherwise; the label goes black or white by the background's luminance. Its look is its spec, so the layout and paint rows are closed — declared, they are dropped with an `unknown-prop` warning naming the rows it does read — and those are the access rows: `label` when the text is not the name, `description`, `tooltip`, and `disabled` (inert, and dimmed to half). The one paint row it takes is `accent`, which on a button changes nothing (it is the accent already) and is kept for the box's sake. In Lua `label` is the name and the text both unless `text` says otherwise; in C the rows ride a `KuiSpec` whose other fields `kui_button_with` ignores. A button that needs any other row is a box with `role=\"button\"` and the same rows spelled out.",
     },
     ElementDef {
         name: "edit",
@@ -2414,7 +2430,7 @@ pub const ELEMENTS: &[ElementDef] = &[
         lua: "`dropdown { label=, options={…}, current=, on_menu= }`",
         c: "`kui_select`, `kui_select_with`",
         odin: "`kui.select`, `kui.select_with`",
-        doc: "The stock select (`widgets::select_items`, backlog F72): a field showing the choice in force that, clicked, opens the core's own menu of the options under it with the current one checked — the menu a right-click opens, drawn in the frame or the platform's where the host shows menus itself, dismissed by Escape or a press outside, its rows walked by the arrows and read as a menu. `label` is the key and the accessible name both; `options` is a list whose entries are strings (an option by its label, posting it) or menu-item objects `{ label, id, enabled }` (posting `id`), and a `{ role: \"separator\" }` is a separator; `current` is the index in force, counted from 0 in JSX and C and from 1 in Lua, or none — one past the options or on a separator is none, with a `select-current-ignored` warning on the field; an empty `options` is refused, and a key of an option object no row reads (`disabled`, where the key is `enabled`) is an `unknown-prop` warning. The app holds no open state: the choice arrives as the field's `onMenu` message with `menu: {role: \"custom\", item: <the option>}` in it, on the field's key — a field that declares no `onMenu` still reports, as `{menu: …}` alone (ADR 0047) — and drawing the field again with the new `current` is the whole loop. A reader hears a button named by the field, described by its choice, expanded while the menu is open. Its look is its spec, so it reads no other row: a layout, paint or access row on it is dropped with an `unknown-prop` warning. Lua spells it `dropdown`, since `select` is Lua's own.",
+        doc: "The built-in select (`widgets::select_items`, backlog F72): a field showing the choice in force that, clicked, opens the core's own menu of the options under it with the current one checked — the menu a right-click opens, drawn in the frame or the platform's where the host shows menus itself, dismissed by Escape or a press outside, its rows walked by the arrows and read as a menu. `label` is the key and the accessible name both; `options` is a list whose entries are strings (an option by its label, posting it) or menu-item objects `{ label, id, enabled }` (posting `id`), and a `{ role: \"separator\" }` is a separator; `current` is the index in force, counted from 0 in JSX and C and from 1 in Lua, or none — one past the options or on a separator is none, with a `select-current-ignored` warning on the field; an empty `options` is refused, and a key of an option object no row reads (`disabled`, where the key is `enabled`) is an `unknown-prop` warning. The app holds no open state: the choice arrives as the field's `onMenu` message with `menu: {role: \"custom\", item: <the option>}` in it, on the field's key — a field that declares no `onMenu` still reports, as `{menu: …}` alone (ADR 0047) — and drawing the field again with the new `current` is the whole loop. A reader hears a button named by the field, described by its choice, expanded while the menu is open. Its look is its spec, so it reads no other row: a layout, paint or access row on it is dropped with an `unknown-prop` warning. Lua spells it `dropdown`, since `select` is Lua's own.",
     },
     ElementDef {
         name: "checkbox",
@@ -2426,7 +2442,7 @@ pub const ELEMENTS: &[ElementDef] = &[
         lua: "`checkbox { label=, checked=, mixed=, on_click=, key=, text=, description=, tooltip=, disabled=, ellipsis=, max_lines=, wrap= }`",
         c: "`kui_checkbox`, `kui_checkbox_with`",
         odin: "`kui.checkbox`",
-        doc: "The stock checkbox (`widgets::toggle_with`, ADR 0034): a box drawn from the state the view declares — `checked`, or `mixed` for the select-all box over a list some of whose rows are selected, drawn as a dash and read as mixed — and its label beside it, keyed by its text (`key` overrides). The state is the app's: a press by the pointer, Space, Enter or assistive technology posts `onClick`, and the view flips its model and draws it again. Its look is its spec, so the layout and paint rows are closed and dropped with an `unknown-prop` warning; the rows it reads are its state, the access rows, and its label's line breaking (backlog F184): `ellipsis` keeps the label on one line, cut with an ellipsis where the checkbox is squeezed — a list of long names in a narrow column — and `maxLines` (with `ellipsis`, a clamp) and `wrap` are the text's own rows, read on the label; the label's size, colour and face stay the stock's (C: `kui_checkbox_with`'s `KuiTextStyle`, of which it reads those three). A cut label is still the checkbox: a press on it toggles, its name is the whole text, and while it is cut the whole text floats as its hint on hover, unless a `tooltip` says something else. In Lua `label` is the name and the text both unless `text` says otherwise. The box is the metrics' control text plus one (16 px comfortable), so `compact` and `scaled` move it with the stock button.",
+        doc: "The built-in checkbox (`widgets::toggle_with`, ADR 0034): a box drawn from the state the view declares — `checked`, or `mixed` for the select-all box over a list some of whose rows are selected, drawn as a dash and read as mixed — and its label beside it, keyed by its text (`key` overrides). The state is the app's: a press by the pointer, Space, Enter or assistive technology posts `onClick`, and the view flips its model and draws it again. Its look is its spec, so the layout and paint rows are closed and dropped with an `unknown-prop` warning; the rows it reads are its state, the access rows, and its label's line breaking (backlog F184): `ellipsis` keeps the label on one line, cut with an ellipsis where the checkbox is squeezed — a list of long names in a narrow column — and `maxLines` (with `ellipsis`, a clamp) and `wrap` are the text's own rows, read on the label; the label keeps the control's size, colour and face (C: `kui_checkbox_with`'s `KuiTextStyle`, of which it reads those three). A cut label is still the checkbox: a press on it toggles, its name is the whole text, and while it is cut the whole text floats as its hint on hover, unless a `tooltip` says something else. In Lua `label` is the name and the text both unless `text` says otherwise. The box is the metrics' control text plus one (16 px comfortable), so `compact` and `scaled` move it with the built-in button.",
     },
     ElementDef {
         name: "radio",
@@ -2438,7 +2454,7 @@ pub const ELEMENTS: &[ElementDef] = &[
         lua: "`radio { label=, checked=, on_click=, key=, text=, description=, tooltip=, disabled=, ellipsis=, max_lines=, wrap= }`",
         c: "`kui_radio`, `kui_radio_with`",
         odin: "`kui.radio`",
-        doc: "The stock radio (`widgets::toggle_with`, ADR 0034): a circle drawn from `checked`, and its label, keyed by its text. Put radios in a `radioGroup`, which makes them one Tab stop whose arrows, Home and End move the choice and press the radio they land on (ADR 0007), so radios whose `onClick` each set the choice answer the keyboard with no more code. The state is the app's, as a checkbox's is; the rows are the checkbox's, `mixed` aside.",
+        doc: "The built-in radio (`widgets::toggle_with`, ADR 0034): a circle drawn from `checked`, and its label, keyed by its text. Put radios in a `radioGroup`, which makes them one Tab stop whose arrows, Home and End move the choice and press the radio they land on (ADR 0007), so radios whose `onClick` each set the choice answer the keyboard with no more code. The state is the app's, as a checkbox's is; the rows are the checkbox's, `mixed` aside.",
     },
     ElementDef {
         name: "radioGroup",
@@ -2450,7 +2466,7 @@ pub const ELEMENTS: &[ElementDef] = &[
         lua: "`radio_group { label=, … }`",
         c: "`kui_radio_group_open` … `kui_close`",
         odin: "`kui.radio_group` in an `if`, closed at its end",
-        doc: "A container of radios (`widgets::radio_group_with`, ADR 0034): the `radioGroup` role, named by its `label`, laid out as a column with the stock gap — a `dir=\"row\"` lays the radios across, and its arrows run across with it. It reads every box row; the role and the name are its own whatever the rows say.",
+        doc: "A container of radios (`widgets::radio_group_with`, ADR 0034): the `radioGroup` role, named by its `label`, laid out as a column with the default gap — a `dir=\"row\"` lays the radios across, and its arrows run across with it. It reads every box row; the role and the name are its own whatever the rows say.",
     },
     ElementDef {
         name: "switch",
@@ -2462,7 +2478,7 @@ pub const ELEMENTS: &[ElementDef] = &[
         lua: "`switch { label=, checked=, on_click=, key=, text=, description=, tooltip=, disabled=, ellipsis=, max_lines=, wrap= }`",
         c: "`kui_switch`, `kui_switch_with`",
         odin: "`kui.toggle`",
-        doc: "The stock switch (`widgets::toggle_with`, ADR 0034): a track and a knob drawn from `checked`, the knob sliding across when it changes, and its label; read as a switch, on or off. The state is the app's, as a checkbox's is; the rows are the checkbox's, `mixed` aside.",
+        doc: "The built-in switch (`widgets::toggle_with`, ADR 0034): a track and a knob drawn from `checked`, the knob sliding across when it changes, and its label; read as a switch, on or off. The state is the app's, as a checkbox's is; the rows are the checkbox's, `mixed` aside.",
     },
     ElementDef {
         name: "slider",
@@ -2474,7 +2490,7 @@ pub const ELEMENTS: &[ElementDef] = &[
         lua: "`slider { label=, value_now=, value_min=, value_max=, value_step=, value_text=, on_change=, width=, … }`",
         c: "`kui_slider`",
         odin: "`kui.slider`",
-        doc: "The stock slider (`widgets::slider_with`, ADR 0034): a track, a fill to `valueNow` and a thumb, as wide as a menu (`width` sizes it), keyed by its `label`, which is also its accessible name. With `onChange` the core does the arithmetic: a press proposes the value under the pointer, a drag each new step, the arrows one `valueStep`, PageUp / PageDown ten, Home / End the ends, all clamped to `valueMin`..`valueMax` (0..100 unset) and snapped to the step, as its `onChange` message with `change: {value, phase: \"move\" | \"end\"}` in it (ADR 0047). The value is proposed, never applied: the view stores it and declares it as `valueNow`. Its look is its spec, so the rows it reads are the value rows, the access rows and its width.",
+        doc: "The built-in slider (`widgets::slider_with`, ADR 0034): a track, a fill to `valueNow` and a thumb, as wide as a menu (`width` sizes it), keyed by its `label`, which is also its accessible name. With `onChange` the core does the arithmetic: a press proposes the value under the pointer, a drag each new step, the arrows one `valueStep`, PageUp / PageDown ten, Home / End the ends, all clamped to `valueMin`..`valueMax` (0..100 unset) and snapped to the step, as its `onChange` message with `change: {value, phase: \"move\" | \"end\"}` in it (ADR 0047). The value is proposed, never applied: the view stores it and declares it as `valueNow`. Its look is its spec, so the rows it reads are the value rows, the access rows and its width.",
     },
     ElementDef {
         name: "progress",
@@ -2486,7 +2502,7 @@ pub const ELEMENTS: &[ElementDef] = &[
         lua: "`progress { label=, value_now=, value_min=, value_max=, value_text=, role=, width=, … }`",
         c: "`kui_progress`",
         odin: "`kui.progress`",
-        doc: "The stock progress bar (`widgets::progress_with`, backlog F267): the slider's track and a fill to `valueNow` in `valueMin`..`valueMax` (0..100 unset), with no thumb, as wide as a menu (`width` sizes it), keyed by its `label`, which is also its accessible name. It is the `progress` role, read-only: a reader hears the label and the value (`valueText` where the number does not say it — \"3 of 8 files\"), and the new one each time the view declares another; it takes no focus and no press. With no `valueNow` it is busy — indeterminate to a reader, and drawn as a third of the track filled in its middle. `role=\"meter\"` makes it a meter, a level rather than a task's progress (a battery, a disk): drawn the same, read as a level indicator; any other role is ignored. Its look is its spec, so the rows it reads are the value rows, the access rows and its width.",
+        doc: "The built-in progress bar (`widgets::progress_with`, backlog F267): the slider's track and a fill to `valueNow` in `valueMin`..`valueMax` (0..100 unset), with no thumb, as wide as a menu (`width` sizes it), keyed by its `label`, which is also its accessible name. It is the `progress` role, read-only: a reader hears the label and the value (`valueText` where the number does not say it — \"3 of 8 files\"), and the new one each time the view declares another; it takes no focus and no press. With no `valueNow` it is busy — indeterminate to a reader, and drawn as a third of the track filled in its middle. `role=\"meter\"` makes it a meter, a level rather than a task's progress (a battery, a disk): drawn the same, read as a level indicator; any other role is ignored. Its look is its spec, so the rows it reads are the value rows, the access rows and its width.",
     },
     ElementDef {
         name: "canvas",
@@ -2771,7 +2787,7 @@ pub const EVENTS: &[EventDef] = &[
         handler: "onMenu",
         field: Some("menu"),
         payload: "`menu: { role, item }` in the `onMenu` message of the node, or of the `menuBar`",
-        doc: "A row of the core's own menu was chosen, on the node the menu was about: a `select`'s, or the target `openMenu` / `open_menu` / `kui_open_menu` named, as its `onMenu` message (ADR 0047). `item` is the row's `id`, or its label when it declared none; `role` is the row's standard role or `custom`. Every chosen row posts, the standard ones included: a `cut` or `paste` role is carried out by the core (its clipboard work queued for the host) *and* reported, so an app can hear its editor being cut from and is free to ignore it (`docs/adr/0017-selection-as-a-scope.md`, decision 5). The stock right-click menu, opened for a node that declared no `onMenu`, sends nothing; a choice from the application menu bar arrives as the `menuBar` element's own `onMenu` message (ADR 0048).",
+        doc: "A row of the core's own menu was chosen, on the node the menu was about: a `select`'s, or the target `openMenu` / `open_menu` / `kui_open_menu` named, as its `onMenu` message (ADR 0047). `item` is the row's `id`, or its label when it declared none; `role` is the row's standard role or `custom`. Every chosen row posts, the standard ones included: a `cut` or `paste` role is carried out by the core (its clipboard work queued for the host) *and* reported, so an app can hear its editor being cut from and is free to ignore it (`docs/adr/0017-selection-as-a-scope.md`, decision 5). The built-in right-click menu, opened for a node that declared no `onMenu`, sends nothing; a choice from the application menu bar arrives as the `menuBar` element's own `onMenu` message (ADR 0048).",
     },
     EventDef {
         kind: "forceclick",
@@ -2862,7 +2878,7 @@ pub const EVENTS: &[EventDef] = &[
         handler: "windowEvents.onFonts",
         field: None,
         payload: "none: the `windowEvents.onFonts` message as declared",
-        doc: "The system's installed fonts changed: a rescan found a face installed or removed since the last one (as the root's `windowEvents.onFonts` message, ADR 0048: one per window that noticed and declared it). The winit runner rescans itself when macOS or Windows says the set changed; elsewhere it is the app calling `reloadSystemFonts`. Re-read `systemFonts()` / `systemFontFamilies()` here if the model holds them; a view naming a family by `family` needs nothing, it resolves on the same frame. A font the app loads itself raises none, and the first frame establishes the set rather than reporting it.",
+        doc: "The session's font catalog changed on a rescan (as the root's `windowEvents.onFonts` message, ADR 0048: one per window that noticed and declared it). The winit runner rescans itself when macOS or Windows says the set changed; elsewhere it is the app calling `reloadSystemFonts`. Re-read `systemFonts()` / `systemFontFamilies()` here if the model holds them; a view naming a family by `family` needs nothing, it resolves on the same frame. A font the app loads itself raises none, and the first frame establishes the set rather than reporting it.",
     },
     EventDef {
         kind: "modifiers",
@@ -2876,7 +2892,7 @@ pub const EVENTS: &[EventDef] = &[
         handler: "onChange",
         field: Some("change"),
         payload: "`change: { value, phase: \"move\" | \"end\" }` on a slider, `change: { text }` on an editor, in the `onChange` message",
-        doc: "A `slider` that declared `onChange` (the stock `<slider>`, ADR 0034): the core turned a press into the value under the pointer, a drag into each new step, an arrow or assistive technology's increment / decrement into one `valueStep` and its set value into that value snapped, PageUp / PageDown into ten, Home / End into the ends — clamped to `valueMin`..`valueMax` and snapped to the step, the decimal the step names. `phase` is `move` while the pointer holds the slider and `end` when it lets go or a key moved it; a key that lands where the slider is proposes nothing. The value is proposed: declare it as `valueNow`. An editor that declared `onChange` — an `<edit>`, or a custom editor assistive technology set the value of — reports every change to its text as `text`, the whole text after it (ADR 0047).",
+        doc: "A `slider` that declared `onChange` (the built-in `<slider>`, ADR 0034): the core turned a press into the value under the pointer, a drag into each new step, an arrow or assistive technology's increment / decrement into one `valueStep` and its set value into that value snapped, PageUp / PageDown into ten, Home / End into the ends — clamped to `valueMin`..`valueMax` and snapped to the step, the decimal the step names. `phase` is `move` while the pointer holds the slider and `end` when it lets go or a key moved it; a key that lands where the slider is proposes nothing. The value is proposed: declare it as `valueNow`. An editor that declared `onChange` — an `<edit>`, or a custom editor assistive technology set the value of — reports every change to its text as `text`, the whole text after it (ADR 0047).",
     },
     EventDef {
         kind: "submit",
@@ -2925,7 +2941,7 @@ pub const EVENTS: &[EventDef] = &[
         handler: "a component's event prop (`onSelect`, Lua's `on_select`)",
         field: None,
         payload: "the message the host passed for the prop, with the extension's own fields under the prop's field — `select` for `onSelect` — on the instance; their shape is the component's to document",
-        doc: "A component instance's event (`docs/adr/0060-components-an-extension-provides.md`): the extension answered an event of its own with `emit(prop, fields)`, and the host hears the message it passed for that prop — its own type, as a stock control's events arrive (ADR 0047) — about the instance's key, to whoever placed the instance. A prop the host did not pass delivers nothing.",
+        doc: "A component instance's event (`docs/adr/0060-components-an-extension-provides.md`): the extension answered an event of its own with `emit(prop, fields)`, and the host hears the message it passed for that prop — its own type, as a built-in control's events arrive (ADR 0047) — about the instance's key, to whoever placed the instance. A prop the host did not pass delivers nothing.",
     },
     EventDef {
         kind: "range",
@@ -2954,6 +2970,13 @@ pub const EVENTS: &[EventDef] = &[
         field: Some("itemkey"),
         payload: "`itemkey: { phase, code, physical, shift, ctrl, alt, super, text, repeat, location, caps_lock, num_lock, item, index, column? }` in the `onItemKey` message",
         doc: "A key a composite's focused item did not claim (backlog C120), on the composite: a `key` event's press (`phase` is always `\"down\"`) with `item` the focused item's key, `index` its data `index` or else its place among the items, and `column` a table cell's column. Presses only, no releases, and never a modifier alone.",
+    },
+    EventDef {
+        kind: "timer",
+        handler: "after / at / next_frame",
+        field: None,
+        payload: "The scheduled message. A scalar becomes the `tag` field.",
+        doc: "A one-shot message for the window and component instance that scheduled it. Reusing its ID replaces the pending message. Cancellation and unmount remove it.",
     },
 ];
 
@@ -3129,7 +3152,7 @@ pub const ENV_FIELDS: &[EnvField] = &[
         node: &["system.appearance"],
         lua: &["system.appearance"],
         c: "`kui_env_set_system(appearance)`",
-        doc: "The OS light/dark setting: `\"light\"`, `\"dark\"`, or `\"unknown\"` when the host has no way to ask (`KUI_APPEARANCE_*` in C, where unknown is 0). Unknown is a real answer and the default — a view picks its own palette for it rather than being handed a guess. The core acts on it in one way: the theme is derived from it (ADR 0019), so the stock widgets and a `<text>` with no colour follow the setting — and nothing of the app's own repaints, because only the view knows which of its colours is the background.",
+        doc: "The OS light/dark setting: `\"light\"`, `\"dark\"`, or `\"unknown\"` when the host has no way to ask (`KUI_APPEARANCE_*` in C, where unknown is 0). Unknown is a real answer and the default — a view picks its own palette for it rather than being handed a guess. The core acts on it in one way: the theme is derived from it (ADR 0019), so built-in controls and text with no explicit or inherited colour follow the setting — and nothing of the app's own repaints, because only the view knows which of its colours is the background.",
     },
     EnvField {
         name: "system.accent",
@@ -3319,7 +3342,7 @@ pub const ENV_FIELDS: &[EnvField] = &[
         node: &[],
         lua: &["caret_visible"],
         c: "`kui_caret_visible()`",
-        doc: "The caret's blink phase — `true` draws it (backlog C35). The driver's clock sets it while there is a caret to blink: a focused `edit`'s, or the `caret` a `line` under a focused `onKey` sink declares; a custom editor draws its caret node on the on phase and skips it on the off, keeping the `caret` row on its `line` either way, so it blinks in step with the stock editor and, in a window without the keyboard, not at all. Always `true` headless. Node: `caretVisible()` on the context (`setCaretVisible` is the driver's half, for a test that drives the phase).",
+        doc: "The caret's blink phase — `true` draws it (backlog C35). The driver's clock sets it while there is a caret to blink: a focused `edit`'s, or the `caret` a `line` under a focused `onKey` sink declares; a custom editor draws its caret node on the on phase and skips it on the off, keeping the `caret` row on its `line` either way, so it blinks in step with the built-in editor and, in a window without the keyboard, not at all. Always `true` headless. Node: `caretVisible()` on the context (`setCaretVisible` is the driver's half, for a test that drives the phase).",
     },
     EnvField {
         name: "now",
@@ -3546,7 +3569,7 @@ pub const THEME_ROLES: &[ThemeRole] = &[
     },
 ];
 
-/// One size the stock widgets are built from (`crate::metrics::Metrics`), pinned the way [`ThemeRole`] pins a colour: a binding
+/// One size the built-in controls are built from (`crate::metrics::Metrics`), pinned the way [`ThemeRole`] pins a colour: a binding
 /// iterates the rows to read or write a set, so a field added to
 /// `Metrics` is one row here and nothing anywhere else. The test below
 /// destructures the struct exhaustively.
@@ -3615,7 +3638,7 @@ pub const METRIC_ROLES: &[MetricRole] = &[
     metric_role!(
         control_text,
         "controlText",
-        "A stock control's label: the button's text size."
+        "A built-in control's label: the button's text size."
     ),
     metric_role!(
         chrome_text,
@@ -3626,7 +3649,7 @@ pub const METRIC_ROLES: &[MetricRole] = &[
     metric_role!(
         radius,
         "radius",
-        "The corner of every stock surface: a button, a field, a menu, a tooltip."
+        "The corner of every built-in surface: a button, a field, a menu, a tooltip."
     ),
     metric_role!(
         radius_inner,
@@ -3684,7 +3707,7 @@ pub struct NumberRole {
 pub const NUMBER_ROLES: &[NumberRole] = &[NumberRole {
     name: "disabled_opacity",
     node: "disabledOpacity",
-    doc: "What a disabled stock control's opacity is multiplied by; `opacity: $disabledOpacity` dims a node of the app's the same way.",
+    doc: "What a disabled built-in control's opacity is multiplied by; `opacity: $disabledOpacity` dims a node of the app's the same way.",
     get: |t| t.disabled_opacity,
 }];
 
@@ -4623,7 +4646,7 @@ mod tests {
                     e.name
                 );
             }
-            // The row a reader hears first: a stock button without a name
+            // The row a reader hears first: a built-in button without a name
             // is the warning `control-without-name`, so `label` is never
             // the row a closed *control* leaves out. A text is its own
             // name.

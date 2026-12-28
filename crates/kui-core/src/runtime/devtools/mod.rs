@@ -1215,7 +1215,17 @@ impl Core {
         }
         let s = self.session.state();
         let d = &s.devtools;
-        d.on && d.dock.docked() && d.custom.as_deref() == Some(name) && d.lists(name)
+        d.on && d.dock.docked() && d.custom.as_deref() == Some(name) && self.tab_listed(d, name)
+    }
+
+    /// Right and bottom docks build after the host, so a declaration can
+    /// supply its body immediately. The left dock has already been built
+    /// from the preceding frame's list.
+    fn tab_listed(&self, d: &State, name: &str) -> bool {
+        d.lists(name)
+            || (self.env.window.id == WindowId::MAIN
+                && d.dock != Dock::Left
+                && self.dt_tabs.iter().any(|t| t.name == name))
     }
 
     /// The tab on show, by name, when it is a declared one — what the
@@ -1231,7 +1241,10 @@ impl Core {
         if !(d.on && d.dock.docked()) {
             return None;
         }
-        d.custom.clone().filter(|name| d.lists(name))
+        d.custom
+            .as_deref()
+            .filter(|name| self.tab_listed(d, name))
+            .map(str::to_owned)
     }
 
     /// Opens the host form's content node: a float anchored to the tab's
@@ -1276,6 +1289,9 @@ impl Core {
             let Some(name) = d.custom.as_deref() else {
                 return;
             };
+            if d.dock == Dock::Left && !d.lists(name) {
+                return;
+            }
             let Some(decl) = tabs.iter().find(|t| t.name == name) else {
                 return;
             };
@@ -1553,8 +1569,8 @@ impl Core {
     /// the app declared it. A declared
     /// name the panel does not list yet is kept and shows once a frame
     /// declares it, as a strip click on it would; the return says whether
-    /// the panel lists it now (it lists a declared tab from the first
-    /// frame it is on). A hidden panel comes back docked, as the
+    /// the panel lists it now. The main window's last declarations count
+    /// even while the panel is off. A hidden panel comes back docked, as the
     /// picker's does. The panel's `on` is not touched: that is
     /// [`Self::set_devtools`]'s. Edge-triggered — called once a frame it
     /// would pin the strip against the user's own clicks. A declared tab
@@ -1567,20 +1583,15 @@ impl Core {
         let listed = {
             let mut s = self.session.state();
             let d = &mut s.devtools;
-            // A tab the app declared under the name, exactly, before the
-            // panel's own: an app whose `perf` tab predates the panel's
-            // keeps reaching it by name (kawoosh's, 2026-10-24); the
-            // panel's is a click on the strip away.
-            let listed = match Tab::parse(name).filter(|_| !d.lists(name)) {
-                Some(tab) => {
-                    d.show(tab);
-                    true
-                }
-                None => {
-                    d.custom = Some(name.to_string());
-                    d.lists(name)
-                }
-            };
+            // Keep the exact request until the app declares its tabs. A
+            // matching built-in is the fallback, including when the app
+            // stops declaring its own. Clicking the built-in clears custom.
+            let builtin = Tab::parse(name);
+            if let Some(tab) = builtin {
+                d.tab = tab;
+            }
+            d.custom = Some(name.to_string());
+            let listed = builtin.is_some() || self.tab_listed(d, name);
             d.unhide();
             listed
         };
@@ -1809,11 +1820,7 @@ impl Core {
         self.dt_dock = None;
         self.dt_window = false;
         self.dt_built = None;
-        // This frame's declarations start empty whatever the panel's state
-        // and whichever window this is: `after_frame` moves the main
-        // window's into the session only while the panel is on, and a
-        // declaration made every frame must not pile up into
-        // `duplicate-tab` on the second one.
+        // Start a fresh declaration list in every window, panel on or off.
         self.dt_tabs.clear();
         let main = self.env.window.id == WindowId::MAIN;
         let this = if main {
@@ -2022,9 +2029,17 @@ impl Core {
         if self.env.window.id != WindowId::MAIN {
             return;
         }
-        let (on, dock, shown) = {
-            let s = self.session.state();
-            (s.devtools.on, s.devtools.dock, s.devtools.shown())
+        let (on, dock, shown, changed) = {
+            let mut s = self.session.state();
+            let d = &mut s.devtools;
+            // Publish each main view's declarations even with the panel off.
+            // The left dock and lazy host encoders read them before the next
+            // view. A replay has no new declarations and skips this step.
+            let before = d.shown();
+            std::mem::swap(&mut d.tabs, &mut self.dt_tabs);
+            self.dt_tabs.clear();
+            let shown = d.shown();
+            (d.on, d.dock, shown, before != shown)
         };
         if let Some(_app) = self.dt_app.take() {
             // The host's last node closed for it, as `finish_frame` does.
@@ -2045,6 +2060,11 @@ impl Core {
         }
         if !on {
             return;
+        }
+        // A host that encoded the view using the last tab list may still
+        // need to supply the newly selected tab's lazy content.
+        if changed && dock.docked() && self.dt_built.is_none() {
+            self.owe_frame("devtools");
         }
         if dock == Dock::Window {
             let saved = self.origin;
@@ -2256,7 +2276,6 @@ impl Core {
                 // last frame left, as the panel's own window does.
                 if dock != Dock::Left {
                     state.facts = self.collect_facts(state.inspect_key);
-                    state.tabs.clone_from(&self.dt_tabs);
                 } else {
                     // Except the window's size, which is this frame's and
                     // is what the pane's width is clamped by.
@@ -2298,14 +2317,12 @@ impl Core {
         if self.env.window.id != WindowId::MAIN || !self.session.state().devtools.on {
             return;
         }
-        let tabs = std::mem::take(&mut self.dt_tabs);
         let raised = self.warnings_raised();
         let facts = self.collect_facts(self.devtools_key());
         let mut s = self.session.state();
         let d = &mut s.devtools;
         d.frames = self.frame_no;
         d.facts = facts;
-        d.tabs = tabs;
         // The panel's own window draws the tree from a copy; docked, the
         // tab reads this core's list itself and the copy is not kept.
         // The first copy is what the panel's window is waiting for: it

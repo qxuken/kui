@@ -74,6 +74,87 @@ fn drag_clicks(core: &mut Core, from: Vec2, to: Vec2, clicks: u8) {
 }
 
 #[test]
+fn a_terminal_can_keep_the_keyboard_while_its_children_select_and_click() {
+    use kui_core::testing::{click, click_at, tab};
+    use kui_core::{EventKind, KeyCode, KeyMods, KeyPress};
+
+    let mut core = Core::new();
+    let cells = screen();
+    let mut ui = core.frame(Size::new(400., 300.), 1.);
+    let sink = ui.with_keyed(
+        "pane",
+        NodeSpec::column().fill().key_sink().keep_keyboard(),
+        |ui| {
+            ui.cells_keyed(
+                "grid",
+                &CellGrid {
+                    rows: ROWS,
+                    cols: COLS,
+                    cells: &cells,
+                    style: TextStyle::new(14.).family(kui_core::FontFamily::Mono),
+                    cursor: None,
+                    origin_line: 0,
+                },
+                NodeSpec::column().size(160., 60.).selectable().focusable(),
+            );
+            let row = || NodeSpec::row().size(160., 40.);
+            ui.leaf_keyed("link", row().on_click("open"));
+            ui.leaf_keyed("copy", row().on_click("copy").keep_focus());
+        },
+    );
+    ui.finish();
+
+    let grid = core.key_of("grid").unwrap();
+    let from = cell_at(&mut core, grid, 0, 0);
+    let to = cell_at(&mut core, grid, 0, 5);
+    drag(&mut core, from, to);
+    assert_eq!(core.copy_selection().as_deref(), Some("hello"));
+    assert_eq!(core.focus(), Some(sink));
+    click(&mut core, from);
+    assert_eq!(
+        core.copy_selection(),
+        None,
+        "a plain click clears the range"
+    );
+    assert_eq!(core.focus(), Some(sink));
+
+    drag(&mut core, from, to);
+    let end = cell_at(&mut core, grid, 1, 5);
+    core.handle_input(InputEvent::Modifiers(KeyMods::NONE.with_shift()));
+    click(&mut core, end);
+    core.handle_input(InputEvent::Modifiers(KeyMods::NONE));
+    assert_eq!(core.copy_selection().as_deref(), Some("hello\nbrave"));
+    let copy = click_at(&mut core, 10., 120.);
+    assert!(
+        copy.iter()
+            .any(|e| e.payload.get_str("tag") == Some("copy"))
+    );
+    assert_eq!(core.copy_selection().as_deref(), Some("hello\nbrave"));
+    assert_eq!(core.focus(), Some(sink));
+
+    let events = click_at(&mut core, 10., 80.);
+    let link = core.key_of("link").unwrap();
+    assert!(
+        events
+            .iter()
+            .any(|e| e.key == link && e.is(EventKind::Click))
+    );
+    assert!(core.cell_selection().is_none());
+    assert_eq!(core.focus(), Some(sink));
+    for code in [KeyCode::Enter, KeyCode::Space, KeyCode::Tab] {
+        let events = core.press(KeyPress::new(code, KeyMods::NONE));
+        assert!(events.iter().any(|e| e.key == sink && e.is(EventKind::Key)));
+        assert!(!events.iter().any(|e| e.is(EventKind::Click)));
+    }
+    // A focused sink owns Tab. When it hands focus on, the ring continues
+    // from the pressed child. Shift-Tab can still enter that child.
+    core.focus_next(true);
+    assert_eq!(core.focus(), Some(core.key_of("copy").unwrap()));
+    tab(&mut core, true);
+    assert_eq!(core.focus(), Some(link));
+}
+
+#[test]
 fn a_drag_across_a_grid_selects_lines_and_copies_them_trimmed() {
     let mut core = Core::new();
     let key = frame(&mut core, 0);

@@ -1,7 +1,8 @@
 //! Step 9 — the world outside the frame. Builds on step 8 with the three
 //! doors out of the pure loop: the clipboard (a handler that gets the
 //! window's core), a thread that wakes the loop (a clock), and the
-//! window itself (its title, and closing it). Chapter 10 of the book.
+//! window itself (its title, and closing it).
+//! See [Effects, the clock and the world](https://kui-book.qxuken.dev/effects.html).
 //!
 //! Run: cargo run -p kui-native --example tutorial_09_effects
 

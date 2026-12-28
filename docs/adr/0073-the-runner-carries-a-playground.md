@@ -5,14 +5,37 @@ date: 2026-10-26
 
 # The runner carries a playground
 
-> **Proposed (2026-10-26), for later; backlog C133.** Written down so the
-> idea keeps its shape until it is picked up; not grilled yet — the open
-> questions at the end are the grilling's first round. The `kui` runner
-> carries an interactive app of its own: Kit's gallery, kui's primitives
-> with their docs, the design system to try, and a place to craft a
-> repro — `kui play`.
+## What shipped
 
-## Context
+Since alpha.75, `kui play` opens the [Kit gallery](https://github.com/qxuken/kui/tree/main/addons/kit/app)
+from any folder. The [runner](https://github.com/qxuken/kui/blob/main/crates/kui-cli/src/gallery.rs) carries
+the gallery, its guides, component sources and live theme controls.
+Alpha.90 added search by component API and palette export. The
+[runner tests](https://github.com/qxuken/kui/blob/main/crates/kui-cli/tests/run.rs) cover launching from
+an empty directory, finding components and exporting a theme.
+
+The current runner adds a first editable example for C133. Use
+`kui play [topic]` to open a gallery page, a component such as
+`kit.table`, or a layout topic such as `row`, `column` or `minColumn`.
+The gallery's Find field searches those same topics.
+[Playground](https://github.com/qxuken/kui/blob/main/addons/kit/app/playground.lua) shows a live preview
+and standalone Lua source. It takes labels as data, alongside controls
+for direction, gap and column width. Saving creates `main.lua` in a
+chosen folder with an exclusive create. The user runs it with `kui run`.
+
+The wider proposal below remains open. The native scratchpad handles
+labels, with no evaluation of user code. More primitive examples, search
+across the full documentation bundle, a general Lua editor and direct
+archive export remain outside this first example. The
+[browser playground](../book/src/playground.md) is separate.
+
+## Original proposal (2026-10-26)
+
+> The `kui` runner carries an interactive app of its own: Kit's gallery,
+> kui's primitives with their docs, the design system to try, and a place
+> to craft a repro — `kui play`.
+
+## Context at the time
 
 - **The gallery exists.** `addons/kit/app` is a runner app (about 190 KB
   of Lua) that shows every Kit component on a page, with a Source button

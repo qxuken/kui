@@ -1,6 +1,6 @@
 # `widgets/`
 
-One element or one stock widget, in every state it has.
+One element or one built-in control, in every state it has.
 
 - [`button`](widgets/button.md)
 - [`cells`](widgets/cells.md)

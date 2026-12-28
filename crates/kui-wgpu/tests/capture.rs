@@ -9,7 +9,19 @@ mod font_fixture;
 use kui_core::{Color, Core, NodeSpec, Size, TextStyle};
 use kui_wgpu::{Gpu, RenderError, Renderer, wgpu};
 
+// Opt-in F244 diagnostics. The single-test process brackets the calls
+// individually, so loader warnings can be attributed despite parallel load.
+fn stage(call: &str) {
+    if std::env::var_os("KUI_CAPTURE_DIAGNOSTIC").is_some() {
+        eprintln!(
+            "[F244] {} {call}",
+            std::thread::current().name().unwrap_or("?")
+        );
+    }
+}
+
 fn gpu() -> Option<Gpu> {
+    stage("Gpu::windowless");
     match pollster::block_on(Gpu::windowless()) {
         Ok(g) => {
             required(g.adapter());
@@ -25,7 +37,16 @@ fn gpu() -> Option<Gpu> {
 /// What `KUI_REQUIRE_GPU` asks of the adapter a test found: a name
 /// containing its value, unless that is `1`.
 fn required(adapter: &wgpu::Adapter) {
-    let name = adapter.get_info().name;
+    let info = adapter.get_info();
+    if let Ok(expected) = std::env::var("KUI_CAPTURE_DIAGNOSTIC") {
+        eprintln!(
+            "[F244] adapter={:04x}:{:04x} {info:?}",
+            info.vendor, info.device
+        );
+        assert_eq!(format!("{:?}", info.backend).to_ascii_lowercase(), expected);
+        assert_ne!(info.device_type, wgpu::DeviceType::Cpu);
+    }
+    let name = info.name;
     if let Ok(want) = std::env::var("KUI_REQUIRE_GPU")
         && !want.is_empty()
         && want != "1"
@@ -559,18 +580,25 @@ fn target_desc(width: u32, height: u32) -> wgpu::TextureDescriptor<'static> {
 /// it draws into the host's texture.
 #[test]
 fn a_host_s_own_device_takes_a_windowless_renderer() {
+    stage("Instance::new");
     let instance =
         wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env());
-    let Ok(adapter) =
-        pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default()))
-    else {
-        skip("no adapter");
-        return;
-    };
+    stage("request_adapter");
+    let adapter =
+        match pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default()))
+        {
+            Ok(adapter) => adapter,
+            Err(e) => {
+                skip(&format!("no adapter ({e})"));
+                return;
+            }
+        };
     required(&adapter);
+    stage("request_device");
     let (device, queue) =
         pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default()))
             .expect("a device");
+    stage("device ready");
     let gpu = Gpu::from_parts(instance, adapter, device.clone(), queue);
     assert!(
         !gpu.dual_source(),

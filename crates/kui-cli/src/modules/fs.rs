@@ -1,5 +1,7 @@
-//! `kui.fs`: files, read and written at once (a local disk answers faster
-//! than a frame). Relative paths are the app's folder's.
+//! `kui.fs`: synchronous helpers, waiting walks and batch reads, and
+//! cancellable jobs. Relative paths are the app's folder's.
+
+mod jobs;
 
 use mlua::{Lua, Table};
 
@@ -27,6 +29,19 @@ fn writable(lua: &Lua, path: &str) -> mlua::Result<std::path::PathBuf> {
         ));
     }
     Ok(p)
+}
+
+fn stat_table(lua: &Lua, m: &std::fs::Metadata) -> mlua::Result<Table> {
+    let t = lua.create_table()?;
+    t.set("size", m.len())?;
+    t.set("dir", m.is_dir())?;
+    t.set("file", m.is_file())?;
+    if let Ok(modified) = m.modified()
+        && let Ok(d) = modified.duration_since(std::time::UNIX_EPOCH)
+    {
+        t.set("modified", d.as_secs_f64() * 1000.0)?;
+    }
+    Ok(t)
 }
 
 pub fn install(lua: &Lua, kui: &Table) -> mlua::Result<()> {
@@ -155,15 +170,7 @@ pub fn install(lua: &Lua, kui: &Table) -> mlua::Result<()> {
             let Ok(m) = std::fs::metadata(&p) else {
                 return Ok(mlua::Value::Nil);
             };
-            let t = lua.create_table()?;
-            t.set("size", m.len())?;
-            t.set("dir", m.is_dir())?;
-            t.set("file", m.is_file())?;
-            if let Ok(modified) = m.modified()
-                && let Ok(d) = modified.duration_since(std::time::UNIX_EPOCH)
-            {
-                t.set("modified", d.as_secs_f64() * 1000.0)?;
-            }
+            let t = stat_table(lua, &m)?;
             Ok(mlua::Value::Table(t))
         })?,
     )?;
@@ -354,6 +361,7 @@ pub fn install(lua: &Lua, kui: &Table) -> mlua::Result<()> {
             })?,
         )?;
     }
+    jobs::install(lua, &fs)?;
     kui.set("fs", fs)?;
     Ok(())
 }

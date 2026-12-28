@@ -100,9 +100,9 @@ version, and says its entry and its window:
 {{#include ../../../examples/lua/tutorial/tasks/kui.config.lua:config}}
 ```
 
-The entry is a kui-lua script, the kind chapter 13's plugins were, with
-three globals the runner looks for: `init`, `update` and `view`. It is
-the loop of chapter 4, in Lua.
+The entry is a Lua script. The runner looks for three globals,
+`init`, `update` and `view`. Together they implement the loop from
+[State and messages](messages.md).
 
 ## The model
 
@@ -165,17 +165,18 @@ belong in a spec without commands.
 
 ## The view, from Kit
 
-`require("kit.ui")` is Kit's components as functions. Each takes its
-props and, where it holds any, its children; an `on_*` prop is the
-message its event arrives as. The rest is the Lua builders chapter 13's plugins used —
-`column`, `text` — with `$kitBg`, Kit's colour for a window's ground:
+`require("kit.ui")` gives you Kit's components as functions. Each takes
+its props and any children. An `on_*` prop names the message its event
+arrives as. The view uses the same `column` and `text` builders as the
+[notes plugin](extensions.md#a-component-placed-by-name), with `$kitBg`
+for the window background.
 
 ```lua
 {{#include ../../../examples/lua/tutorial/tasks/main.lua:view}}
 ```
 
-A Kit component is a component in chapter 13's sense: the runner loaded
-Kit as an extension, and `kit.button(…)` places `kit/button`. Its
+The runner loads Kit as an [extension](extensions.md), so
+`kit.button(…)` places the component `kit/button`. Its
 events are your messages, with the event's fields under the event's
 name — a checkbox's `toggle = { checked }`, a field's `change = { text }`.
 
@@ -193,7 +194,7 @@ in the danger colour and reads after its name.
 
 ## Saving a task
 
-File writes are synchronous on all hosts. On desktop, `kui.spawn` starts
+This example uses the synchronous `kui.fs.write`. On desktop, `kui.spawn` starts
 immediately and yields only for operations that support waiting. On mobile
 and in the browser, queued tasks run between frames. Keep writes small so
 the window stays responsive. After saving, the task sends a message back
@@ -205,6 +206,38 @@ with `kui.dispatch`.
 
 `kui.json.array` marks the list, so that an empty one is written `[]`
 and not `{}`.
+
+### A larger save on desktop
+
+For a large export, start a file job from the app's update handler.
+Here `data` is the text or byte channel to save and `path` is the
+destination. The runner sends the callback to the app when the job ends.
+
+```lua
+local function export(path, data)
+  local accepted, job, code = kui.fs.try_start({
+    op = "write", path = path, data = data, progress = true
+  }, function(ok, result, reason)
+    if ok then
+      kui.dispatch({ kind = "saved" })
+    else
+      kui.dispatch({ kind = "save_failed", message = result, code = reason })
+    end
+  end)
+  if not accepted then
+    kui.dispatch({ kind = "save_failed", message = job, code = code })
+    return nil
+  end
+  return job
+end
+```
+
+Handle `save_failed` in your update function and keep the returned job
+until the callback arrives. Read `job:progress()` for the bytes copied
+and expected. The destination changes only when the completed file is
+published. A successful `job:cancel()` prevents that replacement.
+For a second save to the same path, use `after = job.id` to wait for
+the first one. Independent jobs may finish in either order.
 
 ## The test
 
@@ -300,12 +333,14 @@ the checks to run on the receiving Mac.
 - **Kit** — fields, tables of a hundred thousand rows, charts, a trace
   waterfall, dialogs, toasts, three skins — is in
   [`addons/kit`](https://github.com/qxuken/kui/tree/main/addons/kit);
-  `kui play` opens its gallery, carried inside the runner. From a repository
-  checkout, `kui run addons/kit/app` opens the same app.
-- **The samples** in
-  [`addons/kit/samples`](https://github.com/qxuken/kui/tree/main/addons/kit/samples)
-  are four whole apps on the runner: an HTTP client with its own mock
-  API, an ops dashboard in Teal, notes in sqlite, a settings window.
+  `kui play` opens its built-in gallery. Try `kui play minColumn` to edit
+  the layout, gap, minimum column width and labels. Save to an empty
+  folder, then run `kui run` there to replay the example from `main.lua`.
+  Use Find for other topics, or open a component with `kui play kit.table`.
+  From a checkout, `kui run addons/kit/app` opens the same gallery.
+- **[Kit samples](https://github.com/qxuken/kui/tree/main/addons/kit/samples)**
+  include an HTTP client with a mock API, an operations dashboard in Teal,
+  a SQLite notebook, a settings window and a [presentation](presentations.md).
 - **Teal**, typed Lua: name the entry `main.tl` and `kui check` types
   it against kui's, Kit's and the runner's declarations.
 - **Devtools**: `kui run --devtools` opens the panel, and its Log tab

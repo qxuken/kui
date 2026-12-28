@@ -87,6 +87,10 @@ const ENV_CALLS: &[(&str, &str, &str)] = &[
     ("drop_target", "", "integer"),
     ("label_of", "key: KeyRef", "string"),
     ("request_frame_at", "at: number", ""),
+    ("after", "id: string, ms: number, msg: any", "boolean"),
+    ("at", "id: string, at: number, msg: any", "boolean"),
+    ("next_frame", "id: string, msg: any", "boolean"),
+    ("cancel_timer", "id: string", "boolean"),
     ("request_frame_for", "why: string", ""),
     ("span", "name: string, f: function(): any...", "any..."),
     ("perf_measure", "name: string, ms: number", ""),
@@ -200,6 +204,17 @@ const ENV_CALLS: &[(&str, &str, &str)] = &[
     (
         "add_extension",
         "namespace: string, path: string",
+        "boolean, string",
+    ),
+    ("slot_contributors", "name: string", "integer"),
+    (
+        "set_contributions",
+        "namespace: string, rows: {any:any}",
+        "boolean, string",
+    ),
+    (
+        "share_extension",
+        "source: string, namespace: string, components: {string}, rows?: {any:any}",
         "boolean, string",
     ),
     ("extension_namespaces", "", "{string}"),

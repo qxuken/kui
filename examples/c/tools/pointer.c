@@ -1,4 +1,5 @@
-/* kui_glfw.h's and kui_sdl3.h's pointer halves, checked (backlog F265):
+/* kui_glfw.h's and kui_sdl3.h's pointer halves (F265) and SDL composition
+ * (F271), checked:
  * on events made by hand, a click lands on its button, a double and a
  * triple click select a word and a line, a wheel's notch moves the
  * scroller under it - and the next one stays with that scroller until a
@@ -25,19 +26,33 @@ static double now_s = 1.0;
 #endif
 #if __has_include(<SDL3/SDL.h>)
 #include <SDL3/SDL.h>
+/* Record the candidate area without opening a window. */
+static SDL_Rect area;
+static int area_cursor;
+static bool set_area(SDL_Window *window, const SDL_Rect *rect, int cursor) {
+    (void)window;
+    area = rect ? *rect : (SDL_Rect){0};
+    area_cursor = cursor;
+    return true;
+}
+#define SDL_SetTextInputArea set_area
+#define SDL_GetWindowID(window) ((SDL_WindowID)7)
 #include "kui_sdl3.h"
+#undef SDL_GetWindowID
+#undef SDL_SetTextInputArea
 #define HAVE_SDL3 1
 #endif
 #endif
 
 #if defined(HAVE_GLFW) || defined(HAVE_SDL3)
 static uint64_t edit, outer, inner;
+static float frame_scale = 1;
 
 /* A button "go" at the top (0..24), an editor holding "hello world" under
  * it (24..48), and under that a scroller (48..148) whose first child is a
  * smaller scroller (48..108) that moves 40 px. */
 static void frame(KuiCtx *ui) {
-    KUI_FRAME(ui, 400, 400, 1) {
+    KUI_FRAME(ui, 400, 400, frame_scale) {
         KUI_BOX_CLICK(ui, "go", "go", .width = {KUI_FIXED, 80}, .height = {KUI_FIXED, 24},
                       .label = KUI_STR("go")) {}
         KuiSpec field = {.width = {KUI_FIXED, 200}, .height = {KUI_FIXED, 24}, .label = KUI_STR("name")};
@@ -93,6 +108,77 @@ static KuiCtx *fresh(void) {
     frame(ui);
     return ui;
 }
+
+#if defined(HAVE_GLFW) && defined(HAVE_SDL3)
+/* Replay the same continuous Wayland axis at 1x and 2x. winit converts to
+ * physical pixels and the native runner divides by the window scale.
+ * Both callback libraries expose continuous motion in tenths. */
+static void wayland_checks(float scale, bool hints) {
+    frame_scale = scale;
+    KuiCtx *native = fresh(), *a = fresh(), *b = fresh();
+    KuiGlfw g = {.ctx = a, .wayland = true};
+    KuiSdl3 s = {.ctx = b, .wayland = true};
+    kui_input_cursor(native, 50, 65);
+    kui_glfw_cursor(&g, 50, 65);
+    SDL_MouseMotionEvent cursor = {.x = 50, .y = 65};
+    kui_sdl3_cursor(&s, &cursor);
+    const float motion[] = {-5, -10, -8};
+    for (size_t i = 0; i < sizeof motion / sizeof *motion; i++) {
+        float physical = motion[i] * scale;
+        float points = physical / scale;
+        if (hints) {
+            kui_glfw_next_scroll(&g, 10, i == 0);
+            kui_sdl3_next_scroll(&s, 10, i == 0);
+        }
+        kui_input_scroll_gesture(native, 0, points, i == 0);
+        now_s += 0.01;
+        kui_glfw_scroll(&g, 0, points / 10.0);
+        SDL_MouseWheelEvent ev = {.y = points / 10, .timestamp = 1000000000 + i * 10000000};
+        kui_sdl3_scroll(&s, &ev);
+        float expected = offset(native, inner);
+        check(offset(a, inner) == expected && offset(b, inner) == expected,
+              "Wayland swipe distance matches the runner at each step");
+    }
+    check(offset(native, inner) == 23, "Wayland: scale once, not once per adapter");
+    /* Move during momentum. With no new contact metadata the next
+     * whole delta also sticks to the inner list until the gap. */
+    kui_glfw_cursor(&g, 50, 130);
+    cursor.y = 130;
+    kui_sdl3_cursor(&s, &cursor);
+    for (int i = 0; i < 3; ++i) {
+        if (hints) {
+            kui_glfw_next_scroll(&g, 10, i == 1);
+            kui_sdl3_next_scroll(&s, 10, i == 1);
+        }
+        now_s += 0.01;
+        SDL_MouseWheelEvent ev = {.y = i == 0 ? -0.5f : i == 1 ? 0 : -1,
+                                  .timestamp = 1030000000 + i * 10000000};
+        if (ev.y || hints) {
+            kui_glfw_scroll(&g, 0, ev.y);
+            kui_sdl3_scroll(&s, &ev);
+        }
+        check(!g.scroll_known && !s.scroll_known, "a hint expires even on a zero-delta contact");
+    }
+    float inside = hints ? 28 : 38, outside = hints ? 10 : 0;
+    check(offset(a, inner) == inside && offset(b, inner) == inside &&
+          offset(a, outer) == outside && offset(b, outer) == outside,
+          "new contact during momentum needs metadata to change the target");
+    now_s += 0.5;
+    if (hints) {
+        kui_glfw_next_scroll(&g, 0, false);
+        kui_sdl3_next_scroll(&s, 0, false);
+    }
+    kui_glfw_scroll(&g, 0, -1);
+    SDL_MouseWheelEvent notch = {.y = -1, .timestamp = 1550000000};
+    kui_sdl3_scroll(&s, &notch);
+    check(offset(a, outer) == outside + 48 && offset(b, outer) == outside + 48,
+          "a wheel notch after a pause moves 48 points at either scale");
+    frame_scale = 1;
+    kui_ctx_free(native);
+    kui_ctx_free(a);
+    kui_ctx_free(b);
+}
+#endif
 #endif
 
 #ifdef HAVE_GLFW
@@ -109,6 +195,31 @@ static void host_cursor(GLFWwindow *w, double x, double y) {
 static void glfw_checks(void) {
     KuiCtx *ui = fresh();
     KuiGlfw g = {.ctx = ui};
+
+    /* A known swipe begins with a whole delta. Its glide must stay on
+     * the inner list, even after the pointer moves to the outer one. */
+    kui_glfw_cursor(&g, 50, 65);
+    kui_glfw_next_scroll(&g, 10, true);
+    kui_glfw_scroll(&g, 0, -1);
+    check(offset(ui, inner) == 10, "glfw: whole first delta is ten points");
+    kui_glfw_cursor(&g, 50, 130);
+    now_s += 0.01;
+    kui_glfw_next_scroll(&g, 10, false);
+    kui_glfw_scroll(&g, 0, -1);
+    check(offset(ui, inner) == 20 && offset(ui, outer) == 0, "glfw: momentum keeps the target");
+    /* A new contact can have no movement. Keep its boundary for the
+     * first nonzero event and choose the axis afresh. */
+    now_s += 0.01;
+    kui_glfw_next_scroll(&g, 10, true);
+    kui_glfw_scroll(&g, 0, 0);
+    check(g.scroll_owed && !g.lock_live, "glfw: contact resets axis before movement");
+    now_s += 0.01;
+    kui_glfw_next_scroll(&g, 1, false);
+    kui_glfw_scroll(&g, 0, -7);
+    check(offset(ui, inner) == 20 && offset(ui, outer) == 7, "glfw: new finger interrupts momentum");
+    kui_ctx_free(ui);
+    ui = fresh();
+    g = (KuiGlfw){.ctx = ui};
 
     /* A move, a press and a release: the button's click. */
     kui_glfw_cursor(&g, 40, 12);
@@ -256,9 +367,128 @@ static bool sdl_click(KuiSdl3 *s, uint8_t clicks, float x, float y) {
     return pressed && released;
 }
 
+/* A custom editor receives the composition and both byte offsets. */
+static void sdl3_ime_checks(void) {
+    KuiCtx *ui = kui_ctx_new();
+    KuiSdl3 s = {.ctx = ui, .window = 7};
+    KuiSpec keys = {.focusable = 1, .role = KUI_ROLE_GROUP, .label = KUI_STR("keys")};
+    kui_frame_begin(ui, 200, 100, 1);
+    uint64_t sink = kui_open_with(ui, KUI_STR("keys"), &keys, NULL, NULL, kui_value_str(KUI_STR("keys")), NULL);
+    kui_close(ui);
+    kui_frame_finish(ui);
+    kui_focus(ui, sink);
+    SDL_Event edit_event = {0};
+    edit_event.type = SDL_EVENT_TEXT_EDITING;
+    edit_event.edit.windowID = 8;
+    edit_event.edit.text = "a🌍日本";
+    edit_event.edit.start = 2;
+    edit_event.edit.length = 1;
+    check(!kui_sdl3_event(&s, &edit_event), "sdl3: ignore composition in another window");
+    edit_event.edit.windowID = 7;
+    check(kui_sdl3_event(&s, &edit_event), "sdl3: forward composition");
+    SDL_Event commit = {0};
+    commit.type = SDL_EVENT_TEXT_INPUT;
+    commit.text.windowID = 8;
+    commit.text.text = "日";
+    check(!kui_sdl3_event(&s, &commit), "sdl3: ignore a commit in another window");
+    commit.text.windowID = 7;
+    check(kui_sdl3_event(&s, &commit), "sdl3: forward the commit");
+    commit.text.text = "a";
+    kui_sdl3_event(&s, &commit); /* Ordinary typing after a commit has no separate sink event. */
+    KuiEvent ev = KUI_EVENT_INIT;
+    int preedits = 0, commits = 0;
+    while (kui_poll_event(ui, &ev)) {
+        const KuiValue *data = kui_event_data(&ev);
+        KuiStr text = {0};
+        if (ev_is(&ev, "preedit")) {
+            preedits++;
+            const KuiValue *range = kui_value_get(data, KUI_STR("cursor"));
+            int64_t start, end;
+            check(kui_value_as_str(kui_value_get(data, KUI_STR("text")), &text) && kui_str_eq(text, "a🌍日本")
+                      && kui_value_as_int(kui_value_at(range, 0), &start) && start == 5
+                      && kui_value_as_int(kui_value_at(range, 1), &end) && end == 8,
+                  "sdl3: composition selection in UTF-8 bytes");
+        } else if (ev_is(&ev, "text")) {
+            commits++;
+            check(kui_value_as_str(kui_value_get(data, KUI_STR("text")), &text) && kui_str_eq(text, "日"),
+                  "sdl3: the committed text reaches the sink");
+        }
+    }
+    check(preedits == 1 && commits == 1, "sdl3: one composition and one commit");
+
+    /* Cocoa and Windows clear the preview just before the commit. */
+    SDL_Event clear = edit_event;
+    clear.edit.text = "";
+    kui_sdl3_event(&s, &edit_event);
+    kui_sdl3_event(&s, &clear);
+    commit.text.text = "日";
+    kui_sdl3_event(&s, &commit);
+    commits = 0;
+    while (kui_poll_event(ui, &ev)) commits += ev_is(&ev, "text");
+    check(commits == 1, "sdl3: a final empty preview preserves the commit");
+
+    /* A new key after cancellation is ordinary typing again. */
+    SDL_Event key = {0};
+    key.type = SDL_EVENT_KEY_DOWN;
+    key.key.windowID = 7;
+    key.key.scancode = SDL_SCANCODE_A;
+    key.key.key = SDLK_A;
+    key.key.down = true;
+    kui_sdl3_event(&s, &edit_event);
+    kui_sdl3_event(&s, &clear);
+    kui_sdl3_event(&s, &key);
+    commit.text.text = "a";
+    kui_sdl3_event(&s, &commit);
+    SDL_Event blur = {0};
+    blur.type = SDL_EVENT_WINDOW_FOCUS_LOST;
+    blur.window.windowID = 8;
+    kui_sdl3_event(&s, &edit_event);
+    check(!kui_sdl3_event(&s, &blur), "sdl3: another window losing focus leaves composition alone");
+    blur.window.windowID = 7;
+    check(kui_sdl3_event(&s, &blur), "sdl3: losing focus cancels composition");
+    kui_sdl3_event(&s, &commit);
+    int clears = 0;
+    commits = 0;
+    while (kui_poll_event(ui, &ev)) {
+        KuiStr text = {0};
+        if (ev_is(&ev, "preedit") && kui_value_as_str(kui_value_get(kui_event_data(&ev), KUI_STR("text")), &text)
+            && text.len == 0) clears++;
+        commits += ev_is(&ev, "text");
+    }
+    check(clears == 2 && commits == 0, "sdl3: explicit and focus-loss cancellation leave no pending commit");
+    kui_ctx_free(ui);
+}
+
 static void sdl3_checks(void) {
+    {
+        KuiCtx *ui = fresh();
+        KuiSdl3 s = {.ctx = ui, .wayland = true};
+        SDL_Event e = motion(50, 65);
+        kui_sdl3_event(&s, &e);
+        SDL_MouseWheelEvent swipe = {.timestamp = 1000000000, .y = -0.5f};
+        kui_sdl3_scroll(&s, &swipe);
+        check(offset(ui, inner) == 5, "sdl3: Wayland continuous scroll restores window points");
+        swipe.timestamp += 10000000;
+        swipe.y = -1;
+        kui_sdl3_scroll(&s, &swipe);
+        check(offset(ui, inner) == 15, "sdl3: whole delta continues a swipe");
+        e = motion(50, 130);
+        kui_sdl3_event(&s, &e);
+        s.coord_scale = 2;
+        kui_sdl3_next_scroll(&s, 10, true);
+        kui_sdl3_scroll(&s, &swipe);
+        check(offset(ui, outer) == 5, "sdl3: new contact retargets at the host scale");
+        kui_sdl3_next_scroll(&s, 0, false);
+        kui_sdl3_scroll(&s, &swipe);
+        check(offset(ui, outer) == 53, "sdl3: explicit notch stays a line regardless of scale");
+        kui_ctx_free(ui);
+    }
     KuiCtx *ui = fresh();
     KuiSdl3 s = {.ctx = ui};
+    static char window;
+    SDL_Window *w = (SDL_Window *)(void *)&window;
+    area.w = 3;
+    check(kui_sdl3_set_text_input_area(&s, w) && area.w == 0, "sdl3: clear the IME area without a caret");
 
     SDL_Event e = motion(40, 12);
     check(kui_sdl3_event(&s, &e), "sdl3: a motion is forwarded");
@@ -323,6 +553,47 @@ static void sdl3_checks(void) {
     KuiStr typed = {0};
     check(kui_edit_text(ui, edit, &typed) && typed.len == 12 && memcmp(typed.ptr, "hello world!", 12) == 0,
           "sdl3: End, then the text typed at the end");
+    frame(ui);
+    s.coord_scale = 2;
+    KuiCaretRect caret = KUI_CARET_RECT_INIT;
+    check(kui_ime_rect(ui, &caret) && kui_sdl3_set_text_input_area(&s, w)
+              && area.x == (int)(caret.x * 2) && area.y == (int)(caret.y * 2)
+              && area.w >= 1 && area.h == (int)(caret.h * 2) && area_cursor == 0,
+          "sdl3: candidate area in window units, cursor relative to the caret");
+    int before = area.x;
+    SDL_Event pre = {0};
+    pre.type = SDL_EVENT_TEXT_EDITING;
+    pre.edit.text = "abc";
+    pre.edit.start = -1;
+    pre.edit.length = -1;
+    kui_sdl3_event(&s, &pre);
+    frame(ui);
+    check(kui_sdl3_set_text_input_area(&s, w) && area.x > before,
+          "sdl3: an unreported cursor goes to the end of the composition");
+    pre.edit.text = "";
+    kui_sdl3_event(&s, &pre);
+    frame(ui);
+    check(kui_sdl3_set_text_input_area(&s, w) && area.x == before
+              && kui_edit_text(ui, edit, &typed) && kui_str_eq(typed, "hello world!"),
+          "sdl3: empty preedit cancels without changing the text");
+    /* Cocoa selects the converted word. Anchor candidates at its start
+     * until SDL clears the preview and sends the committed text. */
+    pre.edit.text = "日本";
+    pre.edit.start = 0;
+    pre.edit.length = 2;
+    kui_sdl3_event(&s, &pre);
+    frame(ui);
+    check(kui_sdl3_set_text_input_area(&s, w) && area.x == before
+              && kui_edit_text(ui, edit, &typed) && kui_str_eq(typed, "hello world!"),
+          "sdl3: selected Japanese preview anchors candidates without committing");
+    pre.edit.text = "";
+    kui_sdl3_event(&s, &pre);
+    text.text.text = "日本";
+    kui_sdl3_event(&s, &text);
+    frame(ui);
+    check(kui_sdl3_set_text_input_area(&s, w) && area.x > before
+              && kui_edit_text(ui, edit, &typed) && kui_str_eq(typed, "hello world!日本"),
+          "sdl3: the commit advances the caret and inserts the word exactly once");
     SDL_Event quit = {0};
     quit.type = SDL_EVENT_QUIT;
     check(!kui_sdl3_event(&s, &quit), "sdl3: an event it does not forward is not taken");
@@ -339,6 +610,12 @@ static void sdl3_checks(void) {
 
 int main(void) {
     if (!abi_ok()) return 1;
+#if defined(HAVE_GLFW) && defined(HAVE_SDL3)
+    for (int scale = 1; scale <= 2; ++scale) {
+        wayland_checks((float)scale, false);
+        wayland_checks((float)scale, true);
+    }
+#endif
     int ran = 0;
 #ifdef HAVE_GLFW
     ran++;
@@ -349,6 +626,7 @@ int main(void) {
 #ifdef HAVE_SDL3
     ran++;
     sdl3_checks();
+    sdl3_ime_checks();
 #else
     printf("pointer: no <SDL3/SDL.h>; kui_sdl3.h not checked\n");
 #endif

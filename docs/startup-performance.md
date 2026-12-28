@@ -45,7 +45,7 @@ Kawoosh `c61d5940` opened the same 558,890-byte Rust fixture with 10,000 functio
 
 The two 24-pair blocks saved 22.87 and 24.35 ms at the paired median. All measured Kawoosh launches emitted 2,039 first-frame quads. The trial recorded 2,517 fewer allocation or reallocation requests and 352,739 fewer requested bytes at the paired median on the driving thread. The workers allocate on other threads, so those counts cannot establish a reduction in total process allocations.
 
-The shipping Kawoosh launcher also enumerates shipped families from the files, retains its bundled family and configures additional fallbacks. Its full launch time may differ. A future host API that returns the names alongside the count could avoid the application's second metadata pass.
+The shipping Kawoosh launcher also enumerates shipped families from the files, retains its bundled family and configures additional fallbacks. Its full launch time may differ. The [follow-up comparison](#bundled-family-names-in-one-pass) tests skipping that second metadata pass.
 
 ### Carnet
 
@@ -95,6 +95,42 @@ The standalone probe compared `bc3f7ccb` with the reviewed code using Rust 1.99.
 | Iosevka, repeat | 58.45 / 67.25 | 31.56 / 46.25 | −26.12 | 20 / 20 |
 
 The first four bundled pairs had unusually long file preparation times on both builds. The first pair spent 448 and 154 ms loading fonts. The table includes those runs. Their cause is unknown. The repeat's median bundle phase took 15.65 and 5.39 ms. The paired change in frame work alone was −0.063 ms with the bundle and +0.002 ms with default fonts.
+
+## Bundled family names in one pass
+
+28 December 2026 · C161 · Apple M3 Pro · macOS · headless
+
+[`Core::load_fonts_dir_with_families`](../crates/kui-core/src/runtime/resources_api.rs)
+returns the number of usable faces and their sorted, unique primary
+family names. Counting a collection's faces separately preserves the
+old count. A family can be both installed and bundled, so subtracting
+the pre-load catalog would miss names. Localized aliases still resolve.
+The existing `load_fonts_dir` skips collecting the names.
+
+For this comparison a disposable checkout of Kawoosh at `5de28d40`
+included the working tree's tracked edits. A single release binary
+selected either the old directory load plus a second fontdb scan or
+the new API. Both kept the LFS checks, Iosevka choice and fallback
+setup. The live Kawoosh checkout was unchanged.
+
+Two blocks of 32 pairs alternated launch order with a fresh home for
+each process. Both used the same 558,890-byte Rust fixture and
+`--headless --no-config --size 1100x760 --scale 1 --light`. The font
+interval covers the full `load_fonts` call. The second timer runs from
+entry to the headless command through the first completed turn.
+
+| Interval, ms | Old p50 / p95 | New p50 / p95 | Median paired change | New faster |
+| --- | ---: | ---: | ---: | ---: |
+| Bundled font setup | 58.59 / 316.40 | 59.05 / 380.65 | −3.89 | 38/64 |
+| Through first frame | 243.81 / 1167.95 | 232.21 / 1211.63 | −7.14 | 39/64 |
+
+All 176 launches, including 24 earlier exploratory pairs, returned
+167 faces and the same 18 family names and drew 1,429 quads. The new
+API eliminates the second scan. The timings do not establish a startup
+speedup. Background linking and system scans overlapped parts of the
+runs. The median font difference changed from −9.94 ms to +0.31 ms
+when launch order reversed. Repeat on an idle machine before using a
+time saving in a performance estimate.
 
 ## Repeating the checks
 

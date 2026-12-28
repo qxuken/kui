@@ -20,12 +20,32 @@ impl AsRef<[u32]> for Indices {
     }
 }
 
+// A single negative entry per face bounds memory even if the input
+// contains thousands of different unassigned code points.
+pub(super) struct Coverage {
+    index: u32,
+    range: std::ops::Range<usize>,
+    missing: std::sync::atomic::AtomicU32,
+}
+
+impl Coverage {
+    pub(super) fn new(bytes: &[u8], index: u32) -> Option<Self> {
+        let range = super::FontCatalog::cmap_range(bytes, index)?;
+        (range.len() <= 1024 * 1024).then(|| Self {
+            index,
+            range,
+            missing: std::sync::atomic::AtomicU32::new(u32::MAX),
+        })
+    }
+}
+
 pub(super) struct Source {
     // fontdb asks for bytes through &self. Keep a weak handle so we
     // can hand the worker a strong reference without a second Arc.
     handle: Weak<Self>,
     path: Arc<Path>,
     indices: Indices,
+    coverage: Box<[Coverage]>,
     revision: Option<Revision>,
     // Revision and face indices are checked on load. Keep only the
     // bytes here. Even an unopened file reserves space for this cell.
@@ -34,7 +54,17 @@ pub(super) struct Source {
 }
 
 impl Source {
+    #[cfg(test)]
     pub(super) fn new(path: Arc<Path>, indices: Vec<u32>, revision: Option<Revision>) -> Arc<Self> {
+        Self::with_coverage(path, indices, revision, Box::default())
+    }
+
+    pub(super) fn with_coverage(
+        path: Arc<Path>,
+        indices: Vec<u32>,
+        revision: Option<Revision>,
+        coverage: Box<[Coverage]>,
+    ) -> Arc<Self> {
         let indices = match *indices {
             [index] => Indices::One(index),
             _ => Indices::Collection(indices.into_boxed_slice()),
@@ -44,9 +74,43 @@ impl Source {
             path,
             indices,
             revision,
+            coverage,
             mapping: OnceLock::new(),
             priority: AtomicU8::new(2),
         })
+    }
+
+    pub(super) fn may_cover(&self, index: u32, ch: char) -> bool {
+        let Some(cmap) = self.coverage.iter().find(|t| t.index == index) else {
+            return true;
+        };
+        if cmap.missing.load(Ordering::Relaxed) == ch as u32 {
+            return false;
+        }
+        let Some(table) = self.table(cmap.range.clone()) else {
+            return true;
+        };
+        if super::FontCatalog::cmap_may_cover(&table, ch) {
+            return true;
+        }
+        cmap.missing.store(ch as u32, Ordering::Relaxed);
+        false
+    }
+
+    fn table(&self, range: std::ops::Range<usize>) -> Option<std::borrow::Cow<'_, [u8]>> {
+        use std::io::{Read, Seek, SeekFrom};
+        if let Some(bytes) = self.mapping.get() {
+            return Some(bytes.as_ref()?.as_ref().as_ref().get(range)?.into());
+        }
+        let revision = self.revision.as_ref()?;
+        let mut file = std::fs::File::open(&self.path).ok()?;
+        if &Revision::read(&file)? != revision {
+            return None;
+        }
+        file.seek(SeekFrom::Start(range.start as u64)).ok()?;
+        let mut data = vec![0; range.len()];
+        file.read_exact(&mut data).ok()?;
+        (&Revision::read(&file)? == revision).then(|| data.into())
     }
 
     pub(super) fn path(&self) -> &Path {
@@ -180,6 +244,28 @@ mod tests {
             assert_eq!(source.indices.as_ref(), indices);
             assert!(!source.contains_index(1));
         }
+    }
+
+    #[test]
+    fn coverage_defers_snapshots_and_fails_open_if_the_file_changes() {
+        let bytes = kui_core::testing::liga_font();
+        let mut file = tempfile::NamedTempFile::new().unwrap();
+        file.write_all(&bytes).unwrap();
+        let source = Source::with_coverage(
+            file.path().into(),
+            vec![0],
+            Revision::read(file.as_file()),
+            Box::new([Coverage::new(&bytes, 0).unwrap()]),
+        );
+        assert!(source.may_cover(0, 'a'));
+        assert!(!source.may_cover(0, '字'));
+        assert!(!source.prepared());
+        file.as_file().set_len(0).unwrap();
+        // The one known miss remains valid for the original revision.
+        // Further probes must leave loading and validation to the loader.
+        assert!(!source.may_cover(0, '字'));
+        assert!(source.may_cover(0, '漢'));
+        assert!(!source.prepared());
     }
 
     #[test]

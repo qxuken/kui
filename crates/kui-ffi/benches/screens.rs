@@ -58,6 +58,17 @@ local function rows_of(t, from, to, seed)
 end
 
 components = {
+  ticker = function(env, props, inst)
+    return column { width = 1100, height = props.height,
+      text("Revision " .. props.seed, cell) }
+  end,
+  telemetry = function(env, props, inst)
+    local t = { width = 1100, height = 2200, clip = true, gap = 2 }
+    for i = 1, 96 do
+      t[#t + 1] = text(string.format("Sector %03d: all telemetry links stable; fuel reserves sufficient, navigation synchronized, and docking permissions confirmed.", i), cell)
+    end
+    return column(t)
+  end,
   prose = function(env, props, inst)
     local t = { width = "grow", gap = 2 }
     for i = 1, props.rows do
@@ -440,6 +451,74 @@ fn screen_phases(bencher: divan::Bencher) {
             t[2][200]
         );
         kui_value_free(props);
+        kui_ctx_free(ctx);
+    }
+    bencher.bench_local(|| ());
+}
+
+// F284. An unrelated refill changes either just its text or its text
+// and height. The retained panel must move in the latter case.
+#[divan::bench(sample_count = 1, sample_size = 1)]
+fn sibling_phases(bencher: divan::Bencher) {
+    use kui_core::kui_trace::{Record, Trace, analysis};
+    for translated in [false, true] {
+        let ctx = screens_ctx();
+        let fixed = panel_props(1, 0);
+        let frame = |revision: i64| {
+            begin(ctx);
+            let ticker = panel_props(0, revision);
+            let height = if translated && revision % 2 == 1 {
+                56
+            } else {
+                32
+            };
+            kui_value_map_set(ticker, ks("height"), kui_value_int(height));
+            let a = kui_component(ctx, ks("fleet/ticker"), ticker, None, std::ptr::null_mut());
+            let b = kui_component(
+                ctx,
+                ks("fleet/telemetry"),
+                fixed,
+                None,
+                std::ptr::null_mut(),
+            );
+            kui_value_free(ticker);
+            kui_frame_finish(ctx);
+            if revision > 0 {
+                assert_ne!(a, 0);
+                assert_eq!(b, 0);
+            }
+        };
+        checked_first(ctx, || frame(0));
+        for i in 1..32 {
+            frame(i);
+        }
+        assert!(quads(ctx) > 5000);
+        kui_set_perf_recording(ctx, true);
+        for i in 32..232 {
+            frame(i);
+        }
+        kui_set_perf_recording(ctx, false);
+        let mut len = 0;
+        let ptr = kui_perf_trace(ctx, &mut len);
+        assert!(!ptr.is_null());
+        let trace = Trace::from_bytes(unsafe { std::slice::from_raw_parts(ptr, len) }).unwrap();
+        for phase in [analysis::LAYOUT, analysis::EMIT] {
+            let mut times: Vec<_> = trace
+                .records
+                .iter()
+                .filter_map(|r| match r {
+                    Record::Span(s) if trace.name(s.name) == phase => Some(s.dur),
+                    _ => None,
+                })
+                .collect();
+            times.sort_unstable();
+            assert!(times.len() >= 190, "missing {phase} spans: {}", times.len());
+            eprintln!(
+                "translated={translated} {phase} median {} us",
+                times[times.len() / 2]
+            );
+        }
+        kui_value_free(fixed);
         kui_ctx_free(ctx);
     }
     bencher.bench_local(|| ());

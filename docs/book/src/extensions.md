@@ -1,10 +1,33 @@
 # Extensions: components and slots
 
-At the end of this chapter, two Lua scripts draw inside a Rust window:
-one a list the host placed, both a button in a toolbar the host
-declared without knowing who would fill it.
+Two Lua plugins share a Rust window. The host puts a list of notes
+in the body and leaves room in the toolbar. Each plugin adds a button
+to that toolbar.
 
 <a data-kui-example="340" href="live/gallery.html?example=tutorial/11_extensions">Live Lua extensions</a>
+
+## Set up the project
+
+Start with the [Rust project from Setup](setup.md#your-project).
+It already depends on `kui-native`. Add the crate that runs the Lua scripts.
+
+```bash
+cargo add kui-lua
+```
+
+Copy the complete files below into your project. Create `11_extensions`
+inside `src` because `include_str!` resolves each path relative to
+`main.rs` at compile time.
+
+| Source in the kui repository | Destination in your project |
+| --- | --- |
+| [11_extensions.rs](https://github.com/qxuken/kui/blob/main/examples/rust/tutorial/11_extensions.rs) | `src/main.rs` |
+| [notes.lua](https://github.com/qxuken/kui/blob/main/examples/rust/tutorial/11_extensions/notes.lua) | `src/11_extensions/notes.lua` |
+| [stamp.lua](https://github.com/qxuken/kui/blob/main/examples/rust/tutorial/11_extensions/stamp.lua) | `src/11_extensions/stamp.lua` |
+
+Run `cargo run`. Choose **New note**, click **Note 4**, then click
+**Stamp (0)**. The status line shows the selected note and which
+plugin handled the last toolbar action.
 
 ## A guest in your frame
 
@@ -20,13 +43,6 @@ an alias. The notes plugin below is `notes`, so its list is
 
 ```rust,noplayground
 {{#rustdoc_include ../../../examples/rust/tutorial/11_extensions.rs:main}}
-```
-
-`kui-lua` is the crate that runs a Lua script as an extension. Add it
-beside `kui-native`:
-
-```bash
-cargo add kui-lua
 ```
 
 ## A component: placed by name
@@ -86,9 +102,10 @@ The stamp plugin contributes too, with `order = -1` to go first:
 {{#include ../../../examples/rust/tutorial/11_extensions/stamp.lua}}
 ```
 
-Every contribution is placed in the slot as a sibling — load order,
-then `order` — and each gets the slot's props. They all raise the one
-message, `Msg::Ran`, and `from` says who raised it:
+The slot places contributions as siblings in the host's container,
+in increasing `order`. Ties keep plugin load order. Both buttons
+receive the slot's props and raise `Msg::Ran`. The `from` field
+identifies the plugin.
 
 ```rust,noplayground
 {{#rustdoc_include ../../../examples/rust/tutorial/11_extensions.rs:on_event}}
@@ -109,23 +126,66 @@ is what makes a plugin cheap — and it is why the host passes a
 the only thing the host can see change. Pass what moves as a prop, or
 `fresh: true` to be asked every frame.
 
+## Send a message later
+
+A component can give itself a one-shot message. For example, Kit's toast
+starts a timer when the message changes and cancels it while the pointer
+is over the toast. In Lua, these calls belong in the component's view.
+
+```lua
+if hovered then
+  env.cancel_timer("expire")
+elseif message_changed or pointer_just_left then
+  env.after("expire", 3000, { kind = "dismiss" })
+end
+```
+
+After the first frame at or past the deadline, the component's
+`on_event` gets `ev.event == "timer"`, `ev.kind == "dismiss"` and
+the placement key in `ev.instance`. The driver can sleep until the
+deadline. Scheduling again under the same name replaces the message
+and deadline, so only call `after` when you want the countdown to start
+over. A replay keeps the original deadline. Removing the component
+cancels its timers, even if another component takes its key.
+
+Rust's `ui.after(id, ms, message)` uses milliseconds too. Both bindings
+also offer `at(id, seconds, message)` for an absolute time on the frame
+clock, `next_frame(id, message)` for the frame after this one and
+`cancel_timer(id)`. Each instance has its own names. The host has its
+own set per window and can schedule from a handler through `Core`.
+
 ## The test
 
-Chapter 11's `Drive` loads extensions too:
+The [headless driver](testing.md#rust-apps) loads extensions too.
+Run `cargo test` in your project to check the toolbar order, messages
+and note selection.
 
 ```rust,noplayground
 {{#rustdoc_include ../../../examples/rust/tutorial/11_extensions.rs:tests}}
 ```
 
+From a checkout of kui, the example belongs to `kui-lua`.
+
 ```bash
 cargo test -p kui-lua --example tutorial_11_extensions
+cargo run -p kui-lua --example tutorial_11_extensions
 ```
 
 ## The other bindings
 
-The verbs are the same everywhere: Node's `<component name props/>` and
-`<slot name props/>`, Lua's `component(name, props)` and `slot(name,
-props)`, C's `kui_component` and `kui_slot`. A C plugin lists
-`kui_ext_components` and `kui_ext_contributions`. The next chapter
-turns it around: the whole app is the Lua script, and the host is a
-binary you do not write.
+| Binding | Place the named list | Invite toolbar contributions |
+| --- | --- | --- |
+| Node | `<component name="notes/list" props={props} />` | `<slot name="app.toolbar" props={props} />` |
+| Lua | `component("notes/list", props)` | `slot("app.toolbar", props)` |
+| C | `kui_component` | `kui_slot` |
+| Odin | `kui.component` | `kui.slot` |
+
+The [C host](https://github.com/qxuken/kui/blob/main/examples/c/features/slots/host.c)
+uses the return value of `kui_slot` to count the components placed.
+The [plugin](https://github.com/qxuken/kui/blob/main/examples/c/features/slots/panel.c)
+lists its components in `kui_ext_components` and the ones it adds to
+slots in `kui_ext_contributions`. Both exports are optional. The host
+reads them at load time.
+
+In [Apps in Lua](runner.md), the whole app is a Lua script and the kui
+runner supplies the host.

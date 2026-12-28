@@ -1769,7 +1769,8 @@ pub const SCENES: &[Scene] = &[
               claims no letter; the space presses the button and never \
               reaches the shell, because the button has something to \
               activate; and Tab moves focus off it, because Tab is the \
-              ring\'s wherever focus is. The last sink, clicked into focus \
+              ring\'s wherever focus is. Clicking the button focuses its \
+              keepKeyboard shell, which receives Enter. The last sink, clicked into focus \
               and then pressed, draws the core\'s ring: a key it took shows \
               the focus (backlog C93).",
         custom: &["key", "keyFocus"],
@@ -1783,6 +1784,12 @@ pub const SCENES: &[Scene] = &[
             Step::KeyUp('m' as u32),
             Step::Type(' ' as u32),
             Step::Tab,
+            // Clicking Go still activates it. Enter then belongs to the shell.
+            Step::Cursor(60, 78),
+            Step::MouseDown,
+            Step::MouseUp,
+            Step::KeyAtDown(1, 0),
+            Step::KeyAtUp(1, 0),
             // The two leaf sinks, each clicked into focus in turn.
             Step::Cursor(60, 22),
             Step::MouseDown,
@@ -1812,7 +1819,8 @@ pub const SCENES: &[Scene] = &[
                 "2 button Go||",
             ],
             events: &[
-                "key down", "key up", "click go", "key down", "key down", "key up",
+                "key down", "key up", "click go", "click go", "key down", "key up", "key down",
+                "key down", "key up",
             ],
             announcements: &[],
             warnings: &[],
@@ -4300,6 +4308,7 @@ fn build_virtual(ui: &mut Ui<'_>, _f: &Fixtures, _phase: u32) {
             .scroll_y()
             .bg(Color::hex(0x101018ff))
             .role(Role::List)
+            .multiselectable()
             .label("log")
             .on_range(Value::map([("kind", Value::str("rows"))])),
         |ui| {
@@ -4308,19 +4317,18 @@ fn build_virtual(ui: &mut Ui<'_>, _f: &Fixtures, _phase: u32) {
             // The height of the rows above the built range, and below it.
             ui.leaf_keyed("lead", virtual_spacer(20.0));
             for i in VIRTUAL_ROWS {
-                ui.leaf_indexed(
-                    i,
-                    NodeSpec::column()
-                        .grow_width()
-                        .height(20.0)
-                        .bg(Color::hex(0x30344aff))
-                        .role(Role::ListItem)
-                        .label(match i {
-                            100 => "row 100",
-                            101 => "row 101",
-                            _ => "row 102",
-                        }),
-                );
+                let row = NodeSpec::column()
+                    .grow_width()
+                    .height(20.0)
+                    .bg(Color::hex(0x30344aff))
+                    .role(Role::ListItem)
+                    .label(match i {
+                        100 => "row 100",
+                        101 => "row 101",
+                        _ => "row 102",
+                    });
+                // Check all three states, including absence on the clipped row.
+                ui.leaf_indexed(i, if i == 102 { row } else { row.checked(i == 100) });
             }
             ui.leaf_keyed("tail", virtual_spacer(100.0));
         },
@@ -5502,7 +5510,7 @@ fn build_keys(ui: &mut Ui<'_>, _f: &Fixtures, _phase: u32) {
         ui.leaf_keyed("held", sink("held").key_up());
         // A shell over a ring: the sink hears what the button inside it
         // does not claim, and the button holds focus from the first frame.
-        ui.with_keyed("shell", sink("shell").key_up(), |ui| {
+        ui.with_keyed("shell", sink("shell").key_up().keep_keyboard(), |ui| {
             let go = ui.leaf_keyed(
                 "go",
                 NodeSpec::row()
@@ -7057,6 +7065,7 @@ pub struct NodeRow {
     /// a composite must be visible *not* to have moved this
     /// (`docs/adr/0007-composite-keyboard-patterns.md`, decision 10).
     pub selected: Option<bool>,
+    pub multiselectable: bool,
     /// `-` / `h` / `v`: how a composite container arranges its items.
     pub orientation: &'static str,
     /// `-` / `p` / `a`: the liveness the node declared.
@@ -7188,6 +7197,7 @@ fn rows(tree: &AccessTree) -> Vec<NodeRow> {
                 checked: n.checked,
                 mixed: n.mixed,
                 selected: n.selected,
+                multiselectable: n.multiselectable,
                 orientation: match n.orientation {
                     Some(crate::access::Orientation::Horizontal) => "h",
                     Some(crate::access::Orientation::Vertical) => "v",
@@ -7782,7 +7792,7 @@ pub fn write_command(cmd: &WindowCommand, out: &mut String) {
 /// fragment-image <i> <atlas|texture> <texture index|-> <x> <y> <w> <h>
 ///                            where a fragment's `image` is; omitted with none
 /// texture <i> <x> <y> <w> <h>   the texel rect a texture quad shows
-/// node <depth> <key:016x> <role> <focused> <disabled> <checked|m> <selected> <orientation> <live> <scroll>
+/// node <depth> <key:016x> <role> <focused> <disabled> <checked|m> <selected> <multiselectable> <orientation> <live> <scroll>
 ///      <x> <y> <w> <h> <actions> <name> | <description> | <value>
 ///                            one line; the rect as f32 bits
 /// event <kind> <tag>
@@ -7843,7 +7853,7 @@ pub fn report(name: &str, env: WindowEnv, steps: &[Step], out: &Output) -> Strin
     for n in &out.nodes {
         let _ = writeln!(
             s,
-            "node {} {:016x} {} {} {} {} {} {} {} {} {:08x} {:08x} {:08x} {:08x} {} {} | {} | {}",
+            "node {} {:016x} {} {} {} {} {} {} {} {} {} {:08x} {:08x} {:08x} {:08x} {} {} | {} | {}",
             n.depth,
             n.key.0,
             n.role,
@@ -7856,6 +7866,7 @@ pub fn report(name: &str, env: WindowEnv, steps: &[Step], out: &Output) -> Strin
             },
             n.selected
                 .map_or("-".to_string(), |c| (c as u8).to_string()),
+            n.multiselectable as u8,
             n.orientation,
             n.live,
             n.scrollable as u8,

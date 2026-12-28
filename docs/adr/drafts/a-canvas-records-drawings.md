@@ -5,8 +5,21 @@ date: 2026-12-26
 
 # One canvas node can paint many shapes
 
-Implemented for Rust, Lua, Node/TypeScript, C and Odin. [Solar Shift](../../../examples/lua/apps/solar-shift/README.md)
-exercises the implementation under the Lua runner.
+## What shipped
+
+The ADR remains a draft. Alpha.93 shipped canvas layers in Rust, Lua,
+Node/TypeScript, C and Odin. In Rust, `Drawing::record` records immutable
+layers and `Ui::canvas` paints them in order in one clipped node. The
+[canvas tests](../../../crates/kui-core/tests/canvas.rs) cover placement
+and clipping. [Solar Shift](../../../examples/lua/apps/solar-shift/README.md)
+exercises sprites under the Lua runner.
+
+The [wgpu renderer](../../../crates/kui-wgpu/src/sprites.rs) supports
+persistent sprite buffers. Hosts consuming raw C quad lists need streamed
+sprites because that ABI omits the sprite side table. See
+[bindings and migration](#bindings-and-migration) for handle lifetimes.
+The [review benchmarks](#review-benchmarks) include experiments and
+machine-specific timings.
 
 ## When the runner owns the window
 
@@ -260,7 +273,8 @@ replay. Its next invocation must run to apply any new pixels.
 
 ## Measuring the trade-off
 
-[The CPU probe](../../../scripts/canvas-cost.sh) alternates fresh Lua
+Run `cargo xtask canvas-cost` from the repository root.
+[The CPU probe](../../../scripts/canvas-cost.rs) alternates fresh Lua
 nodes, reused nodes and a canvas for 1,000 and 10,000 moving rectangles.
 It checks equal packed instances and times view construction through
 instance packing. [The game benchmark](../../../examples/lua/apps/solar-shift/README.md)
@@ -692,9 +706,10 @@ the original arguments for its normal optional values and diagnostics.
 The core recorder still checks geometry, radius and the operation limit.
 
 On the same M3 Pro, six pairs alternated which release binary ran first.
-The probe in `sh scripts/canvas-cost.sh` warms up for 20 frames per run,
-then measures 100 frames with 10,000 separate calls per frame. Each frame
-checks the packed output against fresh and reused nodes outside the timer.
+The [original probe](https://github.com/qxuken/kui/blob/af8eca28bc6b05c6aaf828d16a21236fea81ec53/scripts/canvas-cost.rs)
+warmed up for 20 frames per run, then measured 100 frames with 10,000
+separate calls per frame. It checked the packed output against fresh and
+reused nodes outside the timer on each frame.
 Times include Lua, layout, paint and GPU instance packing, excluding GPU
 execution. The last row takes the median of each column.
 

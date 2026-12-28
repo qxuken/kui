@@ -74,6 +74,13 @@ public final class EditingProbe {
                 return field.setComposingText("か", 1);
             case 13:
                 return "aé!Zb".equals(surroundingText(field));
+            case 15:
+                // Gboard can finish an already idle composition while the
+                // connection still holds the previous frame's caret.
+                return field.getTextBeforeCursor(16, 0).length() > 0
+                        && field.finishComposingText();
+            case 16:
+                return field.commitText("X", 1);
             default: throw new AssertionError(step);
             }
         });

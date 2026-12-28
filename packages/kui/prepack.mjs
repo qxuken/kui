@@ -13,7 +13,18 @@ import { fileURLToPath } from 'node:url';
 const here = (p) => fileURLToPath(new URL(p, import.meta.url));
 const root = (p) => fileURLToPath(new URL(`../../${p}`, import.meta.url));
 
-cpSync(root('docs/props.md'), here('props.md'));
+// Source files are outside the package. Point at the checkout on GitHub
+// while keeping references between bundled documents usable offline.
+function sourceLinks(text, prefix) {
+  const repo = 'https://github.com/qxuken/kui';
+  for (const dir of ['packages/lua', 'addons/kit', 'crates/kui-dx11']) {
+    text = text.replaceAll(`](${prefix}${dir})`, `](${repo}/tree/main/${dir})`);
+  }
+  return text.replaceAll(`](${prefix}`, `](${repo}/blob/main/`);
+}
+
+writeFileSync(here('props.md'), readFileSync(root('docs/props.md'), 'utf8')
+  .replaceAll('](adr/', '](docs/adr/'));
 cpSync(root('CHANGELOG.md'), here('CHANGELOG.md'));
 // `howto.md` links its three targets, and the two trees put them in
 // different places: it lives in `docs/` in the repository (so `props.md` is
@@ -23,14 +34,19 @@ cpSync(root('CHANGELOG.md'), here('CHANGELOG.md'));
 // that resolves in only one of the two (backlog F31).
 writeFileSync(
   here('howto.md'),
-  readFileSync(root('docs/howto.md'), 'utf8')
+  sourceLinks(readFileSync(root('docs/howto.md'), 'utf8')
     .replaceAll('](../CHANGELOG.md', '](CHANGELOG.md')
     .replaceAll('](adr/', '](docs/adr/')
-    .replaceAll('](book/src/', '](docs/book/'),
+    .replaceAll('](book/src/', '](docs/book/'), '../'),
 );
 mkdirSync(here('docs/adr'), { recursive: true });
 for (const f of readdirSync(root('docs/adr'))) {
-  if (f.endsWith('.md')) cpSync(root(`docs/adr/${f}`), here(`docs/adr/${f}`));
+  if (!f.endsWith('.md')) continue;
+  const text = sourceLinks(readFileSync(root(`docs/adr/${f}`), 'utf8'), '../../')
+    .replaceAll('](../book/src/', '](../book/')
+    .replaceAll('](../howto.md', '](../../howto.md')
+    .replaceAll('](../props.md', '](../../props.md');
+  writeFileSync(here(`docs/adr/${f}`), text);
 }
 
 // The book's chapters, text only: each mdBook `{{#include file:anchor}}`
@@ -41,7 +57,11 @@ const book = root('docs/book/src');
 mkdirSync(here('docs/book'), { recursive: true });
 for (const f of readdirSync(book)) {
   if (!f.endsWith('.md')) continue;
-  const text = readFileSync(join(book, f), 'utf8').replace(
+  // The interactive Examples part stays on the book site (ADR 0071).
+  const chapter = readFileSync(join(book, f), 'utf8')
+    .replaceAll('href="live/', 'href="https://kui-book.qxuken.dev/live/')
+    .replace(/\]\((examples\/[^)#?]+)\.md(?=[)#?])/g, '](https://kui-book.qxuken.dev/$1.html');
+  const text = chapter.replace(
     /\{\{#(?:rustdoc_)?include ([^}]+)\}\}/g,
     (_, arg) => {
       const [file, anchor] = arg.trim().split(':');

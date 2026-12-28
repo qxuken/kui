@@ -505,6 +505,9 @@ fn translate_tree(
         if let Some(c) = n.selected {
             node.set_selected(c);
         }
+        if n.multiselectable {
+            node.set_multiselectable();
+        }
         if let Some(c) = n.expanded {
             node.set_expanded(c);
         }
@@ -598,6 +601,74 @@ fn translate_tree(
 mod tests {
     use super::*;
     use kui_core::{Core, NodeSpec, Size, TextStyle};
+
+    #[test]
+    fn multiselectable_lists_and_tables_keep_independent_checkmarks() {
+        for (role, child, focus, container, item) in [
+            (
+                Role::List,
+                Role::ListItem,
+                false,
+                AkRole::List,
+                AkRole::ListItem,
+            ),
+            (Role::Table, Role::Cell, false, AkRole::Table, AkRole::Cell),
+            (
+                Role::Table,
+                Role::Cell,
+                true,
+                AkRole::Grid,
+                AkRole::GridCell,
+            ),
+        ] {
+            let mut core = Core::new();
+            for multiple in [false, true] {
+                let mut ui = core.frame(Size::new(400., 200.), 1.);
+                let spec = NodeSpec::column().role(role);
+                let spec = if multiple {
+                    spec.multiselectable()
+                } else {
+                    spec
+                };
+                ui.with(spec, |ui| {
+                    let children = |ui: &mut kui_core::Ui<'_>| {
+                        let spec = NodeSpec::row().role(child);
+                        let spec = if focus { spec.focusable() } else { spec };
+                        ui.leaf_keyed("plain", spec.clone());
+                        ui.leaf_keyed("off", spec.clone().checked(false));
+                        ui.leaf_keyed("on", spec.checked(true).selected(true));
+                    };
+                    if role == Role::Table {
+                        ui.with(NodeSpec::row().role(Role::Row).selected(true), children);
+                    } else {
+                        children(ui);
+                    }
+                });
+                ui.finish();
+
+                let update = tree_update(core.access_tree(), 1., &[]);
+                let mut nodes = update.nodes.iter().map(|(_, node)| node);
+                let collection = nodes.clone().find(|n| n.role() == container).unwrap();
+                assert_eq!(collection.is_multiselectable(), multiple, "{container:?}");
+                let checks: Vec<_> = nodes
+                    .clone()
+                    .filter(|n| n.role() == item)
+                    .map(|n| n.toggled())
+                    .collect();
+                assert_eq!(
+                    checks,
+                    [None, Some(Toggled::False), Some(Toggled::True)],
+                    "{item:?}"
+                );
+                let picked = if role == Role::Table {
+                    AkRole::Row
+                } else {
+                    AkRole::ListItem
+                };
+                assert!(nodes.any(|n| n.role() == picked && n.is_selected() == Some(true)));
+            }
+        }
+    }
 
     #[test]
     fn dense_labels_keep_sibling_order_and_publish_every_change() {

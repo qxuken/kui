@@ -521,7 +521,7 @@ impl Session {
             catalog.locale.clone(),
             catalog.db.clone(),
             &[],
-            catalog.fallback.clone(),
+            &catalog,
         );
         Self(Rc::new(RefCell::new(SessionState::with_fonts(
             fonts, catalog,

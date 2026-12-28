@@ -42,6 +42,12 @@ if [ "$scenes" = 1 ]; then
     /usr/libexec/PlistBuddy -c 'Add :UISupportedInterfaceOrientations:3 string UIInterfaceOrientationPortraitUpsideDown' "$plist"
 fi
 codesign --force --sign - "$bundle"
+# A recent runtime can launch an executable linked above the declared floor.
+minimum=$(xcrun vtool -show-build "$bundle/$package" | awk '$1 == "minos" {print $2}')
+if [ "$minimum" != "$IPHONEOS_DEPLOYMENT_TARGET" ] || [ "$minimum" != 17.0 ]; then
+    echo "Expected iOS 17.0 minimum, plist $IPHONEOS_DEPLOYMENT_TARGET, executable $minimum" >&2
+    exit 1
+fi
 xcrun simctl install "$device" "$bundle"
 if [ "$editing" = 1 ]; then
     data=$(xcrun simctl get_app_container "$device" "$app_id" data)

@@ -7,6 +7,7 @@
 
 local kit = require("kit.ui")
 local design = require("design")
+local playground = require("playground")
 
 local M = {}
 
@@ -23,6 +24,7 @@ M.PAGES = {
   { value = "trace", label = "Trace", cards = { "trace/waterfall" } },
   { value = "overlays", label = "Overlays", cards = { "overlays/dialog", "overlays/menu", "overlays/toasts" } },
   { value = "layout", label = "Layout", cards = { "layout/split", "layout/tabs", "layout/conditions", "layout/divider", "layout/empty" } },
+  { value = "playground", label = "Playground", view = playground.view },
   { value = "loading", label = "Loading", cards = { { "loading/profile", "loading/skeleton" }, "loading/shader" } },
   { value = "keyboard", label = "Keyboard", cards = { { "keyboard/segments", "keyboard/list" }, "keyboard/bars", "keyboard/cells", "keyboard/elsewhere" } },
   -- Kit describing itself (design.lua, from the files under design/): a
@@ -50,18 +52,74 @@ for _, p in ipairs(M.PAGES) do
   end
 end
 
--- Match page names, card titles and API names such as line_chart.
+-- Exact primitive names take priority over partial card-title matches.
+-- A hit can also select the example's initial direction.
+local topics = {
+  { title = "Row", axis = "row", terms = { "row", "minColumn", "crossGap", "gap", "wrap" } },
+  { title = "Column", axis = "column", terms = { "column", "stack" } },
+  { title = "Text labels", terms = { "text", "labels", "scratchpad", "repro", "main.lua" } },
+}
+
+local function normalized(s)
+  return s:lower():gsub("[ _%-]", "")
+end
+
 function M.find(query)
   local matches = {}
-  local needle = query:lower():gsub("_", " ")
+  local needle = normalized(query)
+  if needle == "" then return matches end
+  for _, topic in ipairs(topics) do
+    for _, term in ipairs(topic.terms) do
+      if normalized(term):find(needle, 1, true) then
+        local match = { page = "playground", section = "Playground", title = topic.title, axis = topic.axis }
+        if normalized(term) == needle then table.insert(matches, 1, match)
+        else matches[#matches + 1] = match end
+        break
+      end
+    end
+  end
+  local api = needle:match("^kit%.(.+)$")
   for _, entry in ipairs(entries) do
-    if entry.keywords:find(needle, 1, true) then matches[#matches + 1] = entry end
+    if api and entry.card then
+      for component in M.DEMOS[entry.card].call:gmatch("kit%.([%w_]+)") do
+        if normalized(component) == api then matches[#matches + 1] = entry; break end
+      end
+    elseif not api and normalized(entry.keywords):find(needle, 1, true) then
+      if normalized(entry.title) == needle then table.insert(matches, 1, entry)
+      else matches[#matches + 1] = entry end
+    end
   end
   return matches
 end
 
+function M.open(m, page, card, axis)
+  m.page, m.find = page, ""
+  if axis then m.play.axis = axis end
+  if card then
+    for _, p in ipairs(M.PAGES) do
+      if p.value == page and p.cards and p.cards[1] == card then
+        -- A first card taller than the viewport would be revealed at its
+        -- foot, leaving the source visible and the example above the fold.
+        kui.next_frame(function(env)
+          local key = "page." .. page
+          if env.scroll_geometry(key) then env.set_scroll(key, 0, 0) end
+        end)
+        return
+      end
+    end
+    kui.next_frame(function(env) env.reveal("demo." .. card) end)
+  end
+end
+
+function M.topic(m, query)
+  local item = M.find(query)[1]
+  if item then M.open(m, item.page, item.card, item.axis)
+  else m.find = query end
+end
+
 -- What every card keeps in the app's model, made once.
 function M.state(m)
+  m.play = playground.new()
   for _, d in pairs(M.DEMOS) do
     for k, v in pairs(d.state or {}) do
       if m[k] == nil then m[k] = v end
@@ -71,6 +129,7 @@ end
 
 -- Every card hears every message, as an app's parts would.
 function M.update(m, msg)
+  playground.update(m, msg)
   for _, d in pairs(M.DEMOS) do
     if d.update then d.update(m, msg) end
   end
@@ -228,14 +287,14 @@ local function results(query)
   local t = { key = "results", width = "grow", height = "grow", scroll_y = true, gap = 4 }
   for _, item in ipairs(M.find(query)) do
     t[#t + 1] = column { width = "grow", gap = 3, pad = 8, radius = "$kitRadius",
-      key = "match." .. (item.card or item.page), role = "button", label = item.title, cursor = "pointer",
+      key = "match." .. (item.card or item.page .. "." .. item.title), role = "button", label = item.title, cursor = "pointer",
       hover_bg = "$kitHover", pressed_bg = "$kitPress", focus_ring = "$kitFocus",
-      on_click = { kind = "page", change = { value = item.page }, card = item.card },
+      on_click = { kind = "page", change = { value = item.page }, card = item.card, axis = item.axis },
       text(item.title, { size = "$kitSize", bold = true, family = "$kitUi", color = "$kitFg", wrap = "word" }),
       text(item.section or "Page", { size = "$kitSizeLabel", family = "$kitUi", color = "$kitMuted" }) }
   end
   if #t == 0 then
-    t[1] = text("No matches. Try a page or component name.",
+    t[1] = text("No matches. Try row, minColumn or kit.table.",
       { size = "$kitSize", family = "$kitUi", color = "$kitMuted", wrap = "word" })
   end
   return column(t)

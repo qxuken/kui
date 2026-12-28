@@ -23,6 +23,8 @@ mod keys;
 /// A `Blur` backdrop asked of a Linux compositor.
 #[cfg(not(any(target_os = "macos", target_os = "windows")))]
 mod linux_blur;
+#[cfg(target_os = "linux")]
+mod linux_drop;
 /// The traffic lights' keep-out and the OS titlebar's height, measured.
 #[cfg(target_os = "macos")]
 mod macos_chrome;
@@ -59,6 +61,8 @@ mod secure_input;
 pub mod testing;
 mod unseen;
 mod windows;
+#[cfg(any(windows, test))]
+mod windows_drop;
 #[cfg(windows)]
 mod windows_wheel;
 
@@ -173,12 +177,12 @@ impl Waker {
     /// until it is back: where the platform delivers it no redraw, in a
     /// frame built and not drawn, at most four a second (backlog F169).
     pub fn wake(&self) {
-        self.leave_name();
         match &self.target {
             WakeTarget::Loop(p) => {
+                self.leave_name();
                 let _ = p.send_event(access_bridge::UserEvent::Wake);
             }
-            WakeTarget::Headless(s) => s.wake(),
+            WakeTarget::Headless(s) => s.wake(None, self.name.as_ref()),
         }
     }
 
@@ -188,12 +192,12 @@ impl Waker {
     /// From the view itself `Ui::request_frame_at`, on the frame clock,
     /// says the same thing without a `Waker`.
     pub fn wake_at(&self, at: std::time::Instant) {
-        self.leave_name();
         match &self.target {
             WakeTarget::Loop(p) => {
+                self.leave_name();
                 let _ = p.send_event(access_bridge::UserEvent::WakeAt(at));
             }
-            WakeTarget::Headless(s) => s.wake_at(at),
+            WakeTarget::Headless(s) => s.wake(Some(at), self.name.as_ref()),
         }
     }
 }
@@ -1603,7 +1607,13 @@ impl DynShell<'_> {
     fn request_redraw(&self) {
         self.owed.set(false);
         for p in &self.panes {
-            p.redraw_for(FrameCause::HOST);
+            // A foreign host can answer a timer between pumps. Its new
+            // view belongs to the paced hidden frame already scheduled.
+            if p.unseen.pending() && !p.can_draw() {
+                p.cause.note(FrameCause::HOST);
+            } else {
+                p.redraw_for(FrameCause::HOST);
+            }
         }
     }
 }
@@ -1681,9 +1691,10 @@ impl<A: App> PumpRunner<A> {
         self.state.pump_until(&mut **self.shell, deadline)
     }
 
-    /// When the runner next needs pumping, as the last [`pump`](Self::pump)
-    /// left it: a caret blink, a tick, a transition's next frame, the audio
-    /// poll or a first-frame retry. `None` when nothing it knows about is
+    /// When the runner next needs pumping, including deadlines the host
+    /// changed after the last pump. A caret blink, a tick, a transition's
+    /// next frame, the audio poll or a first-frame retry may bring it
+    /// forward. `None` when nothing it knows about is
     /// due. Ask after each pump and sleep until the answer rather than
     /// pumping on a fixed interval.
     ///
@@ -1691,13 +1702,37 @@ impl<A: App> PumpRunner<A> {
     /// of pumping can, so a driver still needs a ceiling of its own; this
     /// only ever says to come back sooner.
     pub fn next_deadline(&self) -> Option<std::time::Instant> {
-        self.shell.next_deadline
+        self.shell
+            .next_deadline
+            .into_iter()
+            .chain(
+                self.shell
+                    .panes
+                    .iter()
+                    // An unseen frame already has a paced wake. Reusing
+                    // its expired timer here would spin the foreign loop.
+                    .filter(|p| !p.unseen.pending())
+                    .filter_map(|p| pane_deadline(self.shell.epoch, &p.core)),
+            )
+            .min()
+    }
+
+    /// Refresh the frame clock before handling a host-side callback
+    /// between pumps, for instance to schedule a relative timer after idle.
+    pub fn stamp_clock(&mut self) {
+        self.shell_mut().stamp_clock();
     }
 
     /// A [`Waker`] for this loop, to clone into the threads the host's
     /// data arrives on.
     pub fn waker(&self) -> Waker {
         self.state.waker(&**self.shell)
+    }
+
+    /// The registry shared by every window. Hosts can count and update
+    /// slot contributions between pumps. Request a redraw after an update.
+    pub fn extensions_mut(&mut self) -> &mut Extensions {
+        &mut self.shell.extensions
     }
 
     /// The app, for a host that reads or changes its state between pumps.
@@ -2214,9 +2249,8 @@ struct Shell<A: App + ?Sized> {
     /// Hands AccessKit a way back into the loop; set before the window
     /// exists.
     proxy: Option<EventLoopProxy<access_bridge::UserEvent>>,
-    /// What the last `about_to_wait` decided the control flow should be, kept
-    /// so a host that owns the loop can read it (`PumpRunner::next_deadline`).
-    /// `None` is `ControlFlow::Wait`: nothing the shell knows about is due.
+    /// The shell's own deadline from `about_to_wait`. The host may change
+    /// a core's timers between pumps, so those are read separately.
     next_deadline: Option<std::time::Instant>,
     /// The earliest `Waker::wake_at` not yet reached (backlog F135).
     wake_at: Option<std::time::Instant>,
@@ -2430,26 +2464,45 @@ impl DynShell<'_> {
         }
     }
 
-    /// Whether the platform's own drag callbacks are answering for every
-    /// window, so winit's positionless file events are the duplicates.
-    fn file_drag_is_overridden(&self) -> bool {
+    /// A native receiver handles this pane. A positionless winit batch
+    /// would duplicate the files or hit-test an unrelated cursor.
+    fn file_drag_is_overridden(&self, _i: usize) -> bool {
         #[cfg(target_os = "macos")]
         {
             macos_drop::installed()
         }
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(target_os = "linux")]
+        {
+            self.panes[_i].linux_drop.installed()
+        }
+        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
         {
             false
         }
     }
 
     /// The file drags the platform reported since the last turn:
-    /// on macOS the delegate override's messages, each with the
-    /// position AppKit gave it, dispatched to the pane whose delegate
-    /// spoke and followed by the stamp that delegate answers the OS from;
-    /// elsewhere the batch winit's per-file events built, at the pane's
-    /// last cursor.
+    /// Native receivers capture the actual points during the drag.
+    /// The fallback collects winit's per-file events into one batch.
     fn pump_file_drag(&mut self, event_loop: &ActiveEventLoop) {
+        #[cfg(any(windows, target_os = "linux"))]
+        {
+            // A handler can close its own window, so resolve each event by id.
+            let mut events = Vec::new();
+            for pane in &mut self.panes {
+                #[cfg(windows)]
+                if let Some(target) = &pane.ole_drop {
+                    events.extend(target.take().into_iter().map(|ev| (pane.id, ev)));
+                }
+                #[cfg(target_os = "linux")]
+                events.extend(pane.linux_drop.take().into_iter().map(|ev| (pane.id, ev)));
+            }
+            for (id, event) in events {
+                if let Some(i) = self.pane_of(id) {
+                    self.dispatch(event_loop, i, event);
+                }
+            }
+        }
         #[cfg(target_os = "macos")]
         for (delegate, msg) in macos_drop::take_messages() {
             let Some(i) = self
@@ -2537,6 +2590,17 @@ impl DynShell<'_> {
         if self.app.on_input(&ev) {
             return Some(i);
         }
+        self.dispatch_accepted(event_loop, i, ev)
+    }
+
+    /// The app has declined to consume this input. A platform edit can
+    /// now set its selection without a rejected input moving the caret.
+    fn dispatch_accepted(
+        &mut self,
+        event_loop: &ActiveEventLoop,
+        i: usize,
+        ev: InputEvent,
+    ) -> Option<usize> {
         let t0 = std::time::Instant::now();
         // Someone is using the app, so a sound may be moments away: keep
         // the device warm (`AUDIO_IDLE_CLOSE`).
@@ -2660,6 +2724,7 @@ impl DynShell<'_> {
     fn route_events(&mut self, events: Vec<UiEvent>) -> bool {
         self.stamp_clock();
         let changed = !events.is_empty();
+        let timed = self.panes.len() > 1 && events.iter().any(|ev| ev.event == EventKind::Timer);
         // An extension's emits go to whoever placed its instance (ADR
         // 0060, ADR 0067): not routed by origin — an emit is addressed by
         // the instance it came from — and arriving as the placer's own
@@ -2697,8 +2762,12 @@ impl DynShell<'_> {
         // on there being more than one, so the single-window path — every
         // hover, every keystroke — is exactly what it was.
         if changed && self.panes.len() > 1 {
-            for p in &self.panes {
-                p.redraw_for(FrameCause::ELSEWHERE);
+            for p in &mut self.panes {
+                if timed {
+                    p.run_for_timer(FrameCause::ELSEWHERE);
+                } else {
+                    p.redraw_for(FrameCause::ELSEWHERE);
+                }
             }
         }
         changed
@@ -2865,6 +2934,17 @@ impl DynShell<'_> {
                 w.code, w.key.0, w.message
             );
         }
+
+        // OLE needs a synchronous answer at its own point, even on
+        // release when the last DragOver was over another zone.
+        #[cfg(windows)]
+        if let Some(target) = &pane.ole_drop {
+            target.update(&pane.core);
+        }
+        #[cfg(target_os = "linux")]
+        pane.linux_drop.update(window, &pane.core, scale, || {
+            self.proxy.clone().map(Waker::of)
+        });
 
         // Mirror this frame's hit regions into the WM_NCHITTEST answerer.
         #[cfg(target_os = "windows")]
@@ -3269,9 +3349,14 @@ impl DynShell<'_> {
         let pending = self.panes[i].core.take_pending_events();
         // A menu's popup's frame posts nothing that is anybody's.
         if !pending.is_empty() && self.panes[i].menu_pane.is_none() {
+            let timed = pending.iter().any(|ev| ev.event == EventKind::Timer);
             self.route_events(pending);
             if let Some(p) = self.panes.get_mut(i) {
-                p.run_for(FrameCause::AFTER_FRAME);
+                if timed {
+                    p.run_for_timer(FrameCause::AFTER_FRAME);
+                } else {
+                    p.run_for(FrameCause::AFTER_FRAME);
+                }
             }
         }
         // A view can open a menu, and a hover a popup's frame resolved can
@@ -3325,14 +3410,31 @@ impl DynShell<'_> {
                 (false, None) => {}
             }
         }
+        if due.is_empty() {
+            return wake;
+        }
         // By id: a frame may close a window, and with it move the rest.
         for id in due {
             if let Some(i) = self.pane_of(id) {
                 self.frame(i, false);
                 self.after_frame(event_loop, id);
+                // The hidden view may itself have scheduled the next
+                // frame. Keep it on the same cadence as a hidden wake.
+                if let Some(i) = self.pane_of(id) {
+                    let pane = &mut self.panes[i];
+                    if pane_deadline(self.epoch, &pane.core).is_some_and(|at| at <= now) {
+                        pane.unseen.ask(now);
+                    }
+                }
             }
         }
-        wake
+        // Routing a private timer may have scheduled a response in any
+        // pane, including one already polled or created by the handler.
+        self.panes
+            .iter()
+            .filter(|p| p.unseen.pending())
+            .filter_map(|p| p.unseen.deadline(p.unseen_grace()))
+            .min()
     }
 
     /// The device is gone — a driver update or a GPU reset took it, and
@@ -3701,21 +3803,18 @@ impl ApplicationHandler<access_bridge::UserEvent> for DynShell<'_> {
                 self.dispatch(event_loop, i, InputEvent::CursorLeft);
             }
             // Files dragged in from the OS, as winit reports them: one
-            // event per file and no position (ADR 0031, decision 5). On
-            // macOS the delegate override supersedes all three with the
-            // position AppKit has (`mod macos_drop`); elsewhere the files
-            // are collected per batch and dispatched at its end, at the
-            // pane's last reported cursor — the point at enter and at
-            // release, since no platform here reports the drag moving.
+            // event per file and no position (ADR 0031, decision 5).
+            // Native receivers deliver positioned batches directly.
+            // These are the fallback.
             WinitWindowEvent::HoveredFile(path) => {
-                if !self.file_drag_is_overridden() {
+                if !self.file_drag_is_overridden(i) {
                     let pane = &mut self.panes[i];
                     pane.file_drag.push(path.to_string_lossy().into_owned());
                     pane.file_drag_pending = Some(false);
                 }
             }
             WinitWindowEvent::DroppedFile(path) => {
-                if !self.file_drag_is_overridden() {
+                if !self.file_drag_is_overridden(i) {
                     let pane = &mut self.panes[i];
                     // A hover batch still waiting in the same turn is the
                     // same files: the drop's list starts over.
@@ -3727,7 +3826,7 @@ impl ApplicationHandler<access_bridge::UserEvent> for DynShell<'_> {
                 }
             }
             WinitWindowEvent::HoveredFileCancelled => {
-                if !self.file_drag_is_overridden() {
+                if !self.file_drag_is_overridden(i) {
                     let pane = &mut self.panes[i];
                     pane.file_drag.clear();
                     pane.file_drag_pending = None;
@@ -4227,6 +4326,14 @@ impl ApplicationHandler<access_bridge::UserEvent> for DynShell<'_> {
         self.apply_audio();
         let now = std::time::Instant::now();
         let mut deadline: Option<std::time::Instant> = None;
+        // A delayed Wayland drop must neither consume nor be consumed
+        // by an application wake. Both survive unrelated early pumps.
+        #[cfg(target_os = "linux")]
+        for pane in &self.panes {
+            if let Some(at) = pane.linux_drop.deadline() {
+                deadline = Some(deadline.map_or(at, |d| d.min(at)));
+            }
+        }
         // A frame asked for at a time (backlog F135): by a `Waker` for
         // every window, by a view for its own (`Core::next_frame_at`, on
         // the frame clock, whose origin is `epoch`). Drawn once it is due,
@@ -4245,28 +4352,14 @@ impl ApplicationHandler<access_bridge::UserEvent> for DynShell<'_> {
             }
         }
         for pane in &mut self.panes {
-            let Some(secs) = pane.core.next_frame_at().filter(|s| s.is_finite()) else {
-                continue;
-            };
-            let at = self.epoch + std::time::Duration::from_secs_f64(secs.max(0.0));
-            if at <= now {
-                pane.run_for(FrameCause::WAKE);
-            } else {
-                deadline = Some(deadline.map_or(at, |d| d.min(at)));
+            if pane_deadline(self.epoch, &pane.core).is_some_and(|at| at <= now) {
+                pane.run_for_timer(FrameCause::WAKE);
             }
         }
         // The frames those asked of windows that cannot draw, built now;
         // the times their views ask for next are read after them.
         if let Some(at) = self.unseen_frames(event_loop, now) {
             deadline = Some(deadline.map_or(at, |d| d.min(at)));
-        }
-        for pane in &self.panes {
-            if let Some(secs) = pane.core.next_frame_at().filter(|s| s.is_finite()) {
-                let at = self.epoch + std::time::Duration::from_secs_f64(secs.max(0.0));
-                if at > now {
-                    deadline = Some(deadline.map_or(at, |d| d.min(at)));
-                }
-            }
         }
         // A new device owed (`reopen_owed`): made now if its second is
         // up, and otherwise — or when this try left a window without one —
@@ -4407,6 +4500,13 @@ impl ApplicationHandler<access_bridge::UserEvent> for DynShell<'_> {
             deadline = Some(now);
         }
         self.next_deadline = deadline;
+        // A due time was already handled above. Only future times should
+        // wake winit again while the requested redraw is pending.
+        for pane in &self.panes {
+            if let Some(at) = frame_deadline(self.epoch, &pane.core).filter(|at| *at > now) {
+                deadline = Some(deadline.map_or(at, |d| d.min(at)));
+            }
+        }
         // The loop goes to sleep, in a recording (ADR 0058, decision 5).
         let for_ms = deadline.map(|d| d.saturating_duration_since(now).as_secs_f64() * 1e3);
         if self.panes.first().is_some_and(|p| p.core.perf_measuring()) {
@@ -4421,6 +4521,21 @@ impl ApplicationHandler<access_bridge::UserEvent> for DynShell<'_> {
             None => ControlFlow::Wait,
         });
     }
+}
+
+fn pane_deadline(epoch: std::time::Instant, core: &Core) -> Option<std::time::Instant> {
+    if core.has_next_frame_timer() {
+        Some(epoch)
+    } else {
+        frame_deadline(epoch, core)
+    }
+}
+
+// A finite JS or Lua number can exceed both Duration and the platform's
+// range of Instants. Such a deadline cannot wake this process.
+fn frame_deadline(epoch: std::time::Instant, core: &Core) -> Option<std::time::Instant> {
+    let secs = core.next_frame_at().filter(|s| s.is_finite())?;
+    epoch.checked_add(std::time::Duration::try_from_secs_f64(secs.max(0.)).ok()?)
 }
 
 // Re-exported so apps can reach the renderer without depending on kui-wgpu.
@@ -4468,6 +4583,32 @@ fn build_app_frame(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn host_timer_deadlines_follow_replacement_and_cancellation_between_pumps() {
+        use std::time::{Duration, Instant};
+        let epoch = Instant::now();
+        let mut core = Core::new();
+        core.set_time(100.);
+        core.after("host", 250., Value::Null);
+        assert_eq!(
+            frame_deadline(epoch, &core),
+            Some(epoch + Duration::from_millis(100250))
+        );
+        core.at("host", 101., Value::Null);
+        assert_eq!(
+            frame_deadline(epoch, &core),
+            Some(epoch + Duration::from_secs(101))
+        );
+        core.cancel_timer("host");
+        assert_eq!(frame_deadline(epoch, &core), None);
+        core.next_frame("host", Value::Null);
+        assert_eq!(pane_deadline(epoch, &core), Some(epoch));
+        core.cancel_timer("host");
+        assert_eq!(pane_deadline(epoch, &core), None);
+        core.at("host", f64::MAX, Value::Null);
+        assert_eq!(frame_deadline(epoch, &core), None);
+    }
 
     #[test]
     fn replay_settles_a_lazy_crossing_before_presentation() {

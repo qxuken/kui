@@ -34,6 +34,8 @@ pub struct Regression {
     pub result: PathBuf,
     #[cfg(target_os = "android")]
     pub activity: Option<kui_native::mobile::AndroidApp>,
+    #[cfg(target_os = "android")]
+    caret_stamp: u64,
 }
 
 impl Regression {
@@ -195,7 +197,11 @@ impl Regression {
                 }
                 #[cfg(target_os = "android")]
                 {
-                    self.native(14)
+                    // Move the caret before the next frame updates Android's
+                    // mirror. An idle IME notification must not move it back.
+                    core.edit.set_selection(a, (0, 0), (0, 0));
+                    self.caret_stamp = core.edit.caret_stamp();
+                    self.native(15) && self.native(14)
                 }
             }
             #[cfg(target_os = "ios")]
@@ -288,7 +294,17 @@ impl Regression {
                     .check("🙂 kuizzzword кошка")
                     .is_some_and(|ranges| ranges.is_empty()) =>
             {
-                self.finish("PASS emoji replacement, caret and field switch, composition, IME-off and reopen, Android native spelling offsets, suggestions and learning".into());
+                // A second update can restore the right caret, hiding the
+                // interval in which a hardware key would land out of order.
+                if self.caret_stamp != core.edit.caret_stamp() {
+                    self.finish("FAIL idle IME notification moved the caret".into());
+                    return;
+                }
+                self.native(16)
+            }
+            #[cfg(target_os = "android")]
+            27 if first == "Xaé!Zb" && caret == Some((1, None)) => {
+                self.finish("PASS emoji replacement, caret and field switch, composition, IME-off and reopen, Android native spelling offsets, suggestions and learning, stale IME acknowledgement".into());
                 return;
             }
             _ => false,

@@ -25,6 +25,8 @@
 //! (GLFW's char callback, SDL's `SDL_EVENT_TEXT_INPUT`) as
 //! `kui_input_text`. Both libraries split typing from keys this way;
 //! sending the text with the press as well would type it twice.
+//! SDL's event helper also tracks a nonempty composition. Its result
+//! goes through `kui_input_commit` so a custom editor hears it too.
 //!
 //! **The pointer** (backlog F265) is the same four files' second half:
 //! the cursor, the window's edge, the buttons and the scroll, sent the
@@ -36,17 +38,10 @@
 //! ([`C_POINTER`], [`ODIN_POINTER`]), written into each file under its
 //! own prefix, so a program including both headers defines each once.
 //!
-//! **Scroll.** winit says whether a delta is a wheel's notches or a
-//! touch surface's pixels; GLFW and SDL3 do not. Both hand lines on
-//! every platform but one: on macOS a device with precise deltas (a
-//! trackpad, a Magic Mouse) arrives as its points scaled by 0.1 —
-//! GLFW's `cocoa_window.m` (`scrollWheel:`, 3.4) and SDL's
-//! `SDL_cocoamouse.m` (`Cocoa_HandleMouseWheel`, 3.4) both multiply
-//! `scrollingDeltaX/Y` by 0.1 when `hasPreciseScrollingDeltas` — and a
-//! wheel's come whole. So on macOS a delta with a fraction, or one in a
-//! gesture that had one, is read as a swipe's points; everything else is
-//! lines. On Wayland both libraries hand the compositor's pixels over 10
-//! for a swipe and a wheel alike, which reads as lines.
+//! **Scroll.** Neither library reports finger phases with its deltas.
+//! A host that can pair native metadata with a callback supplies the
+//! conversion and gesture boundary using next_scroll. Otherwise use
+//! fractional deltas on macOS and opt-in Wayland as a hint. See ADR 0038.
 
 use std::fmt::Write as _;
 use std::path::Path;
@@ -337,25 +332,42 @@ static inline void @p@__lock(@S@ *s, float *dx, float *dy, double now) {
     }
 }
 
-/* One scroll event at `now` seconds, in the library's units (+y up). A
- * gesture begins - and picks the scroller the rest go to - on the first
- * event, after a pause, when the kind changes, and for a wheel when the
- * pointer moved since its last notch. Lines go to kui_input_wheel, whose
- * whole notches glide; on macOS a swipe's points (the library's 0.1
- * undone) go to kui_input_scroll_gesture, held to their axis. */
+/* Optional metadata for just the next scroll callback on this window.
+ * Supply 0 for wheel lines, 10 for a precise Cocoa or continuous Wayland
+ * delta divided by ten, or 1 for unscaled window points. A new finger
+ * contact starts a gesture even at zero travel. Momentum continues it.
+ * Call before forwarding the event. */
+static inline void @p@_next_scroll(@S@ *s, float points_per_unit, bool finger_down) {
+    s->scroll_known = true;
+    s->scroll_unit = points_per_unit;
+    s->scroll_down = finger_down;
+}
+
 static inline void @p@__scroll(@S@ *s, double dx, double dy, double now) {
-    if (dx == 0 && dy == 0) return;
-    bool fresh = s->scroll_kind == 0 || now < s->scroll_at || now - s->scroll_at > @M@__GAP;
-    int kind = 1;
+    bool known = s->scroll_known;
+    bool down = known && s->scroll_down;
+    s->scroll_known = false;
+    if (!down && dx == 0 && dy == 0) return;
+    bool fresh = down || s->scroll_kind == 0 || now < s->scroll_at || now - s->scroll_at > @M@__GAP;
+    bool scaled = s->wayland;
 #if defined(__APPLE__)
-    if (dx != (double)(long long)dx || dy != (double)(long long)dy || (!fresh && s->scroll_kind == 2)) kind = 2;
+    scaled = true;
 #endif
-    if (fresh || kind != s->scroll_kind) s->scroll_owed = true;
+    float points = 0;
+    if (known) points = s->scroll_unit;
+    else if (scaled && (dx != (double)(long long)dx || dy != (double)(long long)dy ||
+                        (!fresh && s->scroll_kind == 2))) points = 10;
+    int kind = points > 0 ? 2 : 1;
+    if (fresh || kind != s->scroll_kind) {
+        s->scroll_owed = true;
+        s->lock_live = false;
+    }
     s->scroll_kind = kind;
     s->scroll_at = now;
+    if (dx == 0 && dy == 0) return;
     float px = (float)dx, py = (float)dy;
     if (kind == 2) {
-        float unit = 10.0f / @p@__unit(s);
+        float unit = points / @p@__unit(s);
         px *= unit;
         py *= unit;
         @p@__lock(s, &px, &py, now);
@@ -382,6 +394,8 @@ const C_POINTER_FIELDS: &str = r#"    /* The pointer, logical px. */
     int scroll_kind;
     double scroll_at;
     bool scroll_owed;
+    bool scroll_known, scroll_down;
+    float scroll_unit;
     /* A swipe's axis lock: 0 undecided, 1 x, 2 y. */
     int lock_axis;
     bool lock_live;
@@ -499,17 +513,17 @@ static inline void kui_glfw_key(KuiCtx *ctx, int key, int scancode, int action, 
     kui_input_modifiers(ctx, kmods & (KUI_KMOD_SHIFT | KUI_KMOD_CTRL | KUI_KMOD_ALT | KUI_KMOD_SUPER));
     kmods |= location;
     bool types = physical[1] == '\0' || strcmp(physical, "space") == 0;
-    char code[8];
     const char *layout = glfwGetKeyName(key, scancode);
-    if (layout && kui_glfw__one_char(layout)) {{
-        types = true;
-    }} else {{
-        layout = physical;
-    }}
-    size_t n = strlen(layout);
-    memcpy(code, layout, n + 1);
+    bool character = layout && kui_glfw__one_char(layout);
+    const char *code = character ? layout : physical;
+    types |= character;
     bool upper = ((mods & GLFW_MOD_SHIFT) != 0) != ((mods & GLFW_MOD_CAPS_LOCK) != 0);
-    if (upper && n == 1 && code[0] >= 'a' && code[0] <= 'z') code[0] = (char)(code[0] - 32);
+    char shifted[2];
+    if (upper && code[0] >= 'a' && code[0] <= 'z' && code[1] == '\0') {{
+        shifted[0] = (char)(code[0] - 'a' + 'A');
+        shifted[1] = '\0';
+        code = shifted;
+    }}
     KuiStr none = {{NULL, 0}};
     if (action == GLFW_RELEASE) {{
         kui_input_release(ctx, kui__cstr(code), kui__cstr(physical), kmods);
@@ -577,25 +591,12 @@ const GLFW_POINTER_HEAD: &str = r#"
  * left, right and middle are kui's primary, secondary and middle, and its
  * button n past them kui's n (KUI_MOUSE_OTHER + n - 3).
  *
- * Scroll: GLFW's deltas are a wheel's lines (Windows, X11: 1.0 a notch, a
- * high-resolution wheel's fractions between) and go to kui_input_wheel,
- * whose whole notches glide - except on macOS, where GLFW hands a device
- * with precise deltas (a trackpad, a Magic Mouse) as its points scaled by
- * 0.1 (cocoa_window.m's scrollWheel:) and says nothing of which it was. A
- * wheel's deltas come whole there, so a delta with a fraction, or one in a
- * gesture that had one, is a swipe's: ten times it goes to
- * kui_input_scroll_gesture, held to the axis the swipe started on. A
- * gesture begins, as kui_run's do, on the first event, after a pause of
- * 0.2 s, when lines turn to points or back, and for a wheel when the
- * pointer moved since its last notch.
- *
- * What GLFW does not report, this cannot follow: it has no touch phase,
- * so a finger put down while the last swipe still glides continues that
- * gesture until a pause (kui_run begins a new one), and the pointer moving
- * never ends a swipe's gesture, as it would a smooth-scrolling mouse's
- * there. On macOS a swipe whose first delta happens to be whole is read
- * as a notch. On Wayland GLFW hands a swipe's pixels over 10 too, which
- * read as lines: four times as far as the swipe went.
+ * Scroll: call kui_glfw_next_scroll before a callback when the host
+ * knows the source and finger phase. Without metadata, macOS and
+ * Wayland (set wayland = true) treat a fractional delta and subsequent
+ * deltas within 0.2 s as points divided by ten. A whole first delta is
+ * ambiguous and starts as a wheel notch. A new touch during momentum
+ * needs an explicit boundary. Windows and X11 default to wheel lines.
  *
  * Time: glfwGetTime(), unless KUI_GLFW_TIME() names another clock in
  * seconds before this header is included (a test does). */
@@ -614,6 +615,8 @@ typedef struct KuiGlfw {
      * host that scales its UI by glfwGetWindowContentScale sets that
      * scale here. */
     float coord_scale;
+    /* Set on a Wayland connection to infer swipes from fractional deltas. */
+    bool wayland;
     /* The rest is the helpers' own. */
 "#;
 
@@ -806,25 +809,34 @@ fn sdl3_h(rows: &[Row]) -> String {
     let mut o = String::new();
     let _ = write!(
         o,
-        r#"/* kui_sdl3.h - SDL3's keys and pointer as kui's (backlog F239, F265).
+        r#"/* kui_sdl3.h - SDL3's keys, composition and pointer (F239, F265, F271).
  * {GENERATED}
  *
- * Include after <SDL3/SDL.h> and "kui.h". Header-only: libkui_ffi knows
- * no window library, so nothing here is in it, and nothing here calls SDL.
+ * Include after <SDL3/SDL.h> and "kui.h". Only the optional candidate
+ * placement helper calls SDL. Before SDL_Init, tell SDL that kui renders
+ * the composition and leave the candidate list to the system:
  *
- * Every event it knows - keys, text, the pointer and the wheel - in one
- * call, on state the host owns (the pointer half, below):
+ *     SDL_SetHint(SDL_HINT_IME_IMPLEMENTED_UI, "composition");
+ *
+ * Forward all events, including key presses and window focus loss, so
+ * the helper can distinguish cancellation from a commit:
  *
  *     static KuiSdl3 input;
  *     input.ctx = ui;
+ *     input.window = SDL_GetWindowID(window);
  *     SDL_StartTextInput(window);
  *     while (SDL_PollEvent(&ev)) kui_sdl3_event(&input, &ev);
+ *     // After each kui_frame_finish on the main thread:
+ *     kui_sdl3_set_text_input_area(&input, window);
  *
- * Keys, by hand:
+ * Keys for a stock editor, by hand. For a custom editor, use
+ * kui_sdl3_event so a TEXT_INPUT during composition reaches the key sink
+ * through kui_input_commit.
  *
  *     SDL_StartTextInput(window);
  *     switch (ev.type) {{
  *     case SDL_EVENT_KEY_DOWN: case SDL_EVENT_KEY_UP: kui_sdl3_key(ui, &ev.key); break;
+ *     case SDL_EVENT_TEXT_EDITING: kui_sdl3_editing(ui, &ev.edit); break;
  *     case SDL_EVENT_TEXT_INPUT: kui_sdl3_text(ui, &ev.text); break;
  *     }}
  *
@@ -892,34 +904,38 @@ static inline void kui_sdl3_key(KuiCtx *ctx, const SDL_KeyboardEvent *e) {{
     kui_input_modifiers(ctx, kmods & (KUI_KMOD_SHIFT | KUI_KMOD_CTRL | KUI_KMOD_ALT | KUI_KMOD_SUPER));
     kmods |= location;
     bool types = physical[1] == '\0' || strcmp(physical, "space") == 0;
-    char code[8];
+    const char *code = physical;
+    char utf8[5];
     uint32_t k = (uint32_t)e->key;
     size_t n = 0;
     if ((k & SDLK_SCANCODE_MASK) == 0 && k > 0x20 && k != 0x7f && k < 0x110000) {{
         /* The layout's character, UTF-8. */
         if (k < 0x80) {{
-            code[n++] = (char)k;
+            utf8[n++] = (char)k;
         }} else if (k < 0x800) {{
-            code[n++] = (char)(0xc0 | (k >> 6));
-            code[n++] = (char)(0x80 | (k & 0x3f));
+            utf8[n++] = (char)(0xc0 | (k >> 6));
+            utf8[n++] = (char)(0x80 | (k & 0x3f));
         }} else if (k < 0x10000) {{
-            code[n++] = (char)(0xe0 | (k >> 12));
-            code[n++] = (char)(0x80 | ((k >> 6) & 0x3f));
-            code[n++] = (char)(0x80 | (k & 0x3f));
+            utf8[n++] = (char)(0xe0 | (k >> 12));
+            utf8[n++] = (char)(0x80 | ((k >> 6) & 0x3f));
+            utf8[n++] = (char)(0x80 | (k & 0x3f));
         }} else {{
-            code[n++] = (char)(0xf0 | (k >> 18));
-            code[n++] = (char)(0x80 | ((k >> 12) & 0x3f));
-            code[n++] = (char)(0x80 | ((k >> 6) & 0x3f));
-            code[n++] = (char)(0x80 | (k & 0x3f));
+            utf8[n++] = (char)(0xf0 | (k >> 18));
+            utf8[n++] = (char)(0x80 | ((k >> 12) & 0x3f));
+            utf8[n++] = (char)(0x80 | ((k >> 6) & 0x3f));
+            utf8[n++] = (char)(0x80 | (k & 0x3f));
         }}
-        code[n] = '\0';
+        utf8[n] = '\0';
+        code = utf8;
         types = true;
-    }} else {{
-        n = strlen(physical);
-        memcpy(code, physical, n + 1);
     }}
     bool upper = ((e->mod & SDL_KMOD_SHIFT) != 0) != ((e->mod & SDL_KMOD_CAPS) != 0);
-    if (upper && n == 1 && code[0] >= 'a' && code[0] <= 'z') code[0] = (char)(code[0] - 32);
+    char shifted[2];
+    if (upper && code[0] >= 'a' && code[0] <= 'z' && code[1] == '\0') {{
+        shifted[0] = (char)(code[0] - 'a' + 'A');
+        shifted[1] = '\0';
+        code = shifted;
+    }}
     KuiStr none = {{NULL, 0}};
     if (!e->down) {{
         kui_input_release(ctx, kui__cstr(code), kui__cstr(physical), kmods);
@@ -947,6 +963,28 @@ static inline void kui_sdl3_text(KuiCtx *ctx, const SDL_TextInputEvent *e) {{
 
 /// kui_sdl3.h's pointer half, up to the state's shared fields.
 const SDL3_POINTER_HEAD: &str = r#"
+/* SDL counts UTF-8 characters. Advance from a byte boundary, stopping at
+ * the end even if the input method overstates the selection length. */
+static inline uint32_t kui_sdl3__advance(KuiStr text, uint32_t at, int count) {
+    while (count > 0 && at < text.len) {
+        do { at++; } while (at < text.len && (text.ptr[at] & 0xc0) == 0x80);
+        count--;
+    }
+    return at;
+}
+
+/* SDL_EVENT_TEXT_EDITING (F271). Empty text cancels the preview. An
+ * unspecified length leaves a caret at the reported start. */
+static inline void kui_sdl3_editing(KuiCtx *ctx, const SDL_TextEditingEvent *e) {
+    KuiStr text = kui__cstr(e->text ? e->text : "");
+    uint32_t start = UINT32_MAX, end = UINT32_MAX;
+    if (text.len && text.len < UINT32_MAX && e->start >= 0) {
+        start = kui_sdl3__advance(text, 0, e->start);
+        end = kui_sdl3__advance(text, start, e->length);
+    }
+    kui_input_preedit(ctx, text, start, end);
+}
+
 /* -- The pointer (backlog F265) ------------------------------------------
  *
  * The cursor, the window's edge, the buttons and the wheel, sent the way
@@ -967,32 +1005,22 @@ const SDL3_POINTER_HEAD: &str = r#"
  * right and middle are kui's primary, secondary and middle, X1 and X2 kui's
  * KUI_MOUSE_OTHER and the one after it.
  *
- * Scroll: SDL's deltas are a wheel's lines (Windows, X11 and Wayland:
- * 1.0 a notch, a high-resolution wheel's fractions between) and go to
- * kui_input_wheel, whose whole notches glide - except on macOS, where SDL
- * 3.4 hands a device with precise deltas (a trackpad, a Magic Mouse) as
- * its points scaled by 0.1 (SDL_cocoamouse.m's Cocoa_HandleMouseWheel)
- * and says nothing of which it was. A wheel's deltas come whole there, so
- * a delta with a fraction, or one in a gesture that had one, is a
- * swipe's: ten times it goes to kui_input_scroll_gesture, held to the axis
- * the swipe started on. A gesture begins, as kui_run's do, on the first
- * event, after a pause of 0.2 s by the events' timestamps, when lines turn
- * to points or back, and for a wheel when the pointer moved since its last
- * notch. SDL's x is positive to the right and kui's, as winit's and
- * GLFW's, to the left, so it is turned; `direction` is not read, the
- * deltas being the content's way already.
- *
- * What SDL does not report, this cannot follow: it has no touch phase,
- * so a finger put down while the last swipe still glides continues that
- * gesture until a pause (kui_run begins a new one), and the pointer moving
- * never ends a swipe's gesture, as it would a smooth-scrolling mouse's
- * there. On macOS a swipe whose first delta happens to be whole is read
- * as a notch. On Wayland a swipe's pixels arrive over 10 as well, which
- * read as lines: four times as far as the swipe went. IME composition
- * (SDL_EVENT_TEXT_EDITING) is not forwarded. */
+ * Scroll: call kui_sdl3_next_scroll before a callback when the host
+ * knows the source and finger phase. Without metadata, macOS and
+ * Wayland (set wayland = true) treat a fractional delta and subsequent
+ * deltas within 0.2 s as points divided by ten. A whole first delta is
+ * ambiguous and starts as a wheel notch. A new touch during momentum
+ * needs an explicit boundary. Windows and X11 default to wheel lines.
+ * SDL x is positive to the right, so the helper reverses x. Both axes
+ * already follow the content direction. */
 
-/* What the pointer helpers keep. Zero it, set ctx, and keep it as long as
- * events come for it. */
+/* Cocoa and Windows can send an empty preview just before TEXT_INPUT.
+ * A new key press after the clear means ordinary typing has resumed. */
+typedef enum KuiSdl3Composition {
+    KUI_SDL3_IDLE, KUI_SDL3_PREVIEW, KUI_SDL3_CLEARED
+} KuiSdl3Composition;
+
+/* Zero it, set ctx, and keep it as long as events come for it. */
 typedef struct KuiSdl3 {
     KuiCtx *ctx;
     /* SDL's window coordinates in one of kui's logical px; 0 is 1. They
@@ -1004,12 +1032,31 @@ typedef struct KuiSdl3 {
     float coord_scale;
     /* The window whose events kui_sdl3_event forwards; 0 is every one. */
     SDL_WindowID window;
+    /* Set on a Wayland connection to infer swipes from fractional deltas. */
+    bool wayland;
     /* The rest is the helpers' own. */
+    KuiSdl3Composition composition;
 "#;
 
 /// kui_sdl3.h's pointer helpers and kui_sdl3_event, after the shared
 /// rules.
 const SDL3_POINTER: &str = r#"
+/* Call on the main thread after each frame. SDL expects window units,
+ * with the cursor relative to the area's left edge. Clear the previous
+ * area when the caret disappears. */
+static inline bool kui_sdl3_set_text_input_area(const KuiSdl3 *s, SDL_Window *window) {
+    if (s->window && SDL_GetWindowID(window) != s->window) return false;
+    KuiCaretRect caret;
+    caret.size = sizeof(caret);
+    if (!kui_ime_rect(s->ctx, &caret)) return SDL_SetTextInputArea(window, NULL, 0);
+    float unit = kui_sdl3__unit(s);
+    SDL_Rect area = {(int)(caret.x * unit), (int)(caret.y * unit),
+                     (int)(caret.w * unit), (int)(caret.h * unit)};
+    if (area.w < 1) area.w = 1;
+    if (area.h < 1) area.h = 1;
+    return SDL_SetTextInputArea(window, &area, 0);
+}
+
 /* An SDL_EVENT_MOUSE_MOTION, into kui. */
 static inline void kui_sdl3_cursor(KuiSdl3 *s, const SDL_MouseMotionEvent *e) {
     float unit = kui_sdl3__unit(s);
@@ -1046,20 +1093,40 @@ static inline bool kui_sdl3__ours(const KuiSdl3 *s, SDL_WindowID window) {
     return s->window == 0 || window == s->window;
 }
 
-/* Every event kind above, into kui: keys, text, the pointer, the wheel and
- * the pointer leaving the window. True when it was one of those, for this
- * state's window - not whether kui wanted it, which kui_pointer_wants and
- * kui_keyboard_wants say. */
+/* Forward events for this state's window. A loss of window focus cancels
+ * a composition. True when handled, regardless of kui_pointer_wants or
+ * kui_keyboard_wants. */
 static inline bool kui_sdl3_event(KuiSdl3 *s, const SDL_Event *e) {
     switch (e->type) {
     case SDL_EVENT_KEY_DOWN:
     case SDL_EVENT_KEY_UP:
         if (!kui_sdl3__ours(s, e->key.windowID)) return false;
+        if (e->type == SDL_EVENT_KEY_DOWN && s->composition == KUI_SDL3_CLEARED)
+            s->composition = KUI_SDL3_IDLE;
         kui_sdl3_key(s->ctx, &e->key);
         return true;
     case SDL_EVENT_TEXT_INPUT:
         if (!kui_sdl3__ours(s, e->text.windowID)) return false;
-        kui_sdl3_text(s->ctx, &e->text);
+        /* A key sink already heard ordinary typing in the key event.
+         * Only the result of a composition needs its own text event. */
+        if (s->composition != KUI_SDL3_IDLE && e->text.text && e->text.text[0]) {
+            s->composition = KUI_SDL3_IDLE;
+            kui_input_commit(s->ctx, kui__cstr(e->text.text));
+        } else {
+            kui_sdl3_text(s->ctx, &e->text);
+        }
+        return true;
+    case SDL_EVENT_TEXT_EDITING:
+        if (!kui_sdl3__ours(s, e->edit.windowID)) return false;
+        if (e->edit.text && e->edit.text[0]) s->composition = KUI_SDL3_PREVIEW;
+        else if (s->composition == KUI_SDL3_PREVIEW) s->composition = KUI_SDL3_CLEARED;
+        kui_sdl3_editing(s->ctx, &e->edit);
+        return true;
+    case SDL_EVENT_WINDOW_FOCUS_LOST:
+        if (!kui_sdl3__ours(s, e->window.windowID) || s->composition == KUI_SDL3_IDLE) return false;
+        if (s->composition == KUI_SDL3_PREVIEW)
+            kui_input_preedit(s->ctx, kui__cstr(""), UINT32_MAX, UINT32_MAX);
+        s->composition = KUI_SDL3_IDLE;
         return true;
     case SDL_EVENT_MOUSE_MOTION:
         if (!kui_sdl3__ours(s, e->motion.windowID)) return false;
@@ -1098,6 +1165,8 @@ const ODIN_POINTER_FIELDS: &str = r#"	// The pointer, logical px.
 	scroll_kind: int,
 	scroll_at:   f64,
 	scroll_owed: bool,
+	scroll_known, scroll_down: bool,
+	scroll_unit: f32,
 	// A swipe's axis lock: 0 undecided, 1 x, 2 y.
 	lock_axis:   int,
 	lock_live:   bool,
@@ -1183,26 +1252,40 @@ lock :: proc(s: ^State, dx, dy: ^f32, now: f64) {
 	}
 }
 
-// One scroll event at `now` seconds, in the library's units (+y up). A
-// gesture begins - and picks the scroller the rest go to - on the first
-// event, after a pause, when the kind changes, and for a wheel when the
-// pointer moved since its last notch. Lines go to kui.input_wheel, whose
-// whole notches glide; on macOS a swipe's points (the library's 0.1
-// undone) go to kui.input_scroll_gesture, held to their axis.
+// Supply metadata for one callback. Use 0 for wheel lines, 10 for
+// precise Cocoa or continuous Wayland deltas divided by ten and 1 for
+// raw window points. Only a new contact sets finger_down, never momentum.
+next_scroll :: proc(s: ^State, points_per_unit: f32, finger_down: bool) {
+	s.scroll_known = true
+	s.scroll_unit = points_per_unit
+	s.scroll_down = finger_down
+}
+
 @(private)
 scroll :: proc(s: ^State, dx, dy: f64, now: f64) {
-	if dx == 0 && dy == 0 do return
-	fresh := s.scroll_kind == 0 || now < s.scroll_at || now - s.scroll_at > GAP
-	kind := 1
-	when ODIN_OS == .Darwin {
-		if dx != f64(i64(dx)) || dy != f64(i64(dy)) || (!fresh && s.scroll_kind == 2) do kind = 2
+	known := s.scroll_known
+	down := known && s.scroll_down
+	s.scroll_known = false
+	if !down && dx == 0 && dy == 0 do return
+	fresh := down || s.scroll_kind == 0 || now < s.scroll_at || now - s.scroll_at > GAP
+	scaled := ODIN_OS == .Darwin || s.wayland
+	points: f32
+	if known {
+		points = s.scroll_unit
+	} else if scaled && (dx != f64(i64(dx)) || dy != f64(i64(dy)) || (!fresh && s.scroll_kind == 2)) {
+		points = 10
 	}
-	if fresh || kind != s.scroll_kind do s.scroll_owed = true
+	kind := 2 if points > 0 else 1
+	if fresh || kind != s.scroll_kind {
+		s.scroll_owed = true
+		s.lock_live = false
+	}
 	s.scroll_kind = kind
 	s.scroll_at = now
+	if dx == 0 && dy == 0 do return
 	px, py := f32(dx), f32(dy)
 	if kind == 2 {
-		u := 10 / unit(s)
+		u := points / unit(s)
 		px *= u
 		py *= u
 		lock(s, &px, &py, now)
@@ -1371,16 +1454,11 @@ const ODIN_GLFW_POINTER_HEAD: &str = r#"
 // round again - kui_run's rule. Every button goes through
 // kui.input_mouse_button, GLFW's button n as kui's n.
 //
-// Scroll: GLFW's deltas are a wheel's lines, to kui.input_wheel - except
-// on macOS, where GLFW hands a device with precise deltas (a trackpad) as
-// its points scaled by 0.1 and a wheel's whole: there a delta with a
-// fraction, or one in a gesture that had one, goes ten times over to
-// kui.input_scroll_gesture, held to its axis. A gesture begins, as
-// kui_run's do, on the first event, after a pause of 0.2 s, when lines
-// turn to points or back, and for a wheel when the pointer moved. GLFW
-// reports no touch phase, so a finger put down mid-glide continues the
-// glide's gesture until a pause; kui_glfw.h says the rest of what it
-// cannot follow.
+// Scroll: call next_scroll before forwarding a known event. Otherwise
+// macOS and opt-in Wayland infer a swipe from a fraction, keeping that
+// choice for 0.2 s between events. A whole first delta looks like a wheel,
+// and a new finger during momentum needs an explicit boundary. Windows
+// and X11 default to wheel lines.
 
 // What the pointer procs keep. Zero it, set ui, and keep it as long as the
 // window sends to it.
@@ -1392,6 +1470,8 @@ State :: struct {
 	// and X11 they are pixels: a host that scales its UI by
 	// glfw.GetWindowContentScale sets that scale here.
 	coord_scale: f32,
+	// Set on a Wayland connection to infer swipes from fractional deltas.
+	wayland: bool,
 	// The rest is the procs' own.
 "#;
 
@@ -1591,24 +1671,31 @@ fn sdl3_odin(rows: &[Row]) -> String {
     let mut o = String::new();
     let _ = write!(
         o,
-        r#"// SDL3's keys and pointer as kui's (backlog F239, F265).
+        r#"// SDL3's keys, composition and pointer (F239, F265, F271).
 // {ODIN_GENERATED}
 //
-// A package of its own, so importing kui links no SDL. Every event it
-// knows - keys, text, the pointer and the wheel - in one call, on state
-// the host owns (the pointer half, below):
+// A package of its own, so importing kui links no SDL. Forward all events,
+// including key presses and window focus loss, so the helper can
+// distinguish cancellation from a commit:
 //
 //     import kui_sdl3 "kui/sdl3"
+//     // Before sdl.Init, let kui draw composition and the OS show candidates.
+//     _ = sdl.SetHint(sdl.HINT_IME_IMPLEMENTED_UI, "composition")
 //     @(static) input: kui_sdl3.State
 //     input.ui = ui
-//     sdl.StartTextInput(window)
-//     for sdl.PollEvent(&ev) do kui_sdl3.on_event(&input, &ev)
+//     input.window = sdl.GetWindowID(window)
+//     _ = sdl.StartTextInput(window)
+//     for sdl.PollEvent(&ev) do _ = kui_sdl3.on_event(&input, &ev)
+//     // After each frame on the main thread:
+//     _ = kui_sdl3.set_text_input_area(&input, window)
 //
-// Keys, by hand:
+// Keys for a stock editor, by hand. For a custom editor, use on_event
+// so a TEXT_INPUT during composition reaches the sink via kui.input_commit.
 //
-//     sdl.StartTextInput(window)
+//     _ = sdl.StartTextInput(window)
 //     #partial switch ev.type {{
 //     case .KEY_DOWN, .KEY_UP: kui_sdl3.on_key(ui, &ev.key)
+//     case .TEXT_EDITING: kui_sdl3.on_editing(ui, &ev.edit)
 //     case .TEXT_INPUT: kui_sdl3.on_text(ui, &ev.text)
 //     }}
 //
@@ -1718,6 +1805,27 @@ on_text :: proc(ui: ^kui.Ui, e: ^sdl.TextInputEvent) {{
 
 /// kui/sdl3's pointer half, up to the state's shared fields.
 const ODIN_SDL3_POINTER_HEAD: &str = r#"
+// SDL counts UTF-8 characters. Clamp positions to the end of the string.
+@(private)
+advance :: proc(text: string, at: int, count: i32) -> int {
+	if count <= 0 do return at
+	end := utf8.rune_offset(text, int(count), at)
+	return end < 0 ? len(text) : end
+}
+
+// TEXT_EDITING (F271). Empty text cancels the preview. An unspecified
+// length leaves a caret at the reported start.
+on_editing :: proc(ui: ^kui.Ui, e: ^sdl.TextEditingEvent) {
+	text := e.text == nil ? "" : string(e.text)
+	if len(text) == 0 || u64(len(text)) >= 0xffffffff || e.start < 0 {
+		kui.input_preedit(ui, text, 0xffffffff, 0xffffffff)
+		return
+	}
+	start := advance(text, 0, e.start)
+	end := advance(text, start, e.length)
+	kui.input_preedit(ui, text, u32(start), u32(end))
+}
+
 // -- The pointer (backlog F265) ---------------------------------------------
 //
 // The cursor, the window's edge, the buttons and the wheel, sent the way
@@ -1731,20 +1839,13 @@ const ODIN_SDL3_POINTER_HEAD: &str = r#"
 // left, right and middle are kui's primary, secondary and middle, X1 and
 // X2 kui's .Other and the one after it.
 //
-// Scroll: SDL's deltas are a wheel's lines, to kui.input_wheel - except on
-// macOS, where SDL hands a device with precise deltas (a trackpad) as its
-// points scaled by 0.1 and a wheel's whole: there a delta with a fraction,
-// or one in a gesture that had one, goes ten times over to
-// kui.input_scroll_gesture, held to its axis. A gesture begins, as
-// kui_run's do, on the first event, after a pause of 0.2 s by the events'
-// timestamps, when lines turn to points or back, and for a wheel when the
-// pointer moved. SDL's x is positive to the right and kui's to the left,
-// so it is turned. SDL reports no touch phase, so a finger put down
-// mid-glide continues the glide's gesture until a pause; kui_sdl3.h says
-// the rest of what it cannot follow.
+// Scroll: call next_scroll before forwarding a known event. Otherwise
+// macOS and opt-in Wayland infer a swipe from a fraction, keeping that
+// choice for 0.2 s between events. A whole first delta looks like a wheel,
+// and a new finger during momentum needs an explicit boundary. Windows
+// and X11 default to wheel lines. SDL's x is reversed for kui.
 
-// What the pointer procs keep. Zero it, set ui, and keep it as long as
-// events come for it.
+// Zero it, set ui, and keep it as long as events come for it.
 State :: struct {
 	ui:          ^kui.Ui,
 	// SDL's window coordinates in one of kui's logical px; 0 is 1. They are
@@ -1755,11 +1856,32 @@ State :: struct {
 	coord_scale: f32,
 	// The window whose events on_event forwards; 0 is every one.
 	window:      sdl.WindowID,
+	// Set on a Wayland connection to infer swipes from fractional deltas.
+	wayland: bool,
 	// The rest is the procs' own.
+	// Cocoa and Windows can clear the preview just before TEXT_INPUT.
+	// A new press after the clear means ordinary typing has resumed.
+	composition: enum {Idle, Preview, Cleared},
 "#;
 
 /// kui/sdl3's pointer procs and on_event, after the shared rules.
 const ODIN_SDL3_POINTER: &str = r#"
+// Call on the main thread after each frame. SDL expects window units,
+// with the cursor relative to the area's left edge.
+set_text_input_area :: proc(s: ^State, window: ^sdl.Window) -> bool {
+	if s.window != 0 && sdl.GetWindowID(window) != s.window do return false
+	caret, ok := kui.ime_rect(s.ui)
+	if !ok do return sdl.SetTextInputArea(window, nil, 0)
+	u := unit(s)
+	area := sdl.Rect {
+		x = i32(caret.x * u),
+		y = i32(caret.y * u),
+		w = max(1, i32(caret.w * u)),
+		h = max(1, i32(caret.h * u)),
+	}
+	return sdl.SetTextInputArea(window, &area, 0)
+}
+
 // A MOUSE_MOTION, into kui.
 on_cursor :: proc(s: ^State, e: ^sdl.MouseMotionEvent) {
 	u := unit(s)
@@ -1805,18 +1927,36 @@ ours :: proc(s: ^State, window: sdl.WindowID) -> bool {
 	return s.window == 0 || window == s.window
 }
 
-// Every event kind above, into kui: keys, text, the pointer, the wheel and
-// the pointer leaving the window. True when it was one of those, for this
-// state's window - not whether kui wanted it, which kui.pointer_wants and
-// kui.keyboard_wants say.
+// Forward events for this state's window. A loss of window focus cancels
+// a composition. True when handled, regardless of kui.pointer_wants or
+// kui.keyboard_wants.
 on_event :: proc(s: ^State, e: ^sdl.Event) -> bool {
 	#partial switch e.type {
 	case .KEY_DOWN, .KEY_UP:
 		if !ours(s, e.key.windowID) do return false
+		if e.type == .KEY_DOWN && s.composition == .Cleared do s.composition = .Idle
 		on_key(s.ui, &e.key)
 	case .TEXT_INPUT:
 		if !ours(s, e.text.windowID) do return false
-		on_text(s.ui, &e.text)
+		// A sink hears ordinary typing through the key event.
+		if s.composition != .Idle && e.text.text != nil && len(e.text.text) > 0 {
+			s.composition = .Idle
+			kui.input_commit(s.ui, string(e.text.text))
+		} else {
+			on_text(s.ui, &e.text)
+		}
+	case .TEXT_EDITING:
+		if !ours(s, e.edit.windowID) do return false
+		if e.edit.text != nil && len(e.edit.text) > 0 {
+			s.composition = .Preview
+		} else if s.composition == .Preview {
+			s.composition = .Cleared
+		}
+		on_editing(s.ui, &e.edit)
+	case .WINDOW_FOCUS_LOST:
+		if !ours(s, e.window.windowID) || s.composition == .Idle do return false
+		if s.composition == .Preview do kui.input_preedit(s.ui, "", 0xffffffff, 0xffffffff)
+		s.composition = .Idle
 	case .MOUSE_MOTION:
 		if !ours(s, e.motion.windowID) do return false
 		on_cursor(s, &e.motion)

@@ -290,7 +290,7 @@ fn memo(
 /// Declares a contribution slot at the cursor (ADR 0067, decisions 9–16):
 /// every component the loaded extensions contribute to `name` (a C
 /// plugin's `kui_ext_contributions`, a script's `contributes`) is placed
-/// here as siblings, in load order and then `order`, each an instance
+/// here as siblings by `order`, ties in load order, each an instance
 /// keyed by the slot (`key` in `props`, else `name`), its provider and its
 /// component. Each gets `props` (borrowed; NULL for none) — its `on*`
 /// entries are the messages the contributions' events arrive as, `from`
@@ -390,7 +390,92 @@ pub extern "C" fn kui_ctx_add_extension(ptr: *mut KuiCtx, namespace: KuiStr, pat
     })
 }
 
-/// Why the last [`kui_ctx_add_extension`] on this context said false.
+/// Count placements without drawing the slot or reserving its key.
+#[unsafe(no_mangle)]
+pub extern "C" fn kui_slot_contributors(ptr: *mut KuiCtx, name: KuiStr) -> usize {
+    guard(0, || {
+        let Some(c) = (unsafe { ctx(ptr) }) else {
+            return 0;
+        };
+        with_host_ui(c, |ui| ui.slot_contributors(&kstr(name)))
+    })
+}
+
+// The caller keeps these arrays and their strings alive for this call.
+// In particular, NULL + 0 is the ordinary way to clear contributions.
+unsafe fn extension_slice<'a, T>(ptr: *const T, count: usize) -> Result<&'a [T], String> {
+    if count == 0 {
+        return Ok(&[]);
+    }
+    if ptr.is_null() || count > isize::MAX as usize / std::mem::size_of::<T>() {
+        return Err("invalid extension array or count".into());
+    }
+    Ok(unsafe { std::slice::from_raw_parts(ptr, count) })
+}
+
+fn contributions(rows: &[KuiContribution]) -> Vec<kui_core::Contribution> {
+    rows.iter()
+        .map(|row| {
+            kui_core::Contribution::new(kstr(row.slot), kstr(row.component)).order(row.order)
+        })
+        .collect()
+}
+
+fn update_extensions(ptr: *mut KuiCtx, f: impl FnOnce(&mut KuiCtx) -> Result<(), String>) -> bool {
+    guard(false, || {
+        let Some(c) = (unsafe { ctx(ptr) }) else {
+            return false;
+        };
+        c.last_ext_error = f(c).err().unwrap_or_default();
+        c.last_ext_error.is_empty()
+    })
+}
+
+/// Register a second namespace over a loaded interpreter.
+#[unsafe(no_mangle)]
+pub extern "C" fn kui_ctx_share_extension(
+    ptr: *mut KuiCtx,
+    source: KuiStr,
+    namespace: KuiStr,
+    components: *const KuiStr,
+    component_count: usize,
+    rows: *const KuiContribution,
+    count: usize,
+) -> bool {
+    update_extensions(ptr, |c| {
+        if !c.host_ui.is_null() {
+            return Err("share an extension on its owning context before running the host".into());
+        }
+        let names = unsafe { extension_slice(components, component_count)? }
+            .iter()
+            .map(|&s| kstr(s).into_owned())
+            .collect();
+        let rows = contributions(unsafe { extension_slice(rows, count)? });
+        c.extensions
+            .share_extension(&kstr(source), &kstr(namespace), names, rows)
+            .map(|_| ())
+    })
+}
+
+/// Replace a provider's contributions on the owning context or in its
+/// host's view callback, which borrows the runner's registry.
+#[unsafe(no_mangle)]
+pub extern "C" fn kui_ctx_set_contributions(
+    ptr: *mut KuiCtx,
+    namespace: KuiStr,
+    rows: *const KuiContribution,
+    count: usize,
+) -> bool {
+    update_extensions(ptr, |c| {
+        if c.slot_name.is_some() {
+            return Err("only the host can replace an extension's contributions".into());
+        }
+        let rows = contributions(unsafe { extension_slice(rows, count)? });
+        with_host_ui(c, |ui| ui.set_contributions(&kstr(namespace), rows))
+    })
+}
+
+/// Why the last extension load, share or contribution update failed.
 /// False (and `out` untouched) when the last one succeeded, or when none
 /// has run. Borrowed until the next call on this context, like every other
 /// string this API hands back.
@@ -456,6 +541,62 @@ mod tests {
             ptr: s.as_ptr(),
             len: s.len(),
         }
+    }
+
+    #[test]
+    fn shared_providers_can_refresh_and_count_before_placement() {
+        let ctx = kui_ctx_new();
+        let path = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../kui-core/tests/fixtures/component/conf.lua"
+        );
+        assert!(kui_ctx_add_extension(ctx, ks("original"), ks(path)));
+        let name = ks("toolbar");
+        let provider = ks("other");
+        let card = ks("card");
+        let row = KuiContribution {
+            slot: name,
+            component: card,
+            order: -1,
+        };
+        assert_eq!(kui_slot_contributors(ctx, name), 0);
+        assert!(kui_ctx_share_extension(
+            ctx,
+            ks("original"),
+            provider,
+            &card,
+            1,
+            &row,
+            1
+        ));
+        assert_eq!(kui_ctx_extension_count(ctx), 2);
+        assert_eq!(kui_slot_contributors(ctx, name), 1);
+        let invalid = KuiContribution {
+            component: ks("unknown"),
+            ..row
+        };
+        assert!(!kui_ctx_set_contributions(ctx, provider, &invalid, 1));
+        let mut error = ks("");
+        assert!(kui_ctx_extension_error(ctx, &mut error));
+        assert!(kstr(error).contains("unknown"));
+        assert!(!kui_ctx_set_contributions(
+            ctx,
+            provider,
+            std::ptr::null(),
+            1
+        ));
+        assert_eq!(kui_slot_contributors(ctx, name), 1);
+        assert!(kui_ctx_set_contributions(ctx, ks("original"), &row, 1));
+        assert!(!kui_ctx_extension_error(ctx, &mut error));
+        assert_eq!(kui_slot_contributors(ctx, name), 2);
+        assert!(kui_ctx_set_contributions(
+            ctx,
+            provider,
+            std::ptr::null(),
+            0
+        ));
+        assert_eq!(kui_slot_contributors(ctx, name), 1);
+        kui_ctx_free(ctx);
     }
 
     /// A context that is not an extension's has no instance to read.

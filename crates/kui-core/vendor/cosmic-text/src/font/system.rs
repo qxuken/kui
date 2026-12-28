@@ -1,4 +1,5 @@
 // Modified for kui to embed this source as a private module.
+// Modified for kui to check nominal glyph coverage before preparing fallback faces.
 // Modified for kui to cache variable-weight ranges and check them on demand.
 // Modified for kui to share a validated catalog until a session edits it.
 use crate::cosmic_text::{Attrs, Font, FontMatchAttrs, HashMap, ShapeBuffer};
@@ -122,8 +123,24 @@ impl FontCachedCodepointSupportInfo {
     }
 }
 
+pub(crate) type Coverage = dyn Fn(&FaceInfo, char) -> bool + Send + Sync;
+
+pub(crate) fn cmap_may_cover(cmap: skrifa::raw::tables::cmap::Cmap<'_>, ch: char) -> Option<bool> {
+    use skrifa::raw::tables::cmap::CmapSubtable;
+    let (_, encoding, subtable) = cmap.best_subtable()?;
+    if encoding.is_symbol() || encoding.is_mac_roman() {
+        return None;
+    }
+    match subtable {
+        CmapSubtable::Format4(t) => Some(t.map_codepoint(ch as u32).is_some()),
+        CmapSubtable::Format12(t) => Some(t.map_codepoint(ch as u32).is_some()),
+        _ => None,
+    }
+}
+
 /// Access to the system fonts.
 pub struct FontSystem {
+    pub(crate) coverage: Option<Arc<Coverage>>,
     /// The locale of the system.
     locale: String,
 
@@ -227,6 +244,7 @@ impl FontSystem {
             db,
             monospace_font_ids,
             per_script_monospace_font_ids,
+            coverage: None,
             font_cache: HashMap::default(),
             font_matches_cache: HashMap::default(),
             font_weight_ranges: HashMap::default(),
@@ -264,6 +282,24 @@ impl FontSystem {
     /// Consume this [`FontSystem`] and return the locale and database.
     pub fn into_locale_and_db(self) -> (String, Arc<fontdb::Database>) {
         (self.locale, self.db)
+    }
+
+    pub(crate) fn may_cover(&self, id: fontdb::ID, ch: char) -> bool {
+        let Some(face) = self.db.face(id) else {
+            return false;
+        };
+        if let Some(coverage) = &self.coverage {
+            return coverage(face, ch);
+        }
+        // Bundled data is already available. Check the same nominal
+        // Unicode subtable as harfrust, leaving special encodings alone.
+        self.db
+            .with_face_data(id, |bytes, index| {
+                let font = skrifa::FontRef::from_index(bytes, index).ok()?;
+                cmap_may_cover(font.cmap().ok()?, ch)
+            })
+            .flatten()
+            .unwrap_or(true)
     }
 
     /// Get a font by its ID and weight.

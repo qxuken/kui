@@ -400,6 +400,8 @@ surface :: proc() -> bool {
 	check(kui.font_add(ui, junk[:]) == 0, "garbage is not a font")
 	check(kui.font_load_file(ui, "/nonexistent.ttf") == 0, "missing font file")
 	check(kui.font_load_dir(ui, "/nonexistent") == 0, "missing font dir")
+	face_count, loaded_names := kui.font_load_dir_with_families(ui, "/nonexistent")
+	check(face_count == 0 && len(loaded_names) == 0, "missing font dir has no family list")
 	check(kui.font_reload_system(ui) == 0, "a rescan with nothing installed since finds nothing")
 	{
 		fb := []kui.Font{kui.font_add_system(ui, "Menlo")}
@@ -416,6 +418,27 @@ surface :: proc() -> bool {
 	check(k.image != 0, "image_add")
 	k.sound = kui.sound_add(ui, junk[:])
 	check(k.sound != 0, "sound_add")
+
+	{
+		clock := kui.new_ui()
+		defer kui.free_ui(clock)
+		kui.set_time(clock, 1)
+		check(kui.timer_after(clock, "fire", 250, "old") && kui.next_frame_at(clock) == 1.25,
+		      "timer delay is in milliseconds")
+		check(kui.timer_at(clock, "fire", 1.5, "new") && kui.next_frame_at(clock) == 1.5,
+		      "replacing a timer moves its deadline")
+		check(kui.timer_next_frame(clock, "skip", "skip") && kui.timer_cancel(clock, "skip"),
+		      "cancel a next-frame timer")
+		kui.set_time(clock, 1.5)
+		kui.frame_begin(clock, 320, 240, 1)
+		kui.frame_finish(clock)
+		timer, fired := kui.poll_event(clock)
+		tag, _ := kui.as_string(kui.get(timer.payload, "tag"))
+		// The next poll releases the payload that owns tag.
+		check(fired && timer.event == "timer" && tag == "new", "the replacement fires")
+		_, more := kui.poll_event(clock)
+		check(!more, "no cancelled or repeated timer")
+	}
 
 	// Two frames on a clock: the second leaves the keyframes mid-flight.
 	kui.set_time(ui, 0)
@@ -1037,6 +1060,8 @@ surface :: proc() -> bool {
 	// nil context attaches nothing (a nil handle would on Linux, where
 	// AT-SPI takes none), and a detach with nothing attached is nothing.
 	check(!kui.access_attach(nil, nil), "access_attach refuses a nil context")
+	kui.access_window_state(ui, -12, 20, 800, 600, true)
+	kui.access_set_waker(ui, nil, nil)
 	kui.access_detach(ui)
 	kui.set_time(ui, 0.3)
 	kui.frame(ui, &k, surface_view, 800, 600, 2)
@@ -1665,6 +1690,9 @@ rest :: proc() {
 		check(kui.ctx_extension_count(ui) == 0, "ctx_extension_count")
 		_, ns_ok := kui.ctx_extension_namespace(ui, 1)
 		check(!ns_ok, "ctx_extension_namespace: nothing at origin 1")
+		check(kui.slot_contributors(ui, "empty") == 0, "preflight leaves an empty slot empty")
+		check(!kui.ctx_share_extension(ui, "missing", "other", nil), "cannot share a missing script")
+		check(!kui.ctx_set_contributions(ui, "missing", nil), "cannot refresh a missing provider")
 	}
 
 	// A float preset by name, the same four JSX and Lua reach; a typo places
@@ -1739,7 +1767,37 @@ memo_walk :: proc() -> bool {
 	return fails == 0
 }
 
+file_jobs :: proc() {
+	bytes := [3]u8{0, 255, 42}
+	ch := kui.channel_bytes(bytes[:])
+	defer kui.channel_free(ch)
+	view, ok := kui.channel_get_bytes(ch)
+	check(ok && len(view) == 3 && view[0] == 0 && view[1] == 255 && view[2] == 42, "binary channel")
+
+	files := kui.files_new()
+	defer kui.files_free(files)
+	request := struct {op, path: string}{"stat", "."}
+	id, err := kui.files_start(files, request)
+	check(id != 0 && err == nil, "accepted stat")
+	cancelled := kui.files_cancel(files, id)
+	check(kui.files_shutdown(files), "drained file service")
+	done, total, found := kui.files_progress(files, id)
+	check(found && done == 0 && total == 0, "stat progress")
+	got, result, data := kui.files_poll(files)
+	defer kui.value_free(result)
+	check(got == id && data == nil, "one stat reply")
+	text, _ := kui.as_string(kui.get(result, "code" if cancelled else "kind"))
+	check(text == ("cancelled" if cancelled else "dir"), "stat or cancellation")
+	rejected, failure := kui.files_start(files, request)
+	defer kui.value_free(failure)
+	code, _ := kui.as_string(kui.get(failure, "code"))
+	check(rejected == 0 && code == "closed", "post-shutdown rejection")
+	last, empty, none := kui.files_poll(files)
+	check(last == 0 && empty == nil && none == nil, "no duplicate or rejected reply")
+}
+
 main :: proc() {
+	file_jobs()
 	// --headless is what the test runner passes; the walk has no window
 	// either way.
 	ok := surface()

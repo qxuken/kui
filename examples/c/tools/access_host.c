@@ -4,10 +4,11 @@
  * kui_access_attach on the window's native handle. VoiceOver, or anything
  * else asking the platform, finds the two buttons and the checkbox by
  * name; a press from it is a click here, and its focus is kui's focus.
+ * Tab and Shift-Tab walk the controls with a screen reader listening.
  *
  *     cargo xtask cbuild          builds it where GLFW is found
  *     ./target/debug/access_host                      the window, until it is closed
- *     ./target/debug/access_host --seconds 30         or for 30 seconds
+ *     ./target/debug/access_host --seconds 30         or for 30 seconds, logging AT-SPI bounds and focus
  *     ./target/debug/access_host --check              attach and detach, and exit
  *
  * scripts/ax-host-audit.swift walks it with the macOS AX API, pressing and
@@ -26,6 +27,7 @@
 
 #define GLFW_INCLUDE_NONE
 #include <GLFW/glfw3.h>
+#include "kui_glfw.h"
 #if defined(__APPLE__)
 #define GLFW_EXPOSE_NATIVE_COCOA
 #include <GLFW/glfw3native.h>
@@ -45,6 +47,16 @@ static void *native_handle(GLFWwindow *win) {
     (void)win;
     return NULL;
 #endif
+}
+
+/* Safe on the AT-SPI worker. Let the main thread do all the work. */
+static void wake(void *user) {
+    (void)user;
+    glfwPostEmptyEvent();
+}
+
+static void on_key(GLFWwindow *win, int key, int scancode, int action, int mods) {
+    kui_glfw_key(glfwGetWindowUserPointer(win), key, scancode, action, mods);
 }
 
 typedef struct {
@@ -127,8 +139,11 @@ static int check_only(GLFWwindow *win) {
     Farm farm = {.focus = "none"};
     view(&farm, ui, 360, 200, 1);
     check(kui_access_attach(ui, native_handle(win)), "kui_access_attach takes the window");
+    kui_access_set_waker(ui, wake, NULL);
+    kui_access_window_state(ui, -50, 10, 360, 200, false);
     check(kui_owed(ui) == 0, "and owes nothing while nobody asks");
     view(&farm, ui, 360, 200, 1);
+    kui_access_set_waker(ui, NULL, NULL);
     kui_access_detach(ui);
     check(kui_access_attach(ui, native_handle(win)), "a detached window takes a bridge again");
     KuiCtx *other = kui_ctx_new();
@@ -180,27 +195,53 @@ int main(int argc, char **argv) {
         fprintf(stderr, "access_host: kui_access_attach refused the window\n");
         return 100;
     }
+    kui_access_set_waker(ui, wake, NULL);
+    glfwSetWindowUserPointer(win, ui);
+    glfwSetKeyCallback(win, on_key);
     glfwShowWindow(win);
     printf("attached\n");
     fflush(stdout);
 
     double end = seconds > 0 ? glfwGetTime() + seconds : 0;
-    while (!glfwWindowShouldClose(win) && (end == 0 || glfwGetTime() < end)) {
-        /* Asleep until something happens: input, or a screen reader's ask,
-         * which wakes this wait on macOS and Windows. On Linux the ask
-         * arrives on the bridge's own thread, so the wait is bounded. */
-        double wait = end > 0 ? end - glfwGetTime() : 1.0;
+    bool first = true;
 #if !defined(__APPLE__) && !defined(_WIN32)
-        if (wait > 0.1) wait = 0.1;
+    int last_x = 0, last_y = 0, last_w = 0, last_h = 0;
+    bool last_focused = false;
 #endif
-        if (kui_owed(ui)) glfwPollEvents();
+    while (!glfwWindowShouldClose(win) && (end == 0 || glfwGetTime() < end)) {
+        /* Sleep until input or a screen reader's ask. The only timeout
+         * is the optional --seconds deadline. */
+        double wait = end - glfwGetTime();
+        if (first || kui_owed(ui)) glfwPollEvents();
+        else if (end == 0) glfwWaitEvents();
         else if (wait > 0) glfwWaitEventsTimeout(wait);
 
         int fw, fh, ww, wh;
         glfwGetFramebufferSize(win, &fw, &fh);
         glfwGetWindowSize(win, &ww, &wh);
         float scale = ww > 0 ? (float)fw / (float)ww : 1;
-        kui_env_set(ui, 0, glfwGetWindowAttrib(win, GLFW_FOCUSED));
+        bool focused = glfwGetWindowAttrib(win, GLFW_FOCUSED);
+        kui_env_set(ui, 0, focused);
+#if !defined(__APPLE__) && !defined(_WIN32)
+        /* X11 gives the client origin in physical pixels. Wayland keeps
+         * screen positions private. GLFW 3.4 added platform detection. */
+        int x = 0, y = 0;
+#ifdef GLFW_PLATFORM_X11
+        if (glfwGetPlatform() == GLFW_PLATFORM_X11)
+#endif
+            glfwGetWindowPos(win, &x, &y);
+        if (first || x != last_x || y != last_y || fw != last_w || fh != last_h ||
+            focused != last_focused) {
+            kui_access_window_state(ui, (float)x, (float)y, (float)fw, (float)fh, focused);
+            if (seconds > 0) printf("window x=%d y=%d w=%d h=%d focused=%d\n", x, y, fw, fh, focused);
+            last_x = x;
+            last_y = y;
+            last_w = fw;
+            last_h = fh;
+            last_focused = focused;
+        }
+#endif
+        first = false;
 
         drain(&farm, ui);
         view(&farm, ui, (float)ww, (float)wh, scale);
@@ -212,6 +253,8 @@ int main(int argc, char **argv) {
         fflush(stdout);
     }
 
+    glfwSetKeyCallback(win, NULL);
+    glfwSetWindowUserPointer(win, NULL);
     kui_access_detach(ui);
     kui_ctx_free(ui);
     glfwDestroyWindow(win);

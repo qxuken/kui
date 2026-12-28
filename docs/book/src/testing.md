@@ -265,10 +265,10 @@ helpers. The Rust driver is `kui_native::testing::Drive`.
 
 ## The app under test
 
-A smaller cousin of chapter 6's list: an Add button, a Clear button,
-a row per item, and a summary line. Two boxes are given keys — `list`
+This smaller version of [Lists and keys](lists.md) has an Add button,
+a Clear button, a row per item and a summary line. Two boxes are given keys — `list`
 and `summary` — so the test can find them by name; the buttons and the
-checkboxes are found by their text, since the stock widgets key
+checkboxes are found by their text, since the built-in controls key
 themselves that way.
 
 ```rust,noplayground
@@ -326,7 +326,7 @@ Two things, and both are cheap here:
   the first. (`app.items[1].done`, and the frame: the checkbox's
   `checked` is in the node's access tree — `d.core.access_tree()`.)
 - Add `d.advance(1.0)` and a frame, then assert something about a
-  transition. Chapter 9's toasts are a good subject.
+  transition. Try the [toasts in Motion](motion.md#entering-and-leaving).
 
 ## Where this is decided
 

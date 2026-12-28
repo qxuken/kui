@@ -21,6 +21,14 @@ cargo build -p kui-ffi --release --no-default-features --features access  # with
 
 The `runner` feature (on by default) provides `kui_run` and `kui_run_with`; a host that owns its own window and renderer turns it off and ships less than half the library. The `access` feature (on by default) is the platform accessibility bridge such a host attaches to its window, `kui_access_attach`; without it that call answers false.
 
+For an embedded surface, attach the bridge to the main window. Use
+`KuiSpec.track_layout` on the surface's tiles, then transform their
+`kui_layout_of` rectangles into window logical pixels. Draw named,
+focusable mirrors in the main context at the visible bounds. Handle
+their actions in the HUD and have both contexts read the same state.
+[ADR 0076](https://github.com/qxuken/kui/blob/main/docs/adr/0076-an-island-is-a-window-the-host-draws.md)
+describes clipping, keyboard focus and the headless example.
+
 A program that links another Rust static library too (wgpu-native's `libwgpu_native.a`, say) links the shared `libkui_ffi`, not the archive: each Rust archive carries its own standard library, so two in one link collide at `rust_eh_personality`, and the runner's winit adds `RawWindowMetalLayer` on macOS. Turning the runner off drops the second, not the first.
 
 ## Example
@@ -77,6 +85,37 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     kui_native::app("host").extension_as("todos", ext).run(Host)
 }
 ```
+
+## File jobs
+
+Create one `KuiFiles *files = kui_files_new(waker)` per run. You can free
+the original waker immediately. Pass NULL to poll in your own loop. A
+request is a map and a write also takes a byte channel.
+
+```c
+KuiValue *request = kui_value_map(), *error = NULL;
+kui_value_map_set(request, KUI_STR("op"), kui_value_str(KUI_STR("read")));
+kui_value_map_set(request, KUI_STR("path"), kui_value_str(KUI_STR("notes.txt")));
+uint64_t job = kui_files_start(files, request, NULL, &error);
+kui_value_free(request);
+if (!job) {
+    /* Read code and message here. No completion will follow. */
+    kui_value_free(error);
+}
+```
+
+Drain `kui_files_poll(files, &result, &data)` until zero on each wake.
+Match its return value to the job ID. Check `ok` in the result map,
+then borrow read bytes with `kui_channel_get_bytes` or inspect a listing
+with the table readers. Release both outputs with `kui_value_free` and
+`kui_channel_free`. A successful `kui_files_cancel` still delivers one
+`cancelled` reply. Use `kui_files_progress` for intermediate counts.
+
+At teardown, call `kui_files_shutdown(files, 5000)`. A timeout requests
+cancellation. You can wait again and poll final replies before calling
+`kui_files_free`. Free discards any undelivered replies. A committed save
+may still finish. See [the header](include/kui.h) for the seven operations
+and the [C checks](../../examples/c/tools/surface.c) for a complete drain.
 
 ## Where it fits
 

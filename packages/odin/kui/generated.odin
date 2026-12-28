@@ -359,6 +359,7 @@ Access_Flag :: enum u32 {
 	Has_Row_Count = 23, // KUI_ACCESS_HAS_ROW_COUNT
 	Has_Column_Count = 24, // KUI_ACCESS_HAS_COLUMN_COUNT
 	Cells_Focus = 25, // KUI_ACCESS_CELLS_FOCUS
+	Multiselectable = 26, // KUI_ACCESS_MULTISELECTABLE
 }
 Access_Flags :: bit_set[Access_Flag;u32]
 
@@ -974,6 +975,9 @@ Spec :: struct {
 	// reader's selection as `preedit`, `text` and `select` the same way (ADR
 	// 0047).
 	on_key: any,
+	// With `onKey` on this node, a primary press inside the pane focuses this key
+	// sink even when it lands on a clickable child.
+	keep_keyboard: bool,
 	// With `onKey`: releases arrive too, as the same payload with phase:"up"
 	// (`text` null, `repeat` false) — for a held-key interaction (WASD,
 	// press-and-hold, a key that arms a mode while it is down).
@@ -1089,14 +1093,19 @@ Spec :: struct {
 	// name, for what the name cannot say on its own — what a button will do,
 	// why a control is disabled, what format a field wants.
 	description: string,
-	// The on state of a `checkbox` / `radio` / `switch` role.
+	// The on state of a `checkbox`, `radio` or `switch`.
 	checked: bool,
+	// Set alongside checked = false to announce an unchecked list item or cell.
+	checked_set: bool,
 	// A `checkbox` that is neither on nor off — the select-all box over a list
 	// some of whose rows are selected (ADR 0034).
 	mixed: bool,
-	// The current one of a set: which `tab` a `tabList` shows, which `listItem` a
-	// list has picked, which `link` is the page you are on.
+	// Marks the active `tab`, each selected `listItem` or table `row`, or the
+	// `link` for the current page.
 	selected: bool,
+	// Tells assistive technology that this `list` or `table` allows multiple
+	// selected rows.
+	multiselectable: bool,
 	// A disclosure's state: what a node that shows and hides something (a twisty,
 	// an accordion header, a menu button) reads as.
 	expanded: Expanded,
@@ -1244,6 +1253,7 @@ spec_to_c :: proc(s: Spec, out: ^c.Spec, scratch: ^Scratch) {
 	out.active_index = borrow(scratch, s.active_index)
 	out.on_typeahead = borrow(scratch, s.on_typeahead)
 	out.on_item_key = borrow(scratch, s.on_item_key)
+	out.keep_keyboard = 1 if s.keep_keyboard else 0
 	out.key_up = 1 if s.key_up else 0
 	out.modifier_keys = 1 if s.modifier_keys else 0
 	out.on_context_menu = borrow(scratch, s.on_context_menu)
@@ -1274,8 +1284,10 @@ spec_to_c :: proc(s: Spec, out: ^c.Spec, scratch: ^Scratch) {
 	out.label = s.label
 	out.description = s.description
 	out.checked = 1 if s.checked else 0
+	out.checked_set = 1 if s.checked_set else 0
 	out.mixed = 1 if s.mixed else 0
 	out.selected = 1 if s.selected else 0
+	out.multiselectable = 1 if s.multiselectable else 0
 	out.expanded = u32(s.expanded)
 	out.live = u32(s.live)
 	if v, ok := s.value_now.?; ok do out.value_set, out.value_now = out.value_set | c.VALUE_NOW, v
@@ -1306,10 +1318,7 @@ Text_Style :: struct {
 	line_height: f32,
 	// Text color; default foreground when omitted.
 	color: Color,
-	// Font family: `sans`, `serif` or `mono`, kui's own, or the name of an
-	// installed family or one loaded with `loadFontsDir` / `loadFontFile` —
-	// `"Berkeley Mono"` — drawn in its face in the frame that names it (ADR
-	// 0037).
+	// Choose `sans`, `serif`, `mono` or a family in this session.
 	family: Font_Family,
 	// A registered font handle (addFont / addSystemFont); overrides `family`.
 	font: Font,
@@ -2637,7 +2646,7 @@ metrics :: proc(ui: ^Ui) -> (out: Metrics, ok: bool) #optional_ok {
 	return
 }
 
-// Pins the stock widgets' sizes.
+// Pins the built-in controls' sizes.
 // Rust: Core::set_metrics.
 metrics_set :: proc(ui: ^Ui, metrics: Maybe(Metrics) = nil) {
 	scratch: Scratch
@@ -2731,11 +2740,34 @@ request_frame_at :: proc(ui: ^Ui, at: f64) {
 	c.request_frame_at(ui, at)
 }
 
-// The time a driver should next draw at for a frame asked at a time; infinity
-// in C and Odin, null in Node, for none.
+// The earliest requested frame or timer deadline in seconds.
 // Rust: Core::next_frame_at.
 next_frame_at :: proc(ui: ^Ui) -> f64 {
 	return c.next_frame_at(ui)
+}
+
+// Schedules a one-shot message after a delay in milliseconds.
+// Rust: Ui::after.
+timer_after :: proc(ui: ^Ui, id: string, ms: f64, message: any) -> bool {
+	return c.timer_after(ui, id, ms, to_value(message))
+}
+
+// Schedules a message at an absolute time in seconds on the frame clock.
+// Rust: Ui::at.
+timer_at :: proc(ui: ^Ui, id: string, seconds: f64, message: any) -> bool {
+	return c.timer_at(ui, id, seconds, to_value(message))
+}
+
+// Requests the next frame and delivers the message once it finishes.
+// Rust: Ui::next_frame.
+timer_next_frame :: proc(ui: ^Ui, id: string, message: any) -> bool {
+	return c.timer_next_frame(ui, id, to_value(message))
+}
+
+// Cancels a pending message for this owner.
+// Rust: Ui::cancel_timer.
+timer_cancel :: proc(ui: ^Ui, id: string) -> bool {
+	return c.timer_cancel(ui, id)
 }
 
 // Whether the last frame left a transition mid-flight, so the host draws
@@ -3270,13 +3302,14 @@ font_add :: proc(ui: ^Ui, data: []u8) -> Font {
 	return Font(c.font_add(ui, ([^]u8)(raw_data(data)), uint(len(data))))
 }
 
-// Registers an installed family by name.
+// Registers an available family by its exact name in this session.
 // Rust: Core::add_system_font.
 font_add_system :: proc(ui: ^Ui, name: string) -> Font {
 	return Font(c.font_add_system(ui, name))
 }
 
-// The installed family names `add_system_font` accepts.
+// The family names `add_system_font` accepts in this session, including fonts
+// the app registered.
 // Rust: Core::system_font_families.
 font_families :: proc(ui: ^Ui) -> (out: []string) {
 	total := int(c.font_families(ui, nil, 0))
@@ -3300,21 +3333,19 @@ system_fonts :: proc(ui: ^Ui) -> (out: []System_Font) {
 	return
 }
 
-// Registers a font file by path.
+// Registers a font file by path through the host loader.
 // Rust: Core::load_font_file.
 font_load_file :: proc(ui: ^Ui, path: string) -> Font {
 	return Font(c.font_load_file(ui, path))
 }
 
-// Registers every font file in a directory.
+// Registers usable faces from a directory through the host loader.
 // Rust: Core::load_fonts_dir.
 font_load_dir :: proc(ui: ^Ui, dir: string) -> int {
 	return int(c.font_load_dir(ui, dir))
 }
 
-// Scans the system's fonts again, so a font installed while the app runs is
-// found (the scan is otherwise once a process); returns how many faces came
-// and went.
+// Refreshes the session's font catalog through the host loader.
 // Rust: Core::reload_system_fonts.
 font_reload_system :: proc(ui: ^Ui) -> int {
 	return int(c.font_reload_system(ui))
@@ -4709,6 +4740,12 @@ open_external :: proc(target: string) -> bool {
 	return c.open_external(target)
 }
 
+// Count components contributed to a named slot before placing it.
+// Rust: Ui::slot_contributors.
+slot_contributors :: proc(ui: ^Ui, name: string) -> int {
+	return int(c.slot_contributors(ui, name))
+}
+
 // kui_instance_name (kui.h).
 instance_name :: proc(ui: ^Ui) -> (out: string, ok: bool) #optional_ok {
 	ok = c.instance_name(ui, &out)
@@ -4753,9 +4790,10 @@ children :: proc(ui: ^Ui, group: string) {
 
 // A contribution slot: places every component the loaded extensions
 // contribute to `name` (`Extension::contributions`, Lua's `contributes`, C's
-// `kui_ext_contributions`) as siblings here, in load order and then `order`,
-// each with the slot's props and its events the host's messages with `from`
-// naming the provider; answers how many where the binding can (ADR 0067).
+// `kui_ext_contributions`) as siblings here by ascending `order` (ties in
+// load order), each with the slot's props and its events the host's messages
+// with `from` naming the provider; answers how many where the binding can
+// (ADR 0067).
 // Rust: Ui::slot.
 slot :: proc(ui: ^Ui, name: string, props: any = nil) -> int {
 	scratch: Scratch

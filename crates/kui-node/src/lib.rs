@@ -50,6 +50,10 @@ use serde_json::{Map as JsonMap, Value as Json};
 mod binary;
 mod canvas;
 mod channel;
+// The private file bridge is reached only through Node's module registration,
+// which napi omits from the Rust test harness.
+#[cfg_attr(test, allow(dead_code))]
+mod files;
 #[cfg(test)]
 mod fuzz_binary;
 mod rows;
@@ -584,7 +588,7 @@ impl Ctx {
         let result = binary::lower_frame(&mut ui, &stream, &strings, &layers);
         ui.finish();
         let pending = self.core.take_pending_events();
-        absorb(&mut self.extensions, pending, &mut self.events);
+        self.take_events(pending);
         result
     }
 
@@ -1779,7 +1783,7 @@ fn theme_json(core: &Core) -> Json {
     Json::Object(o)
 }
 
-/// The sizes the stock widgets are built from: one number per
+/// The sizes the built-in controls are built from: one number per
 /// row of `schema::METRIC_ROLES`, under that row's camelCase spelling.
 fn metrics_json(core: &Core) -> Json {
     let m = *core.metrics();
@@ -2291,20 +2295,28 @@ pub fn clip_stride() -> u32 {
 // ---------------------------------------------------------------------------
 // Windowed runner (winit + wgpu via kui's PumpRunner)
 
-/// The `kui_native::App` behind a Node window. JS never gets called from inside
-/// winit: it stores the next view tree per window between pumps
-/// (`set_view`), and this lowers the stored tree whenever the runner
-/// redraws that window. Events collect here and JS drains them after each
-/// pump — the same data-only boundary as the headless `Ctx`, now with real
-/// windows around it.
+/// The retained trees and event queue can run under the same headless
+/// driver as any other app, without a JS environment or N-API handles.
 #[derive(Default)]
-struct TreeApp {
+struct RetainedViews {
     /// The last frame JS submitted for each window, by name: the binary IR
     /// stream and its string table, kept so a redraw between pumps can
     /// re-lower it. A window with no tree yet draws nothing.
     trees: std::collections::HashMap<String, canvas::Frame>,
+    /// One revision for the app: an update in one window can change the
+    /// model every other window reads. Only animation-only turns may
+    /// reuse the last lowering, under the runner's own eligibility checks.
+    revision: u64,
+    #[cfg(test)]
+    lowerings: usize,
     events: Vec<UiEvent>,
     error: Option<String>,
+}
+
+/// The windowed app adds a callback for the moment the window goes away.
+#[derive(Default)]
+struct TreeApp {
+    views: RetainedViews,
     /// What `onTeardown` registered: the one call JS *does* get from
     /// inside winit, since the moment it is for — the
     /// window going for good — is on macOS the process going too, with
@@ -2348,7 +2360,58 @@ fn refuse_in_teardown(door: &str) -> Result<()> {
     Ok(())
 }
 
+impl RetainedViews {
+    fn submit(&mut self, name: String, frame: canvas::Frame) {
+        self.trees.insert(name, frame);
+        self.revision = self.revision.wrapping_add(1);
+    }
+
+    fn queue(&mut self, event: UiEvent) {
+        self.events.push(event);
+        self.revision = self.revision.wrapping_add(1);
+    }
+}
+
+impl kui_native::App for RetainedViews {
+    fn view_state(&self) -> Option<u64> {
+        // A partial lowering must never become the next replay baseline.
+        self.error.is_none().then_some(self.revision)
+    }
+
+    fn view(&mut self, ui: &mut kui_native::Ui<'_>) {
+        let name = ui.window_name();
+        let Some(frame) = self.trees.get(&*name) else {
+            return;
+        };
+        #[cfg(test)]
+        {
+            self.lowerings += 1;
+        }
+        if let Err(e) = binary::lower_frame(ui, &frame.stream, &frame.strings, &frame.layers) {
+            self.error = Some(e.reason.to_string());
+        }
+    }
+
+    /// Kept, not answered: `update` runs in JS after the pump, which is
+    /// what `Launcher::deferred_events` tells the shell below.
+    fn on_event(&mut self, ev: UiEvent) {
+        self.queue(ev);
+    }
+}
+
 impl kui_native::App for TreeApp {
+    fn view_state(&self) -> Option<u64> {
+        self.views.view_state()
+    }
+
+    fn view(&mut self, ui: &mut kui_native::Ui<'_>) {
+        self.views.view(ui);
+    }
+
+    fn on_event(&mut self, ev: UiEvent) {
+        self.views.queue(ev);
+    }
+
     /// The window going for good, to JS: once, synchronously,
     /// inside the pump it happened in — the close button's, a `close()`'s,
     /// or the one an OS Quit ends the process inside of, where nothing
@@ -2367,22 +2430,6 @@ impl kui_native::App for TreeApp {
             Ok(Null) => {}
             Err(e) => self.teardown_error = Some(e),
         }
-    }
-
-    fn view(&mut self, ui: &mut kui_native::Ui<'_>) {
-        let name = ui.window_name();
-        let Some(frame) = self.trees.get(&*name) else {
-            return;
-        };
-        if let Err(e) = binary::lower_frame(ui, &frame.stream, &frame.strings, &frame.layers) {
-            self.error = Some(e.reason.to_string());
-        }
-    }
-
-    /// Kept, not answered: `update` runs in JS after the pump, which is
-    /// what `Launcher::deferred_events` tells the shell below.
-    fn on_event(&mut self, ev: UiEvent) {
-        self.events.push(ev);
     }
 }
 
@@ -2695,7 +2742,7 @@ impl KuiWindow {
         layers: Option<Vec<napi::bindgen_prelude::ClassInstance<'_, canvas::Drawing>>>,
     ) {
         let name = window.unwrap_or_else(|| kui_core::session::MAIN_WINDOW_NAME.to_string());
-        self.runner.app_mut().trees.insert(
+        self.runner.app_mut().views.submit(
             name,
             canvas::Frame {
                 stream: stream.to_vec(),
@@ -2722,21 +2769,25 @@ impl KuiWindow {
     fn after_pump(&mut self, alive: bool) -> Result<bool> {
         // A closed secondary window gets no more setView calls. Release
         // its last frame after the pump has applied all window commands.
-        let trees = &self.runner.app_mut().trees;
+        let trees = &self.runner.app_mut().views.trees;
+        let before = trees.len();
         if !alive {
-            self.runner.app_mut().trees.clear();
+            self.runner.app_mut().views.trees.clear();
         } else if trees.len() > 1
             || (trees.len() == 1 && !trees.contains_key(kui_core::session::MAIN_WINDOW_NAME))
         {
             let live = self.runner.core_mut().windows();
-            canvas::retire_closed(&mut self.runner.app_mut().trees, &live);
+            canvas::retire_closed(&mut self.runner.app_mut().views.trees, &live);
         }
         let app = self.runner.app_mut();
+        if app.views.trees.len() != before {
+            app.views.revision = app.views.revision.wrapping_add(1);
+        }
         app.env = None;
         if let Some(e) = app.teardown_error.take() {
             return Err(e);
         }
-        if let Some(e) = app.error.take() {
+        if let Some(e) = app.views.error.take() {
             return Err(err(format!("view lowering failed: {e}")));
         }
         Ok(alive)
@@ -2937,6 +2988,35 @@ macro_rules! core_methods {
     ) => {
         #[napi]
         impl $ty {
+            /// How many components would be placed here, before drawing a
+            /// slot. A zero count lets the view omit its wrapper too.
+            #[napi]
+            pub fn slot_contributors(&mut self, name: String) -> Result<u32> {
+                Ok(self.registry("slotContributors")?.slot_contributors(&name) as u32)
+            }
+
+            /// Replace a provider's full list of contributions. Pass [] to
+            /// clear it. Invalid lists throw without changing the registry.
+            #[napi(ts_args_type = "namespace: string, rows: Contribution[]")]
+            pub fn set_contributions(&mut self, namespace: String, rows: Json) -> Result<()> {
+                self.registry("setContributions")?
+                    .set_contributions(&namespace, contribution_rows(rows)?).map_err(err)?;
+                self.$redraw();
+                Ok(())
+            }
+
+            /// Register an additional namespace over a loaded Lua script.
+            /// Call once at setup. The interpreter and globals are shared.
+            /// Components, contributions and event origins are independent.
+            #[napi(ts_args_type = "source: string, namespace: string, components: string[], rows?: Contribution[]")]
+            pub fn share_extension(&mut self, source: String, namespace: String, components: Vec<String>, rows: Option<Json>) -> Result<()> {
+                let rows = rows.map(contribution_rows).transpose()?.unwrap_or_default();
+                self.registry("shareExtension")?
+                    .share_extension(&source, &namespace, components, rows).map_err(err)?;
+                self.$redraw();
+                Ok(())
+            }
+
             // -- Resources: images ----------------------------------------
 
             /// Registers a w×h RGBA image (pixels copied); returns its id for
@@ -3025,6 +3105,14 @@ macro_rules! core_methods {
             #[napi]
             pub fn load_fonts_dir(&mut self, dir: String) -> u32 {
                 self.$core().load_fonts_dir(&dir) as u32
+            }
+
+            /// Load a folder and list its sorted, unique primary families
+            /// in one pass. The count includes each usable face.
+            #[napi(ts_return_type = "{ count: number, families: string[] }")]
+            pub fn load_fonts_dir_with_families(&mut self, dir: String) -> Json {
+                let (count, families) = self.$core().load_fonts_dir_with_families(dir);
+                serde_json::json!({ "count": count, "families": families })
             }
 
             /// Scans the system's fonts again, so a font installed while the
@@ -3636,8 +3724,8 @@ macro_rules! core_methods {
             /// The palette this window paints with: one `0xRRGGBBAA` number
             /// per role, derived from `env().system` unless this app said
             /// otherwise (`setAccent` / `setTheme`). A view reads it and
-            /// paints with it — `<box bg={theme.surface}>` — and the stock
-            /// widgets already do, so a JSX app that only uses `<button>`,
+            /// paints with it — `<box bg={theme.surface}>` — and the built-in
+            /// controls already do, so a JSX app that only uses `<button>`,
             /// the context menu and `<text>` follows the OS's light and
             /// dark without reading this at all.
             #[napi(ts_return_type = "Theme")]
@@ -3691,7 +3779,7 @@ macro_rules! core_methods {
                 Ok(())
             }
 
-            /// The sizes the stock widgets are built from — the palette's
+            /// The sizes the built-in controls are built from — the palette's
             /// other axis: one number per metric, logical px before the
             /// scale factor. Read it so a control of your own agrees with
             /// `<button>` on a radius and a padding: `<box radius={metrics.radius}>`.
@@ -4305,7 +4393,7 @@ macro_rules! core_methods {
             /// `'text'` over an editor or a `selectable` scope and
             /// `'default'` over everything else — an `onClick`, `focusable`
             /// or `onDrag` node included, as a native button is, so a hand
-            /// or a grab is the view's to declare (the stock `button`
+            /// or a grab is the view's to declare (the built-in `button`
             /// declares `'pointer'` itself). A captured drag keeps the
             /// dragged node's shape wherever the pointer goes; no pointer at
             /// all is `'default'`. A window applies it to the real cursor by
@@ -4394,7 +4482,7 @@ macro_rules! core_methods {
             /// `Date.now()`, so `advance` moves both.
             #[napi]
             pub fn now(&mut self) -> f64 {
-                self.$core().now()
+                self.timer_core().now()
             }
 
             /// Asks for a frame at `at` on the frame clock (backlog F135),
@@ -4406,6 +4494,35 @@ macro_rules! core_methods {
             #[napi]
             pub fn request_frame_at(&mut self, at: f64) {
                 self.$core().request_frame_at(at);
+            }
+
+            /// Deliver one `timer` event after `ms` milliseconds on the
+            /// frame clock. Reusing an id in this window replaces its
+            /// previous timer. Empty ids and invalid delays return false.
+            #[napi(ts_args_type = "id: string, ms: number, message: AppMsg")]
+            pub fn after(&mut self, id: String, ms: f64, message: Json) -> bool {
+                self.timer_core().after(&id, ms, value_of(&message))
+            }
+
+            /// Like `after`, at an absolute time in seconds on the frame
+            /// clock (`now()`). Delivery follows the first frame due.
+            #[napi(ts_args_type = "id: string, at: number, message: AppMsg")]
+            pub fn at(&mut self, id: String, at: f64, message: Json) -> bool {
+                self.$core().at(&id, at, value_of(&message))
+            }
+
+            /// Deliver a `timer` message after the next frame completes.
+            #[napi(ts_args_type = "id: string, message: AppMsg")]
+            pub fn next_frame(&mut self, id: String, message: Json) -> bool {
+                // PumpRunner reads this deadline directly. A raw redraw
+                // would also wake unrelated and occluded windows.
+                self.$core().next_frame(&id, value_of(&message))
+            }
+
+            /// Cancel this window's one-shot timer. False if already gone.
+            #[napi]
+            pub fn cancel_timer(&mut self, id: String) -> bool {
+                self.$core().cancel_timer(&id)
             }
 
             /// The exit the node `key` leaves by if it leaves in the frame
@@ -5476,6 +5593,14 @@ impl Ctx {
 }
 
 impl Ctx {
+    fn timer_core(&mut self) -> &mut Core {
+        self.core_mut()
+    }
+
+    fn registry(&mut self, _door: &str) -> Result<&mut kui_core::Extensions> {
+        Ok(&mut self.extensions)
+    }
+
     fn core_mut(&mut self) -> &mut Core {
         &mut self.core
     }
@@ -5506,6 +5631,20 @@ impl Ctx {
 }
 
 impl KuiWindow {
+    // JS may have spent time in libuv since the last pump. An effect
+    // starting a timer counts from this call even when nothing drew.
+    fn timer_core(&mut self) -> &mut Core {
+        if !tearing_down() {
+            self.runner.stamp_clock();
+        }
+        self.core_mut()
+    }
+
+    fn registry(&mut self, door: &str) -> Result<&mut kui_core::Extensions> {
+        refuse_in_teardown(door)?;
+        Ok(self.runner.extensions_mut())
+    }
+
     /// The addressed window's core — the main window's when the
     /// addressed one is not open (it closed, or has not opened yet),
     /// which `useWindow` reported at the time.
@@ -5544,7 +5683,7 @@ impl KuiWindow {
         if tearing_down() {
             return &mut self.detached().1;
         }
-        &mut self.runner.app_mut().events
+        &mut self.runner.app_mut().views.events
     }
 
     /// The core the shared doors reach from inside `onTeardown`.
@@ -5566,7 +5705,7 @@ impl KuiWindow {
             return;
         }
         self.runner
-            .route_events(events, |app, ev, _| app.events.push(ev));
+            .route_events(events, |app, ev, _| app.views.queue(ev));
     }
 
     fn request_redraw(&mut self) {
@@ -5616,6 +5755,34 @@ fn absorb(
     out: &mut Vec<UiEvent>,
 ) {
     extensions.route(events, |ev| out.push(ev));
+}
+
+fn contribution_rows(rows: Json) -> Result<Vec<kui_core::Contribution>> {
+    let Json::Array(rows) = rows else {
+        return Err(err("contributions must be an array"));
+    };
+    rows.into_iter()
+        .enumerate()
+        .map(|(i, row)| {
+            let string = |name: &str| {
+                row.get(name)
+                    .and_then(Json::as_str)
+                    .ok_or_else(|| err(format!("contributions[{i}].{name} must be a string")))
+            };
+            let order = match row.get("order") {
+                None => 0,
+                Some(n) => n
+                    .as_i64()
+                    .and_then(|v| i32::try_from(v).ok())
+                    .ok_or_else(|| {
+                        err(format!(
+                            "contributions[{i}].order must be a signed 32-bit integer"
+                        ))
+                    })?,
+            };
+            Ok(kui_core::Contribution::new(string("slot")?, string("component")?).order(order))
+        })
+        .collect()
 }
 
 /// Loads a C extension from `path` under `namespace` (empty = the
@@ -5926,6 +6093,98 @@ fn add_image_impl(core: &mut Core, width: u32, height: u32, rgba: &[u8]) -> Resu
     image_bytes("addImage", width, height, rgba)?;
     let id = core.resources.add_image(width, height, rgba.to_vec());
     Ok(format!("{:016x}", id.to_ffi()))
+}
+
+#[cfg(test)]
+mod retained_view_tests {
+    use super::*;
+    use kui_core::{InputEvent, MouseButton, Vec2, schema::*};
+    use kui_native::App;
+
+    // One animating, clickable box. Each submission changes its message.
+    fn pulse(message: &str) -> canvas::Frame {
+        use binary::{OP_CLOSE, OP_END, OP_OPEN, OP_ROOT, VERSION};
+        let stops = r#"[{"opacity":0.5},{"opacity":1}]"#;
+        let msg = serde_json::to_string(message).unwrap();
+        #[rustfmt::skip]
+        let stream = [
+            VERSION, OP_ROOT, 0, OP_OPEN, 6,
+            P_KEY, 0, 1,
+            P_WIDTH, 0, 100,
+            P_HEIGHT, 0, 60,
+            P_TRANSITION, 1000,
+            P_KEYFRAMES, 1, stops.len() as u32,
+            P_ON_CLICK, 1 + stops.len() as u32, msg.len() as u32,
+            OP_CLOSE, OP_END,
+        ];
+        canvas::Frame {
+            stream: stream.into_iter().map(f64::from).collect(),
+            strings: format!("k{stops}{msg}").into_bytes(),
+            layers: vec![],
+        }
+    }
+
+    #[test]
+    fn animation_reuses_a_retained_tree_until_submission_or_input() {
+        let mut app = RetainedViews::default();
+        app.submit("main".into(), pulse("first"));
+        let mut runner = kui_native::app("retained").open_headless(app, 320., 200., 1.);
+        for i in 0..10 {
+            runner.turn_at(i as f64 / 30.).unwrap();
+        }
+        assert!(runner.app_mut().error.is_none());
+        assert_eq!(runner.frames(), 10);
+        let before = runner.app_mut().lowerings;
+        assert!(before <= 2, "lowered {before} times in ten frames");
+
+        // No external request: the very next cycle sample sees the new tree.
+        runner.app_mut().submit("main".into(), pulse("second"));
+        runner.turn_at(0.4).unwrap();
+        assert_eq!(runner.app_mut().lowerings, before + 1);
+        runner.turn_at(0.5).unwrap();
+        let state = runner.app_mut().view_state();
+        let input = runner.input();
+        input.send(InputEvent::CursorMoved(Vec2::new(20., 20.)));
+        input.send(InputEvent::MouseDown {
+            button: MouseButton::Primary,
+            clicks: 1,
+        });
+        input.send(InputEvent::MouseUp {
+            button: MouseButton::Primary,
+        });
+        runner.turn_at(0.6).unwrap();
+        let app = runner.app_mut();
+        assert_ne!(app.view_state(), state);
+        assert_eq!(app.events.len(), 1);
+        assert_eq!(
+            events_json(std::mem::take(&mut app.events))[0]["payload"]["tag"],
+            "second"
+        );
+        assert!(app.lowerings > before + 1);
+    }
+
+    #[test]
+    fn a_timer_on_a_retained_view_invalidates_the_next_animation_frame() {
+        let mut views = RetainedViews::default();
+        views.submit("main".into(), pulse("button"));
+        let mut runner = kui_native::app("timer").open_headless(views, 320., 200., 1.);
+        runner.turn_at(0.).unwrap();
+        let before = runner.app_mut().view_state();
+        runner
+            .core_mut()
+            .after("wake", 100., Value::Str("done".into()));
+        runner.turn_at(0.05).unwrap();
+        assert_eq!(runner.app_mut().view_state(), before);
+        runner.turn_at(0.1).unwrap();
+        let app = runner.app_mut();
+        assert_ne!(app.view_state(), before);
+        assert_eq!(app.events.len(), 1);
+        assert_eq!(app.events[0].event, kui_core::EventKind::Timer);
+        let lowered = app.lowerings;
+        runner.turn_at(0.2).unwrap();
+        assert_eq!(runner.app_mut().lowerings, lowered + 1);
+        assert_eq!(runner.app_mut().events.len(), 1);
+    }
 }
 
 /// `KuiWindow`'s `system` option is `setEnv`'s partial over a blank
@@ -6320,6 +6579,7 @@ mod readback_pins {
                 "nodes[].checked",
                 "nodes[].mixed",
                 "nodes[].selected",
+                "nodes[].multiselectable",
                 "nodes[].expanded",
                 "nodes[].posInSet",
                 "nodes[].setSize",

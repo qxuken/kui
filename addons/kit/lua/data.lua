@@ -417,6 +417,7 @@ when = #head_rules > 0 and head_rules or nil, }
 
 
       role = not cells and "list" or nil,
+      multiselectable = not cells and st.mode == "multiple",
       label = "rows",
       active_index = not cells and entry or nil,
       on_typeahead = selects and act(c, "table.typeahead") or nil,
@@ -488,6 +489,7 @@ when = #head_rules > 0 and head_rules or nil, }
       height = p.grow == true and "grow" or nil,
       bg = ref(c, "panel"),
       role = cells and "table" or nil,
+      multiselectable = cells and st.mode == "multiple",
       label = cells and "table" or nil,
       active_index = cells and entry or nil,
       on_typeahead = (cells and selects) and act(c, "table.typeahead") or nil,
@@ -518,6 +520,7 @@ function M.list(c, p)
    local rows_t = {
       height = p.grow == true and "grow" or nil,
       role = "list",
+      multiselectable = st.mode == "multiple",
       label = str(p.label),
       active_index = selects and entry_of(st) or nil,
       on_typeahead = selects and act(c, "list.typeahead") or nil,
@@ -995,7 +998,7 @@ local LINE = 16
 
 
 
-local COPIED_S = 1.5
+local COPIED_MS = 1500
 
 function M.code(c, p)
    local source = str(p.text) or ""
@@ -1056,10 +1059,10 @@ column({ key = "text", width = "grow", min_width = 0, selectable = true, scroll_
          if st.ask then
             st.ask = false
             env.set_clipboard(source)
-            st.at = env.now or 0
+            st.said = true
+            env.after("copied", COPIED_MS, act(c, "code.reset"))
          end
-         local said = st.at ~= nil and (env.now or 0) < st.at + COPIED_S
-         if said then env.request_frame_at(st.at + COPIED_S) end
+         local said = st.said
          head[#head + 1] = inputs.button(c, {
             key = "copy",
             label = said and "Copied" or "Copy",
@@ -1640,6 +1643,9 @@ function M.event(m, kit)
    elseif kit == "code.copy" then
       local st = ctx.peek(m.inst)
       if st then st.ask = true end
+   elseif kit == "code.reset" then
+      local st = ctx.peek(m.inst)
+      if st then st.said = false end
    elseif kit == "table.sort" then
       return emit("on_sort", { field = m.field })
    elseif kit == "table.range" then

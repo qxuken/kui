@@ -21,8 +21,9 @@
 //! the bridge posts the platform's empty event to the host's loop (what
 //! `glfwPostEmptyEvent` posts), which wakes the wait and is ignored by
 //! everything that reads it; [`HostBridge::owed`] then says a turn is
-//! owed. On Linux the requests arrive on another thread with nothing to
-//! post to, so a host there waits with a timeout while attached.
+//! owed. On Linux the host supplies the equivalent event-loop wake via
+//! [`HostBridge::set_waker`] and the client bounds and focus via
+//! [`HostBridge::window_state`].
 
 use std::ffi::c_void;
 use std::sync::{Arc, Mutex};
@@ -44,6 +45,32 @@ enum Note {
 }
 
 type Inbox = Arc<Mutex<Vec<Note>>>;
+
+// AT-SPI may retain the handlers after the adapter starts to detach.
+// Serialize replacement with invocation so a host can release its wake
+// target as soon as it clears the callback. Never hold the inbox here.
+#[cfg(any(unix_atspi, test))]
+type WakeFn = Box<dyn Fn() + Send>;
+
+#[cfg(any(unix_atspi, test))]
+#[derive(Clone, Default)]
+struct HostWake(Arc<Mutex<Option<WakeFn>>>);
+
+#[cfg(any(unix_atspi, test))]
+impl HostWake {
+    fn set(&self, callback: Option<WakeFn>) {
+        let mut slot = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        let previous = std::mem::replace(&mut *slot, callback);
+        drop(slot);
+        drop(previous);
+    }
+
+    fn wake(&self) {
+        if let Some(callback) = self.0.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+            callback();
+        }
+    }
+}
 
 fn post(inbox: &Inbox, note: Note, wake: &platform::Wake) {
     if let Ok(mut q) = inbox.lock() {
@@ -137,6 +164,31 @@ impl HostBridge {
             inbox,
             feed: Feed::new(),
         })
+    }
+
+    /// Supply the client area in physical screen pixels and whether the
+    /// window has keyboard focus, initially and after moves, resizes and
+    /// focus changes. Use a zero origin where the compositor withholds
+    /// screen positions (Wayland). Only AT-SPI needs this information.
+    pub fn window_state(&mut self, bounds: kui_core::Rect, focused: bool) {
+        #[cfg(unix_atspi)]
+        self.adapter.window_state(bounds, focused);
+        #[cfg(not(unix_atspi))]
+        let _ = (bounds, focused);
+    }
+
+    /// Wake a sleeping AT-SPI host whenever an accessibility request is
+    /// queued. The callback runs on the adapter's thread and must only
+    /// post a nonblocking event, never call into the bridge or core.
+    /// Replacing or clearing it and dropping the bridge all wait for an
+    /// in-flight callback. Check [`Self::owed`] before sleeping, including
+    /// after registration. Without a callback use a bounded wait. Other
+    /// platforms already post their own events and ignore this hook.
+    pub fn set_waker(&mut self, wake: Option<Box<dyn Fn() + Send>>) {
+        #[cfg(unix_atspi)]
+        self.adapter.wake.set(wake);
+        #[cfg(not(unix_atspi))]
+        let _ = wake;
     }
 
     /// Applies what the platform said since the last call: a client's
@@ -399,35 +451,60 @@ mod platform {
 
     use super::{Acted, Asked, Inbox, Left};
 
+    pub(super) type Wake = super::HostWake;
+
     pub struct Adapter {
         inner: accesskit_unix::Adapter,
+        pub(super) wake: Wake,
+        bounds: Option<kui_core::Rect>,
+        focused: Option<bool>,
     }
 
-    /// Nothing to post to: AT-SPI's requests arrive on the adapter's own
-    /// thread, and a host's loop is not reachable from it. A host waits
-    /// with a timeout while attached.
-    #[derive(Clone, Copy)]
-    pub struct Wake;
-
-    impl Wake {
-        pub fn wake(&self) {}
+    impl Drop for Adapter {
+        fn drop(&mut self) {
+            self.wake.set(None);
+        }
     }
 
     impl Adapter {
         pub unsafe fn attach(_handle: *mut c_void, inbox: &Inbox) -> Option<Adapter> {
+            let wake = Wake::default();
             Some(Adapter {
                 inner: accesskit_unix::Adapter::new(
-                    Asked(inbox.clone(), Wake),
-                    Acted(inbox.clone(), Wake),
-                    Left(inbox.clone(), Wake),
+                    Asked(inbox.clone(), wake.clone()),
+                    Acted(inbox.clone(), wake.clone()),
+                    Left(inbox.clone(), wake.clone()),
                 ),
+                wake,
+                bounds: None,
+                focused: None,
             })
+        }
+
+        pub fn window_state(&mut self, bounds: kui_core::Rect, focused: bool) {
+            let kui_core::Rect { x, y, w, h } = bounds;
+            if self.bounds != Some(bounds)
+                && [x, y, w, h].into_iter().all(f32::is_finite)
+                && w >= 0.0
+                && h >= 0.0
+            {
+                let (x, y) = (f64::from(x), f64::from(y));
+                let rect = accesskit::Rect::new(x, y, x + f64::from(w), y + f64::from(h));
+                // The host's accessible window covers its client area.
+                self.inner.set_root_window_bounds(rect, rect);
+                self.bounds = Some(bounds);
+            }
+            if self.focused != Some(focused) {
+                self.inner.update_window_focus_state(focused);
+                self.focused = Some(focused);
+            }
         }
 
         pub fn update(&mut self, update: accesskit::TreeUpdate) {
             self.inner.update_if_active(|| update);
         }
 
+        // The host pushes focus changes through window_state.
         pub fn sync_focus(&mut self) {}
     }
 }
@@ -460,5 +537,62 @@ mod platform {
         pub fn sync_focus(&mut self) {
             match *self {}
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn worker_observes_waker_replacement_and_clear() {
+        let slot = HostWake::default();
+        let (send, receive) = std::sync::mpsc::channel();
+        let worker = slot.clone();
+        let first = send.clone();
+        slot.set(Some(Box::new(move || first.send(1).unwrap())));
+        worker.wake();
+        slot.set(Some(Box::new(move || send.send(2).unwrap())));
+        let worker = std::thread::spawn(move || {
+            worker.wake();
+            worker
+        })
+        .join()
+        .unwrap();
+        slot.set(None);
+        // The last sender is dropped even while a handler retains the slot.
+        worker.wake();
+        assert_eq!(receive.try_iter().collect::<Vec<_>>(), [1, 2]);
+        assert_eq!(
+            receive.try_recv(),
+            Err(std::sync::mpsc::TryRecvError::Disconnected)
+        );
+    }
+
+    #[cfg(unix_atspi)]
+    #[test]
+    fn atspi_queues_before_waking_and_disarms_handlers_on_detach() {
+        // AT-SPI takes no native handle. Simulate a handler retained by
+        // its worker so this also runs without a display or a session bus.
+        let mut bridge = unsafe { HostBridge::attach(std::ptr::null_mut()) }.unwrap();
+        bridge.window_state(kui_core::Rect::new(-30.0, 4.0, 600.0, 300.0), true);
+        bridge.window_state(kui_core::Rect::new(12.0, 7.0, 900.0, 400.0), false);
+        let inbox = bridge.inbox.clone();
+        let wake = bridge.adapter.wake.clone();
+        let mut asked = Asked(inbox.clone(), wake);
+        let (send, receive) = std::sync::mpsc::channel();
+        bridge.set_waker(Some(Box::new(move || {
+            send.send(!inbox.lock().unwrap().is_empty()).unwrap();
+        })));
+        asked.request_initial_tree();
+        assert_eq!(receive.try_recv(), Ok(true));
+        assert!(bridge.owed());
+        drop(bridge);
+        asked.request_initial_tree();
+        assert!(receive.try_iter().all(|queued| queued));
+        assert_eq!(
+            receive.try_recv(),
+            Err(std::sync::mpsc::TryRecvError::Disconnected)
+        );
     }
 }

@@ -8,7 +8,7 @@
 //! build a view in Rust (backlog C148).
 
 use kui_core::channel::{self, Cell, Column};
-use napi::bindgen_prelude::{Either, Float64Array, Int32Array, Object, Uint32Array};
+use napi::bindgen_prelude::{Buffer, Either, Float64Array, Int32Array, Object, Uint32Array};
 use napi_derive::napi;
 // `serde_json::Value` spelled out, never aliased: napi-rs writes the name it
 // sees into index.d.ts, and an alias there is a type TypeScript has never
@@ -21,7 +21,7 @@ use crate::{Result, err};
 /// or an array of numbers), booleans or strings, all of one length.
 #[napi]
 pub struct Channel {
-    inner: channel::Channel,
+    pub(crate) inner: channel::Channel,
 }
 
 fn columns_of(columns: &Object) -> Result<Vec<(String, Column)>> {
@@ -215,6 +215,15 @@ impl Channel {
     #[napi(getter)]
     pub fn length(&self) -> u32 {
         self.inner.len() as u32
+    }
+
+    /// Copy a byte channel into a Buffer. Table channels have no byte view.
+    #[napi]
+    pub fn bytes(&self) -> Result<Buffer> {
+        self.inner
+            .as_bytes()
+            .map(|data| data.to_vec().into())
+            .ok_or_else(|| err("Channel.bytes requires a byte channel"))
     }
 
     /// Its revision: 1, and one more for each `publish`.

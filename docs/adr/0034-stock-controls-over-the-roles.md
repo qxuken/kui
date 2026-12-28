@@ -3,7 +3,7 @@ status: accepted
 date: 2026-09-25
 ---
 
-# Stock controls over the roles: checkbox, radio group, switch, slider
+# Built-in controls for checkboxes, radio groups, switches and sliders
 
 > **Accepted and built 2026-09-25**, the day it was proposed; what the
 > building changed is at the end. Proposed from the second bake-off against gpui and
@@ -16,6 +16,12 @@ date: 2026-09-25
 > pointer; the focus example a switch drawn as a button; the devtools
 > panel its icon toggles as radios. No two are drawn alike, and only one
 > of the sliders can be dragged.
+
+**Terminology.** A built-in control is drawn by the core and available
+in every binding without loading an extension. Rust exposes these controls
+through `widgets::`. An extension can provide a named
+[component](0067-slots-fold-into-components.md). The conformance scene
+keeps its original name, `stock-controls`.
 
 ## Context
 
@@ -62,7 +68,7 @@ date: 2026-09-25
    (`sunken`, `border_strong`, `accent`, `on_accent`, `hover`,
    `pressed`, `focus_ring`) and sizes derived from `Metrics::control_text`
    — a box of about 1.15× the control text, a switch two boxes wide — so
-   `compact` and `scaled` move them with the stock button. No new metric
+   `compact` and `scaled` move them with the built-in button. No new metric
    role until an app asks for one; a metric is a change in four bindings
    and in `KuiMetrics`.
 
@@ -117,12 +123,12 @@ date: 2026-09-25
   the comparison, and five hand-drawn variants in this repo, say the
   howto is not enough. The drawing is small; the slider's arithmetic is
   what apps get wrong (none here does both pointer and keyboard).
-- **Keep the slider's nudge and add only the drawing.** Every stock
-  slider would still need the app to know the step, clamp and snap, and
-  the pointer half would still be the app's `drag` arithmetic. A stock
-  slider that cannot be dragged without app code is not stock.
+- **Keep the slider's nudge and add only the drawing.** Apps would
+  still need to calculate the step, clamp and snap the value and turn
+  each `drag` into a new value. A built-in slider should handle both
+  pointer and keyboard input.
 - **State in the core** (a retained checked / value per key). Breaks
-  ADR 0003's rule for the one widget family where the model is the
+  ADR 0003's rule for the one control family where the model is the
   whole point; the select showed the stateless shape works.
 - **A tri-state `checked` enum instead of `mixed`.** Changes the
   `checked` row's kind on every wire for a state one control uses.
@@ -136,11 +142,10 @@ date: 2026-09-25
   computed from app-declared props. The rule it keeps is that the value
   is proposed, not applied: nothing moves until the app re-declares
   `valueNow`.
-- Not in this ADR: a progress bar (a `progressIndicator` role appended
-  per ADR 0006, and a stock bar over it — the closed archive declined it
-  until a report asked, and none has), a spinner (a `fragment` draws
-  one), a tabs widget (the `tabList` composite exists and the look is
-  the app's), a number field (an `edit` plus a slider).
+- The original decision left progress bars, spinners, tabs and number
+  fields to later work. The [built-in progress bar](../howto.md#how-do-i-show-progress-or-a-level)
+  arrived separately. A `fragment` can draw a spinner, the `tabList`
+  composite supports custom tabs and an `edit` can accompany a slider.
 
 ## What the building changed
 
@@ -151,7 +156,7 @@ date: 2026-09-25
   three toggles share one definition, `widgets::toggle_with(kind, …)`,
   and one Node op; Rust adds `radio_group(label, options, current,
   payload)` for the common case.
-- **A radio group's gap.** A spec with no gap takes the stock one
+- **A radio group's gap.** A spec with no gap takes the default
   (`widgets::radio_group_open_spec`), so a binding that builds the spec
   from its rows — where `dir="row"` starts one from nothing — needs no
   default of its own. C opens the group with `kui_radio_group_open` and
@@ -179,14 +184,14 @@ date: 2026-09-25
   ABI 19 as `float_clip` and `aspect_ratio`; the frame's three new ops
   (`toggle`, `slider`, `radioGroup`) join the unreleased v16.
 - **Who moved** (2026-09-25, the same day). The accessibility example's
-  radio group, switch and two sliders are the stock ones now. Its
+  radio group, switch and two sliders use the built-in controls. Its
   sliders answer `change` rather than `access`, and the platform audit
   holds at 106/106 with the same checks, a reader's increment moving
   Volume 3 → 4 and Focus length 25 → 30 minutes through the core's
   arithmetic. The focus example's switch moved too. Four stayed, each
   for a reason. The drag example's slider is the drag's `dx` arithmetic
-  that example teaches, and its doc now points at the stock slider. The
-  devtools' dock buttons are an icon toolbar carrying the radio role, a
-  look a stock radio is not. The Node types tool's `role="slider"` box
+  that example teaches, and its doc now points at the built-in slider.
+  The devtools' dock buttons use the radio role with a custom icon
+  toolbar. The Node types tool's `role="slider"` box
   exists to exercise the typed `access` nudge. C's header walk and the
   `controls` corpus scene declare roles by hand on purpose.

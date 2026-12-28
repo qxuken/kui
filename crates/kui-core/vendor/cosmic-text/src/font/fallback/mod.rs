@@ -1,6 +1,7 @@
 // Modified for kui to embed this source as a private module.
 // SPDX-License-Identifier: MIT OR Apache-2.0
 // Modified for kui to defer weight checks and preparation of mono fallbacks.
+// Modified for kui to skip unrelated fallback faces after a shaping miss.
 
 use alloc::borrow::ToOwned;
 use alloc::string::String;
@@ -193,6 +194,7 @@ pub struct FontFallbackIter<'a> {
     script_i: (usize, usize),
     common_i: usize,
     other_i: usize,
+    missing_scalar: Option<char>,
     end: bool,
     ideal_weight: fontdb::Weight,
 }
@@ -221,8 +223,25 @@ impl<'a> FontFallbackIter<'a> {
             script_i: (0, 0),
             common_i: 0,
             other_i: 0,
+            missing_scalar: None,
             end: false,
             ideal_weight,
+        }
+    }
+
+    // Only after the initial face has shaped the run. A default face is
+    // always needed, even if every candidate will draw .notdef.
+    pub(crate) fn note_missing(&mut self) {
+        use swash::text::Codepoint;
+        let mut chars = self.word.chars();
+        if let Some(ch) = chars.next()
+            && chars.next().is_none()
+            && !ch.is_whitespace()
+            && ch != '\u{2011}'
+            && ch.mirror().is_none()
+            && ch.decompose().eq([ch])
+        {
+            self.missing_scalar = Some(ch);
         }
     }
 
@@ -451,6 +470,9 @@ impl<'a> FontFallbackIter<'a> {
             if forbidden_families
                 .iter()
                 .all(|family_name| !self.face_contains_family(id, family_name))
+                && self
+                    .missing_scalar
+                    .is_none_or(|ch| self.font_system.may_cover(id, ch))
             {
                 if let Some(font) = self.font_system.get_font(id, self.ideal_weight) {
                     return Some(font);

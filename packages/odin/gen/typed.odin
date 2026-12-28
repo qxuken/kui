@@ -292,6 +292,10 @@ emit_spec :: proc(g: ^Gen) {
 		row := prop_row(g, &p)
 		if p.target == "style" do append(&style_rows, row)
 		else do append(&spec_rows, row)
+		// An Odin bool defaults to false, so expose presence separately.
+		if p.name == "checked" {
+			append(&spec_rows, Row{"checked_set", "checked_set: bool", "out.checked_set = 1 if s.checked_set else 0", "Set alongside checked = false to announce an unchecked list item or cell."})
+		}
 	}
 
 	written := make(map[string]bool)
@@ -971,7 +975,10 @@ emit_door :: proc(g: ^Gen, f: ^Function) {
 		case bt == "KuiValue *":
 			// A KuiValue the call consumes (kui.h writes it without const) or
 			// borrows (with): either way an Odin message, encoded here.
-			append(&params, D_Param{decl = fmt.tprintf("%s: any", n), defaultable = "nil"})
+			// A timer requires a message. Passing NO_TAG explicitly
+			// encodes a null value, while nil means no message.
+			dflt := "" if strings.has_prefix(raw_name(f.name), "timer_") else "nil"
+			append(&params, D_Param{decl = fmt.tprintf("%s: any", n), defaultable = dflt})
 			if is_const_pointer(t) {
 				uses_scratch = true
 				append(&args, fmt.tprintf("borrow(&scratch, %s)", n))

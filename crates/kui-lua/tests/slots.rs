@@ -930,3 +930,92 @@ fn a_script_loads_the_dtcg_fixture_and_paints_with_it() {
     assert_eq!(ink.get::<String>("path").unwrap(), "color.ink");
     let _ = std::fs::remove_dir_all(script);
 }
+
+#[test]
+fn a_lua_host_can_share_refresh_and_omit_the_empty_wrapper() {
+    let path = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../kui-core/tests/fixtures/component/conf.lua"
+    );
+    let mut host = LuaExtension::from_source("host.lua", &format!(r#"
+        local frame = 0
+        function view(env)
+          frame = frame + 1
+          assert(env.add_extension("base", [[{path}]]))
+          local invalid, err = env.share_extension("base", "bad", {{"card"}}, {{{{slot = "bar"}}}})
+          assert(invalid == nil and err:find("component"))
+          assert(not env.share_extension("base", "copy", {{[2] = "card"}}))
+          assert(not env.share_extension("base", "copy", {{"card", extra = "other"}}))
+          assert(not env.share_extension("base", "copy", {{42}}))
+          assert(env.share_extension("base", "copy", {{"card"}}, {{bar = "card"}}))
+          assert(#env.extension_namespaces() == 2)
+          assert(not env.share_extension("base", "copy", {{"other"}}))
+          assert(not env.set_contributions("unknown", {{}}))
+          if frame == 1 then
+            assert(not env.set_contributions("copy", {{bar = "unknown"}}))
+            assert(not env.set_contributions("copy", {{bar = {{component = "card"}}}}))
+            assert(not env.set_contributions("copy", {{bar = {{"card", [3] = "card"}}}}))
+            assert(not env.set_contributions("copy", {{[2] = "card"}}))
+            assert(not env.set_contributions("copy", {{{{slot = "other", component = "card"}}, bar = "card"}}))
+            local changed, reason = env.set_contributions("copy", {{{{slot = "other", component = "card", order = 2147483648}}}})
+            assert(changed == nil and reason)
+            assert(env.slot_contributors("bar") == 1)
+          elseif frame == 2 then
+            assert(env.set_contributions("copy", {{}}))
+          elseif frame == 4 then
+            assert(env.set_contributions("copy", {{{{slot = "bar", component = "card"}}}}))
+          end
+          local count = env.slot_contributors("bar")
+          assert(count == ((frame == 1 or frame == 4) and 1 or 0))
+          return column {{ count > 0 and row {{ role = "group", label = "toolbar", slot("bar", {{title = "Action"}}) }} or nil }}
+        end
+    "#)).unwrap();
+    let mut core = Core::new();
+    let mut registry = Extensions::new();
+    for visible in [true, false, false, true] {
+        let mut ui = core.frame_with(Size::new(320., 120.), 1., &mut registry);
+        host.view(&Instance::root(), &mut ui).unwrap();
+        ui.finish();
+        let tree = core.access_tree();
+        for label in ["toolbar", "Action"] {
+            assert_eq!(
+                tree.nodes.iter().any(|n| n.name.as_deref() == Some(label)),
+                visible,
+                "{label}"
+            );
+        }
+    }
+}
+
+#[test]
+fn default_namespace_can_be_shared_and_refreshed_on_every_frame() {
+    let path = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../kui-core/tests/fixtures/component/conf.lua"
+    );
+    let mut host = LuaExtension::from_source(
+        "host.lua",
+        &format!(
+            r#"
+        function view(env)
+          assert(env.add_extension("alias", [[{path}]]))
+          assert(env.add_extension("", [[{path}]]))
+          assert(env.add_extension("conf.lua", [[{path}]]))
+          assert(env.share_extension("conf.lua", "copy", {{"card"}}))
+          assert(env.set_contributions("conf.lua", {{bar = "card"}}))
+          assert(env.slot_contributors("bar") == 1)
+          assert(table.concat(env.extension_namespaces(), ",") == "alias,conf.lua,copy")
+          return column {{}}
+        end
+    "#
+        ),
+    )
+    .unwrap();
+    let mut core = Core::new();
+    let mut registry = Extensions::new();
+    for _ in 0..2 {
+        let mut ui = core.frame_with(Size::new(320., 120.), 1., &mut registry);
+        host.view(&Instance::root(), &mut ui).unwrap();
+        ui.finish();
+    }
+}

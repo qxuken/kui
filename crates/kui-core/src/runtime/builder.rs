@@ -102,17 +102,17 @@ fn stretch_lanes(spec: &NodeSpec) -> [f32; 4] {
 /// A node's keyframes flattened per slot for `ease_spec`, built once per
 /// node per frame (only for nodes that declare keyframes).
 struct Tracks {
-    width: Option<Vec<(f32, [f32; 4])>>,
-    height: Option<Vec<(f32, [f32; 4])>>,
-    bg: Option<Vec<(f32, [f32; 4])>>,
-    radius: Option<Vec<(f32, [f32; 4])>>,
-    opacity: Option<Vec<(f32, [f32; 4])>>,
+    width: Option<keyframes::Stops>,
+    height: Option<keyframes::Stops>,
+    bg: Option<keyframes::Stops>,
+    radius: Option<keyframes::Stops>,
+    opacity: Option<keyframes::Stops>,
 }
 
 impl Tracks {
     fn of(spec: &NodeSpec) -> Self {
         let frames = &spec.anim().keyframes;
-        let offsets = keyframes::offsets(frames);
+        let offsets = keyframes::short_offsets(frames);
         // Each slot's stops in lanes, the node's own value at the ends the
         // stops do not reach; a sizing with no amount (`fit`) has no track.
         let track = |slot: Slot, base: Option<[f32; 4]>| {
@@ -272,7 +272,7 @@ impl Core {
         let (track, strack) = if frames.is_empty() {
             (None, None)
         } else {
-            let offsets = keyframes::offsets(frames);
+            let offsets = keyframes::short_offsets(frames);
             (
                 keyframes::track(frames, &offsets, base, |k| k.transform_lanes(base)),
                 keyframes::track(frames, &offsets, sbase, |k| k.stretch_lanes(sbase)),
@@ -479,6 +479,7 @@ impl Core {
     /// with the next `handle_input` result, so a driver that never calls
     /// this merely sees them a little later.
     pub fn take_pending_events(&mut self) -> Vec<UiEvent> {
+        self.drain_timers();
         let mut out = std::mem::take(&mut self.pending);
         out.append(&mut self.interaction.take_pending());
         self.resolve_window_facts(&mut out);
@@ -1648,10 +1649,11 @@ impl Core {
         let key = self.child_key(label);
         if self.keeping() {
             self.keep_op(replay::Op::Edit {
+                key,
                 label: label.into(),
                 initial: initial.into(),
                 opts: Box::new(opts.clone()),
-                spec: Box::new(spec.clone()),
+                spec: Box::new(replay::KeptSpec::new(&spec)),
             });
         }
         // A value with nowhere to hear the edits it would follow reverts
@@ -1732,7 +1734,7 @@ impl Core {
                 key,
                 id,
                 opts,
-                spec: Box::new(spec.clone()),
+                spec: Box::new(replay::KeptSpec::new(&spec)),
             });
         }
         self.image_with_key(key, id, opts, spec);
@@ -1766,7 +1768,7 @@ impl Core {
             self.keep_op(replay::Op::Canvas {
                 key,
                 layers: layers.clone(),
-                spec: Box::new(spec.clone()),
+                spec: Box::new(replay::KeptSpec::new(&spec)),
             });
         }
         self.prepare_spec(key, &mut spec, None);
@@ -1882,7 +1884,7 @@ impl Core {
                 key,
                 frag,
                 params: params.to_vec(),
-                spec: Box::new(spec.clone()),
+                spec: Box::new(replay::KeptSpec::new(&spec)),
             });
         }
         let (params, dropped) = crate::fragment::params_of(params);
@@ -1971,16 +1973,15 @@ impl Core {
         stroke: &Stroke,
         mut spec: NodeSpec,
     ) {
-        let declared = self.keeping().then(|| spec.clone());
         let Some((id, rect)) = self.lines.push(points, stroke) else {
             return;
         };
-        if let Some(spec) = declared {
+        if self.keeping() {
             self.keep_op(replay::Op::Line {
                 key,
                 points: points.to_vec(),
                 stroke: *stroke,
-                spec: Box::new(spec),
+                spec: Box::new(replay::KeptSpec::new(&spec)),
             });
         }
         // The stroke colour rides in the slot backgrounds tween through, so
@@ -2066,7 +2067,7 @@ impl Core {
             self.keep_op(replay::Op::Polygon {
                 key,
                 points: points.to_vec(),
-                spec: Box::new(spec.clone()),
+                spec: Box::new(replay::KeptSpec::new(&spec)),
             });
         }
         if points.len() > crate::fragment::POLYGON_MAX_POINTS {
@@ -2329,7 +2330,6 @@ impl Core {
         turn: Option<crate::path::Turn>,
         mut spec: NodeSpec,
     ) {
-        let declared = self.keeping().then(|| spec.clone());
         // A number that is not one - `1e99` in `d` is an infinity, a
         // chart's 0/0 a NaN - has no outline to draw: the bounds would
         // drop it and the rasterizer would not.
@@ -2353,14 +2353,14 @@ impl Core {
         let Some((id, rect)) = self.paths.push(ops, rule, stroke_w, dash, turn) else {
             return;
         };
-        if let Some(spec) = declared {
+        if self.keeping() {
             self.keep_op(replay::Op::Path {
                 key,
                 ops: ops.to_vec(),
                 rule,
                 stroke,
                 turn,
-                spec: Box::new(spec),
+                spec: Box::new(replay::KeptSpec::new(&spec)),
             });
         }
         // The mask is the box at the frame's scale; past what a texture

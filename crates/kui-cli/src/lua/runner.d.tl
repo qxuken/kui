@@ -8,7 +8,7 @@
   -- (the runner's README lists them): "not_found", "exists", "denied",
   -- "not_empty", "invalid", "parse", "encoding", "integrity", "timeout",
   -- "dns", "refused", "tls", "in_use", "closed", "busy", "constraint",
-  -- "sql", "full", "too_long", "unavailable", "unexpected_call", "failed". The plain call
+  -- "sql", "full", "too_long", "too_large", "cancelled", "unavailable", "unexpected_call", "failed". The plain call
   -- raises the message at its caller's line.
 
   -- Runs `fn` as a task: its waiting calls yield to the frame.
@@ -336,7 +336,28 @@
     try_load: function(path: string): boolean, integer | string, integer | string, string
     try_decode: function(bytes: string): boolean, integer | string, integer | string, string
   end
+  record FileRequest
+    op: string
+    path: string
+    data: string | Channel
+    to: string
+    after: integer
+    progress: boolean
+    create_dirs: boolean
+    max_bytes: integer
+  end
+  record FileJob
+    id: integer
+    cancel: function(self: FileJob): boolean
+    pending: function(self: FileJob): boolean
+    progress: function(self: FileJob): integer, integer
+  end
   record fs
+    -- Completion runs as a task. after=job.id orders operations on this run.
+    start: function(req: FileRequest, complete: function(boolean, any, string)): FileJob
+    try_start: function(req: FileRequest, complete: function(boolean, any, string)): boolean, FileJob | string, string
+    bytes: function(data: Channel): string
+    try_bytes: function(data: Channel): boolean, string, string
     -- Absolute paths, removed when the app ends unless keep=true.
     temp_dir: function(opts?: TempOpts): string
     temp_file: function(opts?: TempOpts): string

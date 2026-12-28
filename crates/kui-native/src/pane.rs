@@ -499,6 +499,9 @@ pub(crate) struct Pane {
     /// theme per surface, and an app may override one.
     pub(crate) appearance: Appearance,
     pub(crate) core: Core,
+    /// Retire the native drop receiver before releasing its window.
+    #[cfg(target_os = "linux")]
+    pub(crate) linux_drop: crate::gui::linux_drop::Target,
     pub(crate) window: Arc<Window>,
     /// The wgpu renderer. Absent while the shell presents via D3D11 and
     /// during recovery from device loss (`Shell::reopen_device`).
@@ -591,6 +594,8 @@ pub(crate) struct Pane {
     /// end. Unused where the platform override answers.
     pub(crate) file_drag: Vec<String>,
     pub(crate) file_drag_pending: Option<bool>,
+    #[cfg(windows)]
+    pub(crate) ole_drop: Option<crate::gui::windows_drop::Target>,
     /// Last primary press: time, position, and its click count.
     pub(crate) last_click: Option<(std::time::Instant, Vec2, u8)>,
     /// Caret blink phase mirror + next toggle time; the clock lives here,
@@ -753,6 +758,18 @@ impl Pane {
             self.redraw_for(why);
         }
         self.unseen.ask(std::time::Instant::now());
+    }
+
+    /// A timer can rearm itself every frame. Requesting an OS redraw on
+    /// a dark surface can run it without vsync while redraws still arrive.
+    /// Let the paced unseen build handle both expiry and its response.
+    pub(crate) fn run_for_timer(&mut self, why: FrameCause) {
+        if self.can_draw() {
+            self.redraw_for(why);
+        } else {
+            self.cause.note(why);
+            self.unseen.ask(std::time::Instant::now());
+        }
     }
 
     /// How long an unseen frame waits for a redraw the platform may yet

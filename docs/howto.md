@@ -510,10 +510,57 @@ where it is drawn, and the caret before the letter is as tall as it.
 
 [`initialLetter` row](props.md#text-props)
 
+### How do I choose which fonts a Rust host sees?
+
+A bare core starts with a portable fallback font. It has no system font
+loader, so a reload returns zero without scanning the machine.
+
+```rust
+use kui_native::Core;
+
+let mut bare = Core::new();
+assert_eq!(bare.reload_system_fonts(), 0);
+```
+
+For a reproducible test or a host that ships its own fonts, pass the
+font bytes and locale to `Session::with_fonts`. Put the TTF next to the
+Rust source file in this example.
+
+```rust
+use kui_native::{Core, Session};
+
+let bytes = include_bytes!("NotoSans-Regular.ttf").to_vec();
+let session = Session::with_fonts("en-US", [bytes]);
+let mut core = Core::new_in(&session);
+assert!(core.add_system_font("Noto Sans").is_some());
+assert_eq!(core.reload_system_fonts(), 0);
+```
+
+For installed fonts and file paths, use `kui_native::system::new_core()`.
+The native runner already sets this up. A host with several windows can
+start them from one `kui_native::system::new_session()`.
+
+```rust
+use kui_native::system;
+
+let standalone = system::new_core();
+let families = standalone.system_fonts();
+println!("{} available families", families.len());
+
+let session = system::new_session();
+let main = system::core_in(&session);
+let popup = system::core_in(&session);
+assert!(main.session().is(popup.session()));
+```
+
+The windows share the session's font catalog and resource handles. Each
+window keeps its own shaped-text cache and glyph atlas. A glyph packed in
+one atlas has coordinates that only make sense in that window.
+
 ### How do I list the installed fonts, the monospaced ones first?
 
 `ctx.systemFonts()` (Rust `Core::system_fonts()`, C `kui_system_fonts`)
-lists every family the core can see, installed or loaded, sorted by
+lists every family available to this session, sorted by
 name, each as `{family, monospaced, weights, italic}`: `monospaced` when
 every face says it is fixed-pitch, the weights its faces come in (400
 regular, 700 bold) and whether one is italic. Filter or sort on
@@ -550,23 +597,22 @@ centres whatever it got in the cell.
 
 ### How do I see a font the user installed while the app runs?
 
-On macOS and Windows a window app does nothing: the runner hears the OS
-say the installed fonts changed, scans them again, and draws, and a view
-that names the new family (`family="…"`) or lists `systemFonts()` sees
-it on that frame. An app that holds the list in its model — a font
-picker's rows — re-reads it on the message its root declares as
-`windowEvents.onFonts` (one per window that declares it, ADR 0048),
-which every rescan that found a change raises. Elsewhere — Linux, where fontconfig sends no such
-signal, or a host with its own windowing — call `ctx.reloadSystemFonts()`
-(Rust `Core::reload_system_fonts()`, C `kui_font_reload_system`). kui
-scans the system's fonts once a process and every session starts from
-that scan; the call rescans, brings the session up to it — what came
-joins, what went leaves, everything else keeps its handle — and returns
-how many faces changed, and every window shapes its text again on its
-next frame. It opens every font file on the system, tens of
-milliseconds, so call it when the set may have changed: when a font
-picker opens, or when the window takes focus back after the user was
-elsewhere.
+The native runner listens for font changes on macOS and Windows. When a
+rescan finds a change, each window that declared `windowEvents.onFonts`
+gets its message (ADR 0048). Refresh a font picker's cached list there.
+
+On Linux or in a host that manages its own windows, call
+`Core::reload_system_fonts()` (Node `ctx.reloadSystemFonts()`, C
+`kui_font_reload_system`) on a session with a native loader. The return
+value counts faces added or removed. Surviving faces keep their IDs, and
+fonts registered by the app stay in the session. Without a loader, the
+call returns zero.
+
+The native adapter caches the installed catalog per process. A rescan
+reads font metadata and validates face metrics. It can reuse unchanged
+sources. Font bytes are prepared per file as needed, so the first use of
+a family may wait for its file. Refresh when the set might have changed,
+such as when a picker opens. Avoid rescanning on every frame.
 
 [Doors](props.md#doors) ·
 [alpha.32 `### Added`](../CHANGELOG.md#010-alpha32-2026-10-02)
@@ -932,7 +978,7 @@ declares it, so a test can assert the announcement.
 Mostly you do not have to. The **theme** is that branch, written once: the
 appearance picks a base and the accent recolours it, and the palette comes
 back as named roles — `ctx.theme()` in Node, `ui.theme()` in Rust,
-`env.theme` in Lua, `kui_theme` in C. The stock widgets already read it, so
+`env.theme` in Lua, `kui_theme` in C. The built-in controls already read it, so
 a button, the context menu, a tooltip, a field, the scrollbars, the focus
 ring and a `<text>` with no `color` follow the OS with nothing written at
 all. Paint your own boxes from the same roles and they agree:
@@ -950,7 +996,7 @@ painting your own colour — what an app with a brand colour wants — and
 that follows nothing. Every role, and its value on both bases, is in the
 [Theme table](props.md#theme).
 
-A stock button follows the accent on its own: `<button accent>` takes the
+A built-in button follows the accent on its own: `<button accent>` takes the
 theme's accent, derives its hover and pressed shades from it, and picks a
 black or white label by its luminance — falling back to the stock blue
 where nobody, the OS included, has said what the accent is. Any other node
@@ -1016,7 +1062,7 @@ const Card = ({ off, children }) => (
 
 `roles` is every colour role, every metric and the theme's
 `disabledOpacity` — the one theme value that is a number, which dims a node
-of yours as a disabled stock control is dimmed. `defineTokens` types your
+of yours as a disabled built-in control is dimmed. `defineTokens` types your
 own names, so `T.peech` does not compile and `width={T.peach}` neither. A
 number token fits any number prop, `opacity` and `scale` as much as a
 `width`. A family token is a fallback list: the core picks the first name
@@ -1209,8 +1255,12 @@ it has the keyboard. A `transition` on the box fades it in and out.
 
 ### How do I add a checkbox, a radio group, a switch or a slider?
 
-The stock controls ([ADR 0034](adr/0034-stock-controls-over-the-roles.md))
-are drawn from your model and hold nothing of their own. A toggle —
+These are [built-in controls](adr/0034-stock-controls-over-the-roles.md).
+The core draws them directly from your model. You can use them in any
+binding without loading an extension. An extension supplies a named
+[component](adr/0067-slots-fold-into-components.md) instead.
+
+A toggle —
 `<checkbox checked={m.sync} onClick={{kind: 'sync'}}>Sync</checkbox>`,
 `<radio>`, `<switch>`; `checkbox { label = "Sync", checked = …, on_click
 = … }` in Lua; `kui_checkbox(ctx, text, spec, payload)` in C;
@@ -1238,7 +1288,7 @@ The controls' look is their spec, so they read only their own rows, and
 a paint row on one is an `unknown-prop` warning; a control that needs a
 look of its own is a box with the role and the same rows. Their size
 follows the metrics: the box is the control text plus one, so `compact`
-moves them with the stock button.
+moves them with the built-in button.
 
 [the elements](props.md#elements) ·
 [examples/rust/widgets/controls.rs](../examples/rust/widgets/controls.rs) ·
@@ -1247,7 +1297,8 @@ moves them with the stock button.
 
 ### How do I show progress or a level?
 
-A stock bar: `<progress label="Upload" valueNow={done} valueMax={total}
+Use the built-in progress bar. In JSX, write
+`<progress label="Upload" valueNow={done} valueMax={total}
 valueText={`${done} of ${total} files`}/>`, `progress { label = "Upload",
 value_now = done, value_max = total }` in Lua, `kui_progress(ctx, label,
 spec)` in C, `kui.progress(ui, "Upload", done, 0, total)` in Odin,
@@ -1267,7 +1318,7 @@ read it as a level indicator and Windows as a meter, where a progress bar
 would say "progress". A meter is never busy. The label is the accessible
 name only; put a visible caption beside the bar if the screen should say it
 too. Both roles fit a box of your own as well, with the value rows, when
-the stock look is not yours; the `slider-value-out-of-range` warning
+you want a custom appearance; the `slider-value-out-of-range` warning
 checks either.
 
 [the elements](props.md#elements) ·
@@ -1287,7 +1338,7 @@ its accessible name is the whole text, and while it is cut the whole
 text floats as its hint on hover (a `tooltip` you declare wins). A label
 that fits floats nothing. `maxLines` and `wrap` read too, as on a
 `<text>`: `maxLines={2} ellipsis` is a two-line clamp. The label's size,
-colour and face stay the stock's.
+colour and face keep their defaults.
 
 [the elements](props.md#elements)
 
@@ -1413,7 +1464,7 @@ leaves the menu open for a second click; a drag released anywhere else
 dismisses the `modal` the menu declares. Draw the menu as a `modal`
 float with `role: "menu"` and its rows `role: "menuItem"` with their own
 `onClick`; a press on the field while it is open lands outside the modal
-and closes it. The stock `select` works this way already. Two more
+and closes it. The built-in `select` works this way already. Two more
 things come with `role: "menu"` on the modal: an accelerator pressed
 while it is open (⌘C, Ctrl+C off a Mac) dismisses it with `reason:
 "accelerator"` and goes to the window, focus back on the field it was
@@ -1693,7 +1744,7 @@ input. There are four ways onto it, and they end in one queue:
    writes the clipboard directly; Paste is typing into the editor. No
    queue, so a headless test sees nothing from a chord: it reads
    `requestCopy()` / `selectionText()` / `selectionHtml()` instead.
-2. **The stock menus.** The context menu over an editor (Cut / Copy /
+2. **The built-in menus.** The context menu over an editor (Cut / Copy /
    Paste / Select All) or a scope (Copy / Select All), and `role: copy |
    cut | paste` rows in your own menus or the menu bar. The core performs
    the row and queues a `setClipboard` (with `text` and `html`) or a
@@ -1777,7 +1828,7 @@ insert the `text` event's text into the pane that was pressed.
 
 The secondary button is claimed too unless you narrow it: `buttons:
 "middle"` leaves the right button to the pane's `onContextMenu` and the
-stock menu, and `buttons: "secondary middle"` takes both, which is what a
+built-in menu, and `buttons: "secondary middle"` takes both, which is what a
 terminal whose program turned mouse reporting on wants — declare the one
 or the other each frame from that mode. A further button (back, forward)
 is `"other"`, and its events carry its number. None of these presses
@@ -1937,7 +1988,7 @@ row is what arms the clock (and anchors the IME). The window's runner
 runs the clock while a focused `edit`, or a `caret` line under the
 focused `onKey` sink, has a caret: half a second on, half off, re-armed
 solid whenever the caret moves, and parked hidden while the window has
-no keyboard — so the stock editor and yours blink in step and neither
+no keyboard — so the built-in editor and yours blink in step and neither
 blinks in the background. Headless the phase stays true;
 `setCaretVisible(false)` / `kui_set_caret_visible` is how a test sees
 the off phase drawn, and how a C host with its own window drives it
@@ -2413,20 +2464,18 @@ one frame of it is in the corpus.
 
 [`anchor`](props.md#container-props) · `crates/kui-core/tests/anchor.rs`
 
-### How do I make my own controls agree with the stock ones on size?
+### How do I match the size of the built-in controls?
 
 Read `ui.metrics()` — `env.metrics` in Lua, `ctx.metrics()` in Node,
 `kui_metrics` in C — and build from it: `m.radius` is the corner every
-stock surface has, `m.control_pad_x` / `m.control_pad_y` the button's
+built-in surface has, `m.control_pad_x` / `m.control_pad_y` the button's
 padding, `m.control_text` its label's size, and so on for the field, the
-tooltip and the menus. The stock widgets are built from the same struct,
+tooltip and the menus. Built-in controls read the same metrics,
 so a density change reaches both at once: `core.set_metrics(Metrics::compact())`
 for a dense tool, `Metrics::default().scaled(1.25)` for a slider,
 `ctx.setMetrics({ base: 'compact', radius: 3 })` for overrides in Node.
-Nothing scales by itself — a metric is logical px before `env.scale`,
-which is the renderer's — and nothing in the OS is followed; the stock
-set is what the widgets always drew, so an app that sets nothing changes
-nothing.
+Metrics use logical pixels. The renderer applies `env.scale`. The app
+chooses the density and can leave the default metrics in place.
 
 [Metrics](props.md#metrics) ·
 `cargo run --example metrics`
@@ -2502,9 +2551,9 @@ count.
 
 ### Can I cache part of my own view without making it a plugin?
 
-Use a memo (backlog F285). The body runs once and again when its explicit
-dependencies change or a tracked frame fact it read moves. Otherwise the
-component journal pushes its nodes again without calling it:
+Use a memo. In Lua, Rust, C and Odin the body runs once and again when
+its explicit dependencies change or a tracked frame fact it read moves.
+Otherwise the component journal pushes its nodes again without calling it.
 
 ```lua
 memo("fleet", { revision = model.fleet_revision }, function()
@@ -2529,13 +2578,26 @@ Dependencies must account for every model value the body uses: update
 the revision when an event changes the fleet. Delivery of a click alone
 does not invalidate a memo. Do not cache frame-level side effects (a
 title, a request for another frame); like a component fill, such a body
-is refused replay. Memo itself caches view construction. On supported
-unchanged replay frames the core can also reuse layout and longer plain
-text quad runs (F284); hits, events, selection and accessibility still
-update. Scrolling, floats, tables, rules, exits and other unsupported
-layouts use the normal pipeline, as do frames refilling a recorded
-panel. Independent subtree retention is not built yet. Node/JSX does
-not have this memo form yet.
+is refused replay. Memo caches view construction. On supported
+frames the core can also reuse layout and longer plain text quad runs.
+When one sibling changes, the core can retain the sizes of a replayed
+panel with fixed width and height directly under the root. The panel
+can move. The core places it again, paints at its new position and
+keeps input, selection and accessibility current. Scrollers, floats,
+tables, rules, exits and other unsupported layouts use the normal passes.
+
+In Node and JSX, import `memo` from `@qxuken/kui` and wrap a synchronous
+builder inside a `createApp` or `runWindowed` view.
+
+```jsx
+memo("fleet", [model.fleetRevision], () => <Fleet units={model.units} />)
+```
+
+Increment `fleetRevision` whenever the units change. Node compares each
+dependency with `Object.is`. Include any captured event data and surface
+readings in the dependencies. Keys are local to the app, window and
+parent memo. Omitting a key for a draw clears it. A cache hit skips the
+builder and the encoder still processes the returned tree.
 
 `crates/kui-core/tests/memo.rs` · `crates/kui-lua/tests/memo.rs` ·
 `cargo bench -p kui-ffi --bench screens`
@@ -2690,7 +2752,20 @@ a second clock no test can move.
 
 ### How do I hide a toast after three seconds without a timer thread?
 
-Keep the time it is due on the frame clock, and ask for a frame then:
+To update the model, schedule a one-shot message when the toast appears.
+A Lua component can call `env.after("expire", 3000, { kind = "dismiss" })`
+and handle the resulting `timer` event in `on_event`. Use
+`env.cancel_timer("expire")` to cancel it. Reusing the ID replaces the
+deadline, so scheduling on every draw would keep postponing dismissal.
+Replay preserves the timer and removing the component cancels it.
+
+Rust and Node use `after(id, ms, message)`, C uses `kui_timer_after`
+and Odin uses `kui.timer_after`. The `at` variants take absolute seconds
+on the frame clock. Use `next_frame` (`nextFrame` in Node) for a message
+after the next frame.
+
+If the view only needs to check the time, ask for a frame at the deadline.
+Call
 `ui.request_frame_at(shown_at + 3.0)` in Rust (`env.request_frame_at` in
 Lua, `kui_request_frame_at` in C, `ctx.requestFrameAt` in Node), read
 `now()` in the view, and stop drawing the toast once it is past. The
@@ -3087,28 +3162,19 @@ off; the reasons are always kept.
 
 ### How do I use one font in every headless core of a suite?
 
-Register it in `setup` and read its id in `init(surface)` into the model, and
-every core in the file gets the same treatment without a global: `setup` runs
-against that surface before the first frame, `init` is handed that surface
-after it, and `addSystemFont` is idempotent per family, so one `setup` shared
-by every core registers `"Antonio"` once per session and hands back that
-session's id — whether the family came from `loadFontsDir` or was already
-installed. What does not work is a module variable set once and read by every
-view: a font id belongs to the session that registered it, and a core from
-another one shapes it as sans and raises `foreign-resource`. A helper that
-re-points that global at each core before rendering it is the shape this
-answer replaces — it leaves the cores rendered earlier holding an id from a
-session they are not in. Since ADR 0037 the view can skip the id and name
-the family — `family="Antonio"` — which every core resolves in its own
-session, once the file is loaded there (`setup` still loads it).
+For Rust, use [a session with supplied fonts](#how-do-i-choose-which-fonts-a-rust-host-sees).
 
-It is also what makes a baseline portable. Headless text is shaped against
-the machine's installed fonts — a text that names no font gets the first
-family of a per-OS list the machine has — so the same label measures a
-fraction of a pixel apart on two machines, and a width or a quad recorded on
-one fails on the other. A suite that compares against numbers taken
-elsewhere loads its font file (`loadFontFile`, or `loadFontsDir` and
-`addSystemFont`) and names that font on every text.
+In Node, register the font in `setup` before the first frame. In
+`init(surface)`, call `addSystemFont("Antonio")` and store the returned
+ID in the model. Repeated calls for the same family return the same
+ID in that session. Alternatively, name the family directly in the view
+with `family="Antonio"` (ADR 0037).
+
+A headless Node context uses the native catalog, so default faces and
+text widths can vary across machines. For stable measurements, load
+the same file with `loadFontFile` or `loadFontsDir` in each session and
+name that family on each text node. Reusing an ID from another session
+raises `foreign-resource` and falls back to sans.
 
 [Resources](props.md#resources) ·
 [`foreign-resource`](props.md#warnings) ·

@@ -1240,7 +1240,7 @@ scene_cells :: proc(ui: ^kui.Ui, f: ^Fixtures, phase: int) {
 // Two key sinks: the first says only on_key and hears the press alone, the
 // second sets key_up and hears both halves. An integer tag, so the report's
 // event column shows the phase. Left open, so the third can hold a button.
-keys_sink :: proc(ui: ^kui.Ui, name: string, key_up: bool) {
+keys_sink :: proc(ui: ^kui.Ui, name: string, key_up: bool, keep_keyboard := false) {
 	spec := kui.Spec {
 		key    = name,
 		dir    = .Row,
@@ -1250,6 +1250,7 @@ keys_sink :: proc(ui: ^kui.Ui, name: string, key_up: bool) {
 		role   = .Group,
 		label  = name,
 		key_up = key_up,
+		keep_keyboard = keep_keyboard,
 		on_key = 1,
 	}
 	kui.open(ui, spec)
@@ -1289,7 +1290,7 @@ scene_keys :: proc(ui: ^kui.Ui, f: ^Fixtures, phase: int) {
 		// A shell over a ring: the sink hears what the button inside it does
 		// not claim, and the button holds focus from the first frame
 		// (docs/adr/0011-keys-bubble-to-the-enclosing-sink.md).
-		keys_sink(ui, "shell", true)
+		keys_sink(ui, "shell", true, keep_keyboard = true)
 		go := kui.Spec {
 			key       = "go",
 			dir       = .Row,
@@ -1752,6 +1753,7 @@ scene_virtual :: proc(ui: ^kui.Ui, f: ^Fixtures, phase: int) {
 		bg        = 0x101018ff,
 		role      = .List,
 		label     = "log",
+		multiselectable = true,
 		// conformance::VIRTUAL_ROW_COUNT: how many rows the list has.
 		row_count = 109,
 		// The rows in view, as ADR 0065's on_range reports them.
@@ -1767,6 +1769,8 @@ scene_virtual :: proc(ui: ^kui.Ui, f: ^Fixtures, phase: int) {
 				bg     = 0x30344aff,
 				role   = .List_Item,
 				label  = fmt.tprintf("row %d", i),
+				checked = i == 100,
+				checked_set = i == 101,
 			}
 			if kui.box(ui, row) {}
 		}
@@ -2850,7 +2854,7 @@ run_scene :: proc(scene: Scene, env: Env, steps: []Step, out: ^strings.Builder) 
 		// The rect as f32 bits, cut to the node's clip (backlog F93).
 		fmt.sbprintf(
 			out,
-			"node %d %016x %s %d %d %s %s %s %s %d %08x %08x %08x %08x %s %s | %s | %s\n",
+			"node %d %016x %s %d %d %s %s %d %s %s %d %08x %08x %08x %08x %s %s | %s | %s\n",
 			depth,
 			a.key,
 			role_name(a.role),
@@ -2858,6 +2862,7 @@ run_scene :: proc(scene: Scene, env: Env, steps: []Step, out: ^strings.Builder) 
 			1 if .Disabled in a.flags else 0,
 			checked,
 			selected,
+			1 if .Multiselectable in a.flags else 0,
 			orientation,
 			live,
 			1 if .Has_Scroll in a.flags else 0,

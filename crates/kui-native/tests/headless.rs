@@ -507,3 +507,63 @@ fn the_window_a_host_tells_is_kept_across_frames() {
         assert_eq!(win.native_controls, told.native_controls);
     }
 }
+
+#[test]
+fn a_private_component_timer_redraws_once_then_sleeps() {
+    use kui_native::{Extension, Instance, Value};
+    struct Alarm {
+        armed: bool,
+        done: bool,
+    }
+    impl Extension for Alarm {
+        fn name(&self) -> &str {
+            "alarm"
+        }
+        fn components(&self) -> &[String] {
+            &[]
+        }
+        fn view(&mut self, _: &Instance<'_>, ui: &mut Ui<'_>) -> Result<(), String> {
+            if !self.armed {
+                self.armed = true;
+                ui.after("expire", 500., Value::Null);
+            }
+            ui.leaf(
+                NodeSpec::row()
+                    .role(kui_native::Role::Group)
+                    .label(if self.done { "done" } else { "waiting" }),
+            );
+            Ok(())
+        }
+        fn on_event(&mut self, event: &UiEvent) -> Vec<Value> {
+            assert_eq!(event.event, EventKind::Timer);
+            self.done = true;
+            vec![]
+        }
+    }
+    struct Host;
+    impl App for Host {
+        fn view(&mut self, ui: &mut Ui<'_>) {
+            ui.component("alarm/root", &Value::Null);
+        }
+    }
+    let mut r = kui_native::app("private timer")
+        .extension(Alarm {
+            armed: false,
+            done: false,
+        })
+        .open_headless(Host, 200., 100., 1.);
+    r.turn_at(0.).unwrap();
+    r.turn_at(0.5).unwrap();
+    let before = r.frames();
+    r.turn_at(0.5).unwrap();
+    assert_eq!(r.frames(), before + 1);
+    assert!(
+        r.core_mut()
+            .access_tree()
+            .nodes
+            .iter()
+            .any(|n| n.name.as_deref() == Some("done"))
+    );
+    r.turn_at(1.).unwrap();
+    assert_eq!(r.frames(), before + 1);
+}

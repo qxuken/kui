@@ -915,6 +915,95 @@ fn kui_play_opens_the_carried_gallery_from_any_folder() {
     );
 }
 
+/// Only the installed binary and the files it extracts participate. The
+/// folder chooser is simulated so this test never opens a native window.
+#[test]
+fn kui_play_edits_a_primitive_and_exports_a_standalone_reproduction() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let cache = root.join("cache");
+    let run = |cwd: &Path, args: &[&str]| {
+        let output = kui_env(cwd, args, &[], &cache, 60);
+        let log = out(&output);
+        assert!(output.status.success() && !log.contains("warning"), "{log}");
+        log
+    };
+    run(root, &["play", "minColumn", "--shot", "play.png"]);
+    assert!(root.join("play.png").is_file());
+    assert!(!root.join("main.lua").exists());
+    let gallery = cache.join("gallery").join(env!("CARGO_PKG_VERSION"));
+    // The manifest otherwise selects main.lua even for an explicit script.
+    std::fs::remove_file(gallery.join("kui.config.lua")).unwrap();
+    let destination = root.join("my example");
+    std::fs::create_dir(&destination).unwrap();
+    std::fs::write(
+        gallery.join("probe.lua"),
+        r#"
+        require("main")
+        local pages = require("pages")
+        model = init()
+        assert(model.page == "playground" and model.play.axis == "column")
+        assert(pages.find("kit.table")[1].card == "data/table")
+        assert(pages.find("min_column")[1].page == "playground")
+        update({kind="find", change={text="minColumn"}})
+        update({kind="find_first"})
+        assert(model.play.axis == "row" and model.find == "")
+        update({kind="play.gap", change={value=7}})
+        update({kind="play.minimum", change={value=100}})
+        update({kind="play.labels", change={text='A "quote"\nC:\\temp\n東京\n"} end --'}})
+        local folder = kui.args[3]
+        local path = folder .. "/main.lua"
+        local tag
+        kui.next_frame = function(callback)
+          callback({request_files = function(opts)
+            assert(opts.mode == "folder")
+            tag = opts.tag
+            return true
+          end})
+        end
+        local function reply(paths)
+          update({kind="play.folder", files={paths=paths}})
+        end
+        reply({folder})
+        assert(not kui.fs.exists(path))
+        update({kind="play.save"})
+        assert(tag.kind == "play.folder")
+        reply({})
+        assert(not kui.fs.exists(path))
+        update({kind="play.save"})
+        update({kind="play.labels", change={text="A later edit"}})
+        reply({folder})
+        local saved = kui.fs.read(path)
+        assert(saved:find("gap = 7", 1, true) and saved:find("min_column = 100", 1, true))
+        assert(saved:find("東京", 1, true) and not saved:find("later edit", 1, true))
+        update({kind="play.save"})
+        reply({folder})
+        assert(kui.fs.read(path) == saved and model.play.status:find("already contains"))
+        update({kind="play.labels", change={text=""}})
+        update({kind="play.save"})
+        assert(not model.play.pending)
+        print("playground saved")
+        kui.exit(0)
+        "#,
+    )
+    .unwrap();
+    let log = run(
+        &gallery,
+        &[
+            "run",
+            "probe.lua",
+            "--headless",
+            "--",
+            "--topic",
+            "column",
+            destination.to_str().unwrap(),
+        ],
+    );
+    assert!(log.contains("playground saved"), "{log}");
+    run(&destination, &["run", "--shot", "repro.png"]);
+    assert!(destination.join("repro.png").is_file());
+}
+
 #[test]
 fn a_try_twin_returns_false_and_the_message_where_its_call_raises() {
     let (dir, _refused) = app_with_refused_http(

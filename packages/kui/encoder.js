@@ -661,7 +661,11 @@ export function createEncoder(P) {
           const def = PR[k];
           if (def === undefined || def.kind === 'custom') break;
           if (def.kind === 'flag') {
-            if (v) {
+            // Only checked distinguishes false from omission on the wire.
+            if (k === 'checked' && v === false && P.unchecked !== undefined) {
+              f[fi++] = P.unchecked;
+              n++;
+            } else if (v) {
               f[fi++] = def.id;
               n++;
             }

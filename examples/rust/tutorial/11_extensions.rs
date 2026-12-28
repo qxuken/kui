@@ -1,8 +1,8 @@
 //! Step 11 — extensions. A Rust host loads two Lua scripts and lets them
 //! draw inside its frame: it places the notes plugin's list, a component,
 //! where it wants it, and declares a toolbar slot both plugins add a button
-//! to. What they raise comes back as the host's own messages. Chapter 13
-//! of the book.
+//! to. What they raise comes back as the host's own messages.
+//! See [Extensions: components and slots](https://kui-book.qxuken.dev/extensions.html).
 //!
 //! Run: cargo run -p kui-lua --example tutorial_11_extensions
 //! Test: cargo test -p kui-lua --example tutorial_11_extensions

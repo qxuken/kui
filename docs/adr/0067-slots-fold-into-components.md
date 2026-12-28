@@ -94,7 +94,8 @@ one meaning a component cannot have: a place the host declares where
     `ext_components`. The component must be one the extension provides,
     checked at load. One extension may contribute several components to
     one slot.
-11. **Order** is load order, then an optional `order`, stable-sorted.
+11. **Order** is ascending `order` (default 0). Ties keep load order,
+    then declaration order within a provider.
     Contributions are laid out as siblings in the host's current
     container — no wrapper node; a host that wants a box wraps the slot.
 12. **Each contribution is a component instance** keyed
@@ -114,6 +115,44 @@ one meaning a component cannot have: a place the host declares where
     whose slot is not placed this frame is silent — whether a slot is
     drawn at all is the app's call (a closed panel, another page). The
     devtools tree shows a slot's contributions under it.
+
+### Refreshing contributions and sharing a script (2026-12-28)
+
+A host can register several namespaces over one Lua interpreter. The
+script runs once. Each handle declares its own components and initial
+contributions. A component reads `inst.namespace`, and its direct events
+carry that namespace in `at.from`. An event emitted by a child keeps the
+child's source. Use the shared handle for another provider and reserve
+`reentry` for nested calls while a provider is drawing.
+
+| Host | Share an interpreter | Replace contributions | Count before placement |
+| --- | --- | --- | --- |
+| Rust | `LuaExtension::share` or `Extensions::share_extension` | `Extensions::set_contributions` | `Ui::slot_contributors` |
+| Lua | `env.share_extension` | `env.set_contributions` | `env.slot_contributors` |
+| Node | `shareExtension` | `setContributions` | `slotContributors` |
+| C | `kui_ctx_share_extension` | `kui_ctx_set_contributions` | `kui_slot_contributors` |
+| Odin | `kui.ctx_share_extension` | `kui.ctx_set_contributions` | `kui.slot_contributors` |
+
+For example, a Node host can change one toolbar after loading the script.
+
+```js
+ctx.addExtension('files', 'actions.lua')
+ctx.shareExtension('files', 'search', ['find'])
+ctx.setContributions('search', [{ slot: 'app.toolbar', component: 'find' }])
+const showToolbar = ctx.slotContributors('app.toolbar') > 0
+```
+
+Query the count while building the view to skip the wrapper and its gap
+when the slot is empty. Replace the full list before placing the slot.
+Inside a kept fill or memo, use the count query for an empty-state
+branch. Replay refreshes slot placement independently of the surrounding
+code. Only the count query records the dependency for that branch.
+A provider can place a component once per slot, regardless of order.
+An invalid list leaves the previous one intact. An empty list removes all
+contributions by that provider. Each window retires removed instances
+when it finishes its next build. Surviving components keep their keys
+across reordering. A refresh can change the providers even when the count
+stays the same, so replay resolves the slot again.
 
 ### Rollout
 

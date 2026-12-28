@@ -6,6 +6,21 @@ import c "c"
 // The doors the generator cannot lower from the C signature alone, each
 // because the header says something in prose that the types do not.
 
+// The number of usable faces and their unique primary families.
+// Both the slice and the strings live in the temporary allocator.
+font_load_dir_with_families :: proc(ui: ^Ui, dir: string) -> (count: int, families: []string) {
+	list: [^]c.Value
+	count = int(c.font_load_dir_with_families(ui, dir, &list))
+	if list == nil do return
+	defer c.value_free(list)
+	families = make([]string, int(c.value_len(list)), context.temp_allocator)
+	for &family, i in families {
+		name: string
+		if c.value_as_str(c.value_at(list, uint(i)), &name) do family = kept(name)
+	}
+	return
+}
+
 // The pixels behind an image handle, for a renderer meeting a texture quad:
 // RGBA, w * h * 4 bytes, borrowed until the next image_pixels call, as
 // kui.h says (it promised them until the image changed; backlog RG145).
@@ -228,6 +243,21 @@ waker_free :: proc(w: Waker) {
 // Rust: kui_access::HostBridge::attach.
 access_attach :: proc(ui: ^Ui, native_handle: rawptr) -> bool {
 	return c.access_attach(ui, native_handle)
+}
+
+// AT-SPI: supply client bounds in physical screen pixels and keyboard
+// focus after attaching and whenever either changes. Use a zero origin
+// if the compositor withholds screen positions (Wayland).
+access_window_state :: proc(ui: ^Ui, x, y, w, h: f32, focused: bool) {
+	c.access_window_state(ui, x, y, w, h, focused)
+}
+
+// AT-SPI calls wake(user) on its worker thread. Only post a nonblocking
+// event, never call into kui. Keep user alive until clearing (nil),
+// replacing or detaching returns. Check owed before waiting.
+Access_Wake_Fn :: c.AccessWakeFn
+access_set_waker :: proc(ui: ^Ui, wake: Access_Wake_Fn, user: rawptr) {
+	c.access_set_waker(ui, wake, user)
 }
 
 // Takes access_attach's bridge off and restores the window; call it before

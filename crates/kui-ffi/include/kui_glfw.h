@@ -200,17 +200,17 @@ static inline void kui_glfw_key(KuiCtx *ctx, int key, int scancode, int action, 
     kui_input_modifiers(ctx, kmods & (KUI_KMOD_SHIFT | KUI_KMOD_CTRL | KUI_KMOD_ALT | KUI_KMOD_SUPER));
     kmods |= location;
     bool types = physical[1] == '\0' || strcmp(physical, "space") == 0;
-    char code[8];
     const char *layout = glfwGetKeyName(key, scancode);
-    if (layout && kui_glfw__one_char(layout)) {
-        types = true;
-    } else {
-        layout = physical;
-    }
-    size_t n = strlen(layout);
-    memcpy(code, layout, n + 1);
+    bool character = layout && kui_glfw__one_char(layout);
+    const char *code = character ? layout : physical;
+    types |= character;
     bool upper = ((mods & GLFW_MOD_SHIFT) != 0) != ((mods & GLFW_MOD_CAPS_LOCK) != 0);
-    if (upper && n == 1 && code[0] >= 'a' && code[0] <= 'z') code[0] = (char)(code[0] - 32);
+    char shifted[2];
+    if (upper && code[0] >= 'a' && code[0] <= 'z' && code[1] == '\0') {
+        shifted[0] = (char)(code[0] - 'a' + 'A');
+        shifted[1] = '\0';
+        code = shifted;
+    }
     KuiStr none = {NULL, 0};
     if (action == GLFW_RELEASE) {
         kui_input_release(ctx, kui__cstr(code), kui__cstr(physical), kmods);
@@ -266,25 +266,12 @@ static inline void kui_glfw_char(KuiCtx *ctx, unsigned int cp) {
  * left, right and middle are kui's primary, secondary and middle, and its
  * button n past them kui's n (KUI_MOUSE_OTHER + n - 3).
  *
- * Scroll: GLFW's deltas are a wheel's lines (Windows, X11: 1.0 a notch, a
- * high-resolution wheel's fractions between) and go to kui_input_wheel,
- * whose whole notches glide - except on macOS, where GLFW hands a device
- * with precise deltas (a trackpad, a Magic Mouse) as its points scaled by
- * 0.1 (cocoa_window.m's scrollWheel:) and says nothing of which it was. A
- * wheel's deltas come whole there, so a delta with a fraction, or one in a
- * gesture that had one, is a swipe's: ten times it goes to
- * kui_input_scroll_gesture, held to the axis the swipe started on. A
- * gesture begins, as kui_run's do, on the first event, after a pause of
- * 0.2 s, when lines turn to points or back, and for a wheel when the
- * pointer moved since its last notch.
- *
- * What GLFW does not report, this cannot follow: it has no touch phase,
- * so a finger put down while the last swipe still glides continues that
- * gesture until a pause (kui_run begins a new one), and the pointer moving
- * never ends a swipe's gesture, as it would a smooth-scrolling mouse's
- * there. On macOS a swipe whose first delta happens to be whole is read
- * as a notch. On Wayland GLFW hands a swipe's pixels over 10 too, which
- * read as lines: four times as far as the swipe went.
+ * Scroll: call kui_glfw_next_scroll before a callback when the host
+ * knows the source and finger phase. Without metadata, macOS and
+ * Wayland (set wayland = true) treat a fractional delta and subsequent
+ * deltas within 0.2 s as points divided by ten. A whole first delta is
+ * ambiguous and starts as a wheel notch. A new touch during momentum
+ * needs an explicit boundary. Windows and X11 default to wheel lines.
  *
  * Time: glfwGetTime(), unless KUI_GLFW_TIME() names another clock in
  * seconds before this header is included (a test does). */
@@ -303,6 +290,8 @@ typedef struct KuiGlfw {
      * host that scales its UI by glfwGetWindowContentScale sets that
      * scale here. */
     float coord_scale;
+    /* Set on a Wayland connection to infer swipes from fractional deltas. */
+    bool wayland;
     /* The rest is the helpers' own. */
     /* The pointer, logical px. */
     float x, y;
@@ -311,6 +300,8 @@ typedef struct KuiGlfw {
     int scroll_kind;
     double scroll_at;
     bool scroll_owed;
+    bool scroll_known, scroll_down;
+    float scroll_unit;
     /* A swipe's axis lock: 0 undecided, 1 x, 2 y. */
     int lock_axis;
     bool lock_live;
@@ -402,25 +393,42 @@ static inline void kui_glfw__lock(KuiGlfw *s, float *dx, float *dy, double now) 
     }
 }
 
-/* One scroll event at `now` seconds, in the library's units (+y up). A
- * gesture begins - and picks the scroller the rest go to - on the first
- * event, after a pause, when the kind changes, and for a wheel when the
- * pointer moved since its last notch. Lines go to kui_input_wheel, whose
- * whole notches glide; on macOS a swipe's points (the library's 0.1
- * undone) go to kui_input_scroll_gesture, held to their axis. */
+/* Optional metadata for just the next scroll callback on this window.
+ * Supply 0 for wheel lines, 10 for a precise Cocoa or continuous Wayland
+ * delta divided by ten, or 1 for unscaled window points. A new finger
+ * contact starts a gesture even at zero travel. Momentum continues it.
+ * Call before forwarding the event. */
+static inline void kui_glfw_next_scroll(KuiGlfw *s, float points_per_unit, bool finger_down) {
+    s->scroll_known = true;
+    s->scroll_unit = points_per_unit;
+    s->scroll_down = finger_down;
+}
+
 static inline void kui_glfw__scroll(KuiGlfw *s, double dx, double dy, double now) {
-    if (dx == 0 && dy == 0) return;
-    bool fresh = s->scroll_kind == 0 || now < s->scroll_at || now - s->scroll_at > KUI_GLFW__GAP;
-    int kind = 1;
+    bool known = s->scroll_known;
+    bool down = known && s->scroll_down;
+    s->scroll_known = false;
+    if (!down && dx == 0 && dy == 0) return;
+    bool fresh = down || s->scroll_kind == 0 || now < s->scroll_at || now - s->scroll_at > KUI_GLFW__GAP;
+    bool scaled = s->wayland;
 #if defined(__APPLE__)
-    if (dx != (double)(long long)dx || dy != (double)(long long)dy || (!fresh && s->scroll_kind == 2)) kind = 2;
+    scaled = true;
 #endif
-    if (fresh || kind != s->scroll_kind) s->scroll_owed = true;
+    float points = 0;
+    if (known) points = s->scroll_unit;
+    else if (scaled && (dx != (double)(long long)dx || dy != (double)(long long)dy ||
+                        (!fresh && s->scroll_kind == 2))) points = 10;
+    int kind = points > 0 ? 2 : 1;
+    if (fresh || kind != s->scroll_kind) {
+        s->scroll_owed = true;
+        s->lock_live = false;
+    }
     s->scroll_kind = kind;
     s->scroll_at = now;
+    if (dx == 0 && dy == 0) return;
     float px = (float)dx, py = (float)dy;
     if (kind == 2) {
-        float unit = 10.0f / kui_glfw__unit(s);
+        float unit = points / kui_glfw__unit(s);
         px *= unit;
         py *= unit;
         kui_glfw__lock(s, &px, &py, now);

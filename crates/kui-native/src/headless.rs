@@ -62,6 +62,10 @@ const ANIMATION_HZ: f32 = 60.0;
 #[derive(Default)]
 struct Inbox {
     woken: bool,
+    // Each headless loop has its own causes. Draining another loop must
+    // never consume this runner's labels, even for a wake due later.
+    names: Vec<Arc<str>>,
+    timed_names: Vec<Arc<str>>,
     wake_at: Option<Instant>,
     asks: Vec<Ask>,
 }
@@ -91,12 +95,21 @@ impl Signal {
         self.bell.notify_one();
     }
 
-    pub(crate) fn wake(&self) {
-        self.with(|i| i.woken = true);
-    }
-
-    pub(crate) fn wake_at(&self, at: Instant) {
-        self.with(|i| i.wake_at = Some(i.wake_at.map_or(at, |w| w.min(at))));
+    pub(crate) fn wake(&self, at: Option<Instant>, name: Option<&Arc<str>>) {
+        self.with(|i| {
+            let names = if let Some(at) = at {
+                i.wake_at = Some(i.wake_at.map_or(at, |w| w.min(at)));
+                &mut i.timed_names
+            } else {
+                i.woken = true;
+                &mut i.names
+            };
+            if let Some(name) = name
+                && !names.contains(name)
+            {
+                names.push(name.clone());
+            }
+        });
     }
 
     fn ask(&self, ask: Ask) {
@@ -135,6 +148,9 @@ impl Signal {
         // A time asked for that has come is a wake; one still ahead stays.
         taken.woken |= taken.wake_at.is_some() && wake_at.is_none();
         inbox.wake_at = wake_at;
+        if wake_at.is_some() {
+            inbox.timed_names = std::mem::take(&mut taken.timed_names);
+        }
         taken
     }
 
@@ -318,7 +334,9 @@ impl Launcher {
         // the frame pays a draw and a submit, and the thread rings when the
         // file is written, for the turn that answers.
         let bell = signal.clone();
-        inner.captures.write_on_thread(move || bell.wake());
+        inner
+            .captures
+            .write_on_thread(move || bell.wake(None, None));
         inner.app.setup(crate::Waker::headless(signal));
         HeadlessRunner {
             inner: std::mem::ManuallyDrop::new(inner),
@@ -536,7 +554,7 @@ impl DynHeadless<'_> {
     fn turn_inner(&mut self, inbox: Inbox) -> bool {
         if inbox.woken {
             // A named waker's wake reads by its name (ADR 0058, decision 8).
-            for name in crate::gui::take_wake_names() {
+            for name in inbox.names.into_iter().chain(inbox.timed_names) {
                 self.core.note_wake(&name);
             }
             self.app.on_wake();
@@ -603,8 +621,7 @@ impl DynHeadless<'_> {
 
     /// The frame clock's `next_frame_at` as an instant.
     fn view_wants_at(&self) -> Option<Instant> {
-        let secs = self.core.next_frame_at().filter(|s| s.is_finite())?;
-        Some(self.epoch + Duration::from_secs_f64(secs.max(0.0)))
+        super::frame_deadline(self.epoch, &self.core)
     }
 
     fn deadline(&self) -> Option<Instant> {
@@ -642,10 +659,9 @@ impl DynHeadless<'_> {
         self.owe(why);
     }
 
-    fn route(&mut self, events: Vec<UiEvent>) -> bool {
+    fn route(&mut self, events: Vec<UiEvent>) {
         let now = self.now();
         self.core.set_time(now);
-        let mut reached = false;
         let Headless {
             extensions,
             app,
@@ -653,13 +669,11 @@ impl DynHeadless<'_> {
             ..
         } = self;
         extensions.route(events, |ev| {
-            reached = true;
             // Timed as `handler` in a recording (ADR 0058, decision 5).
             let span = core.span_begin(kui_core::kui_trace::analysis::HANDLER);
             app.on_event_with(ev, core);
             core.span_end(span);
         });
-        reached
     }
 
     /// Builds and draws one frame, and serves what the app asked to keep
@@ -721,7 +735,10 @@ impl DynHeadless<'_> {
     fn after_frame(&mut self) {
         self.apply_asks();
         let pending = self.core.take_pending_events();
-        if !pending.is_empty() && self.route(pending) {
+        if !pending.is_empty() {
+            // A component can handle a timer without sending anything
+            // to its host. Its new state still needs a frame.
+            self.route(pending);
             self.owe(FrameCause::AFTER_FRAME);
             self.apply_asks();
         }
@@ -835,6 +852,20 @@ fn cause_of(ev: &InputEvent) -> FrameCause {
 #[cfg(test)]
 mod controlled_clock_tests {
     use super::*;
+    #[test]
+    fn wake_labels_belong_to_their_headless_loop() {
+        let first = Arc::new(Signal::default());
+        let other = Arc::new(Signal::default());
+        let named = crate::Waker::headless(first.clone()).named("pty");
+        named.wake();
+        named.wake();
+        crate::Waker::headless(other.clone()).wake();
+        assert!(other.take().names.is_empty());
+        assert_eq!(first.take().names, [Arc::<str>::from("pty")]);
+        named.wake_at(Instant::now());
+        assert_eq!(first.take().timed_names, [Arc::<str>::from("pty")]);
+    }
+
     struct ClockApp(Vec<f64>);
     impl App for ClockApp {
         fn view(&mut self, ui: &mut crate::Ui<'_>) {

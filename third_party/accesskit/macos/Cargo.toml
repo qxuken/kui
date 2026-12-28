@@ -1,0 +1,37 @@
+[package]
+name = "accesskit_macos"
+version = "0.27.1"
+publish = false
+authors = ["The AccessKit contributors"]
+license = "MIT OR Apache-2.0"
+description = "AccessKit UI accessibility infrastructure: macOS adapter"
+categories = ["gui"]
+keywords = ["gui", "ui", "accessibility"]
+repository = "https://github.com/AccessKit/accesskit"
+readme = "README.md"
+edition = "2024"
+rust-version = "1.87"
+
+[dependencies]
+accesskit = "0.25.1"
+accesskit_consumer = "0.39.1"
+hashbrown = { version = "0.17", features = ["default-hasher"], default-features = false }
+objc2 = "0.5.1"
+objc2-foundation = { version = "0.2.0", features = [
+    "NSArray",
+    "NSDictionary",
+    "NSValue",
+    "NSThread",
+] }
+objc2-app-kit = { version = "0.2.0", features = [
+    "NSAccessibility",
+    "NSAccessibilityConstants",
+    "NSAccessibilityCustomAction",
+    "NSAccessibilityElement",
+    "NSAccessibilityProtocols",
+    "NSColor",
+    "NSResponder",
+    "NSText",
+    "NSView",
+    "NSWindow",
+] }

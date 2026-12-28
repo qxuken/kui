@@ -214,18 +214,14 @@ was delivered for this drag, so a release off every zone un-lights the
 last one it was over. `registerForDraggedTypes` stays winit's: file
 names are the one type this document takes.
 
-**Windows and Linux.** winit's three events, as they are: hovers
-collected per batch (they arrive one per file in one message) and
-dispatched as one `DragFiles` at the end of the batch, drops the same,
-the cancel as `DragCancel`. The point is the OS cursor asked at that
-moment where the platform can be asked (`GetCursorPos` +
-`ScreenToClient` on Windows) and the pane's last reported cursor where
-it cannot (X11, Wayland) — with no `draggingUpdated:` equivalent, a zone
-on those platforms is *the zone under the pointer when the drag entered
-and when it was released*, and `move` never fires. Honest, and filed
-(the true position from an own `IDropTarget` and from `XdndPosition`)
-as the Windows round's next entry rather than built blind; W16's rule
-applies, nothing Windows-only is verified from here.
+**Windows and Linux (updated 2026-12-28).** The original plan to batch
+positionless winit events and sample the cursor is superseded. The runner
+uses OLE points on Windows, XDnD position messages on X11 and data-device
+motion on Wayland. Each receiver sends a batch of file paths at a logical
+client point and sends cancellation on leave. The runner resolves the
+window again before each delivery because an earlier handler can close it.
+See [platform checks](#platform-checks-2026-12-28) for fallback behavior
+and verification limits.
 
 ### 6. Doors: three injections, one reader, one row, one scene
 
@@ -309,9 +305,9 @@ should not pretend to be.
   window delegate as the destination — checked at install; a winit that
   moved the destination to the view is skipped, and the runner falls
   back to winit's positionless events on macOS too.
-- An app on Windows or Linux gets `enter` and `drop` at the right zone
-  when the pointer is in the window on enter, and never `move`. Written
-  in `props.md` beside the row.
+- A native receiver can report `move` during a file drag even when the
+  window receives no ordinary pointer motion. A positionless fallback
+  cannot reliably identify a zone. Keep a file picker available.
 - No access row: assistive technology has no drag protocol to map, and
   what a screen-reader user does instead — a button that opens the file
   dialog — is the app's to declare beside the zone. Written beside the
@@ -329,10 +325,9 @@ should not pretend to be.
    conversion goes through the content view; the 32 px macOS 27 bar
    (W17) is outside the content view and needs no correction. To verify
    with the same drag, over the example's zone at its top edge.
-3. **The Windows batch boundary.** `HoveredFile` events for one drag
-   arrive in one `DragEnter` call, so "end of batch" is winit's
-   `about_to_wait`; if a platform interleaves them with other events the
-   collected paths are still one drag's. Unverified from here.
+3. **The Windows batch boundary (superseded).** The OLE receiver gets
+   the file list directly in `DragEnter`. Native Windows checks remain
+   outstanding.
 
 ## Action items
 
@@ -401,9 +396,113 @@ settled that the text above had guessed:
   called there with something checked — the card is a zone now, and
   `kui_drop_target` is checked against its key across an enter, a
   move, a leave, a drop and a cancel.
-- **Windows and Linux got less than decision 5 promised.** The
-  fallback dispatches at the pane's last reported cursor everywhere
-  outside macOS; the `GetCursorPos` half was not written, because
-  nothing here could run it (W16's rule), and it is one line of the
-  W19 entry that replaces the whole fallback with an own
-  `IDropTarget`.
+- **Original Windows and Linux fallback.** At first the runner used
+  the pane's last reported cursor. The following platform changes replace
+  that behavior where a native receiver is available.
+
+## Platform checks (2026-12-28)
+
+The [Windows host](../../crates/kui-native/src/windows_drop.rs) now
+registers its own OLE drop target. It converts the screen coordinates of
+`DragEnter`, `DragOver` and `Drop` to client coordinates and queues
+logical points for the runner. The target checks the last frame's drop
+regions synchronously for Copy feedback and checks the release point
+again on `Drop`. `DragLeave` cancels the drag. If registering the new
+target fails after revoking winit's, the host logs the error and that
+window cannot receive file drops. The registered COM object holds the
+pane's queue and hit regions weakly. Closing the pane revokes its ability
+to accept a drop even before Windows processes the window destruction
+message.
+
+On Windows, run the callback check with a hidden winit window.
+
+```sh
+cargo test -p kui-native --lib hidden_window_ole_callbacks
+```
+
+It calls the registered `IDropTarget` with a shell `IDataObject` for a
+temporary file. It checks the client point on release, cancellation,
+refusal of a move-only drop and a late callback after the pane retires.
+This check cross-compiled for x86-64 MSVC. Running it on Windows and
+checking actual Explorer feedback at both scales remain under W19.
+
+For a repeatable window on any desktop, run this from the repository root.
+
+```sh
+cargo run -p kui-native --example drop -- --two-zones
+```
+
+The example logs each zone, phase, logical point and file count. Start
+outside, enter Left, move inside it and cross to Right. Left should
+receive a leave before Right receives an enter. Exit the window, return
+to Right and release. Expect a single drop in Right and no remaining
+highlight. Repeat at 1× and 2×. Append `--headless` to replay this
+sequence through Core without exercising a desktop drag source. The
+replay checks that Left leaves before Right enters, and that the drop
+at (340, 95) uses its own point after a hover at (300, 95).
+
+### Linux receiver checks
+
+The Linux runner attaches a receiver on the first frame with a drop zone,
+updates its drop regions each frame and releases it with the pane. Active
+receivers suppress positionless winit batches. An unavailable receiver
+leaves the old winit fallback, which has no reliable position. Both Linux
+backends accept Copy and local `text/uri-list` entries. They skip remote
+authorities, malformed escapes, NULs and non-UTF-8 paths. The transfer
+limit is 1 MiB and the deadline is five seconds.
+
+These checks ran GTK 3 as a drag source on virtual Linux displays. The
+targets exercised the actual receiver modules with winit 0.30.13 and
+Kui Core. The two-zone example above is a way to repeat the gesture on
+a desktop.
+
+**X11 on Xvfb.** Give the target a 400 × 240 physical client area at
+(400, 200) and two 200 × 180 zones at 1×. Start the file drag outside.
+Move to screen points (490, 295), (580, 295) and (700, 295). Release
+there, then repeat with an immediate move to (910, 410) after release.
+
+- The original winit events contained one hover and no motion across
+  zones. Querying the pointer on rapid release gave local (510, 210),
+  already outside the window.
+- The receiver in `crates/kui-native/src/linux_drop/x11.rs` installs an
+  unmapped `XdndProxy` on its own connection. It translates the window
+  origin and converts the signed physical coordinates of `XdndPosition`
+  to logical pixels. `XdndDrop` uses the last protocol point. The source
+  must honor the proxy. Incremental X11 selection transfers are unsupported.
+- Both releases produced left enter at x=90, move at x=180, left leave,
+  right enter and exactly one right drop at x=300. With a 2× conversion
+  and half-size logical zones, moving outside to (870, 295) cancelled the
+  hover. Reentry and release at (700, 295) delivered one drop at logical
+  (150, 47.5).
+- An XDnD test source delayed the URI list until after release. A valid
+  two-file offer delivered both paths once. A malformed list, a move-only
+  source and a release below the zones were refused. A stalled offer
+  timed out after five seconds and the next drag succeeded. Twenty
+  attach and retire cycles left no proxy property or receiver thread.
+
+**Wayland on nested Weston 10.0.1.** Map a buffer on the target so the
+compositor can hit it. Use two 200 × 180 logical zones and physical
+client sizes of 400 × 240 at 1× and 800 × 480 at 2×.
+
+- The original winit backend never bound `wl_data_device_manager` and
+  delivered no files. A GTK control received the same URI on this path.
+- The receiver in `crates/kui-native/src/linux_drop/wayland.rs` uses a
+  separate queue on winit's display. It requires a version 3 data-device
+  manager and uses the compositor's logical surface coordinates directly.
+- At both scales the left zone saw enter at x=69, move at x=141 and
+  leave. The right zone saw enter at x=241, leave on window exit, reentry
+  and one drop at x=241, all at y=153. A release at y=213 was refused.
+  A 1.1-second writer delay delivered the file about 470 ms after release
+  at the correct point. At 2× a 5.7-second writer delay exceeded the
+  deadline. The receiver destroyed the offer after about five seconds
+  without dropping, and leaving before release also produced no drop.
+- Focusing the target left clipboard text unchanged. The receiver made
+  no selection read. Ordinary keyboard and pointer activity caused no
+  continuing idle wakes. Closing the last target releases its data
+  device, reader thread and window reference. The registry, manager,
+  seats and event queue stay with the display for the next target.
+  Six attach and detach cycles under Weston reused one drop registry
+  and returned the window to one reference after each detach.
+- Each pending stream has its own retry time, independent of application
+  wakes. A second 2× run with a 1.1-second writer delay delivered one
+  drop to the right zone at (228, 123).
