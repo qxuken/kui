@@ -70,6 +70,8 @@ default = ["gui", "dx11", "audio", "accesskit", "derive", "dialogs"]
 # their own loop and renderer can use `system` with default features off.
 gui = [
     "dep:kui-wgpu", "dep:winit", "dep:pollster", "dep:arboard", "image-codecs",
+    "dep:windows-core", "windows/Win32_System_Ole", "windows/Win32_System_Com_StructuredStorage",
+    "windows/Win32_Graphics_Gdi", "windows/Win32_System_SystemServices", "windows/Win32_UI_Shell",
     "dep:windows-sys", "dep:x11rb", "dep:wayland-client", "dep:wayland-backend",
     "dep:wayland-protocols", "dep:wayland-protocols-plasma", "dep:objc2",
     "dep:block2", "dep:objc2-app-kit", "dep:objc2-core-graphics",
@@ -117,6 +119,8 @@ libc = "0.2"
 [target.'cfg(target_os = "windows")'.dependencies]
 kui-dx11 = { workspace = true, optional = true }
 windows = { version = "0.62", features = ["System_UserProfile", "Win32_Globalization"] }
+# The implement macro for the file drop target names windows_core directly.
+windows-core = { version = "0.62", optional = true }
 windows-sys = { version = "0.52", optional = true, features = [
     "Win32_Foundation",
     "Win32_Globalization",
@@ -313,7 +317,7 @@ objc2-foundation = { version = "0.3", default-features = false, optional = true,
 # registered at the end of this file as `tutorial_NN_name`, run on the
 # shipped launcher alone — no harness, no `--headless` — because the book
 # teaches the API an app is written against. They are in the windowed
-# smoke round like every `[[example]]`; the step with a `mod tests` is
+# smoke round like every `[[example]]`. Steps with a `mod tests` run
 # under `cargo test` through `test = true`.
 [package.metadata.kui]
 headless = [
@@ -599,6 +603,16 @@ path = "../../examples/rust/tutorial/07_floats.rs"
 [[example]]
 name = "tutorial_08_motion"
 path = "../../examples/rust/tutorial/08_motion.rs"
+
+[[example]]
+name = "tutorial_08b_conditions"
+path = "../../examples/rust/tutorial/08b_conditions.rs"
+test = true
+
+[[example]]
+name = "tutorial_08c_canvas"
+path = "../../examples/rust/tutorial/08c_canvas.rs"
+test = true
 
 [[example]]
 name = "tutorial_09_effects"

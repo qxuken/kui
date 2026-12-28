@@ -5,32 +5,120 @@ date: 2026-10-25
 
 # The core's I/O asks: files read, written and listed off the frame
 
-> **Proposed (2026-10-25), grilled, not built; backlog C-io. Its
-> number and its backlog id are given when it lands, after Kit.** From
-> the grilling of [draft ADR S](the-core-reaches-the-system-through-kui-native.md):
-> the devtools' "save trace" should not write from the core, and a
-> generic asynchronous save, its result routed back to whoever asked,
-> grew into a small I/O layer the user wanted complete — read, write,
-> delete, list and stat, streams, progress and cancelling — "for a user
-> who wants to edit a large CSV and save it using kui". **Waits on**
-> draft ADR S being built, and on Kit landing on main, whose data channel
-> ([ADR 0065](../0065-a-data-channel.md), on that branch) carries the bytes.
+## Implemented scope
 
-## Context
+The [native file service](../../../crates/kui-native/src/system/io.rs)
+and the [desktop runner adapter](../../../crates/kui-cli/src/modules/fs/jobs.rs)
+implement seven operations. They use the existing [data channels](../0065-a-data-channel.md)
+and [system layer](the-core-reaches-the-system-through-kui-native.md).
+The desktop runner already has task delivery and a pool for directory walks
+and batch reads. Reusing these keeps file access outside Core and preserves
+the existing synchronous calls. C, Odin and Node use the same service.
+The new C functions take opaque handles. Core events and C struct layouts
+stay unchanged.
 
-An app on kui can reach files only through its own language, and some
-hosts have none to reach with: a Lua extension is a guest, the Kit
-runner's `kui.fs` is synchronous (backlog C83 named it), and a headless C
-host writes its own. The devtools write a trace with `std::fs::write` on
-the frame. Captures (ADR 0055) already show the shape that works: the
-core queues an ask as data, a driver serves it after the frame, and the
-result comes back as the message the ask named.
+### Contract for hosts
 
-ADR 0065's channel — typed columns or a run of bytes, immutable per
-revision, `Send + Sync`, named by a handle that is a plain value — lets
-megabytes cross threads and bindings without a copy.
+Use one `kui_native::system::io::FileService` per run. Its four workers
+start lazily and also handle the runner's existing walks and batch reads.
+A Rust host submits a `Request`, `Options` and a completion closure.
+Resolve paths against the app directory and apply access policy before
+submitting. Relative paths otherwise use the working directory at submission.
+The desktop runner keeps its effect checks and packed app rules.
 
-## Decision
+| Rust request | Desktop `kui.fs.start` op | Result or effect |
+| --- | --- | --- |
+| `Read` | `read` | Whole regular file as a byte channel. The runner defaults to a 256 MiB limit. A growing file is checked again per chunk. |
+| `Write` | `write` | Replace a regular file or create a new one from a byte channel. Lua strings are copied once at submission. |
+| `List` | `list` | Flat unsorted table channel with UTF-8 `name`, `kind`, `size` and `modified` (Unix milliseconds, 0 when unavailable). Includes hidden entries and reports links as links. |
+| `Stat` | `stat` | Follow links. Return Rust metadata or the runner's existing stat table. Missing files fail with `not_found`. |
+| `DeleteFile` | `remove` | Permanent file removal, no directory traversal. |
+| `Rename` | `rename` | Native rename. Destination replacement and cross-volume failures follow OS rules. |
+| `CreateDir` | `mkdir` | Create the directory and missing parents. |
+
+- An accepted job has a run-local ID and one terminal result, including
+  cancellation. A rejected request has no callback. The Rust closure runs
+  on a file worker and should post the result and wake the host immediately.
+  The runner posts a small answer to the submitting Lua state's inbox and
+  holds any channel separately until the waiting task resumes. A closed
+  state discards the result. The [runner API](../../../crates/kui-cli/README.md#file-jobs)
+  describes the error codes and callback shape.
+- Unrelated jobs can finish in any order. `after` is an earlier ID in this
+  service. The dependency waits for the previous worker callback to return
+  regardless of success. For Lua, this orders **posting** replies. It does
+  not wait for a Lua callback to run or for that callback's tasks to finish.
+  For conditional work, submit from the success branch of the callback.
+- A mutation overlapping a pending mutation fails with `busy` unless it
+  follows it in the dependency chain. Both ends of a rename count. Paths
+  are compared lexically as absolute names, including ancestors. This
+  guard does not cover link aliases, case aliases, other services, direct
+  filesystem calls or the legacy synchronous runner API. Reads can run
+  concurrently. Use `after` to observe the new version.
+- Read and write progress counts bytes in chunks of at most 1 MiB. A list
+  counts entries. The second count is an estimate, zero when unknown.
+  A Rust progress hook runs on the worker. The runner coalesces progress
+  wakeups until the next frame. `Job::pending` ends before the worker calls
+  the completion. `FileService::pending` includes those callbacks.
+- A write uses a temporary file in the destination directory. It copies
+  ordinary permission bits where supported, syncs the file and publishes
+  it by rename. A read-only destination or a link is rejected. Do not rely
+  on ownership, hard links, extended attributes, ACLs or special mode bits
+  surviving replacement, or on power-loss durability of the directory.
+  A failed or cancelled write leaves the old destination intact. Requested
+  parent creation can leave directories. Cleanup of the temporary is best
+  effort if the process is killed or the filesystem fails.
+- Cancellation and commit compete for one state change. A successful
+  `cancel` prevents publication, even during a large save. It cannot
+  interrupt a blocked syscall. Once commit starts, cancellation returns
+  false and the terminal result determines whether the operation succeeded.
+  Dropping a ticket has no effect.
+- `shutdown(budget)` stops acceptance and drains. At the deadline it
+  cancels uncommitted jobs and returns false if workers remain. A later
+  call can finish waiting. Drop uses zero budget. The runner allows five
+  seconds for its file pool at cleanup. Committed operations, blocked
+  syscalls and legacy work may outlive the budget. Applications that need
+  confirmation should wait for the callback before closing.
+
+### Delivery and owner lifetime
+
+Hosts with a shared inbox use `submit_with_id`. The worker receives the
+same ID as the returned ticket even if the worker finishes first. A worker
+holds a weak reference to the inbox. It signals once when the first reply
+arrives in an empty queue. The owner drains the queue on its own thread.
+
+- [C](../../../crates/kui-ffi/README.md#file-jobs) and
+  [Odin](../../../packages/odin/README.md#file-jobs) share one implementation.
+  The service clones an optional runner waker. A custom loop can poll
+  without it. The host owns the result map and any returned channel after
+  polling, even after it frees the service. A timeout leaves polling
+  available. Free detaches the waker, discards undelivered results and
+  requests cancellation. No worker touches the host context.
+- [Node](../../../packages/kui/README.md#background-file-jobs) posts a
+  nonblocking wake through a thread-safe function. A pending job keeps
+  the event loop alive until delivery or the shutdown deadline. An idle
+  service releases the wake. After a timeout, late replies can still settle
+  promises while the loop runs. Environment teardown retires the owner.
+  The JS thread never waits on a filesystem syscall.
+
+### Further work
+
+The queue is bounded in workers only. Hosts should limit outstanding data.
+Streams, partial and in-place writes, recursive operations, Trash, cross-host
+event delivery and devtools trace migration remain proposals. Lua guests
+and mobile runners retain their existing APIs. Any future
+binding should adapt this worker service, route results to its own live
+owner, and test that host's wake, cancellation and teardown behavior.
+
+[Service tests](../../../crates/kui-native/src/system/io/tests.rs) cover a
+paused 16 MiB save, an injected partial-write failure, overlapping paths,
+ordering and the shutdown deadline. The desktop adapter tests exercise
+real Lua tasks and binary channels. A [headless runner test](../../../crates/kui-cli/src/host.rs)
+draws the app during a paused save and after its callback.
+
+## Original proposal (2026-10-25)
+
+The design below predates the service. Its Core methods, event shapes,
+error codes and binding names are historical proposals.
 
 1. **Seven verbs, by path.** On `Core`, each returning an `IoId`:
    - `read_file(path, opts, message)` — the whole file; `{ offset, len }`
@@ -142,7 +230,7 @@ megabytes cross threads and bindings without a copy.
     writer: it streams while recording, and its last write is when the
     core drops, when nothing is left to serve an ask.
 
-## Considered options
+### Considered options
 
 - **An async runtime for Rust (tokio, smol, io_uring).** No faster for
   files, a large dependency, and nothing a pool of four does not do.
@@ -158,7 +246,7 @@ megabytes cross threads and bindings without a copy.
 - **A text mode on reads.** Not every file is text; one decode is one
   call in every binding.
 
-## Consequences
+### Consequences
 
 - A new core module (the queue, `IoId`, the `io` kind and its EVENTS
   row), `kui_native::system::io` (the pool, the `busy` check, atomic
@@ -169,7 +257,7 @@ megabytes cross threads and bindings without a copy.
 - C83's synchronous `kui.fs` is closed by the Kit runner moving onto it.
 - The book gets a chapter on reading and writing files from any binding.
 
-## Build order
+### Build order
 
 After draft ADR S is built, on main with Kit in it: the core's queue and
 event; the system module's server and its tests; the devtools on it;

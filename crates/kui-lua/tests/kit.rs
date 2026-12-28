@@ -1582,12 +1582,60 @@ fn a_toast_goes_by_itself_after_its_duration() {
     r.core.set_time(10.0);
     r.frames(2);
     assert!(r.text("Saved.").is_some(), "shown");
+    assert_eq!(r.core.next_frame_at(), Some(11.0));
     r.core.set_time(10.5);
     r.frames(2);
     assert!(r.text("Saved.").is_some(), "still shown halfway");
+    assert_eq!(r.core.next_frame_at(), Some(11.0));
     r.core.set_time(11.2);
-    r.frames(3);
+    r.frames(1);
+    assert!(r.node(|n| n.label.as_deref() == Some("expire")).is_none());
+    assert_eq!(r.core.next_frame_at(), None);
+    r.frames(2);
     assert!(r.text("Saved.").is_none(), "gone after its second");
+    assert!(r.warnings.is_empty(), "{:#?}", r.warnings);
+}
+
+#[test]
+fn a_hovered_toast_sleeps_until_the_pointer_leaves_then_starts_a_fresh_duration() {
+    use kui_core::{InputEvent, Vec2};
+    let mut r = LuaRig::new(
+        r#"
+        dismissed = 0
+        function on_event(ev) if ev.kind == "off" then dismissed = dismissed + 1 end end
+        function view(env)
+          return column { width = "grow", height = "grow",
+            component("kit/toast", { message = "Saved.", duration = 1000, on_dismiss = { kind = "off" } }) }
+        end
+        "#,
+    );
+    r.core.set_time(1.0);
+    r.frames(2);
+    r.core.set_time(1.5);
+    r.frames(2);
+    let b = r.named("Dismiss");
+    let ev = r.core.handle_input(InputEvent::CursorMoved(Vec2::new(
+        b.x + b.w / 2.,
+        b.y + b.h / 2.,
+    )));
+    r.route(ev);
+    r.frames(2);
+    assert_eq!(r.core.next_frame_at(), None);
+    r.core.set_time(3.0);
+    r.frames(2);
+    assert_eq!(r.app.globals().get::<i32>("dismissed").unwrap(), 0);
+    let ev = r
+        .core
+        .handle_input(InputEvent::CursorMoved(Vec2::new(1., 1.)));
+    r.route(ev);
+    r.frames(2);
+    assert_eq!(r.core.next_frame_at(), Some(4.0));
+    for t in [4.0, 6.0] {
+        r.core.set_time(t);
+        r.frames(2);
+        assert_eq!(r.app.globals().get::<i32>("dismissed").unwrap(), 1);
+        assert_eq!(r.core.next_frame_at(), None);
+    }
     assert!(r.warnings.is_empty(), "{:#?}", r.warnings);
 }
 
@@ -3647,6 +3695,65 @@ fn a_slider_springs_to_a_new_value_but_not_on_a_resize_or_a_drag() {
 }
 
 #[test]
+fn the_gallery_progress_track_reports_only_its_first_and_resized_rects() {
+    // C124. Keep Events open while the Data card's Uploading sibling
+    // changes. The host widens to accommodate Kit's minimum and the dock.
+    let mut r = LuaRig::new(&format!(
+        r#"
+        package.preload["kit.ui"] = function() {} end
+        local kit = require("kit.ui")
+        local demo = (function() {} end)()
+        function view()
+          return column {{ width = "grow", height = "grow",
+            kit.settings({{ skin = "neutral" }}),
+            kit.split({{ fraction = 0.18, min = 150 }}, {{
+              first = {{ text("Data") }},
+              second = {{ column {{ key = "page.data", scroll_y = true, width = "grow",
+                height = "grow", pad = 16, gap = 12, demo.view({{ t = tick }}) }} }},
+            }})
+          }}
+        end
+        "#,
+        include_str!("../../../addons/kit/bindings/lua/kit/ui.lua"),
+        include_str!("../../../addons/kit/app/demos/data/badges.lua"),
+    ));
+    r.core.set_devtools(true);
+    r.core.set_devtools_dock(kui_core::DevtoolsDock::Right);
+    assert!(r.core.set_devtools_tab("events"));
+    let mut track = None;
+    let mut last_width = None;
+    for i in 0..360 {
+        let width = if i == 0 { 1280. } else { 1300. };
+        r.app.globals().set("tick", i / 60).unwrap();
+        r.core.set_time(1. + f64::from(i) / 60.);
+        let mut ui = r.core.frame_with(Size::new(width, 860.), 2., &mut r.exts);
+        ui.configure_root(NodeSpec::column().fill());
+        ui.finish();
+        let events = r.core.take_pending_events();
+        let reports: Vec<_> = events
+            .iter()
+            .filter(|e| e.payload.get_str("kit") == Some("progress.layout"))
+            .collect();
+        assert_eq!(r.core.devtools_inset().w, 340.);
+        assert_eq!(reports.len(), usize::from(i < 2), "frame {i}");
+        if let [event] = reports.as_slice() {
+            assert_eq!(*track.get_or_insert(event.key), event.key);
+            let w = event.data().unwrap().get_float("w").unwrap();
+            if let Some(last) = last_width {
+                assert!(w > last);
+            }
+            last_width = Some(w);
+        }
+        assert_eq!(
+            r.core.layout_of(track.unwrap()).unwrap().w as f64,
+            last_width.unwrap()
+        );
+        r.route(events);
+    }
+    assert!(r.core.take_warnings().is_empty());
+}
+
+#[test]
 fn an_under_way_bar_crosses_its_whole_track() {
     // It slid from -80 px to 400 px whatever the track's width: on a wide
     // track it turned back a third of the way along.
@@ -4540,10 +4647,19 @@ fn a_code_blocks_copy_puts_its_text_on_the_clipboard_and_says_so() {
         copied,
         vec!["local a = 1\nlocal b = 2\nreturn a + b".to_string()]
     );
-    r.named("Copied");
+    let b = r.named("Copied");
+    assert_eq!(r.core.next_frame_at(), Some(2.5));
+    r.core.set_time(2.0);
+    r.click(b.x + b.w / 2.0, b.y + b.h / 2.0);
+    r.frames(2);
+    assert_eq!(r.core.next_frame_at(), Some(3.5));
     r.core.set_time(3.0);
     r.frames(2);
+    r.named("Copied");
+    r.core.set_time(3.5);
+    r.frames(2);
     r.named("Copy the code");
+    assert_eq!(r.core.next_frame_at(), None);
     assert!(r.warnings.is_empty(), "{:#?}", r.warnings);
 }
 
@@ -7200,6 +7316,8 @@ fn a_waterfalls_marks_read_in_every_skin_half_and_accent() {
 /// it, and logging each event it hears as a line: `sel <row> [<ranges>
 /// <count> <rows or ->]`, `cur <row>`, `act <row>`.
 fn selection_rig(component: &str, selection: &str, on_focus: bool, n: usize) -> LuaRig {
+    let cells = component == "grid";
+    let component = if cells { "table" } else { component };
     LuaRig::new(&format!(
         r#"
         local names = {{}}
@@ -7229,11 +7347,53 @@ fn selection_rig(component: &str, selection: &str, on_focus: bool, n: usize) -> 
             component("kit/button", {{ label = "Before" }}),
             column {{ width = 300, height = 200,
               component("kit/{component}", {{ rows = ch, title = "name", columns = {{ {{ field = "name", title = "Name" }} }},
-                selection = "{selection}", select_on_focus = {on_focus}, selected = selected, selected_ranges = ranges,
+                cells = {cells}, selection = "{selection}", select_on_focus = {on_focus}, selected = selected, selected_ranges = ranges,
                 grow = true, on_select = {{ kind = "sel" }}, on_cursor = {{ kind = "cur" }}, on_activate = {{ kind = "act" }} }}) }} }}
         end
         "#
     ))
+}
+
+/// A table with row focus exposes a list. With cell focus it exposes a
+/// table, whose rows still carry selection independently of focus (C139).
+#[test]
+fn selection_mode_reaches_the_accessible_list_or_table() {
+    use kui_core::{KeyMods, Role};
+    for (component, container, item) in [
+        ("list", Role::List, Role::ListItem),
+        ("table", Role::List, Role::ListItem),
+        ("grid", Role::Table, Role::Row),
+    ] {
+        for mode in ["single", "multiple", "none"] {
+            let mut r = selection_rig(component, mode, false, 10);
+            r.frames(2);
+            click_row(&mut r, "row 1", KeyMods::default(), 1);
+            let tree = r.core.access_tree();
+            let parent = tree.nodes.iter().find(|n| n.role == container).unwrap();
+            assert_eq!(
+                parent.multiselectable,
+                mode == "multiple",
+                "{component} {mode}"
+            );
+            assert!(
+                tree.nodes
+                    .iter()
+                    .all(|n| !n.multiselectable || n.key == parent.key)
+            );
+            let row = tree
+                .nodes
+                .iter()
+                .find(|n| n.role == item && n.name.as_deref() == Some("row 1"))
+                .unwrap();
+            assert_eq!(
+                row.selected,
+                (mode != "none").then_some(true),
+                "{component} {mode}"
+            );
+            assert_eq!(row.checked, None);
+            assert!(r.warnings.is_empty(), "{:#?}", r.warnings);
+        }
+    }
 }
 
 /// The log since the last call.

@@ -151,7 +151,10 @@ The assertions require `aé!Zb`, an unchanged second field, and exactly three
 model changes. On Android the probe then marks part of an existing word,
 checks that switching fields preserves it, and accepts `日本` in a fresh
 composition. Both probes switch to `ime_off` mid-composition and reopen
-the editor. The iOS probe also checks teardown on UIKit's termination
+the editor. The Android probe moves the caret to the start while the
+keyboard still holds the previous position. It checks that ending an
+idle composition leaves the caret there and that the next commit gives
+`Xaé!Zb`. The iOS probe also checks teardown on UIKit's termination
 notification. The touch smoke covers tapping the software keys.
 
 ### On-screen autocorrection and Japanese conversion
@@ -204,8 +207,9 @@ cargo xtask mobile android-test
 
 The iOS test activates Increment, edits the bottom note in both orientations
 and verifies its value after relaunch. Disconnect the simulated hardware
-keyboard to exercise the on-screen keys. The Android instrumentation reads
-the accessibility tree, activates Increment and requests focus on Note. The
+keyboard to exercise the on-screen keys. The Android instrumentation activates
+Increment through the accessibility tree, then taps the center of its reported
+screen bounds. It verifies both count changes and requests focus on Note. The
 APK build includes the Java delegate from the AccessKit version in Cargo.lock
 so Android 9 can resolve it through the app class loader. For spoken feedback,
 enable VoiceOver or TalkBack and traverse the running example.
@@ -213,6 +217,9 @@ enable VoiceOver or TalkBack and traverse the running example.
 With TalkBack installed on the Android emulator, run the touch exploration and
 swipe regression. It sends genuine virtual touchscreen input to TalkBack and
 checks that touching Increment focuses the button and swiping right focuses Note.
+On a fresh emulator, let the test wait for touch exploration and TalkBack's
+initial focus. It leaves the notification permission prompt unanswered
+and restores the previous accessibility settings on exit.
 
 ```sh
 KUI_TALKBACK_REGRESSION=1 cargo xtask mobile android-test

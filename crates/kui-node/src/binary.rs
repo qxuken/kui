@@ -157,6 +157,10 @@ pub const VERSION: u32 = 30;
 /// is free; a reference costs the wire nothing and the decoder one mask.
 pub const TOKEN_TAG: u32 = 0x8000;
 
+/// Explicit false is distinct from omission on checklist items. Keep the
+/// existing zero-slot true flag and reserve a tagged spelling for false.
+const UNCHECKED: u32 = 0x4000 | schema::P_CHECKED;
+
 pub const OP_END: u32 = 0;
 pub const OP_ROOT: u32 = 1;
 pub const OP_OPEN: u32 = 2;
@@ -310,6 +314,7 @@ pub fn protocol_json() -> Json {
         ),
     );
     o.insert("tokenTag".into(), Json::from(TOKEN_TAG));
+    o.insert("unchecked".into(), Json::from(UNCHECKED));
     // The role names a `$name` may take in front of the app's tokens, in
     // wire order (ADR 0027, decision 6): the encoder resolves `$surface`
     // to index 1 of the colour space and `$radius` to its metric's, the
@@ -798,6 +803,7 @@ fn read_props_over(r: &mut Reader<'_>, mut out: PropsOut, refs: &mut Refs<'_>) -
         let is_ref = raw & TOKEN_TAG != 0;
         let id = raw & !TOKEN_TAG;
         match id {
+            UNCHECKED if !is_ref => out.spec = out.spec.checked(false),
             P_DIR => match r.u()? {
                 1 => out.spec = NodeSpec::row(),
                 // A table: a column whose rows' cells line up (ADR 0033).

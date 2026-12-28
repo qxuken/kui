@@ -230,7 +230,7 @@ pub const DOORS: &[Door] = &[
         odin: Is("font_add_system"),
         node: Is("addSystemFont"),
         lua: No(NO_HANDLE),
-        doc: "Registers an installed family by name.",
+        doc: "Registers an available family by its exact name in this session.",
     },
     Door {
         rust: "Core::load_font_file",
@@ -238,7 +238,7 @@ pub const DOORS: &[Door] = &[
         odin: Is("font_load_file"),
         node: Is("loadFontFile"),
         lua: Is("load_font_file"),
-        doc: "Registers a font file by path. Its family is then drawn by name — `family = \"Name\"`, or a family token's list — as an installed one is, and listed by `system_font_families`. Lua (backlog C117) answers the family's name, or nil and why; a relative path is the script's folder's (a `kui run` app's or Kit's, the app's folder; a packed app's, its extracted folder), and the same path twice is the same font, so a view may call it every frame.",
+        doc: "Registers a font file by path through the host loader. Without a loader, Rust returns `None`. Its family is then drawn by name — `family = \"Name\"`, or a family token's list — as an installed one is, and listed by `system_font_families`. Lua (backlog C117) answers the family's name, or nil and why; a relative path is the script's folder's (a `kui run` app's or Kit's, the app's folder; a packed app's, its extracted folder), and the same path twice is the same font, so a view may call it every frame.",
     },
     Door {
         rust: "Core::load_fonts_dir",
@@ -246,7 +246,15 @@ pub const DOORS: &[Door] = &[
         odin: Is("font_load_dir"),
         node: Is("loadFontsDir"),
         lua: No(NO_HANDLE),
-        doc: "Registers every font file in a directory.",
+        doc: "Registers usable faces from a directory through the host loader. Without a loader the count is zero.",
+    },
+    Door {
+        rust: "Core::load_fonts_dir_with_families",
+        c: Is("kui_font_load_dir_with_families"),
+        odin: Is("font_load_dir_with_families"),
+        node: Is("loadFontsDirWithFamilies"),
+        lua: No(NO_HANDLE),
+        doc: "Loads a directory and returns the face count and sorted, unique primary family names from this load. Collections can contribute several faces. Aliases remain available for lookup.",
     },
     Door {
         rust: "Core::reload_system_fonts",
@@ -254,7 +262,7 @@ pub const DOORS: &[Door] = &[
         odin: Is("font_reload_system"),
         node: Is("reloadSystemFonts"),
         lua: No(GUEST),
-        doc: "Scans the system's fonts again, so a font installed while the app runs is found (the scan is otherwise once a process); returns how many faces came and went.",
+        doc: "Refreshes the session's font catalog through the host loader. Returns the number of faces added or removed. Without a loader, as on a bare `Core::new()`, returns zero.",
     },
     Door {
         rust: "Core::set_fallback_fonts",
@@ -286,7 +294,7 @@ pub const DOORS: &[Door] = &[
         odin: Is("font_families"),
         node: Is("systemFontFamilies"),
         lua: Is("system_font_families"),
-        doc: "The installed family names `add_system_font` accepts.",
+        doc: "The family names `add_system_font` accepts in this session, including fonts the app registered.",
     },
     Door {
         rust: "Core::system_fonts",
@@ -850,9 +858,7 @@ pub const DOORS: &[Door] = &[
             "a C host builds its frames by hand, so whether the view it skips read nothing that moved is the host's to know; kui-native's drivers ask their `App::view_state` and every extension's `root_state`",
         ),
         odin: No(ODIN_IS_C),
-        node: No(
-            "a `KuiWindow` runs on kui-native's driver, which asks the app's `view_state`; the addon does not answer it with its retained tree's revision yet (backlog C140)",
-        ),
+        node: As("automatic for `KuiWindow` while its retained trees and event revision hold"),
         lua: No(GUEST),
         doc: "Builds the frame about to begin from the last tree, its cycles and transitions sampled again, when only an animation of the core's own asks for it and nothing the last build read has moved (backlog C138).",
     },
@@ -949,7 +955,7 @@ pub const DOORS: &[Door] = &[
     Door {
         rust: "Ui::modifiers",
         c: No(
-            "the held modifiers ride on every key and pointer event's `mods`; the reader is what the stock editor's Shift-drag asks, inside the core",
+            "the held modifiers ride on every key and pointer event's `mods`; the reader is what the built-in editor's Shift-drag asks, inside the core",
         ),
         odin: No(ODIN_IS_C),
         node: No("the same reason as C's"),
@@ -1486,7 +1492,7 @@ pub const DOORS: &[Door] = &[
         odin: Is("metrics_set"),
         node: Is("setMetrics"),
         lua: No("as `set_theme` (backlog T2)"),
-        doc: "Pins the stock widgets' sizes.",
+        doc: "Pins the built-in controls' sizes.",
     },
     Door {
         rust: "Ui::metrics",
@@ -2028,6 +2034,30 @@ pub const DOORS: &[Door] = &[
         doc: "Loads a plugin under a namespace; a `KuiWindow` takes its list at construction (`extensions`).",
     },
     Door {
+        rust: "Ui::share_extension",
+        c: Is("kui_ctx_share_extension"),
+        odin: Is("ctx_share_extension"),
+        node: Is("shareExtension"),
+        lua: Is("share_extension"),
+        doc: "Register a second namespace over a loaded Lua interpreter, with its own components, contributions and event origin. The script runs once.",
+    },
+    Door {
+        rust: "Ui::set_contributions",
+        c: Is("kui_ctx_set_contributions"),
+        odin: Is("ctx_set_contributions"),
+        node: Is("setContributions"),
+        lua: Is("set_contributions"),
+        doc: "Replace one provider's contributions. An empty list removes them all. Invalid declarations leave the previous list intact.",
+    },
+    Door {
+        rust: "Ui::slot_contributors",
+        c: Is("kui_slot_contributors"),
+        odin: Is("slot_contributors"),
+        node: Is("slotContributors"),
+        lua: Is("slot_contributors"),
+        doc: "Count components contributed to a named slot before placing it. Omit an empty slot's wrapper to avoid an extra gap.",
+    },
+    Door {
         rust: "Ui::component",
         c: Is("kui_component"),
         odin: Is("component"),
@@ -2039,8 +2069,8 @@ pub const DOORS: &[Door] = &[
         rust: "Ui::memo",
         c: Is("kui_memo"),
         odin: Is("memo"),
-        node: No(
-            "a JSX frame is encoded whole before the core sees it, so the core cannot answer `replayed` before the function would run; backlog F285 leaves it",
+        node: As(
+            "`memo(key, deps, () => jsx)` in a view caches the JS result before encoding. List every captured value and surface reading in `deps` (compared with `Object.is`).",
         ),
         lua: As("`memo(key, deps, function() return … end)`"),
         doc: "A part of the view built once and pushed again while `deps` hold (backlog F285): the function runs on the first frame, and after it only when `deps` differ or a fact of the frame it read moved (a hover it asked about, a scroll, the theme); otherwise what it built is pushed again without calling it, on the journal a component instance replays by. Keyed by a label, or a data index (`memo_indexed`, `kui_memo_indexed`, an integer key in Lua); its nodes are the view's own, their events and labels too; a memo inside a memo is kept on its own. `try_memo` keeps nothing when the body fails.",
@@ -2085,7 +2115,7 @@ pub const DOORS: &[Door] = &[
         odin: Is("slot"),
         node: As("`<slot name props/>`"),
         lua: As("`slot(name, props)`"),
-        doc: "A contribution slot: places every component the loaded extensions contribute to `name` (`Extension::contributions`, Lua's `contributes`, C's `kui_ext_contributions`) as siblings here, in load order and then `order`, each with the slot's props and its events the host's messages with `from` naming the provider; answers how many where the binding can (ADR 0067).",
+        doc: "A contribution slot: places every component the loaded extensions contribute to `name` (`Extension::contributions`, Lua's `contributes`, C's `kui_ext_contributions`) as siblings here by ascending `order` (ties in load order), each with the slot's props and its events the host's messages with `from` naming the provider; answers how many where the binding can (ADR 0067).",
     },
     Door {
         rust: "Ui::children",
@@ -2102,6 +2132,26 @@ pub const DOORS: &[Door] = &[
         node: No("a Node host hears component events; it raises none"),
         lua: As("`emit(prop, fields)` returned from `on_event`"),
         doc: "An extension's answer to an event that raises one of its component's events: the host hears the message it passed for that prop, about the instance (ADR 0060).",
+    },
+    Door {
+        rust: "FileService::submit",
+        c: As(
+            "`kui_files_new`, `kui_files_start`, `kui_files_poll`, `kui_files_progress`, `kui_files_cancel`, `kui_files_shutdown` and `kui_files_free`",
+        ),
+        odin: As(
+            "`files_new`, `files_start`, `files_poll`, `files_progress`, `files_cancel`, `files_shutdown` and `files_free`",
+        ),
+        node: As("`new FileService().start(request)` returns a job with a result promise"),
+        lua: As("`kui.fs.start` in the desktop runner"),
+        doc: "Runs a file job off the frame thread. Each accepted request delivers one result to its live owner. Share one service per run.",
+    },
+    Door {
+        rust: "Channel::bytes",
+        c: As("`kui_channel_bytes` and `kui_channel_get_bytes`"),
+        odin: As("`channel_bytes` and `channel_get_bytes`"),
+        node: As("`channel.bytes()` copies the data from a read into a Buffer"),
+        lua: As("a byte channel from a desktop file read"),
+        doc: "A byte channel can be passed directly from a file read to a write.",
     },
     Door {
         rust: "Channel::table",
@@ -2249,12 +2299,44 @@ pub const DOORS: &[Door] = &[
         doc: "Asks for a frame at a time on the frame clock — a toast's expiry, a sequence's beat — with nothing owed until then.",
     },
     Door {
+        rust: "Ui::after",
+        c: Is("kui_timer_after"),
+        odin: Is("timer_after"),
+        node: Is("after"),
+        lua: Is("after"),
+        doc: "Schedules a one-shot message after a delay in milliseconds. Its ID belongs to the current window and component instance. Scheduling that ID again replaces it.",
+    },
+    Door {
+        rust: "Ui::at",
+        c: Is("kui_timer_at"),
+        odin: Is("timer_at"),
+        node: Is("at"),
+        lua: Is("at"),
+        doc: "Schedules a message at an absolute time in seconds on the frame clock. Replay preserves the deadline and unmount cancels it.",
+    },
+    Door {
+        rust: "Ui::next_frame",
+        c: Is("kui_timer_next_frame"),
+        odin: Is("timer_next_frame"),
+        node: Is("nextFrame"),
+        lua: Is("next_frame"),
+        doc: "Requests the next frame and delivers the message once it finishes.",
+    },
+    Door {
+        rust: "Ui::cancel_timer",
+        c: Is("kui_timer_cancel"),
+        odin: Is("timer_cancel"),
+        node: Is("cancelTimer"),
+        lua: Is("cancel_timer"),
+        doc: "Cancels a pending message for this owner. Returns false if the ID was not scheduled.",
+    },
+    Door {
         rust: "Core::next_frame_at",
         c: Is("kui_next_frame_at"),
         odin: Is("next_frame_at"),
         node: Is("nextFrameAt"),
         lua: No(GUEST),
-        doc: "The time a driver should next draw at for a frame asked at a time; infinity in C and Odin, null in Node, for none.",
+        doc: "The earliest requested frame or timer deadline in seconds. With no deadline, returns infinity in C and Odin and null in Node.",
     },
     Door {
         rust: "Ui::now",
@@ -2615,6 +2697,7 @@ mod tests {
             + &read(root.join("../../kui-channel/src/lanes.rs"));
         let menu = read(root.join("menu.rs"));
         let gpu = read(root.join("gpu.rs"));
+        let files = read(root.join("../../kui-native/src/system/io.rs"));
         let launcher = read(root.join("../../kui-native/src/gui.rs"));
         let decode = read(root.join("../../kui-native/src/decode.rs"))
             + &read(root.join("../../kui-native/src/capture.rs"))
@@ -2637,6 +2720,7 @@ mod tests {
                 "Theme" => &theme,
                 "slot" => &slot,
                 "Channel" => &channel,
+                "FileService" => &files,
                 "Drawing" | "Recorder" | "SpriteBuffer" => &canvas,
                 "VertexShader" => &vertex,
                 "SeriesWindow" | "SeriesCache" => &series,

@@ -540,6 +540,11 @@ impl DynShell<'_> {
         // window.
         #[cfg(target_os = "macos")]
         macos_drop::attach(&window);
+        #[cfg(windows)]
+        let ole_drop = self
+            .proxy
+            .clone()
+            .and_then(|proxy| windows_drop::Target::attach(&window, Waker::of(proxy)));
         window.request_redraw();
         let appearance = appearance_of(&window);
         // Where the OS's own controls are, now that there is a window to
@@ -611,6 +616,10 @@ impl DynShell<'_> {
             scroll_gesture: Default::default(),
             file_drag: Vec::new(),
             file_drag_pending: None,
+            #[cfg(target_os = "linux")]
+            linux_drop: Default::default(),
+            #[cfg(windows)]
+            ole_drop,
             cursor_icon: CursorIcon::Default,
             os_focused: false,
             appearance,

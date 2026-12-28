@@ -913,6 +913,8 @@ pub enum Event {
     Query(QueryChange),
     Typeahead(Typeahead),
     ItemKey(ItemKey),
+    /// A scheduled message. Read its original payload with [`UiEvent::message`].
+    Timer,
     /// A component instance's event (ADR 0060): the host's own message
     /// for the event prop is [`UiEvent::message`]'s to decode.
     Component,
@@ -1011,6 +1013,7 @@ impl UiEvent {
             EventKind::Query => Event::Query(read_query(p)?),
             EventKind::Typeahead => Event::Typeahead(read_typeahead(p)?),
             EventKind::ItemKey => Event::ItemKey(read_item_key(p)?),
+            EventKind::Timer => Event::Timer,
         })
     }
 }

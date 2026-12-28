@@ -1,36 +1,30 @@
 # Props by condition
 
-At the end of this chapter, a settings row puts its control under its
-label when the window is narrow, a button colours itself by hover and
-press, a card grid fits as many columns as there is room for, and a chart
-is built only when it can be shown — and none of it runs the view again.
+Narrow the window. The cache switch moves under its label and the hint
+disappears. Narrow it further and the chart of eight requests gives way
+to the latest latency reading.
 
-## A view says it once
+<a data-kui-example="240" href="live/gallery.html?example=tutorial/08b_conditions">Live chapter example</a>
 
-A view runs when its model changes. A resize, a theme switch or a hover
-does not change the model, so a view that read its size or the pointer
-to pick its props would be run for each of them, and would learn its own
-size a frame late. Instead a node carries **rules**: a `when` list, each
-entry the conditions it tests and the props it sets while every one of
-them holds.
+## A rule on a row
+
+The row knows how wide it is only after its parent has given it space.
+Declare a `when` rule so layout can use that width in the same frame.
+Here the parent has 20 px of padding on each side, so the row gets
+560 px when the window is 600 px wide.
 
 ```rust,noplayground
-use kui_core::{Color, Cond, Dir, NodeSpec};
-
-let row = NodeSpec::row()
-    .grow_width()
-    .gap(16.0)
-    // Narrow: a column, the hint dropped.
-    .when(Cond::width_below(560.0).band(16.0), |p| {
-        p.dir(Dir::Column).gap(6.0).hide("hint")
-    })
-    // A dark palette: a darker card.
-    .when(Cond::Dark, |p| p.bg(Color::hex(0x202024ff)));
+{{#rustdoc_include ../../../examples/rust/tutorial/08b_conditions.rs:rules}}
 ```
 
-Every entry that matches applies, in list order, over the node's own
-props: a later one wins a prop an earlier one set. So `dark` and a width
-entry compose, with no entry for the pair.
+Use the eye icon to reveal the whole program. With the
+[setup dependency](setup.md#the-dependency), copy it into `src/main.rs`
+and run `cargo run`. From a checkout, run
+`cargo run -p kui-native --example tutorial_08b_conditions`.
+
+Each matching rule applies in order over the node's own props. A later
+rule wins if two set the same prop. For instance, you can add a
+`Cond::Dark` rule that sets the background independently of the width.
 
 ## What a condition reads
 
@@ -76,12 +70,23 @@ row {
 }
 ```
 
-These resolve as the node opens, where `hover_bg` always did — it is an
-entry ahead of the list, so `pressed` here wins over it — and what they
-set eases under the node's `transition`. A hover repaints; the view is
-not run, and a component that colours itself this way is replayed from
-what it built (the ADR 0067 instance) instead of filled again on every
-move of the pointer.
+These resolve as the node opens. The core applies `hover_bg` before the
+list, so `pressed` here wins over it. A node's `transition` eases the
+change. You can leave hover out of your model.
+
+## When the view runs
+
+In this example, `App::view_state` returns its default, `None`. The native
+runner calls `App::view` on every frame it builds, including a redraw for
+hover. A rule lets the core pick the right props even when it reuses a
+declaration.
+
+An app can opt into replay for animation frames by returning
+`Some(revision)` from `App::view_state`. Change the revision whenever
+the model or another input the core cannot see changes. The runner can
+skip `view` while the revision, extension roots and facts read during
+the build stay unchanged. An [extension component](extensions.md#replayed-unless-something-changed)
+can reuse its own nodes even when the host calls `view` again.
 
 ## As many columns as fit
 
@@ -97,26 +102,25 @@ card a column wide — the last line's too, which do not stretch.
 ## A branch built only when it can be shown
 
 ```rust,noplayground
-use kui_core::{Needs, NodeSpec, TextStyle};
-
-ui.with(NodeSpec::row().grow_width().gap(12.0), |ui| {
-    ui.text("Latency", TextStyle::new(13.0));
-    ui.lazy(Needs::w(320.0), |ui| chart(ui))
-        .fallback(|ui| {
-            ui.text("widen the window for the chart", TextStyle::new(12.0));
-        });
-});
+{{#rustdoc_include ../../../examples/rust/tutorial/08b_conditions.rs:chart}}
 ```
 
-The chart is built when the row offers it 320 px — its content box less
-the label and the gap — and laid out at exactly 320, so the decision
-never feeds back into the room it was taken from. The decision comes
-from the last layout; when this frame's says otherwise, the runner
-builds the frame once more before drawing it. On the first frame there
-is no last layout, so it lays out first and builds after. `lazy_query`
-picks by a condition on the parent's size, the window's or the
-environment's instead; a hover cannot pick one, since it must not build
-or drop a subtree.
+The chart needs 320 px after the row accounts for the label and the gap.
+When that much space is available, the chart gets exactly 320 px. In a
+narrower row, `fallback` shows just the last sample.
+
+The first layout measures the available space. Later frames use the
+previous layout to choose a branch. If a resize crosses the breakpoint,
+the runner builds the frame once more before drawing it. This is why
+`view` can run twice for a single resize.
+
+Use `lazy_query` to choose a branch by parent size, window size or
+environment. For hover and other state changes, use `when` to change
+props on the existing nodes.
+
+Try the switch at both widths. The sample data changes, and the
+narrow view shows 11 ms with the cache on and 45 ms with it off.
+Run `cargo test` in your project to exercise the resize without a window.
 
 ## What the devtools show
 

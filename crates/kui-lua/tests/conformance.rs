@@ -444,7 +444,8 @@ fn lua_source(scene: &Scene, f: &Fixtures) -> String {
         "keys" => r#"
             local function sink(name, key_up, child)
               return row { key = name, width = 100, height = 24, bg = 0x1b1d27ff,
-                           on_key = 1, key_up = key_up, role = "group", label = name,
+                           on_key = 1, key_up = key_up, keep_keyboard = child ~= nil,
+                           role = "group", label = name,
                            child }
             end
             local go = row { key = "go", width = 80, height = 16, bg = 0x3b5bd4ff,
@@ -1019,7 +1020,8 @@ fn lua_source(scene: &Scene, f: &Fixtures) -> String {
                 .map(|i| {
                     format!(
                         "column {{ index = {i}, width = \"grow\", height = 20, \
-                         bg = 0x30344aff, role = \"listItem\", label = \"row {i}\" }},"
+                         bg = 0x30344aff, role = \"listItem\", label = \"row {i}\", checked = {} }},",
+                        match i { 100 => "true", 101 => "false", _ => "nil" }
                     )
                 })
                 .collect::<Vec<_>>()
@@ -1028,7 +1030,7 @@ fn lua_source(scene: &Scene, f: &Fixtures) -> String {
                 r#"
             return column {{ key = "list", width = 120, height = 60, gap = 0,
                              scroll_y = true, bg = 0x101018ff, row_count = {count},
-                             role = "list", label = "log", on_range = {{ kind = "rows" }},
+                             role = "list", multiselectable = true, label = "log", on_range = {{ kind = "rows" }},
               column {{ key = "lead", width = "grow", height = 20 }},
                 {rows}
               column {{ key = "tail", width = "grow", height = 100 }},

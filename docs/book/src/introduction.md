@@ -31,7 +31,7 @@ cargo run
 The first build takes a few minutes; it compiles a GPU renderer. Then a
 window opens with one line of text in it. That program is the whole of
 kui: an app is a type with a `view`, and a launcher opens a window
-around it. The next chapter reads it line by line.
+around it. [Hello, window](hello.md) reads it line by line.
 
 ## One idea, held throughout
 
@@ -40,10 +40,10 @@ Everything in kui follows from one rule:
 > A frame is a function of the tree you declare, the input so far, and
 > the time.
 
-Your app has a `view`. It runs once per frame and declares the whole
-screen from scratch: every box, every text, every button. Nothing is
-retained by you between frames. kui matches this frame's tree to the
-last one by key and does the rest.
+Your app's `view` declares the whole screen from scratch, including
+every box, text and button. You hold on to your model. kui matches this
+frame's tree to the last one by key. [Props by condition](conditions.md#when-the-view-runs)
+explains when the runner can reuse a view.
 
 What the user does comes back as data, not callbacks. A click is a
 value. A key press is a value. Your app has an `on_event` that receives
@@ -55,19 +55,17 @@ test with no window, and — with the same tree — from Node, Lua or C.
 
 ## How this book works
 
-Each chapter adds one idea and ends with a program you can run. The
-programs live in [the kui repository](https://github.com/qxuken/kui)
-under `examples/rust/tutorial/` — the last one, an app in Lua, under
-`examples/lua/tutorial/` — and the code you read here is pulled from
-those files, so it cannot go stale. A code block shows the lines the chapter is about; the eye icon
-in its corner reveals the rest of the file.
+Start with [Setup](setup.md). The Rust chapters draw their examples
+from [the tutorial programs](https://github.com/qxuken/kui/tree/main/examples/rust/tutorial).
+Use the eye icon on a Rust excerpt to reveal the rest of its file.
+Later you can [load Lua plugins](extensions.md), [build a Lua app](runner.md)
+and [write a presentation](presentations.md).
 
 Read the chapters in order the first time. Each assumes the last.
 Later, the sidebar is an index.
 
-Run each chapter's program, and open the devtools while it runs
-(chapter 12 shows how; it is one line). Watch the events tab as you
-click. kui is easier to believe when you can see the data.
+Open the [devtools](devtools.md) while a program runs. Watch the Events
+tab as you click to see exactly what your app receives.
 
 ## Who this is for
 

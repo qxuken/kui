@@ -14,6 +14,12 @@ same metadata and rules. This lets the native font worker prepare the
 files a text actually needs while keeping the complete font inventory.
 Monospace fallback yields its preferred face before preparing the
 remaining candidates and resumes their existing order if shaping needs them.
+After an initial miss on one character, the exhaustive fallback search
+can skip a face whose Unicode character map excludes it. Preferred
+families and the order of remaining candidates stay unchanged. Decomposable
+characters, mirrored characters, whitespace, the nonbreaking hyphen and
+longer runs retain full shaping. A host can check a deferred file's
+character map without loading the entire face.
 Additional edits satisfy the workspace's lint checks.
 
 The font system shares the host’s validated database through an `Arc`.

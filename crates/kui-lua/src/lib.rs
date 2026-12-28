@@ -202,9 +202,12 @@
 //! - Focus: `set_focus(key)`, `blur()`, `focus_next()`, `focus_prev()`,
 //!   `focus_region(key)`, `focus_item(key, index)` (an item of a composite
 //!   by its index, backlog C125), `announce(text, politeness)`.
-//! - Time: `request_frame_at(at)`, a frame at a time on the frame clock
-//!   (`env.now + 3` is a toast's expiry); `request_frame_for(why)`, a frame
-//!   after this one, named in the recording.
+//! - Time: `request_frame_at(at)` asks for a frame at a time on the frame
+//!   clock, `request_frame_for(why)` for one after this one, named in the recording.
+//! - Timers: `after(id, ms, msg)`, `at(id, seconds, msg)` on the frame clock
+//!   and `next_frame(id, msg)` each send one `timer` event to this instance.
+//!   A nonempty id replaces a previous timer of that name. Replay keeps
+//!   the schedule. Unmount cancels it, as does `cancel_timer(id)`.
 //! - Exits: `exit_with(key, exit)`, the exit a node leaves by this frame.
 //! - The recording (ADR 0058), each nothing while the devtools' Perf tab
 //!   and `KUI_PERF_TRACE` are not listening (`perf_measuring()` says
@@ -226,7 +229,13 @@
 //! - Menus and windows: `open_menu(key, x, y, items, opts)`, `close_menu()`,
 //!   `set_window_size(window, w, h)`, `focus_window(window)`.
 //! - Declarations: `set_tokens(decl)` replaces the script's token table;
-//!   `add_extension(namespace, path)` loads a C plugin (see below).
+//!   `add_extension(namespace, path)` loads a Lua or C plugin (see below).
+//!   `share_extension(source, namespace, components, rows?)` registers
+//!   another namespace in a loaded script's interpreter. Call it in
+//!   `view` like `add_extension`, with the same arguments each frame.
+//!   `set_contributions(namespace, rows)` replaces that provider's list.
+//!   Both take the shapes of `contributes` and return true or nil and
+//!   an error. `slot_contributors(name)` counts before placement.
 //!
 //! The root table may also carry host state beside its children:
 //! `window_title`, `always_on_top`, `secure_input`, `option_as_alt`,
@@ -457,6 +466,9 @@ pub fn is_lua_path(path: &std::path::Path) -> bool {
 pub struct LuaExtension {
     lua: Lua,
     name: String,
+    /// Independent handles over one script report their namespace on
+    /// direct events so the shared handler can distinguish the plugins.
+    shared: std::rc::Rc<std::cell::Cell<bool>>,
     /// The C extensions this script loaded (`env.add_extension`), in the
     /// order it asked for them. A `RefCell` because the loading happens
     /// inside `view`, where the script's own interpreter holds a shared
@@ -494,8 +506,21 @@ pub struct LuaExtension {
 /// from, and the origin the frame's list gave it.
 struct Loaded {
     namespace: String,
-    path: std::path::PathBuf,
+    source: PluginSource,
     origin: kui_core::OriginId,
+}
+
+#[derive(PartialEq)]
+enum PluginSource {
+    Path {
+        path: std::path::PathBuf,
+        default_name: bool,
+    },
+    Shared {
+        source: String,
+        components: Vec<String>,
+        contributions: Vec<kui_core::Contribution>,
+    },
 }
 
 impl LuaExtension {
@@ -620,6 +645,7 @@ impl LuaExtension {
         Ok(Self {
             lua,
             name,
+            shared: Default::default(),
             loaded: Default::default(),
             env: Default::default(),
             instance_names: Default::default(),
@@ -630,6 +656,49 @@ impl LuaExtension {
         })
     }
 
+    /// Make a separately registered extension over this interpreter.
+    /// Use [`kui_core::Extensions::push_as`] for each plugin's namespace.
+    /// The handles share globals, functions and the script's loaded plugins.
+    /// Each advertises its own components and initial contributions.
+    ///
+    /// The same `components[name](env, props, inst)` sees `inst.namespace`
+    /// and the same `on_event(ev, at)` sees that namespace in `at.from`
+    /// for direct events from either handle, including the original.
+    /// A child component's emit keeps its own source.
+    ///
+    /// ```rust
+    /// use kui_core::{Contribution, Extensions};
+    /// use kui_lua::LuaExtension;
+    /// let script = LuaExtension::from_source("plugins", r#"
+    ///     components = { item = function(env, props, inst) return text(inst.namespace) end }
+    /// "#)?;
+    /// let mut extensions = Extensions::new();
+    /// for ns in ["files", "search"] {
+    ///     let plugin = script.share(vec!["item".into()], vec![Contribution::new("bar", "item")]);
+    ///     extensions.push_as(ns, Box::new(plugin))?;
+    /// }
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
+    pub fn share(
+        &self,
+        components: Vec<String>,
+        contributions: Vec<kui_core::Contribution>,
+    ) -> Self {
+        self.shared.set(true);
+        Self {
+            lua: self.lua.clone(),
+            name: self.name.clone(),
+            shared: self.shared.clone(),
+            loaded: self.loaded.clone(),
+            env: Default::default(),
+            instance_names: Default::default(),
+            components,
+            contributions,
+            dir: self.dir.clone(),
+            tokens: self.tokens.clone(),
+        }
+    }
+
     /// The namespace an emit's origin names, for a plugin this script
     /// loaded: what `on_event` puts on the event as `from`.
     fn loaded_as(&self, origin: kui_core::OriginId) -> Option<String> {
@@ -638,6 +707,19 @@ impl LuaExtension {
             .iter()
             .find(|l| l.origin == origin)
             .map(|l| l.namespace.clone())
+    }
+
+    fn event_from(&self, ev: &UiEvent) -> Option<String> {
+        if let Some(from) = &ev.from {
+            return Some(from.clone());
+        }
+        if self.shared.get()
+            && let Some(key) = ev.instance
+            && let Some(name) = self.instance_names.borrow().get(&(ev.window, key))
+        {
+            return Some(kui_core::slot::split_name(name).0.to_owned());
+        }
+        self.loaded_as(ev.origin)
     }
 
     /// The script's own interpreter, for a host that wants to seed a global
@@ -753,6 +835,10 @@ impl Extension for LuaExtension {
     fn unmount(&mut self, window: kui_core::WindowId, key: Option<kui_core::Key>) {
         if let Some(k) = key {
             self.instance_names.borrow_mut().remove(&(window, k));
+        } else {
+            self.instance_names
+                .borrow_mut()
+                .retain(|(w, _), _| *w != window);
         }
         if let Ok(f) = self.lua.globals().get::<mlua::Function>("on_unmount")
             && let Err(e) = f.call::<()>((window.0, key.map(|k| k.0 as i64)))
@@ -789,6 +875,18 @@ impl Extension for LuaExtension {
         &self.contributions
     }
 
+    fn share(
+        &self,
+        components: Vec<String>,
+        contributions: Vec<kui_core::Contribution>,
+    ) -> Option<Box<dyn Extension>> {
+        Some(Box::new(LuaExtension::share(
+            self,
+            components,
+            contributions,
+        )))
+    }
+
     fn component(&mut self, inst: &Instance<'_>, ui: &mut Ui<'_>) -> Result<(), String> {
         self.draw_component(inst, ui)
     }
@@ -803,6 +901,7 @@ impl Extension for LuaExtension {
         Some(Box::new(LuaExtension {
             lua: self.lua.clone(),
             name: self.name.clone(),
+            shared: self.shared.clone(),
             loaded: self.loaded.clone(),
             env: std::cell::RefCell::new(None),
             instance_names: self.instance_names.clone(),
@@ -819,6 +918,7 @@ impl Extension for LuaExtension {
         let Ok(f) = self.lua.globals().get::<mlua::Function>("on_event") else {
             return Vec::new();
         };
+        let from = self.event_from(ev);
         let payload = event_payload(&self.lua, &ev.payload).and_then(|t| {
             // The envelope rides beside the message (ADR 0047): `event`
             // says what happened — the payload no longer does, since a
@@ -852,11 +952,9 @@ impl Extension for LuaExtension {
                         t.set("component", name.as_str())?;
                     }
                 }
-                // And, when this is an emit from a plugin the script
-                // loaded, who raised it: the namespace it chose in
-                // `env.add_extension`. Absent for the script's own nodes,
-                // which is what tells the two apart.
-                if let Some(ns) = ev.from.clone().or_else(|| self.loaded_as(ev.origin)) {
+                // A child's emit names that child. A shared handle's own
+                // events name the namespace it was registered under.
+                if let Some(ns) = from.as_deref() {
                     t.set("from", ns)?;
                 }
             }
@@ -871,7 +969,7 @@ impl Extension for LuaExtension {
         // a message with an `event` or a `node_key` field of its own hid
         // what happened and where (the alpha.60 pre-tag pass, backlog
         // RG157). A script that names one argument never sees it.
-        let at = self.envelope(ev);
+        let at = self.envelope(ev, from.as_deref());
         match payload
             .and_then(|p| Ok((p, at?)))
             .and_then(|(p, at)| f.call::<mlua::Value>((p, at)))
@@ -1090,7 +1188,7 @@ impl LuaExtension {
     /// message in it — `event`, `node_key`, `window`, and `instance`,
     /// `component` and `from` where they apply, as the first argument
     /// carries them when the message leaves them free.
-    fn envelope(&self, ev: &UiEvent) -> mlua::Result<Table> {
+    fn envelope(&self, ev: &UiEvent, from: Option<&str>) -> mlua::Result<Table> {
         let t = self.lua.create_table()?;
         t.set("event", ev.event.name())?;
         t.set("node_key", ev.key.0 as i64)?;
@@ -1101,7 +1199,7 @@ impl LuaExtension {
                 t.set("component", name.as_str())?;
             }
         }
-        if let Some(ns) = ev.from.clone().or_else(|| self.loaded_as(ev.origin)) {
+        if let Some(ns) = from {
             t.set("from", ns)?;
         }
         Ok(t)
@@ -1123,6 +1221,35 @@ fn event_payload(lua: &Lua, payload: &Value) -> mlua::Result<Table> {
     }
 }
 
+// The length operator can stop at any hole. Check every key before
+// using sequence_values to read a declaration or replace a live list.
+fn dense_list(list: &Table) -> mlua::Result<()> {
+    let len = list.raw_len();
+    let mut count = 0;
+    for pair in list.pairs::<mlua::Value, mlua::Value>() {
+        if !matches!(pair?.0, mlua::Value::Integer(i) if i > 0 && i as u64 <= len as u64) {
+            return Err(mlua::Error::runtime("expected a dense list"));
+        }
+        count += 1;
+    }
+    if count != len {
+        return Err(mlua::Error::runtime("gap in a list"));
+    }
+    Ok(())
+}
+
+fn component_names(list: &Table) -> mlua::Result<Vec<String>> {
+    dense_list(list)?;
+    list.sequence_values::<mlua::Value>()
+        .map(|value| {
+            let mlua::Value::String(name) = value? else {
+                return Err(mlua::Error::runtime("expected a list of component names"));
+            };
+            Ok(name.to_str()?.to_string())
+        })
+        .collect()
+}
+
 /// The `contributes` global (ADR 0067): `{ ["app.toolbar"] = "save" }`,
 /// a slot to one component or a list of them, or a list of `{ slot =,
 /// component =, order = }` — what the script adds to contribution slots.
@@ -1140,27 +1267,37 @@ fn parse_contributions(v: &mlua::Value) -> mlua::Result<Vec<kui_core::Contributi
     };
     let mut out = Vec::new();
     if t.raw_len() > 0 {
+        dense_list(t)?;
         for entry in t.sequence_values::<Table>() {
             let e = entry.map_err(|_| bad("has an entry that is not a table".into()))?;
-            let slot: Option<String> = e.get("slot")?;
-            let component: Option<String> = e.get("component")?;
-            let (Some(slot), Some(component)) = (slot, component) else {
+            let (mlua::Value::String(slot), mlua::Value::String(component)) =
+                (e.get("slot")?, e.get("component")?)
+            else {
                 return Err(bad("has an entry without its slot and component".into()));
             };
-            let order: Option<i64> = e.get("order")?;
-            out.push(kui_core::Contribution::new(slot, component).order(order.unwrap_or(0) as i32));
+            let order: Option<i32> = e.get("order")?;
+            out.push(
+                kui_core::Contribution::new(
+                    slot.to_str()?.to_string(),
+                    component.to_str()?.to_string(),
+                )
+                .order(order.unwrap_or(0)),
+            );
         }
         return Ok(out);
     }
-    for pair in t.pairs::<String, mlua::Value>() {
-        let (slot, v) = pair.map_err(|_| bad("has a key that is not a slot name".into()))?;
+    for pair in t.pairs::<mlua::Value, mlua::Value>() {
+        let (mlua::Value::String(slot), v) = pair? else {
+            return Err(bad("has a key that is not a slot name".into()));
+        };
+        let slot = slot.to_str()?.to_string();
         match v {
             mlua::Value::String(c) => {
                 out.push(kui_core::Contribution::new(&slot, c.to_str()?.to_string()))
             }
             mlua::Value::Table(list) => {
-                for c in list.sequence_values::<String>() {
-                    out.push(kui_core::Contribution::new(&slot, c?));
+                for name in component_names(&list)? {
+                    out.push(kui_core::Contribution::new(&slot, name));
                 }
             }
             other => return Err(bad(format!("names {} for `{slot}`", other.type_name()))),
@@ -1322,6 +1459,8 @@ fn warn_stray_menu_keys(core: &mut kui_core::Core, keys: Vec<String>) {
 /// focus verbs `set_focus(key)` / `blur()` / `focus_next()` / `focus_prev()` / `focus_region(key)` /
 /// `focus_item(key, index)`,
 /// `request_frame_at(at)` (a frame at a time on the frame clock, `now`),
+/// `after(id, ms, msg)` / `at(id, seconds, msg)` / `next_frame(id, msg)` /
+/// `cancel_timer(id)` (one-shot messages owned by the instance),
 /// `exit_with(key, exit)` (the exit a node leaves by this frame), the
 /// recording's `span(name, fn)` / `perf_count(name, n)` / `perf_gauge(name,
 /// value)` / `perf_mark(name)` / `perf_note(text)` / `perf_measure(name, ms)` /
@@ -1662,6 +1801,31 @@ fn env_table(
             ui.borrow_mut()?.request_frame_at(at);
             Ok(())
         })?,
+    )?;
+    t.set(
+        "after",
+        lua.create_function(move |_, (id, ms, msg): (String, f64, mlua::Value)| {
+            let message = lua_to_value(&msg)?;
+            Ok(ui.borrow_mut()?.after(&id, ms, message))
+        })?,
+    )?;
+    t.set(
+        "at",
+        lua.create_function(move |_, (id, at, msg): (String, f64, mlua::Value)| {
+            let message = lua_to_value(&msg)?;
+            Ok(ui.borrow_mut()?.at(&id, at, message))
+        })?,
+    )?;
+    t.set(
+        "next_frame",
+        lua.create_function(move |_, (id, msg): (String, mlua::Value)| {
+            let message = lua_to_value(&msg)?;
+            Ok(ui.borrow_mut()?.next_frame(&id, message))
+        })?,
+    )?;
+    t.set(
+        "cancel_timer",
+        lua.create_function(move |_, id: String| Ok(ui.borrow_mut()?.cancel_timer(&id)))?,
     )?;
     // The recording (ADR 0058): spans, counters, gauges, marks and
     // measures under the script's origin, and a frame asked for by name.
@@ -2443,6 +2607,94 @@ fn env_table(
             },
         )?,
     )?;
+    t.set(
+        "slot_contributors",
+        lua.create_function(move |_, name: String| Ok(ui.borrow()?.slot_contributors(&name)))?,
+    )?;
+    let owned = loaded.clone();
+    t.set(
+        "set_contributions",
+        lua.create_function(move |_, (namespace, rows): (String, Table)| {
+            if !owned.borrow().iter().any(|l| l.namespace == namespace) {
+                return Ok((
+                    None,
+                    Some(format!("this script did not load `{namespace}`")),
+                ));
+            }
+            let rows = match parse_contributions(&mlua::Value::Table(rows)) {
+                Ok(rows) => rows,
+                Err(e) => return Ok((None, Some(e.to_string()))),
+            };
+            Ok(match ui.borrow_mut()?.set_contributions(&namespace, rows) {
+                Ok(()) => (Some(true), None),
+                Err(e) => (None, Some(e)),
+            })
+        })?,
+    )?;
+    // Like add_extension, repeating the same declaration on every view
+    // is harmless. A refresh updates the registry, not this declaration.
+    let shared = loaded.clone();
+    t.set(
+        "share_extension",
+        lua.create_function(
+            move |_,
+                  (source, namespace, components, rows): (
+                String,
+                String,
+                mlua::Value,
+                mlua::Value,
+            )| {
+                let mlua::Value::Table(names) = components else {
+                    return Ok((None, Some("expected a list of component names".to_string())));
+                };
+                let components = match component_names(&names) {
+                    Ok(names) => names,
+                    Err(e) => return Ok((None, Some(e.to_string()))),
+                };
+                let contributions = match parse_contributions(&rows) {
+                    Ok(rows) => rows,
+                    Err(e) => return Ok((None, Some(e.to_string()))),
+                };
+                if let Some(prev) = shared.borrow().iter().find(|l| l.namespace == namespace) {
+                    let declaration = PluginSource::Shared {
+                        source,
+                        components,
+                        contributions,
+                    };
+                    return Ok(if prev.source == declaration {
+                        (Some(true), None)
+                    } else {
+                        (
+                            None,
+                            Some(format!("namespace `{namespace}` is already in use")),
+                        )
+                    });
+                }
+                if !shared.borrow().iter().any(|l| l.namespace == source) {
+                    return Ok((None, Some(format!("this script did not load `{source}`"))));
+                }
+                let origin = match ui.borrow_mut()?.share_extension(
+                    &source,
+                    &namespace,
+                    components.clone(),
+                    contributions.clone(),
+                ) {
+                    Ok(origin) => origin,
+                    Err(e) => return Ok((None, Some(e))),
+                };
+                shared.borrow_mut().push(Loaded {
+                    namespace,
+                    source: PluginSource::Shared {
+                        source,
+                        components,
+                        contributions,
+                    },
+                    origin,
+                });
+                Ok((Some(true), None))
+            },
+        )?,
+    )?;
     let loaded_names = loaded.clone();
     // `env.add_extension(namespace, path)` → true, or nil and a message:
     // the script hosting an extension of its own (ADR 0014, and
@@ -2465,8 +2717,14 @@ fn env_table(
         "add_extension",
         lua.create_function(move |_, (namespace, path): (String, String)| {
             let path = std::path::PathBuf::from(path);
-            if let Some(prev) = loaded.borrow().iter().find(|l| l.namespace == namespace) {
-                return Ok(if prev.path == path {
+            // Empty names resolve to the extension's own name. Remember
+            // that name for sharing and refresh, and recognize repeated
+            // default loads without running the script again.
+            if let Some(prev) = loaded.borrow().iter().find(|l| {
+                l.namespace == namespace || (namespace.is_empty()
+                    && matches!(&l.source, PluginSource::Path { path: p, default_name: true } if p == &path))
+            }) {
+                return Ok(if matches!(&prev.source, PluginSource::Path { path: p, .. } if p == &path) {
                     // The every-frame call, already answered.
                     (Some(true), None)
                 } else {
@@ -2475,7 +2733,10 @@ fn env_table(
                         Some(format!(
                             "`{namespace}` is already {} in this script; a second plugin needs a \
                              second namespace",
-                            prev.path.display()
+                            match &prev.source {
+                                PluginSource::Path { path, .. } => path.display().to_string(),
+                                PluginSource::Shared { source, .. } => format!("shared from {source}"),
+                            }
                         )),
                     )
                 });
@@ -2504,13 +2765,15 @@ fn env_table(
                     )),
                 ));
             };
+            let namespace = if namespace.is_empty() { ext.name().to_owned() } else { namespace };
+            let default_name = namespace == ext.name();
             let origin = match ui.borrow_mut()?.add_extension(&namespace, ext) {
                 Ok(origin) => origin,
                 Err(e) => return Ok((None, Some(e))),
             };
             loaded.borrow_mut().push(Loaded {
                 namespace,
-                path,
+                source: PluginSource::Path { path, default_name },
                 origin,
             });
             Ok((Some(true), None))
@@ -4970,7 +5233,11 @@ fn parse_node(
                 out.window_events = Some(events);
             }
             Item::Row(def) => {
-                if let Some(parsed) = parse_value(&def.kind, &v, refs)
+                // Unlike other flags, an explicit false marks an unchecked
+                // list item or cell. An omitted key never reaches this arm.
+                if def.id == schema::P_CHECKED && matches!(v, mlua::Value::Boolean(false)) {
+                    out.spec = out.spec.checked(false);
+                } else if let Some(parsed) = parse_value(&def.kind, &v, refs)
                     .map_err(|e| bad(format!("{}: {e}", schema::snake_case(def.name))))?
                 {
                     schema::apply(def, parsed, &mut out).map_err(bad)?;

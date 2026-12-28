@@ -19,7 +19,13 @@ fn read(name: &str) -> String {
 /// An id-shaped token at `bytes[at..]` — `F25`, `C5(b)`, `P8a` — or None.
 /// Letters, then digits, then an optional lowercase suffix, then an optional
 /// `(x)`, which is how the backlog spells a part of a split entry.
+/// Two system proposals kept their names instead of taking numbers.
 fn id_at(bytes: &[u8], at: usize) -> Option<&str> {
+    for name in ["C-sys", "C-io"] {
+        if bytes[at..].starts_with(name.as_bytes()) {
+            return Some(name);
+        }
+    }
     let mut i = at;
     while bytes.get(i).is_some_and(u8::is_ascii_uppercase) {
         i += 1;
@@ -144,31 +150,6 @@ fn a_citation_is_found_however_the_page_wraps() {
     );
 }
 
-/// Every id the "## Closed — index" section lists as `**ID**`.
-fn closed(backlog: &str) -> Vec<String> {
-    let mut out = Vec::new();
-    let mut inside = false;
-    for line in backlog.lines() {
-        if line.starts_with("## ") {
-            inside = line.starts_with("## Closed");
-            continue;
-        }
-        if !inside {
-            continue;
-        }
-        let bytes = line.as_bytes();
-        for (at, _) in line.match_indices("**") {
-            let start = at + 2;
-            if let Some(id) = id_at(bytes, start)
-                && line[start + id.len()..].starts_with("**")
-            {
-                out.push(id.to_string());
-            }
-        }
-    }
-    out
-}
-
 /// A GitHub heading anchor: lowercased, punctuation dropped, spaces hyphened.
 fn anchor(heading: &str) -> String {
     let mut out = String::new();
@@ -190,10 +171,10 @@ fn anchor(heading: &str) -> String {
 #[test]
 fn howto_cites_no_closed_entry_and_every_anchor_lands() {
     let page = read("howto.md");
-    let closed = closed(&read("BACKLOG.md"));
+    let closed = headed_ids(&read("backlog/closed-2026-09.md"));
     assert!(
         closed.len() > 20,
-        "the closed index parsed as {} entries — the section moved",
+        "the archive parsed as {} entries — the format moved",
         closed.len()
     );
 
@@ -309,37 +290,36 @@ fn headed_ids(page: &str) -> Vec<String> {
 fn a_backlog_id_names_one_entry() {
     let open = read("BACKLOG.md");
     let archive = read("backlog/closed-2026-09.md");
-    let mut ids = headed_ids(&open);
-    ids.extend(headed_ids(&archive));
+    let open_ids = headed_ids(&open);
+    let archived = headed_ids(&archive);
+    let ids = open_ids.iter().chain(&archived);
     assert!(
-        ids.len() > 150,
-        "parsed {} headings — the format moved",
-        ids.len()
+        !open_ids.is_empty() && archived.len() > 150,
+        "parsed {} open and {} archived headings — the format moved",
+        open_ids.len(),
+        archived.len()
     );
     let mut seen = std::collections::BTreeSet::new();
-    let dup: Vec<_> = ids.iter().filter(|id| !seen.insert(id.as_str())).collect();
+    let dup: Vec<_> = ids.filter(|id| !seen.insert(id.as_str())).collect();
     assert!(dup.is_empty(), "backlog ids heading two entries: {dup:?}");
 
-    // The index's rows, not its prose, which names the three entries that
-    // were split for a while beside their rows.
-    let rows: String = open
-        .split("## Closed")
-        .nth(1)
-        .unwrap()
-        .lines()
-        .filter(|l| l.starts_with("- "))
-        .map(|l| format!("## Closed\n{l}\n"))
-        .collect();
-    let index = closed(&rows);
-    let mut seen = std::collections::BTreeSet::new();
-    let dup: Vec<_> = index
-        .iter()
-        .filter(|id| !seen.insert(id.as_str()))
-        .collect();
-    assert!(dup.is_empty(), "the closed index lists twice: {dup:?}");
+    let index = read("backlog/README.md");
+    let mut missing: std::collections::BTreeSet<_> = archived.iter().map(String::as_str).collect();
+    for row in index.lines().filter(|l| l.starts_with("- ")) {
+        let id = row.split("**").nth(1).expect("index row needs a bold id");
+        assert!(missing.remove(id), "duplicate or unarchived index id: {id}");
+        assert!(
+            row.contains("](closed-2026-09.md#"),
+            "missing link for {id}"
+        );
+    }
+    assert!(
+        missing.is_empty(),
+        "missing from the closed index: {missing:?}"
+    );
 }
 
-/// Every link from the open list into the archive lands on a heading
+/// Every link from the open list or the index into the archive lands on a heading
 /// there (backlog RG145): nine did not, each anchor dropping an
 /// underscore GitHub keeps, and nothing said so.
 #[test]
@@ -351,10 +331,11 @@ fn every_link_into_the_archive_lands() {
         .filter_map(|l| l.strip_prefix('#'))
         .map(|l| anchor(l.trim_start_matches('#')))
         .collect();
-    let needle = "backlog/closed-2026-09.md#";
+    let index = read("backlog/README.md");
+    let needle = "closed-2026-09.md#";
     let mut missing = Vec::new();
     let mut links = 0;
-    for line in open.lines() {
+    for line in open.lines().chain(index.lines()) {
         for (at, _) in line.match_indices(needle) {
             let rest = &line[at + needle.len()..];
             let end = rest.find(')').unwrap_or(rest.len());

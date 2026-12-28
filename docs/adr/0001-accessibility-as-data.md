@@ -226,10 +226,10 @@ for no reader benefit.
 
 ### Verified against the platform (macOS, 2026-09-03)
 
-The headless tests pin the data; they cannot tell whether the OS accepts
-it. `scripts/ax-audit.swift` drives a running window through the macOS
-accessibility API — the same one VoiceOver calls — against the
-`examples/rust/accessibility.rs` fixture: 70 checks over roles, names, values,
+The headless tests pin the data. To check what the OS accepts,
+[ax-audit.swift](../../scripts/ax-audit.swift) drives a running window through
+the macOS accessibility API that VoiceOver calls. The original audit of the
+[Rust fixture](../../examples/rust/features/accessibility.rs) ran 70 checks over roles, names, values,
 the whole text protocol (`AXNumberOfCharacters`, `AXStringForRange`,
 `AXLineForIndex`, `AXRangeForLine`, `AXBoundsForRange`,
 `AXSelectedTextRange` read *and* written, `AXSelectedText`,
@@ -264,6 +264,56 @@ lines, byte offset), exactly as a slider nudge does. A virtualised editor
 therefore exposes the lines it draws; `label` is the place to say "line
 120 of 4000". A key sink with no role became a focusable group, since a
 sink that was elided could not be reached at all.
+
+### Scroll areas on macOS (F274, 2026-12-28)
+
+The portable test in `crates/kui-access/tests/scroll_area.rs` checks that
+kui publishes a `ScrollView` named Results with six named buttons, a 120 px
+vertical range and working `ScrollUp` and `ScrollDown` actions. The
+AppKit probe in `scripts/ax-scroll-probe.m` mounts the same example on
+a detached `NSView` through the C bridge. It opens no window and requires
+no permission to inspect another process.
+
+On macOS 27.2.1 (arm64), the unpatched adapter reported `AXUnknown`
+for Results and listed only `AXScrollToVisible`. All six buttons were
+reachable and revealing the last one moved the offset by 120 px.
+
+Both [pinned accesskit_macos 0.27.1](https://github.com/AccessKit/accesskit/blob/ce8164ba92995cfa86005b6259115e08c8244253/adapters/macos/src/node.rs#L153)
+and [0.27.3](https://github.com/AccessKit/accesskit/blob/6d0a5fef47a2b4a4395b8689eb6db9d35874f7f8/adapters/macos/src/node.rs#L153)
+map `ScrollView` to `NSAccessibilityUnknownRole`. The adapter's
+[scroll action handler](https://github.com/AccessKit/accesskit/blob/6d0a5fef47a2b4a4395b8689eb6db9d35874f7f8/adapters/macos/src/node.rs#L1208-L1234)
+maps `AXScrollToVisible` to `ScrollIntoView`.
+
+On 2026-12-29 the workspace adopted a [local macOS adapter](../../third_party/accesskit/macos/README.md)
+for both the native runner and the C bridge. Cargo applications outside
+this workspace must opt in at their own workspace root. Other platforms
+keep the same semantic tree. On AppKit, `ScrollView` maps to
+`AXScrollArea`. The adapter exposes `AXContents` and offers each supported
+direction as a custom accessibility action. AppKit localizes the role
+description. The custom action names are currently in English.
+
+Run the first command on any platform. The remaining commands require macOS.
+
+```sh
+cargo test --locked -p kui-access --no-default-features --test scroll_area
+cargo build --locked -p kui-ffi
+clang -fobjc-arc -framework AppKit -Icrates/kui-ffi/include scripts/ax-scroll-probe.m \
+  -Ltarget/debug -lkui_ffi -Wl,-rpath,"$PWD/target/debug" -o target/ax-scroll-probe
+target/ax-scroll-probe
+target/ax-scroll-probe --require-scroll-area
+```
+
+The strict check passed for both orientations. AppKit returned the system
+description “scroll area”. Scroll Down and Scroll Up moved the vertical
+offset from 0 to 57.6 px and back. Scroll Right and Scroll Left did the
+same horizontally. The six contents kept their identities. Revealing
+Result 6 moved the offset to 120 px and setting accessibility focus on it
+focused its KUI key. The macOS smoke job runs the strict probe.
+
+For the remaining listening check, run
+`cargo run --locked -p kui-native --example accessibility -- --size 560x520`
+with VoiceOver. Listen for the scroll area, use the Actions menu to
+scroll both ways and confirm that named children remain focusable.
 
 ## Outcome: selection state (2026-09-04)
 
@@ -381,7 +431,8 @@ kui had no row for it.
 
 `valueText` (id 82) is that row, and where it *goes* was decided by asking
 the platform rather than by reading the ARIA mapping. The harness is the
-one `docs/adr/0008` used: `examples/rust/accessibility` driven through the
+one `docs/adr/0008` used, driving the
+[Rust fixture](../../examples/rust/features/accessibility.rs) through the
 macOS AX API, with a scratch patch that gave the slider a string value
 beside its `numeric_value`.
 

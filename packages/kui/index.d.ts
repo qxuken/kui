@@ -264,7 +264,7 @@ export interface ContextMenuEvent {
  *  as `<menuBar onMenu>`'s message. `item` is the row's `id`, or its label
  *  when it declared none. `role` says whether the core already carried
  *  the row out: a standard role is performed (and its clipboard work
- *  queued for the host) *and* posted. The stock right-click menu, whose
+ *  queued for the host) *and* posted. The built-in right-click menu, whose
  *  roles the core performs itself, sends nothing. */
 export interface MenuEvent {
   role: MenuItemRole;
@@ -421,7 +421,7 @@ export interface EditChangeEvent {
   text: string;
 }
 
-/** A stock slider's proposal (docs/adr/0034-stock-controls-over-the-roles.md):
+/** A built-in slider's proposal (docs/adr/0034-stock-controls-over-the-roles.md):
  *  the core turned a press, a drag, an arrow, a Page key, Home / End or an
  *  assistive-technology increment into `value` — clamped to the range and
  *  snapped to `valueStep` — on a `<slider>` (or a `role="slider"` box) that
@@ -902,7 +902,7 @@ export type EventName =
   | 'scroll' | 'focus' | 'hover' | 'drop' | 'files' | 'open' | 'layout'
   | 'resize' | 'window' | 'system' | 'fonts' | 'modifiers' | 'change'
   | 'submit' | 'cancel' | 'boundary' | 'sound' | 'capture' | 'dismiss'
-  | 'component' | 'range' | 'query' | 'typeahead' | 'itemkey';
+  | 'component' | 'range' | 'query' | 'typeahead' | 'itemkey' | 'timer';
 // -- end generated --
 
 /** A position in an editor's text: one of its `runs` and a character
@@ -990,13 +990,15 @@ export interface AccessNode {
    *  to `focus` without a selection) as run positions. */
   anchor: TextPos | null;
   focus: TextPos | null;
-  /** `checked` for checkbox / radio / switch roles. */
+  /** A toggle state. On list items and cells, null means no check mark was declared. */
   checked: boolean | null;
   /** A checkbox that is neither on nor off (`mixed`, ADR 0034). */
   mixed: boolean;
-  /** The current one of a set. Every `tab` carries it; a `listItem` or a
+  /** The current one of a set. Every `tab` carries it; a `listItem`, `row` or
    *  `link` only where the view set `selected`. */
   selected: boolean | null;
+  /** The list or table allows multiple selected rows. */
+  multiselectable: boolean;
   /** A disclosure's state, as declared. `null` = it does not expand. */
   expanded: boolean | null;
   /** "3 of 7", derived from the composite container holding this node: the
@@ -1291,7 +1293,7 @@ export type WarningCode =
    *  on the node holding the message alone, beside the controls. */
   | 'control-inside-live'
   /** A `radio` with no `radioGroup` above it, or a `tab` with no `tabList` —
-   *  the stock `<radio>` included. Outside its container an item is no
+   *  the built-in `<radio>` included. Outside its container an item is no
    *  composite's: each one is a Tab stop of its own, the arrows, Home and End
    *  do not move the choice, and a screen reader announces no "2 of 3". Wrap
    *  the set in the container, labelled with what the choice is. A `menuItem`
@@ -1999,7 +2001,7 @@ export interface AudioEnv {
  *  OS's accent recolours it — unless the app called `setAccent` or
  *  `setTheme`. Pass a role straight to a prop: `<box bg={theme.surface}>`.
  *
- *  The stock widgets already read it, so an app built out of `<button>`,
+ *  Built-in controls already read it, so an app built out of `<button>`,
  *  `<text>` and the context menu follows the OS's appearance without
  *  touching this. Read it when painting something of your own. */
 export interface Theme {
@@ -2115,21 +2117,21 @@ export interface ThemeOverrides {
   disabledOpacity?: number;
 }
 
-/** The sizes the stock widgets are built from — the palette's other axis
+/** The sizes of built-in controls — the palette's other axis
  *  (backlog T2). Logical px, before the scale factor the renderer applies.
  *  Read it so a control of your own agrees with `<button>`, the field and
  *  the menus on a radius and a padding: `<box radius={metrics.radius}>`.
- *  The stock set is the constants the widgets always had; `setMetrics`
- *  changes it, and nothing in the OS is followed. */
+ *  Use `setMetrics` to change the sizes across all built-in controls. */
 export interface Metrics {
   // -- generated from the core's metric roles; edit METRIC_ROLES in crates/kui-core/src/schema.rs, then `npm run gen` --
-  /** A stock control's label: the button's text size. */
+  /** A built-in control's label: the button's text size. */
   controlText: number;
   /** The chrome's text: a menu row, a menu-bar title, the titlebar's title. */
   chromeText: number;
   /** A tooltip's text. */
   hintText: number;
-  /** The corner of every stock surface: a button, a field, a menu, a tooltip. */
+  /** The corner of every built-in surface: a button, a field, a menu, a
+   *  tooltip. */
   radius: number;
   /** The corner of a row inside one: a menu row, a menu-bar title. */
   radiusInner: number;
@@ -2430,6 +2432,9 @@ export interface ScrollGeometry {
  *  a `.lua` script, a folder holding `init.lua`, or a C library (ADR 0059),
  *  under `namespace` (its own name when left out). */
 export type ExtensionEntry = string | { path: string; namespace?: string };
+
+/** A component contributed to a named slot. Lower order comes first, with ties in load order. */
+export interface Contribution { slot: string; component: string; order?: number }
 
 export interface WindowOptions {
   /** Extensions loaded before the window opens, in order: their origins
@@ -2768,6 +2773,47 @@ export interface ResolvedTokens {
   families: Record<string, string>;
 }
 
+/** Paths are relative to the working directory at submission. An earlier
+ * job id in this service orders work even when the earlier job fails. */
+export type FileRequest = { path: string; after?: number } & (
+  | { op: 'write'; data: string | Uint8Array | Channel; createDirs?: boolean }
+  | { op: 'read'; maxBytes?: number }
+  | { op: 'rename'; to: string }
+  | { op: 'stat' | 'list' | 'mkdir' | 'remove' }
+);
+
+export interface FileStat {
+  file: boolean;
+  dir: boolean;
+  size: number;
+  /** Unix time in milliseconds, if available. */
+  modified: number | null;
+  readonly: boolean;
+}
+
+export interface FileJob<T> {
+  readonly id: number;
+  readonly result: Promise<T>;
+  /** True when this call prevented commit. The result rejects with code 'cancelled'. */
+  cancel(): boolean;
+  /** Worker activity. The promise settles on the owning event loop. */
+  pending(): boolean;
+  /** Bytes or list entries. A zero total means the size may be unknown. */
+  progress(): { done: number; total: number };
+}
+
+type FileOutput<Op> = Op extends 'read' | 'list' ? Channel : Op extends 'stat' ? FileStat : true;
+
+/** Share a service across the app. Each service uses up to four file workers. */
+export declare class FileService {
+  /** Accepted jobs whose results have yet to reach the owning event loop. */
+  readonly pending: number;
+  start<R extends FileRequest>(request: R): FileJob<FileOutput<R['op']>>;
+  /** Stop accepting work and drain for up to ms (default 5000). False
+   * means the deadline expired and unfinished jobs were asked to cancel. */
+  shutdown(ms?: number): Promise<boolean>;
+}
+
 // -- generated from the addon's `#[napi]` surface; edit crates/kui-node/src/lib.rs, then `npm run gen` --
 
 export interface Drawing { readonly [drawingBrand]: true }
@@ -2807,6 +2853,8 @@ export declare class Channel {
   static resolve(handle: any): Channel
   /** How many rows. */
   get length(): number
+  /** Copy a byte channel into a Buffer. Table channels have no byte view. */
+  bytes(): Buffer
   /** Its revision: 1, and one more for each `publish`. */
   get rev(): number
   /** The column names, in order. */
@@ -3413,6 +3461,22 @@ export declare class Ctx {
    */
   useWindow(window?: string | number): boolean
   /**
+   * How many components would be placed here, before drawing a
+   * slot. A zero count lets the view omit its wrapper too.
+   */
+  slotContributors(name: string): number
+  /**
+   * Replace a provider's full list of contributions. Pass [] to
+   * clear it. Invalid lists throw without changing the registry.
+   */
+  setContributions(namespace: string, rows: Contribution[]): void
+  /**
+   * Register an additional namespace over a loaded Lua script.
+   * Call once at setup. The interpreter and globals are shared.
+   * Components, contributions and event origins are independent.
+   */
+  shareExtension(source: string, namespace: string, components: string[], rows?: Contribution[]): void
+  /**
    * Registers a w×h RGBA image (pixels copied); returns its id for
    * `<image src={id}>`. Stable until `removeImage`.
    */
@@ -3461,6 +3525,11 @@ export declare class Ctx {
    * the face count.
    */
   loadFontsDir(dir: string): number
+  /**
+   * Load a folder and list its sorted, unique primary families
+   * in one pass. The count includes each usable face.
+   */
+  loadFontsDirWithFamilies(dir: string): { count: number, families: string[] }
   /**
    * Scans the system's fonts again, so a font installed while the
    * app runs is found (kui scans them once a process); returns how
@@ -3813,8 +3882,8 @@ export declare class Ctx {
    * The palette this window paints with: one `0xRRGGBBAA` number
    * per role, derived from `env().system` unless this app said
    * otherwise (`setAccent` / `setTheme`). A view reads it and
-   * paints with it — `<box bg={theme.surface}>` — and the stock
-   * widgets already do, so a JSX app that only uses `<button>`,
+   * paints with it — `<box bg={theme.surface}>` — and the built-in
+   * controls already do, so a JSX app that only uses `<button>`,
    * the context menu and `<text>` follows the OS's light and
    * dark without reading this at all.
    */
@@ -3847,7 +3916,7 @@ export declare class Ctx {
    */
   setTheme(theme: ThemeOverrides | ThemePairOverrides): void
   /**
-   * The sizes the stock widgets are built from — the palette's
+   * The sizes the built-in controls are built from — the palette's
    * other axis: one number per metric, logical px before the
    * scale factor. Read it so a control of your own agrees with
    * `<button>` on a radius and a padding: `<box radius={metrics.radius}>`.
@@ -4200,7 +4269,7 @@ export declare class Ctx {
    * `'text'` over an editor or a `selectable` scope and
    * `'default'` over everything else — an `onClick`, `focusable`
    * or `onDrag` node included, as a native button is, so a hand
-   * or a grab is the view's to declare (the stock `button`
+   * or a grab is the view's to declare (the built-in `button`
    * declares `'pointer'` itself). A captured drag keeps the
    * dragged node's shape wherever the pointer goes; no pointer at
    * all is `'default'`. A window applies it to the real cursor by
@@ -4269,6 +4338,21 @@ export declare class Ctx {
    * on, as it does for a `tick`.
    */
   requestFrameAt(at: number): void
+  /**
+   * Deliver one `timer` event after `ms` milliseconds on the
+   * frame clock. Reusing an id in this window replaces its
+   * previous timer. Empty ids and invalid delays return false.
+   */
+  after(id: string, ms: number, message: AppMsg): boolean
+  /**
+   * Like `after`, at an absolute time in seconds on the frame
+   * clock (`now()`). Delivery follows the first frame due.
+   */
+  at(id: string, at: number, message: AppMsg): boolean
+  /** Deliver a `timer` message after the next frame completes. */
+  nextFrame(id: string, message: AppMsg): boolean
+  /** Cancel this window's one-shot timer. False if already gone. */
+  cancelTimer(id: string): boolean
   /**
    * The exit the node `key` leaves by if it leaves in the frame
    * that finishes next (backlog F136), over the `exit` it
@@ -5183,6 +5267,22 @@ export declare class KuiWindow {
   /** Asks the window to close; the next pump returns false. */
   close(): void
   /**
+   * How many components would be placed here, before drawing a
+   * slot. A zero count lets the view omit its wrapper too.
+   */
+  slotContributors(name: string): number
+  /**
+   * Replace a provider's full list of contributions. Pass [] to
+   * clear it. Invalid lists throw without changing the registry.
+   */
+  setContributions(namespace: string, rows: Contribution[]): void
+  /**
+   * Register an additional namespace over a loaded Lua script.
+   * Call once at setup. The interpreter and globals are shared.
+   * Components, contributions and event origins are independent.
+   */
+  shareExtension(source: string, namespace: string, components: string[], rows?: Contribution[]): void
+  /**
    * Registers a w×h RGBA image (pixels copied); returns its id for
    * `<image src={id}>`. Stable until `removeImage`.
    */
@@ -5231,6 +5331,11 @@ export declare class KuiWindow {
    * the face count.
    */
   loadFontsDir(dir: string): number
+  /**
+   * Load a folder and list its sorted, unique primary families
+   * in one pass. The count includes each usable face.
+   */
+  loadFontsDirWithFamilies(dir: string): { count: number, families: string[] }
   /**
    * Scans the system's fonts again, so a font installed while the
    * app runs is found (kui scans them once a process); returns how
@@ -5583,8 +5688,8 @@ export declare class KuiWindow {
    * The palette this window paints with: one `0xRRGGBBAA` number
    * per role, derived from `env().system` unless this app said
    * otherwise (`setAccent` / `setTheme`). A view reads it and
-   * paints with it — `<box bg={theme.surface}>` — and the stock
-   * widgets already do, so a JSX app that only uses `<button>`,
+   * paints with it — `<box bg={theme.surface}>` — and the built-in
+   * controls already do, so a JSX app that only uses `<button>`,
    * the context menu and `<text>` follows the OS's light and
    * dark without reading this at all.
    */
@@ -5617,7 +5722,7 @@ export declare class KuiWindow {
    */
   setTheme(theme: ThemeOverrides | ThemePairOverrides): void
   /**
-   * The sizes the stock widgets are built from — the palette's
+   * The sizes the built-in controls are built from — the palette's
    * other axis: one number per metric, logical px before the
    * scale factor. Read it so a control of your own agrees with
    * `<button>` on a radius and a padding: `<box radius={metrics.radius}>`.
@@ -5970,7 +6075,7 @@ export declare class KuiWindow {
    * `'text'` over an editor or a `selectable` scope and
    * `'default'` over everything else — an `onClick`, `focusable`
    * or `onDrag` node included, as a native button is, so a hand
-   * or a grab is the view's to declare (the stock `button`
+   * or a grab is the view's to declare (the built-in `button`
    * declares `'pointer'` itself). A captured drag keeps the
    * dragged node's shape wherever the pointer goes; no pointer at
    * all is `'default'`. A window applies it to the real cursor by
@@ -6039,6 +6144,21 @@ export declare class KuiWindow {
    * on, as it does for a `tick`.
    */
   requestFrameAt(at: number): void
+  /**
+   * Deliver one `timer` event after `ms` milliseconds on the
+   * frame clock. Reusing an id in this window replaces its
+   * previous timer. Empty ids and invalid delays return false.
+   */
+  after(id: string, ms: number, message: AppMsg): boolean
+  /**
+   * Like `after`, at an absolute time in seconds on the frame
+   * clock (`now()`). Delivery follows the first frame due.
+   */
+  at(id: string, at: number, message: AppMsg): boolean
+  /** Deliver a `timer` message after the next frame completes. */
+  nextFrame(id: string, message: AppMsg): boolean
+  /** Cancel this window's one-shot timer. False if already gone. */
+  cancelTimer(id: string): boolean
   /**
    * The exit the node `key` leaves by if it leaves in the frame
    * that finishes next (backlog F136), over the `exit` it
@@ -6928,6 +7048,14 @@ export interface Clip {
   inner: [number, number, number, number];
   innerRadii: [number, number, number, number];
 }
+
+/** Call inside a createApp or runWindowed view. A string or integer key
+ *  is unique in its parent memo and window. The synchronous, pure builder
+ *  runs on first use and when a dependency changes (Object.is). Include
+ *  all captured values, even event messages and surface readings. An
+ *  outer hit skips nested calls too. Treat the returned JSX as immutable.
+ *  Leaving a key out for one draw discards its cache. */
+export declare function memo<T extends KuiNode>(key: string | number, deps: readonly unknown[], render: () => T): T;
 
 /** The container `uniformList` declares: every `<box>` prop, plus what it
  *  needs to slice by. `scrollY` and `gap` are the widget's own. */

@@ -68,6 +68,17 @@ ext_components :: proc "contextless" (components: []string, count: ^uint) -> [^]
 // contributions, lower first, ties in load order.
 Ext_Contribution :: c.Contribution
 
+// Register another namespace in a loaded script's interpreter. The host
+// copies both slices. On failure, ctx_extension_error explains why.
+ctx_share_extension :: proc(ui: ^Ui, source, namespace_: string, components: []string, rows: []Ext_Contribution = nil) -> bool {
+	return c.ctx_share_extension(ui, source, namespace_, raw_data(components), uint(len(components)), raw_data(rows), uint(len(rows)))
+}
+
+// Replace all contributions from this provider. An empty slice clears them.
+ctx_set_contributions :: proc(ui: ^Ui, namespace_: string, rows: []Ext_Contribution) -> bool {
+	return c.ctx_set_contributions(ui, namespace_, raw_data(rows), uint(len(rows)))
+}
+
 // kui_ext_contributions: what the plugin contributes, from an array that
 // outlives the plugin (a package-level one). Each component must be one the
 // plugin provides, or the host refuses the load. Empty contributes nothing.

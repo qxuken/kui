@@ -287,6 +287,65 @@ fn explicit_roles_win_and_carry_their_state() {
     assert_eq!(tree.get(tab).unwrap().name.as_deref(), Some("General"));
 }
 
+#[test]
+fn unchecked_items_and_cells_are_distinct_from_plain_ones() {
+    for role in [Role::ListItem, Role::Cell] {
+        let mut core = Core::new();
+        let mut ui = core.frame(Size::new(400., 300.), 1.);
+        let item = || NodeSpec::row().role(role);
+        let plain = ui.leaf_keyed("plain", item());
+        let off = ui.leaf_keyed("off", item().checked(false));
+        let on = ui.leaf_keyed("on", item().checked(true).selected(true));
+        let button = ui.leaf_keyed("button", NodeSpec::row().role(Role::Button).checked(true));
+        ui.finish();
+
+        let tree = core.access_tree();
+        assert_eq!(tree.get(plain).unwrap().checked, None);
+        assert_eq!(tree.get(off).unwrap().checked, Some(false), "{role:?}");
+        assert_eq!(tree.get(on).unwrap().checked, Some(true), "{role:?}");
+        if role == Role::ListItem {
+            assert_eq!(tree.get(on).unwrap().selected, Some(true));
+        }
+        assert_eq!(tree.get(button).unwrap().checked, None);
+    }
+}
+
+#[test]
+fn multiselectable_describes_the_container_independently_of_picked_rows() {
+    for (container, row) in [(Role::List, Role::ListItem), (Role::Table, Role::Row)] {
+        let mut core = Core::new();
+        for multiple in [false, true, false] {
+            let mut ui = core.frame(Size::new(400., 300.), 1.);
+            let spec = NodeSpec::column().role(container);
+            let spec = if multiple {
+                spec.multiselectable()
+            } else {
+                spec
+            };
+            let key = ui.with_keyed("collection", spec, |ui| {
+                ui.leaf_keyed(
+                    "picked",
+                    NodeSpec::row().role(row).selected(true).multiselectable(),
+                );
+                ui.leaf_keyed("other", NodeSpec::row().role(row));
+            });
+            ui.finish();
+
+            let tree = core.access_tree();
+            assert_eq!(
+                tree.get(key).unwrap().multiselectable,
+                multiple,
+                "{container:?}"
+            );
+            let rows: Vec<_> = tree
+                .children(key)
+                .map(|r| (r.selected, r.multiselectable))
+                .collect();
+            assert_eq!(rows, [(Some(true), false), (None, false)], "{row:?}");
+        }
+    }
+}
+
 /// A tab list and a picked row: `selected` distinguishes the current one
 /// of a set from `checked`'s on/off, and the core says so only where the
 /// state means something.

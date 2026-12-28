@@ -698,6 +698,91 @@ pub fn finish(lua: &Lua, shared: &Shared) {
 mod tests {
     use super::*;
     #[test]
+    fn lua_view_redraws_mid_save_and_receives_the_file_callback() {
+        use std::sync::mpsc::channel;
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("large"), b"old").unwrap();
+        std::fs::write(
+            dir.path().join("main.lua"),
+            r#"
+          calls = 0
+          function save()
+            job = kui.fs.start({op="write", path="large", progress=true,
+                                data=string.rep("x", 16 * 1024 * 1024)},
+              function(ok, result)
+                assert(ok and result == true)
+                calls = calls + 1
+              end)
+          end
+          function view()
+            label = "ready"
+            if job then
+              local done, total = job:progress()
+              if calls == 1 then label = "saved"
+              elseif job:pending() and done > 0 and done < total then label = "saving" end
+            end
+            return text(label)
+          end
+        "#,
+        )
+        .unwrap();
+        let project = crate::project::find(dir.path()).unwrap();
+        let shared = Shared::new(project.dir.clone(), None);
+        let (ext, baseline, err) = load_app(&project, shared.clone(), false).unwrap();
+        let lua = ext.lua().clone();
+        let (mut host, mut extensions) = Runner::new(
+            (ext, crate::kit::extension().unwrap()),
+            shared.clone(),
+            &project,
+            baseline,
+            None,
+            err,
+            None,
+        )
+        .unwrap();
+        let mut core = kui_core::Core::new();
+        let mut draw = |expected: &str| {
+            host.before_frame(&mut core);
+            core.build_settled(
+                kui_core::Size::new(160., 80.),
+                1.,
+                Some(&mut extensions),
+                |ui| host.view(ui),
+            );
+            assert_eq!(lua.globals().get::<String>("label").unwrap(), expected);
+        };
+        draw("ready");
+        // Hold the first worker wake until the view shows partial progress,
+        // independent of the speed of the filesystem or the test machine.
+        let (started, wait) = channel();
+        let (resume, pause) = channel();
+        let pause = Mutex::new(Some(pause));
+        let owner = std::thread::current().id();
+        let timeout = Duration::from_secs(5);
+        shared.ops.set_wake(Box::new(move || {
+            if std::thread::current().id() != owner
+                && let Some(ack) = pause.lock().unwrap().take()
+            {
+                started.send(()).unwrap();
+                ack.recv_timeout(timeout).unwrap();
+            }
+        }));
+        lua.load("save()").exec().unwrap();
+        wait.recv_timeout(timeout).unwrap();
+        draw("saving");
+        assert_eq!(std::fs::read(dir.path().join("large")).unwrap(), b"old");
+        resume.send(()).unwrap();
+        assert!(shared.ops.wait_idle(timeout));
+        draw("saved");
+        assert_eq!(lua.globals().get::<u32>("calls").unwrap(), 1);
+        assert_eq!(
+            dir.path().join("large").metadata().unwrap().len(),
+            16 * 1024 * 1024
+        );
+        host.teardown();
+    }
+
+    #[test]
     fn a_repeat_layout_cannot_consume_next_frame_work_or_advance_capture() {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(

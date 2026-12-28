@@ -254,12 +254,35 @@ pub extern "C" fn kui_font_load_file(ptr: *mut KuiCtx, path: KuiStr) -> u64 {
 /// be picked by name with `kui_font_add_system`; returns the face count.
 #[unsafe(no_mangle)]
 pub extern "C" fn kui_font_load_dir(ptr: *mut KuiCtx, dir: KuiStr) -> usize {
+    kui_font_load_dir_with_families(ptr, dir, std::ptr::null_mut())
+}
+
+/// Return the loaded face count and optionally an owned list of primary
+/// family names, so a font picker need not read every file a second time.
+#[unsafe(no_mangle)]
+pub extern "C" fn kui_font_load_dir_with_families(
+    ptr: *mut KuiCtx,
+    dir: KuiStr,
+    families: *mut *mut KuiValue,
+) -> usize {
     guard(0, || {
+        let mut out = unsafe { families.as_mut() };
+        if let Some(slot) = out.as_deref_mut() {
+            *slot = std::ptr::null_mut();
+        }
         let Some(c) = (unsafe { ctx(ptr) }) else {
             return 0;
         };
         let dir = kstr(dir).into_owned();
-        c.core().load_fonts_dir(dir)
+        let Some(out) = out else {
+            return c.core().load_fonts_dir(dir);
+        };
+        let (count, names) = c.core().load_fonts_dir_with_families(dir);
+        if count > 0 {
+            let list = Value::List(names.into_iter().map(Value::Str).collect());
+            *out = Box::into_raw(Box::new(KuiValue(list)));
+        }
+        count
     })
 }
 

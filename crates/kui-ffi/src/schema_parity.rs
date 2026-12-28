@@ -336,6 +336,7 @@ fn every_schema_prop_has_a_c_counterpart() {
             "hoverGroup" => s.hover_group = name,
             "focusable" => s.focusable = 1,
             "keepFocus" => s.keep_focus = 1,
+            "keepKeyboard" => s.keep_keyboard = 1,
             "onFocus" => s.on_focus = &layout_tag,
             "rules" => s.rules = C,
             "ruleWidth" => s.rule_w = F,
@@ -387,6 +388,7 @@ fn every_schema_prop_has_a_c_counterpart() {
             "minColumn" => s.min_column = F,
             "hidden" => s.hidden = 1,
             "when" => s.when = &when_list,
+            "multiselectable" => s.multiselectable = 1,
             "selected" => s.selected = 1,
             "expanded" => s.expanded = KUI_EXPANDED_EXPANDED,
             "live" => s.live = KUI_LIVE_POLITE, // the parity index is 1; LIVE[1] = polite
@@ -555,6 +557,8 @@ fn fully_populated_spec_matches_the_rust_builder() {
             len: 3,
         },
         checked: 1,
+        checked_set: 1,
+        multiselectable: 1,
         value_set: KUI_VALUE_NOW | KUI_VALUE_MIN | KUI_VALUE_MAX | KUI_VALUE_STEP,
         value_now: 3.0,
         value_min: 0.0,
@@ -618,6 +622,7 @@ fn fully_populated_spec_matches_the_rust_builder() {
         scale_y: 2.0,
         host_hit: KUI_HOST_HIT_PASS,
         track_layout: 1,
+        keep_keyboard: 1,
         tooltip: KuiStr {
             ptr: "hint".as_ptr(),
             len: 4,
@@ -720,6 +725,7 @@ fn fully_populated_spec_matches_the_rust_builder() {
         .scale_y(2.0)
         .host_hit(kui_core::HostHit::Pass)
         .track_layout()
+        .keep_keyboard()
         .pivot(0.25, 0.75)
         .iterations(2.0)
         .over_siblings()
@@ -750,6 +756,7 @@ fn fully_populated_spec_matches_the_rust_builder() {
         .role(kui_core::Role::Button)
         .label("lbl")
         .checked(true)
+        .multiselectable()
         .selected(true)
         .expanded(true)
         .live(kui_core::Live::Assertive)
@@ -1059,6 +1066,8 @@ fn the_verb_table_names_every_c_verb_and_nothing_else() {
             // and no verb a view or a driver has. Rust's is
             // `kui_access::HostBridge`; Node has no host path to need it.
             "kui_access_attach",
+            "kui_access_window_state",
+            "kui_access_set_waker",
             "kui_access_detach",
             // What frees the decoder's pixels: C's half of a Rust `Vec`
             // going out of scope, so no verb.

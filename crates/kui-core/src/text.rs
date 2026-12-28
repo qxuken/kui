@@ -843,6 +843,7 @@ pub(crate) struct PaintTextStamp {
 /// two boxes of different widths.
 #[derive(Default)]
 pub(crate) struct LayoutTextCache {
+    range: Option<std::ops::Range<usize>>,
     inputs: Vec<u64>,
     laid: Vec<LaidText>,
 }
@@ -907,10 +908,10 @@ impl TextSystem {
     }
 
     pub(crate) fn layout_cache_matches(&self, cache: &LayoutTextCache) -> bool {
-        self.frame.len() == cache.inputs.len()
-            && self.frame.len() == cache.laid.len()
-            && self
-                .frame
+        let frame = &self.frame[cache.range.clone().unwrap_or(0..self.frame.len())];
+        frame.len() == cache.inputs.len()
+            && frame.len() == cache.laid.len()
+            && frame
                 .iter()
                 .zip(&cache.inputs)
                 .all(|(t, k)| t.cache_key == *k)
@@ -920,15 +921,21 @@ impl TextSystem {
             })
     }
 
-    pub(crate) fn layout_cache_inputs(&self, cache: &mut LayoutTextCache) {
+    pub(crate) fn layout_cache_inputs(
+        &self,
+        cache: &mut LayoutTextCache,
+        range: Option<std::ops::Range<usize>>,
+    ) {
+        cache.range = range;
+        let frame = &self.frame[cache.range.clone().unwrap_or(0..self.frame.len())];
         cache.inputs.clear();
-        cache.inputs.extend(self.frame.iter().map(|t| t.cache_key));
+        cache.inputs.extend(frame.iter().map(|t| t.cache_key));
         cache.laid.clear();
     }
 
     pub(crate) fn layout_cache_save(&self, cache: &mut LayoutTextCache) {
         cache.laid.clear();
-        for t in self.frame.iter() {
+        for t in &self.frame[cache.range.clone().unwrap_or(0..self.frame.len())] {
             let Some(Entry::Run(e)) = self.entries.get(&t.cache_key) else {
                 cache.clear();
                 return;
@@ -942,7 +949,8 @@ impl TextSystem {
     }
 
     pub(crate) fn layout_cache_restore(&mut self, cache: &LayoutTextCache) {
-        for (t, laid) in self.frame.iter_mut().zip(&cache.laid) {
+        let range = cache.range.clone().unwrap_or(0..self.frame.len());
+        for (t, laid) in self.frame[range].iter_mut().zip(&cache.laid) {
             t.cache_key = laid.key;
             // Matching checked existence, width and the shaping revision.
             // Touch forks too, or a repeatedly reused layout could let
@@ -1534,9 +1542,15 @@ pub(crate) fn font_system_over(
     locale: String,
     db: std::sync::Arc<cosmic_text::fontdb::Database>,
     first: &[String],
-    fallback: Option<std::sync::Arc<dyn FontFallback>>,
+    catalog: &FontCatalog,
 ) -> FontSystem {
-    FontSystem::new_with_locale_and_db_and_fallback(locale, db, AppFallback::new(first, fallback))
+    let mut system = FontSystem::new_with_locale_and_db_and_fallback(
+        locale,
+        db,
+        AppFallback::new(first, catalog.fallback.clone()),
+    );
+    system.coverage = catalog.coverage.clone();
+    system
 }
 
 /// The platform's fallback lists with the app's families ahead of them
@@ -1669,6 +1683,7 @@ pub struct FontCatalog {
     pub(crate) locale: String,
     pub(crate) db: std::sync::Arc<cosmic_text::fontdb::Database>,
     faces: std::sync::OnceLock<SharedFaces>,
+    coverage: Option<std::sync::Arc<cosmic_text::Coverage>>,
     reload_binary: bool,
     pub(crate) last_resort: bool,
     pub(crate) preferences: [&'static [&'static str]; 3],
@@ -1733,6 +1748,7 @@ impl FontCatalog {
             locale,
             db: std::sync::Arc::new(db),
             faces: std::sync::OnceLock::new(),
+            coverage: None,
             reload_binary: false,
             last_resort,
             preferences,
@@ -1767,6 +1783,37 @@ impl FontCatalog {
         let mut catalog = Self::from_platform_database(locale, db, preferences);
         catalog.reload_binary = !catalog.last_resort;
         catalog
+    }
+
+    /// Locate the nominal character map in a font or collection. A host
+    /// can read just this range before preparing a large deferred source.
+    pub fn cmap_range(bytes: &[u8], index: u32) -> Option<std::ops::Range<usize>> {
+        use cosmic_text::skrifa::raw::{FontRef, TopLevelTable, tables::cmap::Cmap};
+        let font = FontRef::from_index(bytes, index).ok()?;
+        let cmap = font.table_data(Cmap::TAG)?.as_bytes();
+        let offset = cmap.as_ptr().addr() - bytes.as_ptr().addr();
+        Some(offset..offset + cmap.len())
+    }
+
+    /// Check a table from [Self::cmap_range]. Unknown encodings go to
+    /// the normal shaper.
+    pub fn cmap_may_cover(table: &[u8], ch: char) -> bool {
+        use cosmic_text::skrifa::raw::{FontRead, tables::cmap::Cmap};
+        Cmap::read(table.into())
+            .ok()
+            .and_then(|c| cosmic_text::cmap_may_cover(c, ch))
+            .unwrap_or(true)
+    }
+
+    /// Supply coverage metadata for a deferred source. A negative result
+    /// must exclude the character with certainty. Return true for unknown
+    /// faces, including fonts added by an application after discovery.
+    pub fn with_fallback_coverage(
+        mut self,
+        check: impl Fn(&fontdb::FaceInfo, char) -> bool + Send + Sync + 'static,
+    ) -> Self {
+        self.coverage = Some(std::sync::Arc::new(check));
+        self
     }
 
     pub(crate) fn tracks_source(&self, source: &fontdb::Source) -> bool {
@@ -1944,6 +1991,14 @@ pub(crate) fn default_families(fs: &FontSystem) -> [&str; 3] {
 }
 
 impl TextSystem {
+    /// Shape a query against newer fonts without disturbing the runs used
+    /// for painting or hit testing the current frame.
+    pub(crate) fn fresh_for_query(&self) -> Self {
+        let mut text = Self::new(self.raster.hint);
+        text.scale = self.scale;
+        text
+    }
+
     pub fn new(hint: bool) -> Self {
         Self {
             raster: Raster::new(hint),

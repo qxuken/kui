@@ -6,12 +6,20 @@ date: 2026-10-27
 # kui-perf reads a recording in Kit, over columns Rust keeps
 
 > **Accepted (2026-10-28) after its spike; backlog F200, F248–F254, and
-> C147, C148, C149 and C102 built on the way.** Settled by a grilling round
+> C147, C148 and C149 built on the way.** Settled by a grilling round
 > with the user, after Kit landed on main. It replaces ADR 0058's decision
 > 13 with what `kui-perf`, the trace inspector, is and how it is built.
 > The spike (decision 11) met every budget once Kit's waterfall read a
 > channel's lanes (the amendment at the end): decision 1 stands as
 > written.
+
+**C102 remains deferred.** Decision 15 and step 4 of the building order
+describe the original plan. When built rows have no match, the
+[core](../../crates/kui-core/tests/table_composite.rs) sends the accumulated
+text to `onTypeahead`. [Kit](../../addons/kit/src/data.tl) handles this
+with `on_typeahead`, searching the first table column or list title from
+row zero. C102 would let the core search a named channel column directly,
+wrapping from the focused row.
 
 ## Context
 
@@ -195,7 +203,7 @@ date: 2026-10-27
     - **C149, the line chart's y glide** as a transition rather than a
       frame a frame running the view: the graph lanes (decision 7)
       reframe as Live adds to them.
-    - **C102, type-ahead over a channel column** — the tables' rows are
+    - **C102, type-ahead over a channel column (deferred)** — the tables' rows are
       a channel's, and typing a span's name should land on it with no
       handler.
 

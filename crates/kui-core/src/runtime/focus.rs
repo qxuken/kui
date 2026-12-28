@@ -677,21 +677,11 @@ impl Core {
         false
     }
 
-    /// Where a primary press on node `key` puts the keyboard: the node
-    /// itself when it is a Tab stop, inside a key sink or not, as a
-    /// browser focuses what a click lands on (ADR 0002, decision 9 as
-    /// amended by backlog C135). A press on nothing focusable gives the
-    /// keyboard to the nearest key sink around it, and outside one drops
-    /// it; a press on window chrome leaves focus alone.
-    ///
-    /// A sink keeps its chords through a press on a control inside it all
-    /// the same: since ADR 0011 a key the focused control does not claim
-    /// walks up to the sink, so only what the control acts on — Space and
-    /// Enter on a button, the arrows on a slider — stops there. A surface
-    /// an app draws that must leave the keyboard on its sink (a pane of a
-    /// terminal multiplexer, which would otherwise take Space) says
-    /// `keepFocus`, and a press on it never gets here: see
-    /// [`Self::keeps_focus`].
+    /// A primary press focuses the Tab stop it hits (C135). The nearest
+    /// key sink takes focus for a non-focusable child, or for any child
+    /// when the sink requests `keepKeyboard` (F214). Selection and clicks
+    /// still belong to the pressed node. The dispatcher handles editors
+    /// and `keepFocus` toolbars before calling this.
     pub(crate) fn press_focus(&self, key: Key, focusable: bool) -> Option<Key> {
         let Some(i) = self.tree.index_of(key) else {
             return focusable.then_some(key);
@@ -703,10 +693,15 @@ impl Core {
         if self.tree.specs[i].window.is_some() {
             return self.focus;
         }
-        if focusable || self.tree.specs[i].events().on_key().is_some() {
+        if self.tree.specs[i].events().on_key().is_some() {
             return Some(key);
         }
-        self.enclosing_sink(i).map(|j| self.tree.keys[j])
+        if let Some(sink) = self.enclosing_sink(i)
+            && (!focusable || self.tree.specs[sink].events().keep_keyboard)
+        {
+            return Some(self.tree.keys[sink]);
+        }
+        focusable.then_some(key)
     }
 
     /// The nearest key sink strictly above node `i`: the walk

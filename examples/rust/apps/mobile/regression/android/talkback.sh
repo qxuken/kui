@@ -26,16 +26,35 @@ cleanup() {
 trap cleanup EXIT
 trap 'exit 1' HUP INT TERM
 
+# A bound TalkBack service can take several more seconds to enable touch
+# exploration. Until then a real touchscreen gesture goes straight to the app.
+await_exploration() {
+    for attempt in $(seq 1 120); do
+        if [ "$("$adb" shell settings get secure touch_exploration_enabled)" = 1 ]; then return 0; fi
+        sleep 0.25
+    done
+    echo "Timed out waiting for TalkBack touch exploration" >&2
+    return 1
+}
+
 "$adb" shell settings put secure enabled_accessibility_services com.google.android.marvin.talkback/.TalkBackService
-sleep 1
+await_exploration
+# On a fresh image TalkBack may open its notification prompt *after* enabling
+# exploration. Let it appear before foregrounding KUI. Never answer the prompt.
+if "$adb" shell dumpsys package com.google.android.marvin.talkback |
+    grep 'android.permission.POST_NOTIFICATIONS: granted=false' | grep -Evq 'USER_SET|FIXED'; then
+    for attempt in $(seq 1 20); do
+        if "$adb" shell dumpsys window | grep -q 'mCurrentFocus=.*GrantPermissionsActivity'; then break; fi
+        sleep 0.25
+    done
+fi
 "$adb" shell am start -S -W -n dev.kui.mobile.spike/dev.kui.KuiActivity --ez dev.kui.mobile.spike.ephemeral true
-# Wait for startup insets before reading the first target's screen bounds.
-sleep 1
 "$adb" shell am instrument -w -r -e talkback true dev.kui.probe/.Check > "$trace" &
 observer=$!
 
 await_gesture() {
-    for attempt in $(seq 1 25); do
+    # Allow the probe's eight-second initial focus wait plus process startup.
+    for attempt in $(seq 1 75); do
         coordinates=$(sed -n "s/^INSTRUMENTATION_STATUS: gesture=$1 //p" "$trace")
         if [ -n "$coordinates" ]; then
             printf '%s\n' "$coordinates"

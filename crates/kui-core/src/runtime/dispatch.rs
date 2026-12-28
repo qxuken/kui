@@ -95,6 +95,7 @@ impl Core {
         // The devtools' chords are acted on before anything is routed
         // (ADR 0024, decision 4): the press goes no further, and what
         // was pending still goes out.
+        self.drain_timers();
         let mut out = if self.devtools_intercept(&ev) {
             std::mem::take(&mut self.pending)
         } else {
@@ -2590,6 +2591,8 @@ mod access_cache {
         disabled:     base() => base().disabled(true);
         live:         base() => base().live(Live::Polite);
         checked:      base().role(Role::Checkbox) => base().role(Role::Checkbox).checked(true);
+        unchecked_item: base().role(Role::ListItem) => base().role(Role::ListItem).checked(false);
+        multiselectable: base().role(Role::List) => base().role(Role::List).multiselectable();
         selected:     base().role(Role::Tab) => base().role(Role::Tab).selected(true);
         expanded:     base() => base().expanded(true);
         value_now:    base().role(Role::Slider) => base().role(Role::Slider).value_now(3.0);

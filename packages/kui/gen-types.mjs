@@ -168,7 +168,7 @@ ${style.map(field).join('\n')}
 }
 // -- end generated --`;
 
-// The stock button reads only the rows it names (`BUTTON_ROWS_JSX`, the
+// The built-in button reads only the rows it names (`BUTTON_ROWS_JSX`, the
 // list the encoder admits and drops the rest with an `unknown-prop`), so
 // `ButtonProps` has to be exactly those and not the whole schema. Written
 // by hand it fell behind twice - `description` was a row the type rejected
@@ -306,6 +306,15 @@ ${tableOf(['JSX', 'Lua', 'C', 'Odin', 'description'], custom.map(([, d]) => [d.j
 
 ${tableOf(['JSX', 'Lua', 'C', 'Odin', 'notes'], elements.map((e) => [e.jsx, e.lua, e.c, e.odin, e.doc]))}
 
+### Built-in controls and components
+
+The core draws **built-in controls** such as buttons, checkboxes and
+sliders directly. Rust exposes them through \`widgets::\`. Every binding
+can use them without loading an extension
+([ADR 0034](adr/0034-stock-controls-over-the-roles.md)).
+A **component** is supplied by an extension and placed by name, such as
+\`fs/panel\` ([ADR 0067](adr/0067-slots-fold-into-components.md)).
+
 ## Events
 
 Events are plain data: \`{ origin, window, key, event, payload, instance }\`
@@ -341,6 +350,13 @@ element's \`onMenu\`. A key nobody declared is an event nobody hears.
 ${tableOf(['event', 'handler', 'field', 'payload', 'when'], events.map((e) => [e.kind, /^[A-Za-z.]+$/.test(e.handler) ? `\`${e.handler}\`` : e.handler, e.field ? `\`${e.field}\`` : '—', e.payload, e.doc]))}
 
 ## Resources
+
+A Rust host chooses the font catalog when it creates the session.
+\`Core::new()\` uses a portable fallback. \`Session::with_fonts\` takes
+the host's font bytes. For installed fonts and path loading use
+\`kui_native::system::new_core()\` or \`kui_native::system::new_session()\`.
+The session shares its font catalog across windows. Each window has its
+own glyph atlas and shaped-text cache.
 
 ${tableOf(['what', 'Node', 'Lua', 'C', 'Odin'], resources.map((r) => [r.what, r.node, r.lua, r.c, r.odin]))}
 
@@ -389,7 +405,7 @@ Unknown is a reading, not a missing value: the enums
 spell it \`"unknown"\` and always have a key, the two values are \`null\` in
 Node and an absent key in Lua, and C reads zero as it does everywhere
 else. The core acts on two of them in one way — \`appearance\` and
-\`accent\` derive the theme below, so the stock widgets follow the OS — and
+\`accent\` derive the theme below, so the built-in controls follow the OS — and
 on nothing else: a dark appearance repaints none of the app's own colours
 and a reduced motion shortens nothing, because only the view knows which
 of its colours is the background and which of its animations carries
@@ -408,11 +424,9 @@ ${tableOf(
 The colours a view paints with, as roles rather than values, derived from
 the two \`system\` facts above: the appearance picks the base and the accent
 recolours it ([ADR 0019](adr/0019-a-theme-derived-from-appearance-and-accent.md)).
-This is the half \`system.appearance\` was missing — the core still acts on
-nothing, but a view that wants to act now has something to act *with*, and
-the stock widgets do, so a button, a context menu, a tooltip, a field, a
-scrollbar, a focus ring and a \`<text>\` with no \`color\` all follow the OS
-without an app writing a line.
+Built-in controls, menus, scrollbars and the focus ring use the theme.
+A text's explicit \`color\` wins over inherited \`textColor\`. With neither,
+the text uses the theme's \`fg\`.
 
 Read it as \`ui.theme()\` in Rust, \`env.theme\` in Lua, \`ctx.theme()\` /
 \`win.theme()\` in Node and \`kui_theme\` in C — one \`0xRRGGBBAA\` number per
@@ -438,23 +452,19 @@ ${tableOf(
 
 ## Metrics
 
-The sizes the stock widgets are built from, as roles beside the palette's
-(backlog T2): the argument for a theme, one axis over — a button of the
-app's own and the stock one should agree on a radius and a padding without
-either copying a number out of the other. Logical px, applied *before* the
-scale factor, which is the renderer's; a metric never scales by itself.
-Density is the app's to choose, the way the palette is: the **stock** set
-is what the widgets always drew, **compact** is a dense tool's (smaller
-text, shallower padding, sharper corners, the titlebar at the platform's
-height either way), and every length can be multiplied for a density
+Metrics give built-in controls and your own controls the same sizes,
+in logical pixels before the renderer applies the scale factor.
+The default density uses the values in the **stock** column. Choose
+**compact** for smaller text, shallower padding and sharper corners.
+Both use the platform's titlebar height. Scale the lengths for a density
 slider (\`Metrics::scaled\`, \`scale\` in \`setMetrics\`).
 
 Read it as \`ui.metrics()\` in Rust, \`env.metrics\` in Lua, \`ctx.metrics()\` /
 \`win.metrics()\` in Node and \`kui_metrics\` in C; set it with
 \`Core::set_metrics\`, \`ctx.setMetrics\` and \`kui_metrics_set\` (a Lua
 script reads but does not set, as with the theme). The conformance corpus
-runs with the stock set, which is what keeps "the stock button is 15-px
-text in 14×8 padding" a sentence about kui rather than about an app.
+uses the default metrics, including 15 px text and 14 × 8 px padding
+on the built-in button.
 
 A value written \`32 / 34\` is the platform's own — Windows first, then
 everywhere else — and \`compact\` leaves it alone.

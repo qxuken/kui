@@ -109,7 +109,7 @@ export type ColorToken = `$${string}` & { readonly __kuiToken?: 'color' };
  *  prop: a size, a pad edge, a radius, a border width, a fixed width or
  *  height. Resolved to logical px by the core's table. Every other number
  *  prop takes one too, as the number itself: `opacity={roles.disabledOpacity}`
- *  dims a node as a disabled stock control is dimmed (ADR 0049). A colour token in a
+ *  dims a node as a disabled built-in control is dimmed (ADR 0049). A colour token in a
  *  length slot is a type error here; a length token in a colour slot is
  *  caught at encode time instead (`unknown-token`), since `ColorProp`
  *  admits any string and narrowing it would refuse every helper that
@@ -425,7 +425,7 @@ interface Keyed {
 
 // -- generated from the addon's prop schema; edit schema.rs, then `npm run gen` --
 export interface GeneratedSpecProps {
-  /** Paint this node's background in the OS accent colour — `env.system.accent` — keeping the declared `bg` on a host that cannot tell what it is. The one prop whose paint depends on the environment, which is why it is opt-in: the same tree is a different colour on two machines, and that is the point here and a surprise anywhere else. On the stock button it does the whole job — the hover and pressed shades are derived from the accent, and the label goes black or white by its luminance, so a yellow accent is still readable — which is what `<button accent>` is for. */
+  /** Paint this node's background in the OS accent colour — `env.system.accent` — keeping the declared `bg` on a host that cannot tell what it is. The one prop whose paint depends on the environment, which is why it is opt-in: the same tree is a different colour on two machines, and that is the point here and a surprise anywhere else. On the built-in button it does the whole job — the hover and pressed shades are derived from the accent, and the label goes black or white by its luminance, so a yellow accent is still readable — which is what `<button accent>` is for. */
   accent?: boolean;
   /** On a windowed `list` or `table` composite (ADR 0070): the data row (a whole number, its `index`) Tab enters it on — the selected one after a reload — scrolled to and landed on when the frame did not build it. Wins over the row the composite remembers focus last held there; without either, ADR 0007's entry (`initialFocus`, `selected`, the first row). A value that is not a whole number is no row. */
   activeIndex?: AppMsg;
@@ -449,7 +449,7 @@ export interface GeneratedSpecProps {
   caretSolid?: boolean;
   /** Center children on both axes. */
   center?: boolean;
-  /** The on state of a `checkbox` / `radio` / `switch` role. */
+  /** The on state of a `checkbox`, `radio` or `switch`. On a `listItem` or `cell`, set `true` for checked or `false` for unchecked. Omit this prop for a plain item or cell. In C and Odin, set `checked_set` alongside a zero or false `checked` to declare unchecked. Checkmarks are independent of `selected`. */
   checked?: boolean;
   /** A registered sound (addSound) played when the node is clicked; implies hover tracking. */
   clickSound?: string;
@@ -457,7 +457,7 @@ export interface GeneratedSpecProps {
   crossAlign?: 'start' | 'center' | 'end' | 'spaceBetween' | 'spaceAround' | 'spaceEvenly' | 'baseline';
   /** Space between wrap lines, across the main axis (`gap` stays the space along it). */
   crossGap?: LengthProp;
-  /** The pointer shape over this node. Unset, the pointer is `text` over an editor or a `selectable` scope and `default` over everything else — an `onClick`, `focusable` or `onDrag` node included, as a native button is — so a hand (`pointer`) over a control, a `grab` over a handle (and `grabbing` while its drag runs, which the view declares as its drag state changes), a splitter's `ewResize` / `nsResize` and a `disabled` control's `notAllowed` are all declared. The stock `button` declares `pointer` itself. A captured drag keeps the dragged node's shape wherever the pointer goes. */
+  /** The pointer shape over this node. Unset, the pointer is `text` over an editor or a `selectable` scope and `default` over everything else — an `onClick`, `focusable` or `onDrag` node included, as a native button is — so a hand (`pointer`) over a control, a `grab` over a handle (and `grabbing` while its drag runs, which the view declares as its drag state changes), a splitter's `ewResize` / `nsResize` and a `disabled` control's `notAllowed` are all declared. The built-in `button` declares `pointer` itself. A captured drag keeps the dragged node's shape wherever the pointer goes. */
   cursor?: 'default' | 'text' | 'pointer' | 'grab' | 'grabbing' | 'notAllowed' | 'ewResize' | 'nsResize' | 'nwseResize' | 'neswResize';
   /** Holds the `keyframes` cycle back by this many ms (CSS `animation-delay`); siblings with different delays run out of phase. */
   delay?: LengthProp;
@@ -515,6 +515,8 @@ export interface GeneratedSpecProps {
   iterations?: LengthProp;
   /** A press on this node, or anywhere inside it, leaves keyboard focus where it was: a toolbar button, a tab or a divider that acts without taking the keyboard from the editor or key sink that had it. Without it a press on an `onClick` node focuses the node, and the app's keys stop reaching the sink until it takes focus back. The press also leaves a text or cell selection and the Tab ring where they were, so a Copy button copies what was selected. An `<edit>` inside still takes its caret and focus, as the keyboard's own owner. The click, drag and hover are unchanged, and Tab and assistive technology still reach the node. */
   keepFocus?: boolean;
+  /** With `onKey` on this node, a primary press inside the pane focuses this key sink even when it lands on a clickable child. The child still receives its click. A selectable grid still supports drag selection, Shift-click and clearing a selection. Editors and nested key sinks keep their own keyboard handling. A toolbar’s `keepFocus` still preserves the previous focus and selection. Tab traversal is unchanged. */
+  keepKeyboard?: boolean;
   /** With `onKey`: releases arrive too, as the same payload with phase:"up" (`text` null, `repeat` false) — for a held-key interaction (WASD, press-and-hold, a key that arms a mode while it is down). A key only comes up where it went down: a release whose press the sink never got is dropped, and focus leaving while a key is held delivers the `up` first, so nothing is left stuck down. Without it a sink hears presses only, which is what a keymap wants — one that heard both halves would run every binding twice. */
   keyUp?: boolean;
   /** CSS-style stops `[{ at?, dx?, dy?, width?, height?, bg?, radius?, opacity?, rotate?, scale?, scaleX?, scaleY? }, …]`: the slots they name cycle through them over `transition` ms, for ever unless `iterations` says how many times, without the view redrawing; `at` is 0..1 and spreads evenly when omitted. `dx` / `dy` are logical px from where layout put the node (backlog F132), as an entrance's are: the node and its subtree are drawn and hit that far away at the stop, a lane a stop leaves out is 0, and the offset adds to a `slide`'s, so `[{ dy: 0 }, { dy: -6 }]` with `repeat: 'alternate'` bobs a box and a sparkle drifts up its stops. Paint, hit and access only: layout and the room the node takes are its own place's, and an `onLayout` node reports its layout rect, not the cycle, which would post an event every frame it runs. The `easing` applies to each step between two stops, as CSS applies its timing function per keyframe; a spring easing there is drawn as `easeOut` and `bounce` does nothing, since a cycle is sampled off the clock and a spring has to be integrated (backlog F141) — an overshoot in a cycle is a stop past the target, `[{ scale: 1 }, { scale: 1.15, at: 0.6 }, { scale: 1 }]`. A running cycle asks for frames while the frame draws its node: one the frame culled — scrolled out of its scroller, clipped away, off the window — owes none, and is sampled again at the clock on the frame that brings it back (backlog C137); a cycle that moves its node is measured over the reach of its stops, and one of a `width` or a `height` always runs, since it moves what is laid out beside it. */
@@ -535,15 +537,17 @@ export interface GeneratedSpecProps {
   minHeight?: MinProp;
   /** Lower width clamp: logical px, a size expression (see `width`; a percentage clamp is none until the parent's width is known, as in CSS), or "fit" for the node's own fit width. "fit" under `width="grow"` is a content floor — CSS's `flex: 1 0 auto` — which is what an i3-style tab bar is: tabs that split the bar evenly while they fit and sit at their label's width, scrolling, once they do not. Opt-in, because a fit width is the unwrapped one: a paragraph in a grow column would stop wrapping under it. Left out, a child giving in an overflowing row that holds a percentage or a size expression stops at its content, CSS's `min-width: auto`; `0` lets it go below, CSS's `min-width: 0` (backlog RG92). A fit node across a column is no wider than the column's box — CSS's `fit-content` — down to this floor, 0 left out, unless the column scrolls x, so a text one wrapper deep in a capped card wraps there; "fit" keeps its content's width and runs past (backlog F116). */
   minWidth?: MinProp;
-  /** A `checkbox` that is neither on nor off — the select-all box over a list some of whose rows are selected (ADR 0034). Read as mixed by assistive technology whatever `checked` says, and drawn as a dash by the stock `<checkbox>`. Meaningful on the checkbox role alone. */
+  /** A `checkbox` that is neither on nor off — the select-all box over a list some of whose rows are selected (ADR 0034). Read as mixed by assistive technology whatever `checked` says, and drawn as a dash by the built-in `<checkbox>`. Meaningful on the checkbox role alone. */
   mixed?: boolean;
   /** Modal surface: the Tab ring becomes this node's subtree, everything outside it is inert to the pointer, the wheel and assistive technology, and Escape or a press outside arrives on it as this message with `dismiss: {reason: "escape" | "outside"}` in it (ADR 0047) — the app stops declaring the node. A modal whose role is `menu` (a dropdown, a popover of rows) is dismissed with `reason: "accelerator"` too, when a key under the primary modifier (⌘C and the like) or a row of the platform's menu bar is chosen while it is open, and the press goes to the window, focus back where the menu took it from (backlog C109). The last one declared in tree order is the one in effect (a confirm inside a dialog); a modal that must cover the app is a float. The access tree is not pruned to the modal: it keeps every node of the frame and marks the one in effect `modal` (`docs/adr/0003-modal-surfaces.md`, decision 7), which is what assistive technology acts on. */
   modal?: HandlerMsg<WithDismiss> | null;
   /** With `onKey`: the modifier and lock keys arrive as keys of their own (backlog F108) — `code` "shift", "ctrl", "alt", "super", "capslock", "numlock", "scrolllock", which side in `location` ("left" / "right"), releases too with `keyUp`. Without it a modifier is only ever held — the next key's `shift`, `ctrl`, … and the `modifiers` event — so a keymap mid-sequence never reads a Shift as a key between two others. For a terminal speaking kitty's keyboard protocol, or a game that binds a lone Shift. */
   modifierKeys?: boolean;
+  /** Tells assistive technology that this `list` or `table` allows multiple selected rows. Set `selected` on each picked `listItem` or `row`. The app handles selection. */
+  multiselectable?: boolean;
   /** An editing key that met the edge of an editor's text and did nothing, as this message with `boundary: {key, edge, word, doc, ctrl}` in it (ADR 0047, backlog F145): ↑ on the first line, ← or Backspace at the start (`edge: "start"`), ↓ on the last line, → or Delete at the end (`"end"`) — from a caret with no selection and without Shift. What a block editor joins blocks and moves between fields by. A field has one line, so its ↑ and ↓ always report. `word` and `doc` are the editing modifiers the key carried. */
   onBoundary?: HandlerMsg<WithBoundary> | null;
-  /** Button handler (backlog F105): a press of a non-primary button — middle, secondary, or one past those — arrives on the node as this message with `button: {phase: "press", button, x, y, clicks}` in it (ADR 0047), and the button is then captured by it: every pointer move while it is held arrives as phase:"move" and its release as phase:"release", on this node wherever the pointer is. `button` is `"secondary"`, `"middle"` or a further button's number (3 and up); `x`/`y` are logical viewport coordinates, and on a `cells` grid each event carries `cell: {row, col}` as a click does. Several buttons can be held at once, each its own capture, and a primary drag is untouched. `buttons` says which buttons it claims — all of them unless it narrows them. Asked of the topmost node under the pointer, and when that node claims no such button the press reaches the nearest enclosing node that does, the way a context menu's does: a disabled node's own is skipped and the walk stops at the modal boundary. A claimed secondary press is this event *instead of* a `contextmenu` event and the stock menu (a nearer `onContextMenu` still wins, being the nested declaration). Like every non-primary press it moves no focus, places no caret and touches no selection or scrollbar. For a terminal's middle-click paste, and the mouse reports a program in it asked for. */
+  /** Button handler (backlog F105): a press of a non-primary button — middle, secondary, or one past those — arrives on the node as this message with `button: {phase: "press", button, x, y, clicks}` in it (ADR 0047), and the button is then captured by it: every pointer move while it is held arrives as phase:"move" and its release as phase:"release", on this node wherever the pointer is. `button` is `"secondary"`, `"middle"` or a further button's number (3 and up); `x`/`y` are logical viewport coordinates, and on a `cells` grid each event carries `cell: {row, col}` as a click does. Several buttons can be held at once, each its own capture, and a primary drag is untouched. `buttons` says which buttons it claims — all of them unless it narrows them. Asked of the topmost node under the pointer, and when that node claims no such button the press reaches the nearest enclosing node that does, the way a context menu's does: a disabled node's own is skipped and the walk stops at the modal boundary. A claimed secondary press is this event *instead of* a `contextmenu` event and the built-in menu (a nearer `onContextMenu` still wins, being the nested declaration). Like every non-primary press it moves no focus, places no caret and touches no selection or scrollbar. For a terminal's middle-click paste, and the mouse reports a program in it asked for. */
   onButton?: HandlerMsg<WithButton> | null;
   /** Escape letting go of a focused editor, as this message — a map as declared, any other message under `tag`, none as `{}` (ADR 0047): the keyboard leaves it, as it does for a click elsewhere, and this says it was Escape — a draft abandoned, where `onSubmit` is one confirmed and a plain blur is neither. A field that commits on blur cancels here instead. */
   onCancel?: AppMsg | null;
@@ -555,7 +559,7 @@ export interface GeneratedSpecProps {
   onContextMenu?: HandlerMsg<WithContextMenu> | null;
   /** Drag handler: the drag arrives as this message with `drag: {phase, x, y, dx, dy, parent}` in it (ADR 0047), `dx`/`dy` measured from the press point in every phase. On a `cells` grid the events also carry `cell: {row, col}`; inside an `onKey` sink that draws `role="line"` rows they carry `line`, `byte` and `clicks` — see the events table. A press on a child that does nothing with a press itself drags the nearest enclosing `onDrag` node, stopping at a clickable, a key sink, window chrome, a slider, the modal boundary and the selection scope the press is in (backlog F176). */
   onDrag?: HandlerMsg<WithDrag> | null;
-  /** Drop-zone handler (`docs/adr/0031-a-drop-zone-is-a-row-and-the-files-are-an-event.md`): files dragged in from the OS over this node arrive as this message with `drop: {phase: "enter" | "move" | "leave" | "drop", paths, x, y}` in it (ADR 0047) — `paths` the OS paths as strings, `x`/`y` the pointer in logical viewport coordinates (absent on `leave`). The zone under the files is the topmost zone by paint order: a node inside a zone is the zone's (a button in it, a field in it), and a node that is no zone and has none enclosing it is looked past, so an overlay shown on `enter` cannot make the zone lose the files. No `leave` follows a `drop`; a drop off every zone is refused by the driver. Implies hover tracking. No access row — a screen-reader user's way in is a button beside the zone. On Windows and Linux the position is the OS cursor at enter and release only, so `move` never fires there. */
+  /** Drop-zone handler (`docs/adr/0031-a-drop-zone-is-a-row-and-the-files-are-an-event.md`): files dragged in from the OS over this node arrive as this message with `drop: {phase: "enter" | "move" | "leave" | "drop", paths, x, y}` in it (ADR 0047) — `paths` the OS paths as strings, `x`/`y` the pointer in logical viewport coordinates (absent on `leave`). The zone under the files is the topmost zone by paint order: a node inside a zone is the zone's (a button in it, a field in it), and a node that is no zone and has none enclosing it is looked past, so an overlay shown on `enter` cannot make the zone lose the files. No `leave` follows a `drop`; a drop off every zone is refused by the driver. Implies hover tracking. No access row — a screen-reader user's way in is a button beside the zone. The desktop runner uses native drag positions on macOS, Windows (OLE) and Linux (X11 and Wayland). Linux accepts local file URIs offered for copy. A host relying on winit’s file events alone lacks drag motion. */
   onDrop?: HandlerMsg<WithDrop> | null;
   /** Keyboard focus entering or leaving this node's subtree — the node itself, or anything focused inside it — arrives as this message with `focus: {phase: "in" | "out", by}` in it (backlog DX18, ADR 0047). `by` is what moved it: `pointer` (a press), `keyboard` (Tab, a key a control answered), `assistive` (a screen reader's request) or `program` (the view or the app — `keyFocus`, `setFocus`, a modal's entry). Reported once the move settles, after the input that made it or at the end of the frame that declared it, so an app hears a pane taking the keyboard instead of diffing the focused key every frame. Leaving is reported innermost first, entering outermost first. It makes nothing focusable or interactive. */
   onFocus?: HandlerMsg<WithFocus> | null;
@@ -569,7 +573,7 @@ export interface GeneratedSpecProps {
   onKey?: HandlerMsg<WithKeySink> | null;
   /** Layout handler: the node's laid-out rect arrives as this message with `layout: {x, y, w, h, parent, scale}` in it (ADR 0047) on its first frame and whenever it changes (needs a stable key). */
   onLayout?: HandlerMsg<WithLayout> | null;
-  /** A choice from a menu opened for this node — a `select`'s, or one `openMenu` named it the target of — as this message with `menu: {role, item}` in it (ADR 0047): `item` is the row's `id`, else its label. The stock right-click menu, whose roles the core performs itself, sends nothing. */
+  /** A choice from a menu opened for this node — a `select`'s, or one `openMenu` named it the target of — as this message with `menu: {role, item}` in it (ADR 0047): `item` is the row's `id`, else its label. The built-in right-click menu, whose roles the core performs itself, sends nothing. */
   onMenu?: HandlerMsg<WithMenu> | null;
   /** Query handler (ADR 0069): when the set of this node's `when` entries over its own size and the window's that match changes — and after the frame that first lays it out — this message arrives with `query: {matched, width, height}` in it, `matched` the 0-based indices of every matching entry. On a lazy branch's node, its decision: `matched` is `[0]` while `render` is built. State and environment changes do not raise it. Nothing needs it to lay out; it is for a view that keeps the fact in its model. */
   onQuery?: HandlerMsg<WithQuery> | null;
@@ -585,7 +589,7 @@ export interface GeneratedSpecProps {
   onTypeahead?: HandlerMsg<WithTypeahead> | null;
   /** Group opacity 0..1 (default 1): fades this node and its whole subtree, drawn as one picture and faded once in a window (ADR 0056), so a label on its own fill and overlapping pieces fade as one; a renderer that draws the quads itself without groups fades each quad, and overlapping pieces show their seams. Layout, hit-testing and the access tree are untouched; eases with `transition`, and `enter: { opacity: 0 }` fades a panel in. A node's `tooltip` fades with the node's ancestors and not with the node, so a dimmed box keeps a hint that can be read (backlog F178). */
   opacity?: LengthProp;
-  /** The node's `onClick` arrives on the primary press rather than the release, and the press carries on into what that click opens (backlog C108) — a native pop-up button's press, drag and release. Released over a `menuItem` the frames since have drawn (the menu the click put up, its rows `role: "menuItem"`), the item is clicked, as a click on it would; released on the node itself, or before the pointer moved past the click slop, nothing more happens and the menu stays open for a second click; released anywhere else after moving, the `modal` the click opened is dismissed with `reason: "outside"`, as a press outside it would be. The release over the node is never a second click. A press on the node while its menu is open is outside the modal and closes it, as a pop-up button's does. The keyboard is unchanged: Enter and Space click it as before. The stock `select` opens this way. */
+  /** The node's `onClick` arrives on the primary press rather than the release, and the press carries on into what that click opens (backlog C108) — a native pop-up button's press, drag and release. Released over a `menuItem` the frames since have drawn (the menu the click put up, its rows `role: "menuItem"`), the item is clicked, as a click on it would; released on the node itself, or before the pointer moved past the click slop, nothing more happens and the menu stays open for a second click; released anywhere else after moving, the `modal` the click opened is dismissed with `reason: "outside"`, as a press outside it would be. The release over the node is never a second click. A press on the node while its menu is open is outside the modal and closes it, as a pop-up button's does. The keyboard is unchanged: Enter and Space click it as before. The built-in `select` opens this way. */
   opensOnPress?: boolean;
   /** Paint this node and its subtree after its siblings, over any it overlaps: a tab that glides past its neighbour under `slide` passes over it whichever way it moved, so the selected tab declared `overSiblings` stays on top without the view tracking when it moves. Siblings otherwise paint in tree order, a later place over an earlier. Only the sibling order changes: the parent still paints under it, what follows the parent over it, it keeps the parent's clip, and a float still opens above it. The hit test reads the same order, so where it overlaps a sibling it takes the press. Two siblings that both declare it paint in tree order between themselves. Not a z-index: there is no number to outbid (`docs/adr/0046-a-node-over-its-siblings-paints-after-them.md`). */
   overSiblings?: boolean;
@@ -613,7 +617,7 @@ export interface GeneratedSpecProps {
   repeat?: 'normal' | 'reverse' | 'alternate' | 'alternateReverse';
   /** Draw this node only while its anchor — the nearest ancestor that tracks the pointer: an `onClick` row, a `hoverBg` card, a `hoverable` group header — is hovered (the pointer over it or anything inside it), holds a press begun inside it, or holds keyboard-visible focus inside it; and while focus of any kind is inside the node itself (ADR 0051). A row's secondary actions, shown for the row under the pointer with no `onHover` and no redraw of the view: the core decides it each frame as it decides `hoverBg`. Hidden is `opacity` 0, eased by a `transition`: the node keeps its room and its hit regions, and stays in the access tree and the Tab ring, so a control in it is there for the pointer that reaches it, the keyboard that tabs to it and a screen reader, and shows for each. With no anchor above it, it is always drawn and `reveal-without-anchor` says so. */
   revealOnHover?: boolean;
-  /** What the node is to assistive technology. Unset, the core derives one (an `onClick` node is a button, an editor a text input, a scrolling box a scroll view, a plain box nothing); `none` hides the node and its subtree from the access tree — the decorative door, for what a reader need not hear: an icon beside the text that says the same, or a caption under the button it repeats. A text takes no `role` (it has no box), so `none` goes on the box around it; `ambiguous-name` points at it when a caption and its control share a name (backlog F140). Where the caption is all a control says, a `label` on the control that says what it does is the better answer. A `radio` belongs inside a `radioGroup` and a `tab` inside a `tabList`, labelled with what the choice is: the pair is a composite (`docs/adr/0007-composite-keyboard-patterns.md`) — one Tab stop for the set, the arrows, Home and End moving the choice inside it (each step is the item's click, so the choice follows focus), and a screen reader reading "2 of 3". A `radio` or `tab` with no container above it is a Tab stop of its own that no arrow moves, and the core warns (`item-outside-container`). `menu` holds `menuItem`s and `list` holds `listItem`s the same way. `progress` and `meter` are the read-only bars (backlog F267): their position is the value rows (`valueNow`, `valueMin`, `valueMax`, `valueText`), read and announced as a slider's are, and they take no focus; a `meter` is a level (a battery, a disk), a `progress` how far a task has got, and a `progress` with no `valueNow` is busy. The stock `progress` element draws one. */
+  /** What the node is to assistive technology. Unset, the core derives one (an `onClick` node is a button, an editor a text input, a scrolling box a scroll view, a plain box nothing); `none` hides the node and its subtree from the access tree — the decorative door, for what a reader need not hear: an icon beside the text that says the same, or a caption under the button it repeats. A text takes no `role` (it has no box), so `none` goes on the box around it; `ambiguous-name` points at it when a caption and its control share a name (backlog F140). Where the caption is all a control says, a `label` on the control that says what it does is the better answer. A `radio` belongs inside a `radioGroup` and a `tab` inside a `tabList`, labelled with what the choice is: the pair is a composite (`docs/adr/0007-composite-keyboard-patterns.md`) — one Tab stop for the set, the arrows, Home and End moving the choice inside it (each step is the item's click, so the choice follows focus), and a screen reader reading "2 of 3". A `radio` or `tab` with no container above it is a Tab stop of its own that no arrow moves, and the core warns (`item-outside-container`). `menu` holds `menuItem`s and `list` holds `listItem`s the same way. `progress` and `meter` are the read-only bars (backlog F267): their position is the value rows (`valueNow`, `valueMin`, `valueMax`, `valueText`), read and announced as a slider's are, and they take no focus; a `meter` is a level (a battery, a disk), a `progress` how far a task has got, and a `progress` with no `valueNow` is busy. The built-in `progress` element draws one. */
   role?: 'none' | 'button' | 'checkbox' | 'radio' | 'switch' | 'slider' | 'tab' | 'tabList' | 'link' | 'heading' | 'list' | 'listItem' | 'image' | 'dialog' | 'group' | 'textInput' | 'multilineTextInput' | 'line' | 'radioGroup' | 'menu' | 'menuItem' | 'terminal' | 'table' | 'row' | 'cell' | 'columnHeader' | 'rowHeader' | 'progress' | 'meter';
   /** Turns this node and everything under it, in turns clockwise (0.25 is a quarter turn right), about its pivot — the centre unless `pivotX` / `pivotY` say — after layout (`docs/adr/0043-a-node-turns-about-its-pivot.md`). Paint-only: the node takes the room its upright self takes, nothing around it moves, `onLayout` reports the layout rect. Everything the subtree draws turns with it — backgrounds, borders, shadows, text, images, strokes, fragments — and so does what it clips: a child cut by a turned card's rounded corners stays inside them. Hit where drawn: a tilted card is grabbed on its tilted edge and a press in its box past its edge falls through; drag payloads stay in viewport px. The access rect is the bounding box. Nests by composition. Tweens with `transition` as one slot with `scale`, and an entrance, an exit or a keyframe stop may name it (`enter: { rotate: -0.02 }`, `keyframes: [{ rotate: 0 }, { rotate: 1 }]` spins a box). A float anchored to the parent turns with it; a viewport float does not. On a `path` this is the path's own turn (ADR 0041), which does not tween — wrap it in a box for one that does. Text under a turn leaves the pixel grid, as a turned mask does. `backdropBlur` under a turn blurs the upright box. */
   rotate?: LengthProp;
@@ -641,7 +645,7 @@ export interface GeneratedSpecProps {
   scrollbarWidth?: LengthProp;
   /** Makes this node a selection scope: the text of every node inside it is one selectable run, in tree order, and a press-drag across them selects the lot — as do Shift with Left / Right / Home / End on a focused node inside it, a character or a word at a time, a scope with nothing selected anchoring at its start (`docs/adr/0017-selection-as-a-scope.md`). Declared on the container and not on each label, because what a reader selects is a paragraph or a card rather than one run of it — three labels in a column under one `selectable` select as three lines of one text. The selection is the window's: starting one anywhere clears the last, an editor's included. Scopes do not nest; an outer one around an inner one is warned about (`nested-selection-scope`) and the innermost owns the text. Text scrolled out of view inside the scope is still part of it — selection and copy reach it, hit-testing does not. On a `cells` grid the scope selects in cells rather than in bytes: a drag takes lines (with a modifier, a rectangle), a double click the word under the pointer and a triple click the whole row, its ends are absolute lines so a scroll does not move them, and a copy trims each line's trailing blanks. */
   selectable?: boolean;
-  /** The current one of a set: which `tab` a `tabList` shows, which `listItem` a list has picked, which `link` is the page you are on. A `tab` always carries the state — its siblings read as "not selected" — while a list row or a link carries it only where it is set, since an ordinary list or navigation bar is not a selection and a reader saying "not selected" on every row of it is noise. */
+  /** Marks the active `tab`, each selected `listItem` or table `row`, or the `link` for the current page. A tab also reports when it is unselected. Other roles report selection only when true. */
   selected?: boolean;
   /** On a `line` of a custom editor: the byte offset where the selection's other end sits (the caret is `caret`, possibly on another line). */
   selectionAnchor?: LengthProp;
@@ -690,7 +694,7 @@ export interface GeneratedStyleProps {
   color?: ColorProp;
   /** End the last line with an ellipsis when the text is cut off: a single line unless `maxLines` says otherwise. */
   ellipsis?: boolean;
-  /** Font family: `sans`, `serif` or `mono`, kui's own, or the name of an installed family or one loaded with `loadFontsDir` / `loadFontFile` — `"Berkeley Mono"` — drawn in its face in the frame that names it (ADR 0037). A name is matched as `addSystemFont` matches it and registered in the session on first sight, exactly as the font database spells it (`"menlo"` is not `"Menlo"`); the session's first registration of any font maps the installed font files once (~30 ms on a Mac, backlog DX24), which a family named in a view pays in that frame. `systemFonts()` lists the names there are. A name nothing matches shapes as sans and raises `unknown-family`. A `$name` is a family token (ADR 0049): the face its fallback list picked, the first of its names that resolves. It and `font` set the same thing, so declare one. */
+  /** Choose `sans`, `serif`, `mono` or a family in this session. `systemFonts()` lists the available families. Match the spelling exactly, as in `"Menlo"` (ADR 0037). Native sessions use a cached catalog of installed fonts. The native loader validates face metrics during discovery and prepares font bytes by file as needed. A first use can wait for that file. Portable sessions use the fonts the host supplies or the portable fallback. A name nothing matches shapes as sans and raises `unknown-family`. A `$name` is a family token (ADR 0049): the face its fallback list picked, the first of its names that resolves. It and `font` set the same thing, so declare one. */
   family?: 'sans' | 'serif' | 'mono' | FamilyToken | (string & {});
   /** OpenType features for the shaper, as `tag=value` pairs separated by spaces or commas — a bare `tag` is 1, `-tag` is 0: `"liga=0 calt=0"` keeps a coding font from joining `->` and `!=` (what a terminal built on runs needs to hold its grid), `"tnum"` lines figures up in a gutter, `"ss01"` picks a stylistic set. Unset, the font's own defaults apply. At most 8; part of what the text is shaped as, so two texts differing only here are shaped twice. */
   features?: string;
@@ -876,7 +880,7 @@ export interface SpanProps extends Keyed {
   children?: KuiNode;
 }
 
-/** The stock button (`widgets::button_spec`: padding, colours, radius,
+/** The built-in button (`widgets::button_spec`: padding, colours, radius,
  *  hover and pressed backgrounds). Its look is its own, so the layout and
  *  paint rows are not here — declared anyway they are dropped with an
  *  `unknown-prop` warning — and what is here are the rows a reader hears:
@@ -902,7 +906,7 @@ export interface ButtonProps
   children?: KuiNode;
 }
 
-/** A stock toggle — `<checkbox>`, `<radio>`, `<switch>`
+/** A built-in toggle — `<checkbox>`, `<radio>`, `<switch>`
  *  (docs/adr/0034-stock-controls-over-the-roles.md): drawn from the state
  *  you declare, `checked` (and on a checkbox `mixed`, the select-all box
  *  over a partial selection), with its text beside it. A press by the
@@ -927,7 +931,7 @@ export interface ToggleProps
   children?: KuiNode;
 }
 
-/** The stock slider (docs/adr/0034-stock-controls-over-the-roles.md): a
+/** The built-in slider (docs/adr/0034-stock-controls-over-the-roles.md): a
  *  track, a fill to `valueNow` and a thumb. With `onChange` the core turns
  *  a press, a drag, the arrows, PageUp / PageDown and Home / End into the
  *  `onChange` message with `change: {value, phase: 'move' | 'end'}` in it
@@ -959,7 +963,7 @@ export interface SliderProps
   onChange?: HandlerMsg<WithSliderChange> | null;
 }
 
-/** The stock progress bar (backlog F267): the slider's track and a fill to
+/** The built-in progress bar (backlog F267): the slider's track and a fill to
  *  `valueNow` in `valueMin`..`valueMax` (0..100 unset), read-only. A reader
  *  hears `label` and the value (`valueText` where the number does not say
  *  it), and the new one each time the view declares another; it takes no
@@ -991,7 +995,7 @@ export interface ProgressProps
  *  one Tab stop whose arrows, Home and End move the choice and press the
  *  radio they land on, so radios whose `onClick` each set the choice
  *  answer the keyboard with nothing more. Every box row; the role and the
- *  name are its own, and without a `gap` it takes the stock one. */
+ *  name are its own, and without a `gap` it takes the default. */
 export interface RadioGroupProps extends BoxProps {
   label: string;
 }
@@ -1077,7 +1081,7 @@ export declare namespace JSX {
     slider: SliderProps;
     progress: ProgressProps;
     edit: EditProps;
-    /** The stock single-line field with its chrome (`widgets::text_input`):
+    /** The built-in single-line field with its chrome (`widgets::text_input`):
      *  `label` is the key and the accessible name both, `initial` the seed
      *  (a new editor only) or `value` the text declared every frame, as on
      *  an `<edit>`, and `onChange` / `onSubmit` / `onCancel` the messages
@@ -1094,7 +1098,7 @@ export declare namespace JSX {
       onSubmit?: AppMsg | null;
       onCancel?: AppMsg | null;
     };
-    /** The stock select (`widgets::select_items`): a field showing the
+    /** The built-in select (`widgets::select_items`): a field showing the
      *  choice in force that, clicked, opens the core's own menu of the
      *  options under it with the current one checked — drawn, or the
      *  platform's where the host shows menus itself; Escape or a press
@@ -1201,8 +1205,8 @@ export declare namespace JSX {
     /** A contribution slot (docs/adr/0067-slots-fold-into-components.md):
      *  every component the loaded extensions contribute to `name` (a Lua
      *  script's `contributes`, a C plugin's `kui_ext_contributions`) lands
-     *  here as siblings — no wrapper; wrap the slot for a box — in load order
-     *  and then each contribution's `order`. Each gets `props`; its events
+     *  here as siblings by ascending `order`, breaking ties in load order.
+     *  Wrap the slot for a box. Each gets `props` and its events
      *  arrive as the messages in their `on*` props, with `from` naming the
      *  extension that raised them. `name` is any string, by the convention
      *  `owner.place` (`app.toolbar`). An empty slot draws nothing and says

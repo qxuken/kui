@@ -112,6 +112,14 @@ ways; see **A clock** below. A window fires the ticks off its own timer; a
 test moves the hands itself with `app.advance(ms)`, so an app with a clock
 still runs headless.
 
+For a single message, call `ui.after('toast', 1500, { kind: 'hide' })`
+from `update` or an effect. Use `ui.at(id, seconds, message)` for an
+absolute time on the `ui.now()` clock, or `ui.nextFrame(id, message)` for
+the next completed frame. The loop delivers the message to `update`
+with `event.event === 'timer'`. Reusing an id in the same window replaces
+its pending timer. `ui.cancelTimer(id)` returns whether it cancelled one.
+Scheduling in every view would restart the timer on every submission.
+
 An effect the app defines and kui knows nothing about — a file write, a
 request, the clipboard — is data on the same terms as everything else the
 loop handles ([ADR 0013](../../docs/adr/0013-effects-as-data.md)).
@@ -132,6 +140,101 @@ ran, so a test asserts the effect the way it asserts an audio command.
 `withEffects(undefined, …)` keeps the model, and a function `init` may
 return one too. kui's own effects stay where they are: a sound is
 `surface.play` or an `<audio>` node, a window is `windows`.
+
+## Background file jobs
+
+Keep one `FileService` for the app. Use it from an effect or event
+handler. The service wakes Node when results arrive. A window can
+dispatch a message from the result handler to show the new state.
+
+```js
+import { FileService } from '@qxuken/kui';
+
+const files = new FileService();
+try {
+  const save = files.start({ op: 'write', path: 'table.csv', data: 'id,name\n1,Sam\n' });
+  await save.result;
+  const data = await files.start({ op: 'read', path: 'table.csv' }).result;
+  console.log(data.bytes().toString('utf8'));
+} catch (error) {
+  console.error(error.code, error.message);
+} finally {
+  await files.shutdown();
+}
+```
+
+Every request takes a `path`, relative to the working directory at
+submission or absolute. A rejected submission throws immediately.
+An accepted job returns a ticket. Its `result` promise rejects on
+failure. Both errors carry a `code` such as `invalid`, `busy`, `closed`,
+`denied`, `not_found`, `too_large` or `cancelled`.
+
+| Operation | Options and result |
+| --- | --- |
+| `write` | Replace a regular file or create one from `data`. A UTF-8 string, Buffer or Uint8Array is copied at submission. A byte Channel shares its existing data. Set `createDirs: true` for missing parents. |
+| `read` | Read a regular file into a byte Channel. `maxBytes` defaults to 256 MiB. `channel.bytes()` copies into a Buffer. |
+| `list` | List one directory in filesystem order as a Channel with columns `name`, `kind`, `size` and `modified` (Unix milliseconds, 0 if unavailable). |
+| `stat` | Follow links and return `{ file, dir, size, readonly, modified }`. The last field is Unix milliseconds or null. |
+| `mkdir` | Create a directory and missing parents. |
+| `remove` | Permanently delete a file. |
+| `rename` | Rename to `to`, with native replacement rules. |
+
+Mutations resolve to `true`. Unrelated jobs can finish in either order.
+Set `after: previous.id` to wait for an earlier job in this service to
+post its result, even after failure. Await its result first if success
+matters. Overlapping mutations return `busy` unless ordered this way.
+The check compares paths and their ancestors within this service. Link
+aliases and writes through other APIs can bypass it.
+
+Sample `job.progress()` for `{ done, total }` in bytes, or entries for a
+listing. A total of zero can mean unknown. A write syncs a temporary file
+beside the destination before renaming it into place. If `job.cancel()`
+returns true, the result rejects with `cancelled`. A failed or cancelled
+write leaves the old destination intact. Parent directories may remain.
+Read-only files and symlink destinations are refused. Replacement can
+change ownership and other metadata.
+
+`job.pending()` tracks worker activity. `files.pending` counts results
+still owed to JavaScript. Active jobs keep Node alive. Call
+`await files.shutdown(ms)` to stop new work immediately and wait for
+delivery. The default is five seconds. A timeout returns false and
+requests cancellation. Committed work or blocked system calls can finish
+later. Late results still reach a live owner but no longer keep Node
+running. Terminating a worker thread retires its service and discards
+undelivered results.
+
+## Reusing JSX
+
+When only a core animation advances, a window can reuse its last frame.
+Submitting a tree or routing an event to JS changes the revision used by
+the native driver. When the app does need to run its view, use `memo` to
+skip an expensive part whose inputs held steady.
+
+```tsx
+import { memo } from '@qxuken/kui';
+
+function view(model: { item: number; title: string; count: number }) {
+  const { item, title } = model;
+  return <box>
+    {memo('preview', [item, title], () => (
+      <box onClick={{ kind: 'open', item }}><text>{title}</text></box>
+    ))}
+    <text>{model.count}</text>
+  </box>;
+}
+```
+
+The builder runs synchronously inside a `createApp` or `runWindowed` view.
+Use one unique string or integer key per sibling memo in each window.
+Skipping a key for a draw releases it. Each dependency is compared with
+`Object.is`, so replace changed objects or pass a revision number.
+Include every value the builder captures, including event data and any
+surface readings such as width or focus. An outer hit skips nested
+builders too, so include their dependencies in the outer list.
+
+Keep builders pure and treat returned nodes as immutable. A cache hit
+reuses the JSX result. The encoder still processes the tree and the core
+still handles layout, input and events. A failed draw discards its cache.
 
 ## Canvas layers
 

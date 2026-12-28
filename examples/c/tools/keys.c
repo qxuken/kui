@@ -1,16 +1,14 @@
-/* kui_glfw.h and kui_sdl3.h, checked (backlog F239): each table names the
- * keys kui's way, with their places, and the SDL forwarder - which calls
- * no SDL function, so it runs here on events made by hand - sends a
- * letter, a keypad digit, a named key and typed text the way the headers
- * say. GLFW's forwarder asks glfwGetKeyName, which needs a GLFW to link,
- * so only its table, its modifiers and its char callback are run. A
- * header whose library is not installed is skipped and said to be. */
+/* Check the GLFW and SDL3 key tables and event forwarders (F239, F294).
+ * Hand-built SDL events and a stub for GLFW's layout lookup let these
+ * tests run without a window. Report and skip missing library headers. */
 #include "../common.h"
 
 #if defined(__has_include)
 #if __has_include(<GLFW/glfw3.h>)
 #include <GLFW/glfw3.h>
+#define glfwGetKeyName(key, scancode) ((void)(scancode), (key) == GLFW_KEY_Q ? "a" : NULL)
 #include "kui_glfw.h"
+#undef glfwGetKeyName
 #define HAVE_GLFW 1
 #endif
 #if __has_include(<SDL3/SDL.h>)
@@ -82,6 +80,17 @@ int main(void) {
         KuiStr text = {0};
         check(kui_edit_text(ui, edit, &text) && text.len == 3 && memcmp(text.ptr, "\xd0\x96x", 3) == 0,
               "glfw: the char callback types into the editor");
+        kui_focus(ui, sink);
+        frame(ui, &edit, &sink);
+        char code[16], physical[16], location[16];
+        kui_glfw_key(ui, GLFW_KEY_Q, 0, GLFW_PRESS, GLFW_MOD_SHIFT);
+        check(next_key(ui, code, physical, location) && str_is(code, "A") && str_is(physical, "q"),
+              "glfw: shift on a layout letter preserves the physical key");
+        kui_glfw_key(ui, GLFW_KEY_BACKSPACE, 0, GLFW_PRESS, 0);
+        check(next_key(ui, code, physical, location) && str_is(code, "backspace") && str_is(physical, "backspace"),
+              "glfw: named keys longer than one character");
+        kui_glfw_key(ui, GLFW_KEY_BACKSPACE, 0, GLFW_RELEASE, 0);
+        check(next_key(ui, code, physical, location) && str_is(code, "backspace"), "glfw: backspace release");
         kui_ctx_free(ui);
     }
 #else
@@ -129,6 +138,13 @@ int main(void) {
         up.down = false;
         kui_sdl3_key(ui, &up);
         check(next_key(ui, code, physical, location) && str_is(code, "f5"), "sdl3: and its release");
+        SDL_KeyboardEvent back = {.scancode = SDL_SCANCODE_BACKSPACE, .key = SDLK_BACKSPACE, .down = true};
+        kui_sdl3_key(ui, &back);
+        check(next_key(ui, code, physical, location) && str_is(code, "backspace") && str_is(physical, "backspace"),
+              "sdl3: backspace during editing");
+        back.down = false;
+        kui_sdl3_key(ui, &back);
+        check(next_key(ui, code, physical, location) && str_is(code, "backspace"), "sdl3: backspace release");
 
         /* Typing reaches an editor once, from the text event: the key's
          * own press types nothing. */

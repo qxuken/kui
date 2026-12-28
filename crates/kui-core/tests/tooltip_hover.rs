@@ -5,9 +5,13 @@
 //! the box's bare background. With hints nested, the innermost one under
 //! the pointer is the one shown.
 
+use kui_core::diag::UNBALANCED_EXTENSION;
 use kui_core::schema::PropsOut;
-use kui_core::testing::hover;
-use kui_core::{Color, Content, Core, FloatConfig, NodeSpec, QuadKind, Rect, Size, Vec2, widgets};
+use kui_core::testing::{codes, hover};
+use kui_core::{
+    Color, Content, Core, FloatConfig, Instance, NodeSpec, OriginId, QuadKind, Rect, Size, Ui,
+    Vec2, widgets,
+};
 
 /// A view a case builds.
 type Child = dyn Fn(&mut kui_core::Ui<'_>);
@@ -136,6 +140,50 @@ fn the_innermost_tooltip_under_the_pointer_is_the_one_shown() {
     let over_box = at(&mut core, Vec2::new(80.0, 50.0), &child);
     assert_eq!(over_box.len(), 1, "one hint: {over_box:?}");
     assert_eq!(over_box[0].y, 66.0, "the box's, below it: {over_box:?}");
+}
+
+#[test]
+fn unbalanced_callbacks_restore_the_enclosing_hint() {
+    for (callback, warning) in [
+        ("fill", UNBALANCED_EXTENSION),
+        ("children", UNBALANCED_EXTENSION),
+        ("memo", kui_core::diag::UNCLOSED_NODE),
+    ] {
+        let mut core = Core::new();
+        let draw = |core: &mut Core| {
+            let mut ui = core.frame(VIEW, 1.0);
+            ui.with(NodeSpec::column().size(100., 60.).tooltip("outer"), |ui| {
+                let broken = |ui: &mut Ui<'_>| {
+                    ui.open(NodeSpec::row().size(20., 10.).tooltip("abandoned"));
+                };
+                if callback == "memo" {
+                    ui.memo("broken", &kui_core::Value::Null, broken);
+                } else if callback == "children" {
+                    ui.core().fill_instance(
+                        &Instance::root(),
+                        OriginId(1),
+                        None,
+                        &mut |_: &str, ui: &mut Ui<'_>| broken(ui),
+                        |ui| ui.children(""),
+                    );
+                } else {
+                    ui.core().fill(&Instance::root(), OriginId(1), broken);
+                }
+                ui.with(NodeSpec::row().size(40., 20.).tooltip("sibling"), |_| {});
+            });
+            ui.finish();
+        };
+        draw(&mut core);
+        assert_eq!(codes(&core.take_warnings()), [warning]);
+        for (point, y) in [(Vec2::new(80., 50.), 66.), (Vec2::new(20., 20.), 36.)] {
+            hover(&mut core, point);
+            draw(&mut core);
+            assert!(core.take_warnings().is_empty());
+            let shown = hints(&mut core);
+            assert_eq!(shown.len(), 1, "{callback} at {point:?}");
+            assert_eq!(shown[0].y, y);
+        }
+    }
 }
 
 /// A leaf with a `tooltip` inside the box — a polygon, whose hint floats

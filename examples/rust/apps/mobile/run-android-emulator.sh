@@ -29,7 +29,8 @@ tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 mkdir "$tmp/classes"
 # Compile the delegate from the exact AccessKit version in Cargo.lock.
-accesskit=$(cargo metadata --locked --format-version 1 | python3 -c 'import json, pathlib, sys; print(next(pathlib.Path(p["manifest_path"]).parent for p in json.load(sys.stdin)["packages"] if p["name"] == "accesskit_android"))')
+accesskit=$(cargo metadata --locked --format-version 1 --filter-platform "${KUI_ANDROID_TARGET:-aarch64-linux-android}" |
+    python3 -c 'import json, pathlib, sys; print(next(pathlib.Path(p["manifest_path"]).parent for p in json.load(sys.stdin)["packages"] if p["name"] == "accesskit_android"))')
 set -- crates/kui-native/android/dev/kui/*.java "$accesskit/java/dev/accesskit/android/Delegate.java"
 if [ "$editing" = 1 ]; then set -- "$@" examples/rust/apps/mobile/regression/EditingProbe.java; fi
 javac -encoding UTF-8 --release 8 -classpath "$platform" -d "$tmp/classes" "$@"
@@ -40,6 +41,14 @@ cp "$out/$package-unaligned.apk" "$tmp/mobile.apk"
 "$build_tools/zipalign" -P 16 -f 4 "$tmp/mobile.apk" "$tmp/aligned.apk"
 apk="$out/$package.apk"
 "$build_tools/apksigner" sign --ks "$HOME/.android/debug.keystore" --ks-pass pass:android --out "$apk" "$tmp/aligned.apk"
+# A newer emulator would also accept an APK that dropped the API 28 floor.
+"$build_tools/apksigner" verify "$apk"
+badging=$("$build_tools/aapt" dump badging "$apk")
+printf '%s\n' "$badging" | grep -E '^(sdkVersion|targetSdkVersion|native-code):'
+if ! printf '%s\n' "$badging" | grep -Fxq "sdkVersion:'28'"; then
+    echo "Expected Android API 28 minimum in $apk" >&2
+    exit 1
+fi
 adb="$ANDROID_HOME/platform-tools/adb"
 "$adb" install --no-incremental -r "$apk"
 if [ "$editing" = 1 ]; then

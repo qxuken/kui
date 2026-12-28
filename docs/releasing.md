@@ -504,11 +504,25 @@ through (backlog W3–W6). Which example is in which round — windowed,
 headless, by hand — is enrolled from the manifests and the example itself
 rather than a list somebody keeps ([ADR 0021](adr/0021-one-subject-per-example.md));
 `cargo xtask smoke --headless` runs the headless round, which CI does, and
-`--headless --list` prints it. Open the C hosts (`counter`, `host`) straight
-after `cbuild`, or run `cbuild` again after the headless round: that round
-rebuilds `kui_ffi.dll` as kui-lua's runner-less dependency over the one the
-hosts were linked against, and they then fail to start with
-`STATUS_ENTRYPOINT_NOT_FOUND` (backlog W16).
+`--headless --list` prints it.
+
+The C hosts built by `cargo xtask cbuild` survive both
+`cargo xtask smoke --headless` and
+`cargo run -p kui-lua --example lua_panel -- --headless`.
+The combined build enables kui-ffi's default features. The standalone Lua
+example builds its dependency without `runner`, but the pinned Cargo keeps
+that copy separate from `target/debug/kui_ffi.dll`. The Windows smoke
+workflow runs `target/debug/counter.exe --headless` and
+`target/debug/host.exe --headless target/debug/panel.dll` after each build.
+Windows resolves the hosts' imports, including `kui_run` and `kui_run_with`,
+at startup even in headless mode.
+
+Building **kui-ffi itself** without `runner` in the same profile replaces
+the library beside the hosts. Use a separate output directory with
+`cargo build -p kui-ffi --no-default-features --target-dir target/ffi-core`.
+If you overwrote the DLL and the hosts fail with
+`STATUS_ENTRYPOINT_NOT_FOUND`, run `cargo xtask cbuild` again to restore
+the runner (W16).
 
 The fuzz targets ([fuzz/](../fuzz/README.md)) are on no release path
 either, and nothing runs them unasked: the `fuzz` workflow

@@ -61,7 +61,7 @@ end
 | Command | What |
 | --- | --- |
 | `kui run [path]` | Runs the app at `path`: a `.lua` or `.tl` file, or a folder (its `kui.config.lua` names the entry, else `main.lua`, `main.tl`, `app.lua`). `kui <path>` is the same. |
-| `kui play` | Opens Kit's gallery, carried inside the runner: every component live, its source and guide, the design system and Theme panel. No repository checkout is needed; the run options apply. |
+| `kui play [topic]` | Opens the built-in Kit gallery, with live components, source, guides, themes and an editable layout playground. Try `kui play minColumn` or `kui play kit.table`. Run options apply. |
 | `--watch` | Reloads when the app's files change, keeping `model`; a load that fails keeps the old code and shows the error over the window. |
 | `--headless` | No window: a server, a script, a test. |
 | `--shot out.png [--after ms]` | No window: writes a frame after `ms` (800) and ends. |
@@ -158,7 +158,7 @@ call does; a decoded `null` is `true, nil`, not a failure; an HTTP 404
 is a response, a refused connection is `false`. The `try_` forms:
 `decode`/`encode` of `kui.json`, `kui.toml` and `kui.yaml`; `kui.fs`'s
 `read`, `write`, `append`, `create`, `list`, `lines`, `walk`, `mkdir`,
-`remove`, `rename`; `kui.process.run` and `spawn`, and a process's
+`remove`, `rename`, `start`, `bytes`; `kui.process.run` and `spawn`, and a process's
 `read_line`, `write`, `wait`; every `kui.http` request and `serve`;
 `kui.sqlite.open` and a database's `query`, `first`, `exec`,
 `transaction`; `kui.trace.open` and `read`; `kui.worker` and a worker's
@@ -187,8 +187,10 @@ the messages are each OS's own:
 | `refused` | Nothing answered: refused, reset, unreachable. |
 | `tls` | A request's secure connection failed. |
 | `in_use` | `kui.http.serve` on a port that is taken. |
-| `closed` | A process's stdin, a stopped worker, a closed database or HTTP client. |
-| `busy` | Another connection has locked the database or another task owns the current transaction. |
+| `closed` | A process's stdin, a stopped worker, a closed database or HTTP client, or a stopped file service. |
+| `too_large` | A file exceeds the requested read limit or cannot fit in memory. |
+| `cancelled` | A file job was cancelled before commit. |
+| `busy` | A file mutation overlaps a pending one. Another connection has locked the database or another task owns the current transaction. |
 | `constraint` | A database constraint: unique, not null, a foreign key, a check. |
 | `sql` | The statement is wrong: its syntax, a table or column that is not there. |
 | `full` | The disk or a quota is full. |
@@ -215,6 +217,7 @@ A `try_transaction` whose function raised a database's error (a plain
 | `kui.crypto` | `random(n)` bytes; `equal(a, b)` in constant time (a MAC's check); `encrypt(key, data, { alg, aad })` and `decrypt` with a 32-byte key, AES-256-GCM or `alg = "chacha20-poly1305"`, the nonce kept in front of what it returns. Keys from passwords *wait*: `pbkdf2(password, salt, { iterations = 600000 })`, `argon2(password, salt, { memory, iterations, parallelism })` (Argon2id); `hash_password(pw)` makes a PHC string to keep and `verify_password(pw, hash)` checks one. |
 | `kui.secrets` | The OS's own store — the Keychain, the Credential Manager, the Secret Service — under the app's `id` (or `{ service = … }`): `get(name)` (nil when absent), `set(name, text)`, `delete(name)`, each *waits*. `probe()` answers `true`, or `false`, why and the code — `denied` (a Keychain prompt refused, a locked collection), `unavailable` (no Secret Service on the bus) — never raising. Nothing falls back to a file: what to do without a store is the app's choice. `kui.secrets.store` names the store; `KUI_SECRETS=memory` keeps secrets in the process, for a test. |
 | `kui.images.load(path)`, `kui.images.decode(bytes)` | Synchronously read an app file or decode bytes for PNG, JPEG, WebP or GIF. Both return width, height and a straight RGBA8 string. Register it once with `env.add_image(w, h, rgba)`. Use `env.update_image(id, w, h, rgba)` or `env.remove_image(id)` during a view. See [Solar Shift](../../examples/lua/apps/solar-shift/README.md) for sprite crops, persistent GPU buffers and a custom vertex shader. |
+| [`kui.fs.start(request, complete)`](#file-jobs) | Runs a file job in the background. Returns a ticket for progress and cancellation. |
 | `kui.fs.temp_dir(opts)`, `temp_file(opts)` | Creates an absolute temporary path, automatically removed at app shutdown; `{ prefix, suffix, dir, keep = true }` customizes allocation or retains it. Both have `try_` forms. |
 | `kui.fs` | `read`, `write`, `append`, `create` (only if absent: a lock), `exists`, `list`, `lines`, `stat`, `mkdir`, `remove`, `rename` — at once; paths are the app's folder's. `walk(dir, { match, skip, dirs })` and `read_all(paths)` *wait*: a tree or a batch of files in one hop off the frame. |
 | `kui.json.array(t)` | Marks a list, so that empty it encodes as `[]`; a decoded empty list comes back marked. |
@@ -465,6 +468,60 @@ its new workers and servers. File writes, other external effects and changes
 inside native objects cannot be undone. Put work that should begin only after
 a reload succeeds in `kui.spawn`.
 
+### File jobs
+
+The desktop runner shares four file workers across the app and its Lua
+workers. Call `kui.fs.start` from a handler or task. Keep the ticket in
+your model to show progress or cancel the save.
+
+```lua
+local function save(bytes)
+  return kui.fs.start({
+    op = "write", path = "output/table.csv", data = bytes,
+    create_dirs = true, progress = true
+  }, function(ok, result, code)
+    if ok then print("Saved") else print(code, result) end
+  end)
+end
+```
+
+A rejected request raises immediately. `kui.fs.try_start` returns
+`false, message, code` on rejection and `true, job` on acceptance.
+Each accepted job answers once to its live owner in a task, with
+`true, result, nil` or `false, message, code`. Mutations return `true`
+as their result. Paths follow the usual app and packed-file rules.
+
+| `op` | Request and result |
+| --- | --- |
+| `write` | Replace `path` from a `data` string or byte channel. A string is copied on submission. Set `create_dirs = true` for missing parents. |
+| `read` | Read a regular file into a byte channel. `max_bytes` defaults to 256 MiB. `kui.fs.bytes(channel)` copies the result into a Lua binary string. Pass the channel directly to another write to avoid the copy. |
+| `list` | List one directory in filesystem order. The channel columns are `name`, `kind` (file, dir, symlink or other), `size` and `modified` (Unix milliseconds, 0 if unknown). |
+| `stat` | Return the usual stat table. A missing file fails with `not_found`. |
+| `mkdir` | Create the directory and missing parents. |
+| `remove` | Delete a file permanently. |
+| `rename` | Rename `path` to `to`, following the OS's replacement rules. |
+
+`job:progress()` returns completed and estimated total bytes (entries for
+a listing), with 0 for an unknown total. `progress = true` requests
+redraws as this changes. `job:pending()` tracks worker activity. Only the
+callback confirms a save. `job:cancel()` returns true if this call stopped
+the operation before commit. The callback then reports `cancelled`.
+
+A write syncs a temporary file beside the target and renames it into
+place. A failed or cancelled save leaves the original intact. New parent
+directories may remain. Read-only destinations and symlinks are refused.
+Replacement can change ownership and other metadata.
+
+Add `after = prior.id` to order jobs in one run. This waits for the
+earlier result to be posted, even on failure. Submit from its success
+callback if success matters. Otherwise jobs may finish in any order.
+Overlapping mutations, including both ends of a rename, return `busy`
+unless ordered this way. This check compares lexical paths and covers
+only jobs in this run. A synchronous call or a different path through a
+symlink can bypass it. Wait for confirmation before exiting if the app
+must know the outcome. Cleanup drains file work for up to five seconds,
+then requests cancellation. Closed owners receive no callbacks.
+
 ### Desktop audio
 
 Run [Sound check](../../examples/lua/features/audio/main.lua) with
@@ -649,9 +706,29 @@ native libraries, SQLite, and workers are unavailable.
 Kit is built in: `require("kit.ui")`. Its palette is readable from the app
 too — `bg = "$kitPanel"` follows the skin.
 
+## Gallery and layout playground
+
 ```bash
 kui play
+kui play kit.table
+kui play minColumn
 ```
 
-opens the Kit app, every component live. From the repository root,
-`kui run --watch addons/kit/app` opens the same app for editing.
+The runner carries Kit's gallery. The optional topic opens the first
+matching page, component or example. Use **Find** to search again.
+`minColumn` and `min_column` open the same example.
+
+In **Playground**, switch between a row and a column, adjust the gap
+and change the minimum column width. Edit **Scratchpad** to put your
+own labels in the preview. Each nonempty line adds one box. The preview
+and the Lua source update together. Labels are plain text, including
+quotes and backslashes. Edits last until you reset or close the app.
+
+Choose **Save main.lua…** and select a folder. The runner creates a
+standalone Lua app and refuses to overwrite an existing `main.lua`.
+Run `kui run` in that folder to reproduce the layout, or use
+`kui run --watch` to keep editing the saved Lua. For the full property
+reference, run `kui docs minColumn`.
+
+From the repository root, `kui run --watch addons/kit/app` opens the
+same gallery for editing.

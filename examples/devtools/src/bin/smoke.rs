@@ -22,6 +22,12 @@
 //! a place of their own instead (`KUI_WINDOW_AT`, cascaded by the job's
 //! slot), overlapping but never covered. Rows print as runs finish.
 //!
+//! **Timeouts.** Before killing a hung example, give the platform sampler
+//! up to five seconds. The row names a separate directory in the Cargo
+//! target directory (or system temp) with stderr and sampler output.
+//! Windows uses Sysinternals ProcDump if installed on PATH. A dump may
+//! contain process memory. Review it before sharing.
+//!
 //! **The windowed round.** `KUI_SMOKE_FRAMES=n` (crates/kui-native/src/lib.rs)
 //! makes the runner quit once the main window has presented n frames, so
 //! an example is a self-terminating check: exit 0 means it drew n frames
@@ -55,9 +61,10 @@
 //! Exit codes: 0 every example passed, 1 at least one failed, 2 a bad
 //! flag or a missing name.
 
-use std::io::{Read, Write};
-use std::path::PathBuf;
-use std::process::{Command, ExitCode, Stdio};
+use std::fs::{self, File};
+use std::io::{self, Write};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, ExitCode, ExitStatus, Stdio};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
@@ -151,9 +158,12 @@ fn parse(args: &[String]) -> Result<Opts, String> {
     Ok(o)
 }
 
+fn target_dir() -> PathBuf {
+    std::env::var_os("CARGO_TARGET_DIR").map_or_else(|| "target".into(), PathBuf::from)
+}
+
 fn example_dir(profile: &str) -> PathBuf {
-    let target = std::env::var_os("CARGO_TARGET_DIR").unwrap_or_else(|| "target".into());
-    PathBuf::from(target).join(profile).join("examples")
+    target_dir().join(profile).join("examples")
 }
 
 fn main() -> ExitCode {
@@ -197,41 +207,114 @@ fn main() -> ExitCode {
 enum Outcome {
     Ok { secs: f64, warnings: Vec<String> },
     Failed { code: i32, stderr: String },
-    Hung,
+    Hung { dir: PathBuf, sample: String },
 }
 
-/// Starts `cmd` with stdout to nobody (what an example prints is not what
-/// is judged) and stderr kept, waits up to `timeout`, and kills a hang.
-fn run(mut cmd: Command, timeout: Duration) -> Result<Outcome, String> {
+fn wait(child: &mut Child, timeout: Duration) -> io::Result<Option<ExitStatus>> {
+    let start = Instant::now();
+    loop {
+        if let Some(status) = child.try_wait()? {
+            return Ok(Some(status));
+        }
+        let left = timeout.saturating_sub(start.elapsed());
+        if left.is_zero() {
+            return Ok(None);
+        }
+        std::thread::sleep(left.min(Duration::from_millis(100)));
+    }
+}
+
+/// F276. Run even /proc reads in a child so all platforms share the
+/// same deadline. A denied kernel stack can still leave a wait channel.
+fn sampler(pid: u32, dir: &Path) -> io::Result<Command> {
+    let mut cmd;
+    if cfg!(target_os = "macos") {
+        cmd = Command::new("sample");
+        cmd.arg(pid.to_string())
+            .args(["1", "-file"])
+            .arg(dir.join("stacks.txt"));
+    } else if cfg!(windows) {
+        cmd = Command::new("procdump.exe");
+        cmd.arg("-mm")
+            .arg(pid.to_string())
+            .arg(dir.join("stacks.dmp"));
+    } else if cfg!(target_os = "linux") {
+        cmd = Command::new("cat");
+        cmd.args([format!("/proc/{pid}/stack"), format!("/proc/{pid}/wchan")]);
+    } else {
+        return Err(io::Error::other("no sampler for this platform"));
+    }
+    Ok(cmd)
+}
+
+fn sample(mut cmd: Command, mut log: &File, budget: Duration) -> io::Result<()> {
+    writeln!(log, "{cmd:?}")?;
+    let mut tool = cmd
+        .stdin(Stdio::null())
+        .stdout(log.try_clone()?)
+        .stderr(log.try_clone()?)
+        .spawn()?;
+    match wait(&mut tool, budget) {
+        Ok(Some(status)) if status.success() => Ok(()),
+        Ok(Some(status)) => Err(io::Error::other(status.to_string())),
+        result => {
+            let _ = tool.kill();
+            // Never hold up the example's kill to reap a stuck sampler.
+            let _ = std::thread::Builder::new().spawn(move || tool.wait());
+            result?;
+            Err(io::Error::new(io::ErrorKind::TimedOut, "sampler timed out"))
+        }
+    }
+}
+
+fn run(cmd: Command, timeout: Duration) -> Result<Outcome, String> {
+    run_with(cmd, timeout, &target_dir(), |pid, dir, log| {
+        sample(sampler(pid, dir)?, log, Duration::from_secs(5))
+    })
+}
+
+fn run_with(
+    mut cmd: Command,
+    timeout: Duration,
+    target: &Path,
+    collect: impl FnOnce(u32, &Path, &File) -> io::Result<()>,
+) -> Result<Outcome, String> {
+    // File-backed stderr also avoids waiting on a pipe inherited by an
+    // example's descendants after the example has been killed.
+    let mut tmp = tempfile::Builder::new();
+    tmp.prefix("smoke-");
+    let dir = tmp
+        .tempdir_in(target)
+        .or_else(|_| tmp.tempdir())
+        .map_err(|e| format!("smoke logs: {e}"))?;
+    let stderr = dir.path().join("stderr.log");
     let start = Instant::now();
     let mut child = cmd
         .stdout(Stdio::null())
-        .stderr(Stdio::piped())
+        .stderr(File::create(&stderr).map_err(|e| format!("{}: {e}", stderr.display()))?)
         .spawn()
         .map_err(|e| format!("cannot start {:?}: {e}", cmd.get_program()))?;
-    // Read stderr on a thread so a chatty example cannot fill the pipe and
-    // block on it while the parent is waiting for it to exit.
-    let mut stderr = child.stderr.take().expect("piped");
-    let reader = std::thread::spawn(move || {
-        let mut s = String::new();
-        let _ = stderr.read_to_string(&mut s);
-        s
-    });
-    let status = loop {
-        if let Some(status) = child.try_wait().map_err(|e| e.to_string())? {
-            break Some(status);
-        }
-        if start.elapsed() > timeout {
-            let _ = child.kill();
-            let _ = child.wait();
-            break None;
-        }
-        std::thread::sleep(Duration::from_millis(100));
+    drop(cmd);
+    let Some(status) = wait(&mut child, timeout).map_err(|e| e.to_string())? else {
+        let dir = dir.keep();
+        let log = dir.join("sample.log");
+        let result = File::create(&log).and_then(|file| collect(child.id(), &dir, &file));
+        let _ = child.kill();
+        let _ = child.wait();
+        let sample = match result {
+            Ok(()) => "sample collected".to_string(),
+            Err(e) => {
+                let note = format!("sample incomplete: {e}");
+                if let Ok(mut file) = File::options().append(true).open(log) {
+                    let _ = writeln!(file, "\n{note}");
+                }
+                note
+            }
+        };
+        return Ok(Outcome::Hung { dir, sample });
     };
-    let stderr = reader.join().unwrap_or_default();
-    let Some(status) = status else {
-        return Ok(Outcome::Hung);
-    };
+    let stderr =
+        String::from_utf8_lossy(&fs::read(stderr).map_err(|e| e.to_string())?).into_owned();
     if status.success() {
         // kui prints one line per misconfiguration a frame noticed. Not a
         // crash, but an example of all things should not produce them.
@@ -280,8 +363,12 @@ fn report(label: &str, outcome: Outcome) -> bool {
             indent(&mut out, &stderr, 12);
             false
         }
-        Outcome::Hung => {
-            out.push_str(&format!("  {label} HUNG     (killed at the timeout)\n"));
+        Outcome::Hung { dir, sample } => {
+            out.push_str(&format!("  {label} HUNG     (timeout, {sample})\n"));
+            out.push_str(&format!(
+                "                       stderr and diagnostics: {}\n",
+                dir.display()
+            ));
             false
         }
     };
@@ -582,4 +669,89 @@ fn headless(opts: &Opts) -> Result<Vec<String>, String> {
         );
     }
     Ok(failed)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // The test binary itself is a portable example and sampler fixture.
+    #[test]
+    #[ignore = "invoked by the smoke runner tests"]
+    fn fixture() {
+        eprintln!("kui: warning from fixture");
+        if std::env::var_os("KUI_SMOKE_TEST_HANG").is_some() {
+            std::thread::sleep(Duration::from_secs(30));
+        }
+    }
+
+    fn example(hang: bool) -> Command {
+        let mut child = Command::new(std::env::current_exe().unwrap());
+        child.args(["--ignored", "--exact", "tests::fixture", "--nocapture"]);
+        if hang {
+            child.env("KUI_SMOKE_TEST_HANG", "1");
+        }
+        child
+    }
+
+    #[test]
+    fn completed_examples_still_report_warnings_and_leave_no_files() {
+        let root = tempfile::tempdir().unwrap();
+        let result = run_with(
+            example(false),
+            Duration::from_secs(10),
+            root.path(),
+            |_, _, _| panic!("a completed example must not be sampled"),
+        )
+        .unwrap();
+        let Outcome::Ok { warnings, .. } = result else {
+            panic!("example failed")
+        };
+        assert_eq!(warnings, ["kui: warning from fixture"]);
+        assert_eq!(root.path().read_dir().unwrap().count(), 0);
+    }
+
+    #[test]
+    fn hangs_keep_stderr_and_bounded_diagnostics_even_without_tools() {
+        let root = tempfile::tempdir().unwrap();
+        let mut dirs = Vec::new();
+        for (cmd, expected) in [
+            (
+                Command::new(root.path().join("missing-sampler")),
+                Some(io::ErrorKind::NotFound),
+            ),
+            (example(true), Some(io::ErrorKind::TimedOut)),
+            (example(false), None),
+        ] {
+            let start = Instant::now();
+            let mut error = None;
+            let outcome = run_with(
+                example(true),
+                Duration::from_secs(1),
+                root.path(),
+                |_, _, log| {
+                    let result = sample(cmd, log, Duration::from_secs(1));
+                    error = result.as_ref().err().map(io::Error::kind);
+                    result
+                },
+            )
+            .unwrap();
+            assert!(start.elapsed() < Duration::from_secs(10));
+            let Outcome::Hung { dir, sample } = outcome else {
+                panic!("timeout missed")
+            };
+            assert_eq!(error, expected);
+            assert_eq!(sample.contains("incomplete"), expected.is_some());
+            assert!(dir.starts_with(root.path()) && !dirs.contains(&dir));
+            let log = fs::read_to_string(dir.join("sample.log")).unwrap();
+            if expected != Some(io::ErrorKind::NotFound) {
+                assert!(log.contains("warning from fixture"));
+            }
+            dirs.push(dir);
+        }
+        for dir in dirs {
+            let stderr = fs::read_to_string(dir.join("stderr.log")).unwrap();
+            assert!(stderr.contains("warning from fixture"));
+        }
+    }
 }

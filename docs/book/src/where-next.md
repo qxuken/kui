@@ -7,11 +7,10 @@ where to look for the rest.
 
 ## The reference gallery
 
-[The Examples part](examples/index.md) of this book lists every
-example by kind, with its whole source. Each shows one thing, in every
-state it has, inside the devtools:
+[The gallery](examples/index.md) groups Rust examples by topic.
+Open a page for source code and a run command.
 
-- **[`widgets/`](examples/widgets.md)** — one element or stock widget each: `button`, `edit`,
+- **[`widgets/`](examples/widgets.md)** — one element or built-in control each: `button`, `edit`,
   `select`, `table`, `virtual_list`, `cells` (a terminal grid),
   `image`, `fragment` (a box a shader paints), `path` (any outline, as
   SVG path data), `menu_bar`, `titlebar`.
@@ -53,7 +52,7 @@ spelling:
 | Rust | Node (JSX) | Lua | C |
 |---|---|---|---|
 | `NodeSpec::row().pad(8.0)` | `<box dir="row" pad={8}>` | `row { pad = 8 }` | `kui_open(ctx, &spec, NULL)` |
-| `widgets::button(ui, "OK", Msg::Ok)` | `<button onClick={{ kind: 'ok' }}>OK</button>` | `button { label = "OK", on_click = { kind = "ok" } }` | `kui_button(ctx, "OK", payload)` |
+| `widgets::button(ui, "OK", Msg::Ok)` | `<button onClick={{ kind: 'ok' }}>OK</button>` | `button { label = "OK", on_click = { kind = "ok" } }` | `kui_button(ctx, KUI_STR("OK"), payload)` |
 | `on_event(ev)` | `update(model, msg)` | `on_event(ev)` | `kui_poll_event` |
 | `testing::Drive` | `createApp(..)`, `app.press(..)` | the host's drive | `--headless` |
 
@@ -66,6 +65,7 @@ devtools. Its README is the place to start.
 
 Multiple windows, the menu bar, drag and drop from the OS, images and
 shaders, sound, selection and the clipboard's finer points, tokens and
-themes, accessibility beyond names, C plugins (chapter 13's verbs, in
-`kui.h`), and Kit's components one by one. Each has a reference example
-and a `howto` entry.
+themes, accessibility beyond names and individual Kit components are
+covered in the reference documents. For C plugins, see
+[Extensions](extensions.md#the-other-bindings) and
+[`kui.h`](https://github.com/qxuken/kui/blob/main/crates/kui-ffi/include/kui.h).

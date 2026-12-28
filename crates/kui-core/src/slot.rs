@@ -82,7 +82,7 @@ pub struct Instance<'a> {
 /// One component an extension adds to a contribution slot (ADR 0067): the
 /// slot's name — any string, by the convention `owner.place` — and one of
 /// the components the extension provides. A host's `Ui::slot(name, props)`
-/// places every contribution to `name`, in load order and then `order`.
+/// places every contribution to `name`, by `order`, breaking ties in load order.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Contribution {
     pub slot: String,
@@ -304,11 +304,34 @@ pub trait Fill {
         false
     }
     /// The full names of the components contributed to the slot `slot`
-    /// (ADR 0067), in the order they are placed: load order, then each
-    /// contribution's `order`. The default has none.
+    /// (ADR 0067), by `order` with ties in load order. The default has none.
     fn contributions(&self, slot: &str) -> Vec<String> {
         let _ = slot;
         Vec::new()
+    }
+    /// How many components a placement would ask for, without drawing them.
+    fn slot_contributors(&self, slot: &str) -> usize {
+        self.contributions(slot).len()
+    }
+    /// Replace a provider's contributions when the filler supports a registry.
+    fn set_contributions(
+        &mut self,
+        namespace: &str,
+        _contributions: Vec<Contribution>,
+    ) -> Result<(), String> {
+        Err(format!(
+            "cannot update `{namespace}` without an extension list"
+        ))
+    }
+    /// Load a new extension sharing an existing provider's interpreter.
+    fn share_extension(
+        &mut self,
+        source: &str,
+        _namespace: &str,
+        _components: Vec<String>,
+        _contributions: Vec<Contribution>,
+    ) -> Result<OriginId, String> {
+        Err(format!("cannot share `{source}` without an extension list"))
     }
 }
 
@@ -332,7 +355,7 @@ struct Entry {
     /// once, at load.
     name: String,
     components: Vec<String>,
-    /// `Extension::contributions` as it answered at load.
+    /// The current list, initially from `Extension::contributions`.
     contributions: Vec<Contribution>,
     /// The generation its `root` was last placed in by someone: a root
     /// placed this frame is not placed again after the host's view.
@@ -341,6 +364,8 @@ struct Entry {
 
 #[derive(Default)]
 struct RootSnapshot {
+    /// A refresh can change placements without loading an extension.
+    contributions_current: bool,
     extension_count: usize,
     revisions: Vec<(usize, Option<u64>)>,
 }
@@ -415,6 +440,42 @@ impl PlacedInstance {
     }
 }
 
+/// Registration and replacement use the same component vocabulary, even
+/// while the provider itself is out of the list drawing a component.
+fn validate_contributions(
+    provider: &str,
+    components: &[String],
+    contributions: &[Contribution],
+) -> Result<(), String> {
+    let any = components.iter().any(|c| c == ANY_COMPONENT);
+    // Order changes placement, but is not part of the instance key.
+    let mut seen = rustc_hash::FxHashSet::default();
+    for c in contributions {
+        if !seen.insert((&c.slot, &c.component)) {
+            return Err(format!(
+                "extension `{provider}` contributes `{}` to slot `{}` twice",
+                c.component, c.slot
+            ));
+        }
+        if c.slot.is_empty() {
+            return Err(format!(
+                "extension `{provider}` contributes `{}` to a slot with no name",
+                c.component
+            ));
+        }
+        if c.component.is_empty()
+            || c.component.contains(NAMESPACE_SEPARATOR)
+            || !(any || c.component == ROOT_COMPONENT || components.contains(&c.component))
+        {
+            return Err(format!(
+                "extension `{provider}` contributes `{}` to slot `{}`, a component it does not provide: list it in its components",
+                c.component, c.slot
+            ));
+        }
+    }
+    Ok(())
+}
+
 impl Extensions {
     pub fn new() -> Self {
         Self::default()
@@ -444,14 +505,13 @@ impl Extensions {
         self.insert(namespace.into(), ext).map(|_| ())
     }
 
-    /// `push_as` answering with the origin the extension got, which is
-    /// what [`Fill::add`] hands back to a guest that loaded one.
-    fn insert(&mut self, namespace: String, ext: Box<dyn Extension>) -> Result<OriginId, String> {
-        let namespace = if namespace.is_empty() {
-            ext.name().to_owned()
-        } else {
-            namespace
-        };
+    fn validate_registration(
+        &self,
+        namespace: &str,
+        name: &str,
+        components: &[String],
+        contributions: &[Contribution],
+    ) -> Result<(), String> {
         if namespace.is_empty() {
             return Err(
                 "extension needs a namespace: it names itself nothing and none was given"
@@ -461,47 +521,36 @@ impl Extensions {
         if let Some(taken) = self.list.iter().find(|e| e.namespace == namespace) {
             return Err(format!(
                 "namespace `{namespace}` is already `{}`'s; give `{}` another with `push_as`",
-                taken.name,
-                ext.name()
+                taken.name, name
             ));
         }
-        if let Some(bad) = ext
-            .components()
+        if let Some(bad) = components
             .iter()
             .find(|s| s.is_empty() || s.contains(NAMESPACE_SEPARATOR))
         {
             return Err(format!(
                 "extension `{}` lists component {bad:?}: a name is one word without `{}` — the \
                  host adds the namespace",
-                ext.name(),
-                NAMESPACE_SEPARATOR
+                name, NAMESPACE_SEPARATOR
             ));
         }
-        // A contribution names one of the extension's own components: a
-        // name it lists, any with `*`, or `root`.
-        let any = ext.components().iter().any(|c| c == ANY_COMPONENT);
-        if let Some(bad) = ext.contributions().iter().find(|c| {
-            c.slot.is_empty()
-                || !(any
-                    || c.component == ROOT_COMPONENT
-                    || ext.components().contains(&c.component))
-        }) {
-            return Err(if bad.slot.is_empty() {
-                format!(
-                    "extension `{}` contributes `{}` to a slot with no name",
-                    ext.name(),
-                    bad.component
-                )
-            } else {
-                format!(
-                    "extension `{}` contributes `{}` to slot `{}`, a component it does not \
-                     provide: list it in its components",
-                    ext.name(),
-                    bad.component,
-                    bad.slot
-                )
-            });
-        }
+        validate_contributions(name, components, contributions)
+    }
+
+    /// `push_as` answering with the origin the extension got, which is
+    /// what [`Fill::add`] hands back to a guest that loaded one.
+    fn insert(&mut self, namespace: String, ext: Box<dyn Extension>) -> Result<OriginId, String> {
+        let namespace = if namespace.is_empty() {
+            ext.name().to_owned()
+        } else {
+            namespace
+        };
+        self.validate_registration(
+            &namespace,
+            ext.name(),
+            ext.components(),
+            ext.contributions(),
+        )?;
         let origin = OriginId(self.list.len() as u16 + 1);
         let mut ext = ext;
         let spares = if ext.components().is_empty() {
@@ -519,6 +568,82 @@ impl Extensions {
             root_placed: self.generation.wrapping_sub(1),
         });
         Ok(origin)
+    }
+
+    /// Register another extension over `source`'s interpreter. The new
+    /// namespace has its own origin, components and contributions. List
+    /// components the source provides, or any names for a wildcard source.
+    pub fn share_extension(
+        &mut self,
+        source: &str,
+        namespace: &str,
+        components: Vec<String>,
+        contributions: Vec<Contribution>,
+    ) -> Result<OriginId, String> {
+        let entry = self
+            .list
+            .iter()
+            .find(|e| e.namespace == source)
+            .ok_or_else(|| format!("unknown extension `{source}`"))?;
+        // Sharing can change event routing in the source interpreter.
+        // Reject invalid requests before asking it to make the handle.
+        self.validate_registration(namespace, &entry.name, &components, &contributions)?;
+        let any = entry.components.iter().any(|name| name == ANY_COMPONENT);
+        for (i, component) in components.iter().enumerate() {
+            if components[..i].contains(component) {
+                return Err(format!(
+                    "component `{component}` listed twice for `{namespace}`"
+                ));
+            }
+            if !any && component != ROOT_COMPONENT && !entry.components.contains(component) {
+                return Err(format!(
+                    "extension `{source}` does not provide component `{component}`"
+                ));
+            }
+        }
+        let ext = entry
+            .ext
+            .as_ref()
+            .or_else(|| entry.spares.last())
+            .ok_or_else(|| format!("cannot share `{source}` while it is drawing"))?;
+        let shared = ext
+            .share(components, contributions)
+            .ok_or_else(|| format!("extension `{source}` does not support sharing"))?;
+        self.insert(namespace.to_owned(), shared)
+    }
+
+    /// Count the components contributed to `slot`, without sorting, placing
+    /// or allocating their full names. A provider can contribute several.
+    pub fn slot_contributors(&self, slot: &str) -> usize {
+        self.list
+            .iter()
+            .flat_map(|e| &e.contributions)
+            .filter(|c| c.slot == slot)
+            .count()
+    }
+
+    /// Replace all of `namespace`'s slot contributions. Invalid lists leave
+    /// the current list intact. Subsequent slot placements see the new list.
+    /// Surviving components keep their instance keys across reordering. Each
+    /// window unmounts removed instances when it finishes its next build.
+    pub fn set_contributions(
+        &mut self,
+        namespace: &str,
+        contributions: Vec<Contribution>,
+    ) -> Result<(), String> {
+        let entry = self
+            .list
+            .iter_mut()
+            .find(|e| e.namespace == namespace)
+            .ok_or_else(|| format!("unknown extension `{namespace}`"))?;
+        if entry.contributions != contributions {
+            validate_contributions(namespace, &entry.components, &contributions)?;
+            entry.contributions = contributions;
+            for snapshot in self.roots.values_mut() {
+                snapshot.contributions_current = false;
+            }
+        }
+        Ok(())
     }
 
     pub fn len(&self) -> usize {
@@ -634,7 +759,8 @@ impl Extensions {
             return false;
         }
         self.roots.get(&window).is_some_and(|snapshot| {
-            snapshot.extension_count == self.list.len()
+            snapshot.contributions_current
+                && snapshot.extension_count == self.list.len()
                 && snapshot.revisions.iter().all(|&(i, rev)| {
                     rev.is_some() && self.list[i].ext.as_ref().and_then(|x| x.root_state()) == rev
                 })
@@ -772,7 +898,12 @@ impl TryFrom<Vec<Box<dyn Extension>>> for Extensions {
 impl Fill for Extensions {
     fn begin(&mut self, window: WindowId) {
         self.window = window;
-        self.roots.entry(window).or_default().revisions.clear();
+        let snapshot = self.roots.entry(window).or_default();
+        snapshot.revisions.clear();
+        // A plugin loaded mid-frame may contribute to a slot the host
+        // already checked or drew. Keep the count before that insertion.
+        snapshot.extension_count = self.list.len();
+        snapshot.contributions_current = true;
     }
 
     fn finish(&mut self, ui: &mut Ui<'_>) {
@@ -817,7 +948,6 @@ impl Fill for Extensions {
             let instances = &self.instances;
             self.heard.retain(|k| instances.contains_key(k));
         }
-        self.roots.entry(window).or_default().extension_count = self.list.len();
         self.generation = generation.wrapping_add(1);
     }
 
@@ -896,6 +1026,26 @@ impl Fill for Extensions {
         heard || replaced
     }
 
+    fn slot_contributors(&self, slot: &str) -> usize {
+        Extensions::slot_contributors(self, slot)
+    }
+    fn set_contributions(
+        &mut self,
+        namespace: &str,
+        contributions: Vec<Contribution>,
+    ) -> Result<(), String> {
+        Extensions::set_contributions(self, namespace, contributions)
+    }
+    fn share_extension(
+        &mut self,
+        source: &str,
+        namespace: &str,
+        components: Vec<String>,
+        contributions: Vec<Contribution>,
+    ) -> Result<OriginId, String> {
+        Extensions::share_extension(self, source, namespace, components, contributions)
+    }
+
     fn contributions(&self, slot: &str) -> Vec<String> {
         let mut found: Vec<(i32, String)> = self
             .list
@@ -946,6 +1096,25 @@ impl<F: Fill + ?Sized> Fill for &mut F {
     fn contributions(&self, slot: &str) -> Vec<String> {
         F::contributions(&**self, slot)
     }
+    fn slot_contributors(&self, slot: &str) -> usize {
+        F::slot_contributors(&**self, slot)
+    }
+    fn set_contributions(
+        &mut self,
+        namespace: &str,
+        contributions: Vec<Contribution>,
+    ) -> Result<(), String> {
+        F::set_contributions(&mut **self, namespace, contributions)
+    }
+    fn share_extension(
+        &mut self,
+        source: &str,
+        namespace: &str,
+        components: Vec<String>,
+        contributions: Vec<Contribution>,
+    ) -> Result<OriginId, String> {
+        F::share_extension(&mut **self, source, namespace, components, contributions)
+    }
 }
 
 impl<F: Fill + ?Sized> Fill for Box<F> {
@@ -980,6 +1149,25 @@ impl<F: Fill + ?Sized> Fill for Box<F> {
     }
     fn contributions(&self, slot: &str) -> Vec<String> {
         F::contributions(&**self, slot)
+    }
+    fn slot_contributors(&self, slot: &str) -> usize {
+        F::slot_contributors(&**self, slot)
+    }
+    fn set_contributions(
+        &mut self,
+        namespace: &str,
+        contributions: Vec<Contribution>,
+    ) -> Result<(), String> {
+        F::set_contributions(&mut **self, namespace, contributions)
+    }
+    fn share_extension(
+        &mut self,
+        source: &str,
+        namespace: &str,
+        components: Vec<String>,
+        contributions: Vec<Contribution>,
+    ) -> Result<OriginId, String> {
+        F::share_extension(&mut **self, source, namespace, components, contributions)
     }
 }
 

@@ -48,10 +48,11 @@ Drawing :: struct {}
 SpriteBuffer :: struct {}
 VertexShader :: struct {}
 Waker :: struct {}
+Files :: struct {}
 AnimationEncoder :: struct {}
 
 // -- Constants (the header's #defines and anonymous enums)
-ABI_VERSION :: 43
+ABI_VERSION :: 45
 
 MIN_FIT :: -1.0
 MIN_NONE :: -2.0
@@ -389,6 +390,7 @@ ACCESS_HAS_COLUMN_INDEX :: 4194304
 ACCESS_HAS_ROW_COUNT :: 8388608
 ACCESS_HAS_COLUMN_COUNT :: 16777216
 ACCESS_CELLS_FOCUS :: 33554432
+ACCESS_MULTISELECTABLE :: 67108864
 
 CELL_BOLD :: 1
 CELL_ITALIC :: 2
@@ -574,6 +576,7 @@ TITLEBAR_TALL :: 2
 
 // -- Callbacks
 LazyFn :: #type proc "c" (rawptr, ^Ctx)
+AccessWakeFn :: #type proc "c" (rawptr)
 ViewFn :: #type proc "c" (rawptr, ^Ctx)
 EventFn :: #type proc "c" (rawptr, ^Event)
 TeardownFn :: #type proc "c" (rawptr)
@@ -783,6 +786,9 @@ Spec :: struct {
 	scale_y: f32,
 	host_hit: u32,
 	track_layout: u32,
+	keep_keyboard: u32,
+	checked_set: u32,
+	multiselectable: u32,
 }
 
 Announcement :: struct {
@@ -1281,6 +1287,8 @@ foreign lib {
 	tokens_families :: proc(ctx: ^Ctx, families: [^]FamilyToken, count: uint) ---
 	tokens_load_dtcg :: proc(ctx: ^Ctx, path: string, prefix: string, inputs: string) -> bool ---
 	tokens_dtcg_error :: proc(ctx: ^Ctx, out: ^string) -> bool ---
+	channel_bytes :: proc(data: [^]u8, len: uint) -> ^Channel ---
+	channel_get_bytes :: proc(ch: ^Channel, len: ^uint) -> [^]u8 ---
 	channel_new :: proc() -> ^ChannelBuilder ---
 	channel_add_f64 :: proc(b: ^ChannelBuilder, name: string, values: [^]f64, count: uint) -> bool ---
 	channel_add_i64 :: proc(b: ^ChannelBuilder, name: string, values: [^]i64, count: uint) -> bool ---
@@ -1312,6 +1320,10 @@ foreign lib {
 	scale :: proc(ctx: ^Ctx) -> f32 ---
 	request_frame_at :: proc(ctx: ^Ctx, at: f64) ---
 	next_frame_at :: proc(ctx: ^Ctx) -> f64 ---
+	timer_after :: proc(ctx: ^Ctx, id: string, ms: f64, message: ^Value) -> bool ---
+	timer_at :: proc(ctx: ^Ctx, id: string, seconds: f64, message: ^Value) -> bool ---
+	timer_next_frame :: proc(ctx: ^Ctx, id: string, message: ^Value) -> bool ---
+	timer_cancel :: proc(ctx: ^Ctx, id: string) -> bool ---
 	exit_with :: proc(ctx: ^Ctx, key: u64, exit: ^Enter) ---
 	animating :: proc(ctx: ^Ctx) -> bool ---
 	owed :: proc(ctx: ^Ctx) -> u32 ---
@@ -1399,6 +1411,7 @@ foreign lib {
 	system_fonts :: proc(ctx: ^Ctx, out: [^]SystemFont, cap: uint) -> uint ---
 	font_load_file :: proc(ctx: ^Ctx, path: string) -> u64 ---
 	font_load_dir :: proc(ctx: ^Ctx, dir: string) -> uint ---
+	font_load_dir_with_families :: proc(ctx: ^Ctx, dir: string, families: ^[^]Value) -> uint ---
 	font_reload_system :: proc(ctx: ^Ctx) -> uint ---
 	font_set_fallback :: proc(ctx: ^Ctx, ids: [^]u64, len: uint) ---
 	font_remove :: proc(ctx: ^Ctx, id: u64) ---
@@ -1571,6 +1584,13 @@ foreign lib {
 	waker_wake_named :: proc(w: ^Waker, name: string) ---
 	waker_clone :: proc(w: ^Waker) -> ^Waker ---
 	waker_free :: proc(w: ^Waker) ---
+	files_new :: proc(wake: ^Waker) -> ^Files ---
+	files_start :: proc(files: ^Files, request: ^Value, data: ^Channel, error: ^[^]Value) -> u64 ---
+	files_poll :: proc(files: ^Files, result: ^[^]Value, data: ^[^]Channel) -> u64 ---
+	files_cancel :: proc(files: ^Files, id: u64) -> bool ---
+	files_progress :: proc(files: ^Files, id: u64, done: ^u64, total: ^u64) -> bool ---
+	files_shutdown :: proc(files: ^Files, ms: u32) -> bool ---
+	files_free :: proc(files: ^Files) ---
 	access_tree :: proc(ctx: ^Ctx, out: [^]AccessNode, cap: uint) -> uint ---
 	announce :: proc(ctx: ^Ctx, text: string, live: u32) ---
 	take_announcements :: proc(ctx: ^Ctx, out: [^]Announcement, cap: uint) -> uint ---
@@ -1578,6 +1598,8 @@ foreign lib {
 	access_runs :: proc(ctx: ^Ctx, key: u64, out: [^]AccessRun, cap: uint) -> uint ---
 	input_access_text :: proc(ctx: ^Ctx, key: u64, action: u32, anchor_run: u64, anchor_char: u32, focus_run: u64, focus_char: u32, value: string) ---
 	access_attach :: proc(ctx: ^Ctx, native_handle: rawptr) -> bool ---
+	access_window_state :: proc(ctx: ^Ctx, x: f32, y: f32, w: f32, h: f32, focused: bool) ---
+	access_set_waker :: proc(ctx: ^Ctx, wake: AccessWakeFn, user: rawptr) ---
 	access_detach :: proc(ctx: ^Ctx) ---
 	button :: proc(ctx: ^Ctx, label: string, payload: ^Value) ---
 	button_with :: proc(ctx: ^Ctx, text: string, spec: ^Spec, payload: ^Value) ---
@@ -1654,6 +1676,9 @@ foreign lib {
 	animation_encoder_free :: proc(enc: ^AnimationEncoder) ---
 	pixels_free :: proc(pixels: [^]u8) ---
 	run_with :: proc(ctx: ^Ctx, title: string, config: ^RunConfig, view: ViewFn, on_event: EventFn, user: rawptr) -> bool ---
+	ctx_share_extension :: proc(ctx: ^Ctx, source: string, namespace_: string, components: [^]string, component_count: uint, rows: [^]Contribution, count: uint) -> bool ---
+	ctx_set_contributions :: proc(ctx: ^Ctx, namespace_: string, rows: [^]Contribution, count: uint) -> bool ---
+	slot_contributors :: proc(ctx: ^Ctx, name: string) -> uint ---
 	instance_name :: proc(ctx: ^Ctx, out: ^string) -> bool ---
 	instance_namespace :: proc(ctx: ^Ctx, out: ^string) -> bool ---
 	instance_params :: proc(ctx: ^Ctx) -> ^Value ---

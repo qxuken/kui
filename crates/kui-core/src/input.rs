@@ -1585,6 +1585,8 @@ pub enum EventKind {
     /// A key a composite's focused item did not claim, heard by the
     /// composite with the item named (backlog C120).
     ItemKey,
+    /// A one-shot message scheduled by the host or a component instance.
+    Timer,
 }
 
 impl EventKind {
@@ -1625,6 +1627,7 @@ impl EventKind {
         EventKind::Query,
         EventKind::Typeahead,
         EventKind::ItemKey,
+        EventKind::Timer,
     ];
 
     /// The wire name: what `ev.event` reads in every binding, a root
@@ -1666,6 +1669,7 @@ impl EventKind {
             EventKind::Query => "query",
             EventKind::Typeahead => "typeahead",
             EventKind::ItemKey => "itemkey",
+            EventKind::Timer => "timer",
         }
     }
 
@@ -2600,6 +2604,57 @@ pub struct Interaction {
     pending: Vec<UiEvent>,
 }
 
+/// The native OLE callback must answer synchronously, before the
+/// runner can dispatch the point. Keep only the last frame's drop
+/// geometry, without cloning event payloads or borrowing the core.
+#[doc(hidden)]
+#[derive(Default)]
+pub struct DropRegions {
+    regions: Vec<(Rect, Rect, Option<HitTurn>, HitShape)>,
+    points: Vec<Vec2>,
+}
+
+impl DropRegions {
+    pub fn is_empty(&self) -> bool {
+        self.regions.is_empty()
+    }
+
+    pub fn update(&mut self, core: &crate::Core) {
+        self.regions.clear();
+        self.points.clear();
+        if !core.tree.any_drop {
+            return;
+        }
+        let input = &core.interaction;
+        for h in input.hits.iter().filter(|h| h.drop.is_some()) {
+            let mut shape = h.shape;
+            match &mut shape {
+                HitShape::Rect | HitShape::Rounded(_) => {}
+                HitShape::Segments { first, len, .. }
+                | HitShape::Polygon { first, len }
+                | HitShape::Path { first, len, .. } => {
+                    let Some(points) = input
+                        .shape_points
+                        .get(*first as usize..(*first + *len) as usize)
+                    else {
+                        continue;
+                    };
+                    *first = self.points.len() as u32;
+                    self.points.extend_from_slice(points);
+                }
+            }
+            self.regions
+                .push((h.rect, h.clip, h.turn.as_deref().copied(), shape));
+        }
+    }
+
+    pub fn contains(&self, point: Vec2) -> bool {
+        self.regions.iter().any(|(rect, clip, turn, shape)| {
+            Interaction::contains_point(*rect, *clip, turn.as_ref(), *shape, &self.points, point)
+        })
+    }
+}
+
 impl Interaction {
     pub fn set_hits(&mut self, hits: Vec<HitRegion>) {
         self.set_hits_shaped(hits, HitShapes::default());
@@ -2667,12 +2722,31 @@ impl Interaction {
     /// region pays; the shape is paid by the few under the pointer.
     #[inline]
     fn contains(&self, h: &HitRegion, p: Vec2) -> bool {
-        if !h.clip.contains(p) {
+        Self::contains_point(
+            h.rect,
+            h.clip,
+            h.turn.as_deref(),
+            h.shape,
+            &self.shape_points,
+            p,
+        )
+    }
+
+    #[inline]
+    fn contains_point(
+        rect: Rect,
+        clip: Rect,
+        turn: Option<&HitTurn>,
+        shape: HitShape,
+        points: &[Vec2],
+        p: Vec2,
+    ) -> bool {
+        if !clip.contains(p) {
             return false;
         }
         // Under a turn the rect, the shape and the inner clip are in the
         // node's own space, so the pointer goes there first (ADR 0043).
-        let p = match &h.turn {
+        let p = match turn {
             None => p,
             Some(turn) => {
                 let q = turn.transform.unapply(p);
@@ -2682,24 +2756,21 @@ impl Interaction {
                 q
             }
         };
-        if !h.rect.contains(p) {
+        if !rect.contains(p) {
             return false;
         }
-        if h.shape == HitShape::Rect {
+        if shape == HitShape::Rect {
             return true;
         }
-        let local = Vec2::new(p.x - h.rect.x, p.y - h.rect.y);
-        match h.shape {
+        let local = Vec2::new(p.x - rect.x, p.y - rect.y);
+        match shape {
             HitShape::Rect => true,
-            HitShape::Rounded(radii) => in_rounded_rect(local, h.rect.w, h.rect.h, radii),
+            HitShape::Rounded(radii) => in_rounded_rect(local, rect.w, rect.h, radii),
             // A shape whose points are not here — a region installed
             // through `set_hits` without its shapes, or one from another
             // frame — misses rather than panics in the input path.
             HitShape::Segments { first, len, width } => {
-                let Some(pts) = self
-                    .shape_points
-                    .get(first as usize..(first + len) as usize)
-                else {
+                let Some(pts) = points.get(first as usize..(first + len) as usize) else {
                     return false;
                 };
                 let half = (width * 0.5).max(MIN_STROKE_GRAB * 0.5);
@@ -2707,10 +2778,7 @@ impl Interaction {
                     .any(|w| segment_distance(local, w[0], w[1]) <= half)
             }
             HitShape::Polygon { first, len } => {
-                let Some(pts) = self
-                    .shape_points
-                    .get(first as usize..(first + len) as usize)
-                else {
+                let Some(pts) = points.get(first as usize..(first + len) as usize) else {
                     return false;
                 };
                 in_polygon(local, pts)
@@ -2721,10 +2789,7 @@ impl Interaction {
                 rule,
                 stroke,
             } => {
-                let Some(pts) = self
-                    .shape_points
-                    .get(first as usize..(first + len) as usize)
-                else {
+                let Some(pts) = points.get(first as usize..(first + len) as usize) else {
                     return false;
                 };
                 // The fill, or the half of the stroke that lies outside

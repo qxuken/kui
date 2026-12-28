@@ -38,7 +38,8 @@ building those by hand is tedious and untyped.
 
 Each variant becomes a small map on the way out: `Msg::Inc` is
 `{kind: "inc"}`. On the way back, `ev.message::<Msg>()` turns the map
-into `Msg::Inc` again. Variants can carry fields; chapter 6 uses one.
+into `Msg::Inc` again. [Lists and keys](lists.md) shows how to carry
+a field in a variant.
 
 ## The view
 
@@ -46,7 +47,7 @@ into `Msg::Inc` again. Variants can carry fields; chapter 6 uses one.
 {{#rustdoc_include ../../../examples/rust/tutorial/03_counter.rs:view}}
 ```
 
-`widgets::button(ui, text, message)` is the stock button. It draws its
+`widgets::button(ui, text, message)` is the built-in button. It draws its
 rest, hover and pressed states, takes keyboard focus, and sends its
 message when clicked. You give it the message and forget about it.
 

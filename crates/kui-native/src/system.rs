@@ -26,6 +26,7 @@ pub(crate) fn install_svg_resolver(session: &kui_core::Session) {
     session.set_svg_file_resolver(assets::svg_file);
 }
 mod fonts;
+pub mod io;
 mod perf;
 #[cfg(feature = "gui")]
 pub(crate) use assets::capture_path;

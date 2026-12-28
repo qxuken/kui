@@ -89,7 +89,9 @@ impl Core {
     /// Registers a font from its file bytes (TTF/OTF/TTC); `None` when the
     /// data holds no usable face — none the font database can read, or
     /// none whose glyphs can be measured (no `head`, `hhea` or `hmtx`).
-    /// Shape with it via `TextStyle::font`.
+    /// Shape with it via `TextStyle::font`. New runs can use the face
+    /// immediately for fallback. Each window discards already measured
+    /// runs at the start of its next frame.
     pub fn add_font_data(&mut self, data: Vec<u8>) -> Option<crate::resources::FontId> {
         use cosmic_text::fontdb::Source;
         self.register_font(|db| {
@@ -139,12 +141,36 @@ impl Core {
         Some(id)
     }
 
-    /// Registers the usable faces under a directory through the host font loader.
+    /// Registers the usable faces under a directory through the host font
+    /// loader. For their names too, use [`Self::load_fonts_dir_with_families`].
     pub fn load_fonts_dir(&mut self, dir: impl AsRef<std::path::Path>) -> usize {
+        self.load_directory(dir.as_ref(), None)
+    }
+
+    /// Registers the usable faces under a directory and returns the face
+    /// count and sorted, unique primary family names from this load.
+    /// Each usable face in a collection counts. A family appears even
+    /// when already installed, and aliases stay available for lookup
+    /// without extra entries in the list, as in [`Self::system_fonts`].
+    /// Returns zero and an empty list if no faces load.
+    pub fn load_fonts_dir_with_families(
+        &mut self,
+        dir: impl AsRef<std::path::Path>,
+    ) -> (usize, Vec<String>) {
+        let mut families = Vec::new();
+        let count = self.load_directory(dir.as_ref(), Some(&mut families));
+        (count, families)
+    }
+
+    fn load_directory(
+        &mut self,
+        dir: &std::path::Path,
+        families: Option<&mut Vec<String>>,
+    ) -> usize {
         let Some(loader) = self.session.state().font_loader.clone() else {
             return 0;
         };
-        let faces = loader.directory(dir.as_ref());
+        let faces = loader.directory(dir);
         let sess = &mut *self.session.state();
         let db = sess.fonts.db_mut();
         let added = faces
@@ -155,6 +181,14 @@ impl Core {
         if added.is_empty() {
             return 0;
         }
+        if let Some(families) = families {
+            let names: std::collections::BTreeSet<_> = added
+                .iter()
+                .filter_map(|&id| db.face(id)?.families.first().map(|(name, _)| name))
+                .collect();
+            families.extend(names.into_iter().cloned());
+        }
+        // Invalidation also covers every alias, including localized names.
         let touched = families_of(db, &added);
         sess.faces_changed(&touched);
         added.len()
@@ -230,12 +264,8 @@ impl Core {
                 cosmic_text::FontSystem::new_with_locale_and_db(String::new(), Default::default()),
             );
             let (locale, db) = old.into_locale_and_db();
-            sess.fonts = crate::text::font_system_over(
-                locale,
-                db,
-                &sess.resources.fallback,
-                sess.system.fallback.clone(),
-            );
+            sess.fonts =
+                crate::text::font_system_over(locale, db, &sess.resources.fallback, &sess.system);
             sess.name_mono();
             sess.weights_rev += 1;
         }
@@ -787,12 +817,7 @@ impl crate::session::SessionState {
             cosmic_text::FontSystem::new_with_locale_and_db(String::new(), Default::default()),
         );
         let (locale, db) = fonts.into_locale_and_db();
-        self.fonts = crate::text::font_system_over(
-            locale,
-            db,
-            &self.resources.fallback,
-            fresh.fallback.clone(),
-        );
+        self.fonts = crate::text::font_system_over(locale, db, &self.resources.fallback, &fresh);
         self.faces_changed(&touched);
         self.system_fonts_rev += 1;
         leaving.len() + arrived.len()

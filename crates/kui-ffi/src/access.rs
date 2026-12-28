@@ -78,6 +78,9 @@ pub extern "C" fn kui_access_tree(ptr: *mut KuiCtx, out: *mut KuiAccessNode, cap
             if n.disabled {
                 flags |= KUI_ACCESS_DISABLED;
             }
+            if n.multiselectable {
+                flags |= KUI_ACCESS_MULTISELECTABLE;
+            }
             if let Some(selected) = n.selected {
                 flags |= KUI_ACCESS_SELECTED_SET;
                 if selected {
@@ -422,6 +425,55 @@ pub extern "C" fn kui_access_attach(ptr: *mut KuiCtx, handle: *mut c_void) -> bo
         // The old bridge goes first: a view takes one at a time.
         detach(c);
         attach(c, handle)
+    })
+}
+
+/// Supply the attached AT-SPI bridge with the window's client bounds in
+/// physical screen pixels and keyboard focus. Other platforms ignore it.
+#[unsafe(no_mangle)]
+pub extern "C" fn kui_access_window_state(
+    ptr: *mut KuiCtx,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    focused: bool,
+) {
+    guard((), || {
+        #[cfg(feature = "access")]
+        if let Some(c) = unsafe { ctx(ptr) }
+            && let Some(a) = c.access.as_mut()
+        {
+            a.bridge
+                .window_state(kui_core::Rect::new(x, y, w, h), focused);
+        }
+        #[cfg(not(feature = "access"))]
+        let _ = (ptr, x, y, w, h, focused);
+    })
+}
+
+/// Wake a sleeping AT-SPI host on a request. The callback runs on the
+/// bridge's thread and must only post a nonblocking event. The host keeps
+/// its user data alive until clearing the callback or detaching returns.
+#[unsafe(no_mangle)]
+pub extern "C" fn kui_access_set_waker(
+    ptr: *mut KuiCtx,
+    wake: Option<AccessWakeFn>,
+    user: *mut c_void,
+) {
+    guard((), || {
+        #[cfg(feature = "access")]
+        if let Some(c) = unsafe { ctx(ptr) }
+            && let Some(a) = c.access.as_mut()
+        {
+            // Opaque to kui. The host guarantees thread-safe use by wake.
+            let user = user as usize;
+            let callback =
+                wake.map(|f| Box::new(move || f(user as *mut c_void)) as Box<dyn Fn() + Send>);
+            a.bridge.set_waker(callback);
+        }
+        #[cfg(not(feature = "access"))]
+        let _ = (ptr, wake, user);
     })
 }
 

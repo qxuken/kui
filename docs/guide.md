@@ -108,6 +108,18 @@ raising its picker with `set_devtools_pick` and jumping to the tab from
 a command of its own with `set_devtools_tab("syntax")`; the inspector a
 tree-sitter app wants is `examples/rust/features/devtools_tab.rs`.
 
+## Built-in controls and components
+
+For a button, checkbox or slider, use a **built-in control**. The core
+draws it and handles input directly. Every binding can use it without
+loading an extension. In Rust, `widgets::button(ui, "Save", Msg::Save)`
+posts the app's message when activated.
+
+An extension provides a **component** under a name such as `fs/panel`.
+Call `ui.component("fs/panel", &props)` to place it in the same tree.
+See [Controls](book/src/controls.md) and [Extensions](book/src/extensions.md)
+for examples of both.
+
 ## Examples
 
 All of them live under [examples/](../examples), one directory per language
@@ -123,7 +135,7 @@ exit code, `--light` / `--dark` pin the base.
 ```bash
 cargo run -p kui-native --example counter        # apps/: the Elm loop, the one every binding has
 cargo run -p kui-native --example splitmux       # apps/: tmux-style splits, tabs, ⌘-drag pane moves
-cargo run -p kui-native --example button         # widgets/: the stock button in every state
+cargo run -p kui-native --example button         # widgets/: the built-in button in every state
 cargo run -p kui-native --example controls       # widgets/: checkbox, radio group, switch, slider
 cargo run -p kui-native --example edit           # widgets/: multiline editing and the single-line field
 cargo run -p kui-native --example text           # widgets/: spans, decorations, families, wrap
@@ -131,7 +143,7 @@ cargo run -p kui-native --example cells          # widgets/: a terminal grid tha
 cargo run -p kui-native --example focus          # features/: the Tab ring and its verbs
 cargo run -p kui-native --example transition     # features/: transition, easing, slide, keyframes
 cargo run -p kui-native --example enter_exit     # features/: toasts that slide in and back out
-cargo run -p kui-native --example theme          # features/: every Theme role over every stock widget
+cargo run -p kui-native --example theme          # features/: built-in controls and the Theme roles they use
 cargo run -p kui-native --example counter -- --headless   # the drive, no window
 cargo xtask cbuild && ./target/debug/counter   # the same app from C, every platform
 cargo run -p kui-ffi --example c_panel    # a Rust host + a dlopened C panel

@@ -573,12 +573,51 @@ mod tests {
                 .iter()
                 .any(|(n, t, _)| *n == 68 && t.contains("reaches a machine"))
         );
+        let playground = get("adr/0073-the-runner-carries-a-playground.md");
+        assert!(playground.contains("](../book/playground.md)"));
+        let access = get("adr/0001-accessibility-as-data.md");
+        assert!(
+            access
+                .contains("github.com/qxuken/kui/blob/main/third_party/accesskit/macos/README.md")
+        );
         // The book's includes are expanded: the chapter reads whole.
         let runner = get("book/runner.md");
         assert!(
             !runner.contains("{{#include") && runner.contains("function view"),
             "{runner}"
         );
+    }
+
+    #[test]
+    fn bundled_chapters_link_to_the_published_examples() {
+        let book = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/book/src");
+        let summary = std::fs::read_to_string(book.join("SUMMARY.md")).unwrap();
+        for chapter in all().iter().filter(|d| d.path.starts_with("book/")) {
+            let name = chapter.path.strip_prefix("book/").unwrap();
+            assert!(!name.starts_with("examples/"), "{name}");
+            let source = std::fs::read_to_string(book.join(name)).unwrap();
+            for rest in source.split("](examples/").skip(1) {
+                let (link, _) = rest.split_once(')').unwrap();
+                let (page, suffix) = link.split_once(".md").unwrap();
+                assert!(
+                    book.join("examples").join(format!("{page}.md")).is_file(),
+                    "{page}"
+                );
+                assert!(
+                    summary.contains(&format!("](examples/{page}.md)")),
+                    "{page}"
+                );
+                let url = format!("{BOOK}/examples/{page}.html{suffix}");
+                assert!(chapter.text.contains(&format!("]({url})")), "{name}: {url}");
+            }
+            assert!(!chapter.text.contains("](examples/"), "{name}");
+            for rest in source.split("href=\"live/").skip(1) {
+                let (demo, _) = rest.split_once('"').unwrap();
+                let href = format!("href=\"{BOOK}/live/{demo}\"");
+                assert!(chapter.text.contains(&href), "{name}: {href}");
+            }
+            assert!(!chapter.text.contains("href=\"live/"), "{name}");
+        }
     }
 
     #[test]

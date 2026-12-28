@@ -130,6 +130,33 @@ fn font_folders_and_files_load_by_path_and_names_resolve_idempotently() {
     std::fs::remove_dir_all(&dir).ok();
 }
 
+#[test]
+fn a_directory_reports_only_its_usable_primary_families_even_if_already_present() {
+    use kui_core::testing::{font_face, unmeasurable_face};
+    let dir = std::env::temp_dir().join(format!("kui-bundle-report-{}", std::process::id()));
+    std::fs::create_dir(&dir).unwrap();
+    let mut core = with_path_loader();
+    assert_eq!(core.load_fonts_dir_with_families(&dir), (0, vec![]));
+    core.add_font_data(font_face("Existing", 400, false, true))
+        .unwrap();
+    core.add_font_data(font_face("Other", 400, false, true))
+        .unwrap();
+    for (name, bytes) in [
+        ("regular", font_face("Existing", 400, false, true)),
+        ("bold", font_face("Existing", 700, false, true)),
+        ("other", font_face("Another", 400, false, false)),
+        ("bitmap", unmeasurable_face("Bitmap")),
+    ] {
+        std::fs::write(dir.join(format!("{name}.ttf")), bytes).unwrap();
+    }
+    assert_eq!(Core::new().load_fonts_dir_with_families(&dir), (0, vec![]));
+    let (count, families) = core.load_fonts_dir_with_families(&dir);
+    assert_eq!(count, 3);
+    assert_eq!(families, ["Another", "Existing"]);
+    assert_eq!(with_path_loader().load_fonts_dir(&dir), count);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 /// What the font database knows of each family, listed without loading or
 /// shaping anything (backlog F97): whether every face is fixed-pitch, the
 /// weights, an italic. Families of the fixture face stand in for installed

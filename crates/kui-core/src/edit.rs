@@ -753,12 +753,18 @@ impl EditState {
     }
 
     /// Removes an in-progress composition from the buffer (cancel, blur,
-    /// or anything that must act on committed text only), leaving the
-    /// caret where the composition began. Unrecorded, like its insertion.
+    /// or anything that must act on committed text only). A replacement
+    /// reverts to its start. Unrecorded, like its insertion.
     fn abandon_preedit(&mut self) -> bool {
         let Some(pre) = self.preedit.take() else {
             return false;
         };
+        // Android's IME can mark an existing word for suggestions between
+        // hardware keystrokes. The caret is already in the committed text.
+        // Moving it to the word's start would insert each key before the last.
+        if pre.text == pre.original {
+            return true;
+        }
         self.splice(pre.start, &pre.text, &pre.original);
         self.editor.set_cursor(pre.start);
         self.editor.set_selection(Selection::None);

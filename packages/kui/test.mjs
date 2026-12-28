@@ -14,6 +14,7 @@ import { constants as osConstants, tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import * as pkg from './index.js';
+import { jsx } from './jsx-runtime.js';
 import { Ctx, KuiWindow, RowHeights, Channel, loadTokens, animationAt, clipStride, createApp, createEncoder, decodeAnimation, decodeImage, decodeQuads, encodeImage, AnimationEncoder, defineTokens, list, protocol, quadStride, revealRow, roles, rowsInView, runWindowed, splitter, uniformList, windowOptions, withEffects } from './index.js';
 
 const box = (props, children = [], key) => ({ type: 'box', key, props, children });
@@ -657,6 +658,25 @@ test('an event arrives as the message its handler declared, the data in its fiel
   const card = ctx.pollEvents().map((e) => e.payload);
   assert.equal(card[0].tag, 'card', 'a string message rides under `tag`');
   assert.equal(card[0].drag.phase, 'start');
+});
+
+test('keepKeyboard sends Space to the pane after a child click (F214)', () => {
+  const { ctx } = run(() =>
+    box({}, [
+      box({ onKey: { kind: 'pane' }, keepKeyboard: true, width: 200, height: 80 }, [
+        box({ onClick: { kind: 'chip' }, width: 80, height: 30 }, [], 'chip'),
+      ], 'pane'),
+    ]),
+  );
+  ctx.cursor(10, 10);
+  ctx.mouse(true);
+  ctx.mouse(false);
+  assert.equal(ctx.focused(), ctx.keyOf('pane'));
+  assert.deepEqual(ctx.pollEvents().map(e => e.payload.kind), ['chip']);
+  ctx.keyDown('space');
+  const [press] = ctx.pollEvents();
+  assert.equal(press.payload.kind, 'pane');
+  assert.equal(press.payload.key.code, 'space');
 });
 
 // A keymap is the common sink, and it hears presses only: Space starts the
@@ -3566,6 +3586,7 @@ function retainedWindow({ pumps }) {
   let last = null;
   let left = pumps;
   return {
+    ctx,
     relowered: 0,
     setView(tree) {
       last = tree;
@@ -3589,6 +3610,243 @@ function retainedWindow({ pumps }) {
     editText: (key) => ctx.editText(key),
   };
 }
+
+test('one-shot timers use the frame clock, support replacement and cancellation, and update once', () => {
+  const received = [];
+  const app = createApp({
+    init: 0,
+    view: (n) => box({}, [text(String(n))]),
+    update(n, msg, event) {
+      received.push([event.event, msg]);
+      return n + 1;
+    },
+  }, { startTime: 2000 });
+  app.render();
+  const ui = app.ctx;
+  assert.equal(ui.after('toast', 10, 'stale'), true);
+  assert.equal(ui.after('toast', 500, { close: 7 }), true);
+  assert.equal(ui.at('remove', 2.1, 'removed'), true);
+  assert.equal(ui.cancelTimer('remove'), true);
+  assert.equal(ui.cancelTimer('remove'), false);
+  assert.equal(ui.after('toast', -1, 'invalid'), false);
+  assert.equal(ui.at('toast', Infinity, 'invalid'), false);
+  assert.equal(ui.nextFrame('', 'invalid'), false);
+  assert.equal(ui.nextFrameAt(), 2.5);
+  assert.equal(ui.nextFrame('ready', 'frame'), true);
+  app.advance(100);
+  assert.deepEqual(received, [['timer', { tag: 'frame' }]]);
+  assert.equal(ui.at('clock', 3, 'time'), true);
+  app.advance(400);
+  app.advance(500);
+  app.advance(500);
+  assert.deepEqual(received, [
+    ['timer', { tag: 'frame' }], ['timer', { close: 7 }], ['timer', { tag: 'time' }],
+  ]);
+  assert.equal(app.model, 3);
+  assert.equal(ui.nextFrameAt(), null);
+});
+
+test('a relative timer starts at the tick that scheduled it', () => {
+  const app = createApp({
+    init: 0,
+    tick: { every: 1000, msg: 'tick' },
+    view: n => box({}, [text(String(n))]),
+    update(n, msg, event, ui) {
+      if (event.event === 'tick') {
+        ui.after('expire', 500, 'expired');
+        return n;
+      }
+      assert.equal(event.event, 'timer');
+      return n + 1;
+    },
+  }, { startTime: 0 });
+  app.render();
+  app.advance(1250);
+  assert.equal(app.model, 0);
+  assert.equal(app.ctx.nextFrameAt(), 1.5);
+  app.advance(250);
+  assert.equal(app.model, 1);
+});
+
+test('a newly scheduled timer shortens an already parked window pump', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: 0 });
+  // Use the addon's actual timer methods and event queue. Only the
+  // platform pump and its clock are supplied by the test.
+  const win = new Ctx();
+  const stamp = win.setTime.bind(win);
+  const fired = [];
+  let tree;
+  win.windows = () => ['main'];
+  win.setView = (next) => { tree = next; };
+  win.pump = () => {
+    stamp(Date.now() / 1000);
+    win.frame(320, 240, 1, tree);
+    return fired.length < 2;
+  };
+  win.nextDeadlineMs = () => {
+    const at = win.nextFrameAt();
+    return at === null ? null : at * 1000 - Date.now();
+  };
+  const done = runWindowed({
+    init: 0,
+    view: () => box({}),
+    update: (n, msg) => { fired.push([msg.tag, Date.now()]); return n + 1; },
+  }, { surface: win, pumpMs: 100, idlePumpMs: 100 });
+  t.mock.timers.tick(10);
+  win.at('early', 0.025, 'first');
+  t.mock.timers.tick(14);
+  assert.deepEqual(fired, []);
+  t.mock.timers.tick(1);
+  assert.deepEqual(fired, [['first', 25]]);
+  win.nextFrame('frame', 'second');
+  t.mock.timers.tick(1);
+  assert.deepEqual(fired[1], ['second', 26]);
+  t.mock.timers.tick(100);
+  assert.equal(await done, 2);
+});
+
+test('memo skips JSX construction while preserving clicks and refreshed message data', () => {
+  const messages = [];
+  let calls = 0;
+  function Choice({ id }) {
+    calls++;
+    return jsx('box', { width: 90, height: 40, label: 'Choose', onClick: { pick: id } }, 'choice');
+  }
+  const app = createApp({
+    init: 1,
+    view: (id) => jsx('box', { children: pkg.memo('choice', [id], () => jsx(Choice, { id })) }),
+    update(id, msg) {
+      if (msg.pick) messages.push(msg.pick);
+      return msg.select ?? id;
+    },
+  });
+  app.render();
+  app.render();
+  app.click(20, 20);
+  assert.equal(calls, 1);
+  app.dispatch({ select: 2 });
+  app.step();
+  app.click(20, 20);
+  assert.equal(calls, 2);
+  assert.deepEqual(messages, [1, 2]);
+});
+
+test('memo scopes live for one app, window and parent, and expire on omission', () => {
+  let names = ['main', 'other'];
+  const outer = [], inner = [], seen = [];
+  const config = {
+    init: 0,
+    update: (_, v) => v,
+    view(n, name) {
+      return pkg.memo('part', [n], () => {
+        outer.push(name);
+        return box({}, [pkg.memo('part', [], () => {
+          inner.push(name);
+          return text(name);
+        })]);
+      });
+    },
+  };
+  const make = () => createApp(config, { surface: {
+    ...fakeWindow({ events: [] }),
+    windows: () => names,
+    setView: (tree, name) => seen.push([name, tree.children[0].children[0]]),
+  } });
+  const app = make();
+  app.render();
+  app.render();
+  app.dispatch(1);
+  app.step();
+  assert.deepEqual(outer, [...names, ...names]);
+  assert.deepEqual(inner, names);
+  names = ['main'];
+  app.render();
+  names = ['main', 'other'];
+  app.render();
+  make().render();
+  assert.deepEqual(inner, ['main', 'other', 'other', 'main', 'other']);
+  assert.ok(seen.every(([name, content]) => name === content));
+});
+
+test('memo snapshots dependencies, rejects duplicate keys and drops failed submissions', () => {
+  const deps = [0, NaN];
+  let calls = 0, mode = 'ok';
+  const part = () => pkg.memo(0, deps, () => {
+    calls++;
+    if (mode === 'throw') throw new Error('failed builder');
+    return mode === 'invalid' ? el('notAnElement') : text('value');
+  });
+  assert.throws(part, /memo.*view/);
+  const app = createApp({
+    init: null,
+    update: () => {},
+    view: () => {
+      if (mode === 'async') return pkg.memo('async', [], async () => { throw new Error('late'); });
+      if (mode === 'duplicate') return box({}, [part(), part()]);
+      return box({}, mode === 'skip' ? [] : [part()]);
+    },
+  });
+  app.render();
+  app.render();
+  assert.equal(calls, 1);
+  deps[0] = -0;
+  app.render();
+  assert.equal(calls, 2);
+  mode = 'skip';
+  app.render();
+  for (const failure of ['throw', 'invalid']) {
+    mode = failure;
+    assert.throws(() => app.render(), /failed builder|notAnElement/);
+    assert.throws(() => app.render(), /failed builder|notAnElement/);
+    assert.throws(part, /memo.*view/);
+  }
+  mode = 'ok';
+  app.render();
+  assert.equal(calls, 7);
+  mode = 'duplicate';
+  assert.throws(() => app.render(), /duplicate memo key/);
+  mode = 'async';
+  assert.throws(() => app.render(), /must be synchronous/);
+});
+
+test('a retained animation asks JS only for a click and an asynchronous model change', async () => {
+  const win = retainedWindow({ pumps: 8 });
+  const { ctx, pump } = win;
+  ctx.setTime(0);
+  const views = [], events = [], painted = [];
+  let app;
+  win.pump = function () {
+    ctx.setTime((this.relowered + 1) / 30);
+    const alive = pump.call(this);
+    assert.ok(ctx.animating());
+    painted.push(views.at(-1));
+    if (this.relowered === 3) {
+      ctx.cursor(20, 20);
+      ctx.mouse(true, 1);
+      ctx.mouse(false, 1);
+    }
+    if (this.relowered === 5) queueMicrotask(() => app.dispatch({ by: 2 }));
+    return alive;
+  };
+  const answer = await runWindowed({
+    init: 0,
+    view(n) {
+      views.push(n);
+      return box({}, [box({
+        width: 100, height: 60, label: 'Pulse', onClick: { by: 1 }, transition: 1000,
+        keyframes: [{ opacity: 0.5 }, { opacity: 1 }],
+      }, [], 'pulse')]);
+    },
+    update(n, msg, event) {
+      events.push(event.event);
+      return n + msg.by;
+    },
+  }, { surface: win, pumpMs: 1, setup: (_, loop) => { app = loop; } });
+  assert.deepEqual(painted, [0, 0, 0, 1, 1, 3, 3, 3]);
+  assert.deepEqual(views, [0, 1, 3]);
+  assert.deepEqual(events, ['click', 'dispatch']);
+  assert.equal(answer, 3);
+});
 
 test('a dispatch outside the loop is drawn before the runner pumps, so the seed it held lands (F42)', async () => {
   // The mind map's sequence, from a promise rather than an event: the
@@ -4905,11 +5163,17 @@ test('font files and folders load by path', () => {
   const ctx = new Ctx();
   assert.throws(() => ctx.loadFontFile('/no/such/font.ttf'), /no usable font face/);
   assert.equal(ctx.loadFontsDir('/no/such/dir'), 0);
+  assert.deepEqual(ctx.loadFontsDirWithFamilies('/no/such/dir'), { count: 0, families: [] });
   const dirs = ['/usr/share/fonts/truetype/dejavu', '/System/Library/Fonts/Supplemental'];
   const dir = dirs.find((d) => existsSync(d));
   if (!dir) return;
   const n = ctx.loadFontsDir(dir);
   assert.ok(n > 0);
+  const { count, families } = ctx.loadFontsDirWithFamilies(dir);
+  assert.equal(count, n);
+  assert.ok(families.length > 0 && families.length <= count);
+  assert.deepEqual(families, [...new Set(families)].sort());
+  assert.ok(ctx.addSystemFont(families[0]));
   const family = ctx.systemFontFamilies()[0];
   const id = ctx.addSystemFont(family);
   assert.equal(ctx.addSystemFont(family), id, 'idempotent per family');
@@ -5543,7 +5807,7 @@ const SCENE_TREES = {
       box({ pad: 10, gap: 6 }, [
         box({ width: 100, height: 24, bg: '#1b1d27', onKey: 1, role: 'group', label: 'press' }, [], 'press'),
         box({ width: 100, height: 24, bg: '#1b1d27', onKey: 1, keyUp: true, role: 'group', label: 'held' }, [], 'held'),
-        box({ width: 100, height: 24, bg: '#1b1d27', onKey: 1, keyUp: true, role: 'group', label: 'shell' }, [
+        box({ width: 100, height: 24, bg: '#1b1d27', onKey: 1, keyUp: true, keepKeyboard: true, role: 'group', label: 'shell' }, [
           box({ width: 80, height: 16, bg: '#3b5bd4', onClick: { kind: 'go' }, label: 'Go', keyFocus: true }, [], 'go'),
         ], 'shell'),
       ]),
@@ -6027,7 +6291,7 @@ SCENE_TREES.virtual = () =>
     box(
       // `rowCount` is `conformance::VIRTUAL_ROW_COUNT`: how many rows the list
       // has, built or not.
-      { width: 120, height: 60, gap: 0, scrollY: true, bg: '#101018', role: 'list', label: 'log', rowCount: 109, onRange: { kind: 'rows' } },
+      { width: 120, height: 60, gap: 0, scrollY: true, bg: '#101018', role: 'list', multiselectable: true, label: 'log', rowCount: 109, onRange: { kind: 'rows' } },
       [
         box({ width: 'grow', height: 20 }, [], 'lead'),
         ...VIRTUAL_ROWS.map((i) =>
@@ -6037,6 +6301,7 @@ SCENE_TREES.virtual = () =>
             height: 20,
             bg: '#30344a',
             role: 'listItem',
+            checked: i === 102 ? undefined : i === 100,
             label: `row ${i}`,
           }),
         ),
@@ -6771,6 +7036,7 @@ function sceneReport(name, env, steps, { ctx, events, commands, audio }) {
         n.disabled ? 1 : 0,
         n.mixed ? 'm' : n.checked === null || n.checked === undefined ? '-' : n.checked ? 1 : 0,
         n.selected === null || n.selected === undefined ? '-' : n.selected ? 1 : 0,
+        n.multiselectable ? 1 : 0,
         n.orientation === 'horizontal' ? 'h' : n.orientation === 'vertical' ? 'v' : '-',
         n.live === 'polite' ? 'p' : n.live === 'assertive' ? 'a' : '-',
         n.scroll ? 1 : 0,
@@ -8451,6 +8717,34 @@ test('the devtools inspect chord is the app\'s to respell (setDevtoolsKey)', () 
   assert.equal(ctx.devtoolsKey(), 'super+alt+i');
   ctx.setDevtoolsKey('mod+shift+d');
   assert.equal(ctx.devtoolsKey(), process.platform === 'darwin' ? 'super+shift+d' : 'ctrl+shift+d');
+});
+
+test('an app perf tab supplies its lazy content on first opening devtools (F213)', () => {
+  const ctx = new Ctx();
+  ctx.setDevtoolsDock('right');
+  ctx.setInspect(true);
+  let calls = 0;
+  const frame = (name) => ctx.frame(1040, 720, 1, box({}, [
+    el('devtoolsTab', { name, label: 'App tab' }, [
+      () => {
+        calls++;
+        return box({ width: 60, height: 20 }, [], 'app-content');
+      },
+    ]),
+  ]));
+  for (const name of ['perf', 'syntax', 'perf']) {
+    ctx.setDevtools(false);
+    const before = calls;
+    frame(name);
+    assert.equal(calls, before, 'hidden tabs stay lazy');
+    ctx.setDevtools(true);
+    assert.equal(ctx.setDevtoolsTab('perf'), true);
+    const app = name === 'perf';
+    assert.equal(ctx.devtoolsShownTab(), app ? 'perf' : null);
+    frame(name);
+    assert.equal(calls, before + Number(app));
+    assert.equal(ctx.nodes().some(n => n.label === 'app-content'), app);
+  }
 });
 
 // A tab in the devtools panel (ADR 0032): `<devtoolsTab>` with a function
@@ -10239,6 +10533,70 @@ test('a slot places what every extension contributes, in order, and says who rai
   }
 });
 
+test('shared scripts keep separate slot identities and share state across refreshes', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'kui-shared-'));
+  try {
+    const path = join(dir, 'shared.lua');
+    writeFileSync(path, `
+      local state = { clicks = 0 }
+      components = {
+        action = function(env, props, inst)
+          return row { width = 60, height = 24, role = "button",
+            label = inst.namespace, on_click = { kind = "press" } }
+        end
+      }
+      function on_event(ev, at)
+        if ev.kind == "press" then
+          state.clicks = state.clicks + 1
+          return emit("on_run", { count = state.clicks, source = at.from })
+        end
+      end`);
+    const ctx = new Ctx();
+    const action = { slot: 'bar', component: 'action' };
+    ctx.addExtension('first', path);
+    assert.equal(ctx.slotContributors('bar'), 0);
+    ctx.shareExtension('first', 'second', ['action'], [action]);
+    assert.equal(ctx.slotContributors('bar'), 1);
+    ctx.setContributions('first', [action]);
+    assert.equal(ctx.slotContributors('bar'), 2);
+    assert.throws(() => ctx.setContributions('first', [{ ...action, order: 0.5 }]), /order/);
+    assert.throws(() => ctx.setContributions('second', [{ ...action, component: 'unknown' }]), /unknown/);
+    assert.equal(ctx.slotContributors('bar'), 2);
+    const frame = () => ctx.frame(320, 120, 1, box({}, ctx.slotContributors('bar') ? [
+      box({ dir: 'row' }, [el('slot', { name: 'bar', props: { on_run: { kind: 'run' } } })]),
+    ] : []));
+    const actions = () => ctx.accessTree().nodes.filter((n) => n.role === 'button');
+    const press = (button, count) => {
+      ctx.cursor(button.rect.x + 3, button.rect.y + 3);
+      ctx.mouse(true);
+      ctx.mouse(false);
+      frame();
+      const runs = ctx.pollEvents().filter((e) => e.payload?.kind === 'run');
+      assert.equal(runs.length, 1);
+      assert.equal(runs[0].from, button.name);
+      assert.deepEqual(runs[0].payload.run, { count, source: button.name });
+    };
+    frame();
+    const [first, second] = actions();
+    assert.deepEqual([first.name, second.name], ['first', 'second']);
+    press(first, 1);
+    ctx.setContributions('second', [{ ...action, order: -1 }]);
+    frame();
+    assert.deepEqual(actions().map((n) => n.key), [second.key, first.key]);
+    ctx.setContributions('first', []);
+    frame();
+    assert.deepEqual(actions().map((n) => n.key), [second.key]);
+    press(actions()[0], 2);
+    ctx.setContributions('second', []);
+    frame();
+    assert.equal(ctx.slotContributors('bar'), 0);
+    assert.deepEqual(actions(), []);
+    assert.deepEqual(ctx.warnings(), []);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test('addExtension reports why a library is not a plugin, and keeps nothing', () => {
   const ctx = new Ctx();
   // The platform's own C runtime: loads, and declares no kui_ext_abi, which
@@ -11097,4 +11455,163 @@ test('a failed encoding does not carry drawing layers into a retry', () => {
   const canvas = el('canvas', { layers: [layer], width: 4, height: 4 });
   assert.throws(() => encoder.encode([canvas, el('unknown')]), /unknown element/);
   assert.deepEqual(encoder.encode(canvas).layers, [layer]);
+});
+
+function fileFolder(t) {
+  const dir = mkdtempSync(join(tmpdir(), 'kui-files-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  return dir;
+}
+
+test('FileService delivers dependent results in order and transports binary channels', async t => {
+  const files = new pkg.FileService();
+  const root = join(fileFolder(t), 'data');
+  const path = join(root, 'raw');
+  const to = join(root, 'renamed');
+  const bytes = Buffer.from([0, 255, 1, 128]);
+  const order = [];
+  const jobs = [];
+  for (const request of [
+    { op: 'mkdir', path: root },
+    { op: 'write', path, data: bytes },
+    { op: 'read', path },
+    { op: 'stat', path },
+    { op: 'list', path: root },
+    { op: 'rename', path, to },
+    { op: 'remove', path: to },
+    { op: 'stat', path: to },
+    { op: 'stat', path: root },
+  ]) {
+    const job = files.start({ ...request, after: jobs.at(-1)?.id });
+    jobs.push(job);
+    job.result.then(() => order.push(job.id), () => order.push(job.id));
+  }
+  assert.equal(files.pending, jobs.length);
+  bytes.fill(42); // The native job owns a snapshot of the submitted bytes.
+  const results = await Promise.allSettled(jobs.map(j => j.result));
+  assert.deepEqual(order, jobs.map(j => j.id));
+  assert.deepEqual(results.map(r => r.status), jobs.map((_, i) => i === 7 ? 'rejected' : 'fulfilled'));
+  assert.equal(results[7].reason.code, 'not_found');
+  assert.equal(results[8].value.dir, true);
+  assert.equal(results[3].value.size, 4);
+  const data = results[2].value;
+  assert.ok(data instanceof Channel);
+  assert.deepEqual(data.bytes(), Buffer.from([0, 255, 1, 128]));
+  assert.equal(results[4].value.get(0, 'name'), 'raw');
+  assert.throws(() => results[4].value.bytes(), /byte channel/);
+  assert.deepEqual(jobs[1].progress(), { done: 4, total: 4 });
+  assert.ok(jobs.every(job => !job.pending() && !job.cancel()));
+  assert.equal(files.pending, 0);
+  assert.equal(await files.start({ op: 'write', path, data }).result, true);
+  assert.deepEqual(readFileSync(path), data.bytes());
+  await assert.rejects(files.start({ op: 'read', path, maxBytes: 3 }).result, { code: 'too_large' });
+  const final = files.start({ op: 'write', path: join(root, 'sub', 'a'), data: 'é', createDirs: true });
+  const closing = files.shutdown();
+  assert.throws(() => files.start({ op: 'stat', path }), { code: 'closed' });
+  assert.equal(await closing, true);
+  assert.equal(await final.result, true);
+  assert.equal(readFileSync(join(root, 'sub', 'a'), 'utf8'), 'é');
+  assert.equal(files.shutdown(), closing);
+});
+
+test('FileService rejects invalid submissions and reports whether cancellation won', async t => {
+  const files = new pkg.FileService();
+  const path = join(fileFolder(t), 'sheet');
+  writeFileSync(path, 'old');
+  for (const request of [
+    { op: 'read', path, after: 99 },
+    { op: 'read', path, maxBytes: -1 },
+    { op: 'write', path, data: new Channel({ n: [2] }) },
+    { op: 'remove', path, recursive: true },
+  ]) assert.throws(() => files.start(request), { code: 'invalid' });
+  assert.equal(files.pending, 0);
+  const save = files.start({ op: 'write', path, data: Buffer.alloc(16 * 1024 * 1024) });
+  // The native worker may already have published before JS gets the
+  // ticket. The Rust pool tests hold a worker to force the busy path.
+  const cancelled = save.cancel();
+  assert.equal(save.cancel(), false);
+  if (cancelled) {
+    await assert.rejects(save.result, { code: 'cancelled' });
+    assert.equal(readFileSync(path, 'utf8'), 'old');
+  } else {
+    assert.equal(await save.result, true);
+    assert.deepEqual(readFileSync(path), Buffer.alloc(16 * 1024 * 1024));
+  }
+  assert.equal(save.pending(), false);
+  assert.equal(await files.shutdown(), true);
+});
+
+test('FileService expires a zero shutdown budget and delivers both job outcomes', async t => {
+  const files = new pkg.FileService();
+  const path = join(fileFolder(t), 'sheet');
+  writeFileSync(path, 'old');
+  const save = files.start({ op: 'write', path, data: Buffer.alloc(16 * 1024 * 1024) });
+  const late = files.start({ op: 'write', path, data: 'late', after: save.id });
+  const answers = Promise.allSettled([save.result, late.result]);
+  assert.equal(await files.shutdown(0), false);
+  assert.throws(() => files.start({ op: 'stat', path }), { code: 'closed' });
+  // Once shutdown expires, pending filesystem calls no longer keep Node alive.
+  const timer = setTimeout(() => assert.fail('missing cancellation'), 5000);
+  try {
+    // Shutdown cancels jobs that have yet to commit. The two writes
+    // can also have committed before the shutdown call.
+    const [first, second] = await answers;
+    for (const result of [first, second]) {
+      if (result.status === 'rejected') assert.equal(result.reason.code, 'cancelled');
+      else assert.equal(result.value, true);
+    }
+    assert.equal(files.pending, 0);
+    const expected = second.status === 'fulfilled' ? Buffer.from('late')
+      : first.status === 'fulfilled' ? Buffer.alloc(16 * 1024 * 1024) : Buffer.from('old');
+    assert.deepEqual(readFileSync(path), expected);
+  } finally {
+    clearTimeout(timer);
+  }
+});
+
+test('FileService wakes Node with no other handles and releases rejected or idle owners', () => {
+  const source = `
+    import { FileService } from ${JSON.stringify(new URL('./index.js', import.meta.url))};
+    const rejected = new FileService();
+    try { rejected.start({ op: 'read', path: '.', after: 123 }); }
+    catch (e) { console.log(e.code); }
+    const promise = new FileService().start({ op: 'stat', path: '.' }).result;
+    global.gc();
+    console.log('done', (await promise).dir);
+  `;
+  const child = spawnSync(process.execPath, ['--expose-gc', '--input-type=module', '-e', source],
+    { encoding: 'utf8', timeout: 15000 });
+  assert.equal(child.status, 0, String(child.error || child.stderr));
+  assert.match(child.stdout, /invalid\s+done true/);
+});
+
+test('FileService retires a worker environment with pending completions', async t => {
+  const { Worker } = await import('node:worker_threads');
+  const { once } = await import('node:events');
+  const path = join(fileFolder(t), 'binary');
+  writeFileSync(path, Buffer.alloc(8 * 1024 * 1024));
+  const source = `
+    import { parentPort, workerData } from 'node:worker_threads';
+    import { FileService } from ${JSON.stringify(new URL('./index.js', import.meta.url))};
+    const files = new FileService();
+    let after;
+    for (let n = 0; n < 8; n++) {
+      const job = files.start({ op: 'read', path: workerData, after });
+      job.result.catch(() => {});
+      after = job.id;
+    }
+    parentPort.postMessage(files.pending);
+    // Hold delivery until this worker's environment is torn down.
+    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 15000);
+  `;
+  const worker = new Worker(new URL('data:text/javascript,' + encodeURIComponent(source)), { workerData: path });
+  try {
+    assert.deepEqual(await once(worker, 'message'), [8]);
+  } finally {
+    await worker.terminate();
+  }
+  // The retired worker has no access to the main thread's inbox.
+  const files = new pkg.FileService();
+  assert.equal((await files.start({ op: 'stat', path }).result).size, 8 * 1024 * 1024);
+  assert.equal(await files.shutdown(), true);
 });

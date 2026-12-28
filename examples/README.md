@@ -6,7 +6,7 @@ inside a binding one directory per **kind** of example:
 | | |
 |---|---|
 | `apps/` | how it composes — an app owning its state, keymap or pane tree, touching whatever it needs |
-| `widgets/` | one element or one stock widget, in every state it has |
+| `widgets/` | one element or one built-in control, in every state it has |
 | `features/` | one cross-cutting behaviour, with exactly the widgets it touches |
 | `tools/` | registered as an example for want of a better slot, and not one: a corpus dump, a header walk, a bench |
 | `tutorial/` | the book's steps: a whole program each, every one the last plus one concept, read in order by [`docs/book`](../docs/book) (published at <https://kui-book.qxuken.dev>) — and the one kind that runs on the shipped launcher with no harness around it |
@@ -19,10 +19,11 @@ basename (every example binary in the workspace lands in one flat
 the `c_` and `lua_` prefixes on the two panel hosts keep them from
 colliding.
 
-[The published book](https://kui-book.qxuken.dev) has a page for every
-Rust example outside `tutorial/`, with its whole source, so a reader sees
-one without a checkout. Adding, renaming or removing one means a rerun of
-`cargo xtask book-examples`; `check` in CI fails until then.
+[The published gallery](https://kui-book.qxuken.dev/examples/index.html)
+shows the source of top-level Rust files in `apps/`, `widgets/`, `features/`
+and `tools/`. Multi-file projects such as [the wgpu host](rust/apps/host_pass/)
+live in their own directories. Run `cargo xtask book-examples` after
+adding, renaming or removing a gallery example. CI checks the generated pages.
 
 The Rust files belong to four different crates but share this one tree,
 so each crate's `Cargo.toml` names its examples with an explicit `path`,
@@ -135,11 +136,11 @@ table says so.
 
 ### `tutorial/`
 
-The book's eleven steps, in the order the book reads them (`cargo run -p
-kui-native --example tutorial_NN_<name>`; build the book with `mdbook build
-docs/book`). No harness, no `--headless`: each is the program a chapter
-ends with. Step 10 carries a `mod tests` that `cargo test -p kui-native
---example tutorial_10_testing` runs. Step 11 loads two Lua plugins, so it
+Run the book's programs in order with `cargo run -p kui-native --example
+tutorial_NN_<name>`. Build the chapters with `mdbook build docs/book`.
+Steps 08b, 08c and 10 include tests. Run them with `cargo test -p kui-native
+--example tutorial_08b_conditions --example tutorial_08c_canvas --example tutorial_10_testing`.
+Step 11 loads two Lua plugins, so it
 is kui-lua's (`cargo run -p kui-lua --example tutorial_11_extensions`), its
 scripts beside it in `11_extensions/`, and it has tests too.
 
@@ -148,11 +149,13 @@ scripts beside it in `11_extensions/`, and it has tests too.
 | [`01_hello.rs`](rust/tutorial/01_hello.rs) | An `App` with a `view`, one text node, the launcher | [Hello, window](../docs/book/src/hello.md) |
 | [`02_layout.rs`](rust/tutorial/02_layout.rs) | Rows and columns; fit, fixed and grow; padding, gap, alignment | [Layout](../docs/book/src/layout.md) |
 | [`03_counter.rs`](rust/tutorial/03_counter.rs) | A model, `#[derive(Message)]`, a button's message, `on_event` | [State and messages](../docs/book/src/messages.md) |
-| [`04_controls.rs`](rust/tutorial/04_controls.rs) | The stock switch, checkbox, slider, text field and select, each drawn from the model | [Controls](../docs/book/src/controls.md) |
+| [`04_controls.rs`](rust/tutorial/04_controls.rs) | The built-in switch, checkbox, slider, text field and select, each drawn from the model | [Controls](../docs/book/src/controls.md) |
 | [`05_list.rs`](rust/tutorial/05_list.rs) | Rows from a `Vec` under keys of their own, a box that scrolls, a filter | [Lists and keys](../docs/book/src/lists.md) |
 | [`06_keyboard.rs`](rust/tutorial/06_keyboard.rs) | A key sink, `key_press`, `focusable`, Tab, where focus is | [Keyboard and focus](../docs/book/src/keyboard.md) |
 | [`07_floats.rs`](rust/tutorial/07_floats.rs) | A `tooltip`, a `modal` float, `dismiss` | [Floats and modals](../docs/book/src/floats.md) |
 | [`08_motion.rs`](rust/tutorial/08_motion.rs) | `transition`, `easing`, `enter` and `exit` on keyed rows | [Motion](../docs/book/src/motion.md) |
+| [`08b_conditions.rs`](rust/tutorial/08b_conditions.rs) | A row that stacks on narrow screens and a lazy chart with a text fallback | [Props by condition](../docs/book/src/conditions.md) |
+| [`08c_canvas.rs`](rust/tutorial/08c_canvas.rs) | A chart and marker in one clipped canvas with one click target | [Drawing on a canvas](../docs/book/src/canvas.md) |
 | [`09_effects.rs`](rust/tutorial/09_effects.rs) | `on_event_with` and the clipboard, a thread and the `Waker`, the window's title and close | [Effects, the clock and the world](../docs/book/src/effects.md) |
 | [`10_testing.rs`](rust/tutorial/10_testing.rs) | A `mod tests` on `testing::Drive`: clicks by label, a key, the frame read back | [Testing without a window](../docs/book/src/testing.md) |
 | [`11_extensions.rs`](rust/tutorial/11_extensions.rs) | Two Lua plugins: a component placed by name, a slot both contribute to, `emit` and `from` | [Extensions: components and slots](../docs/book/src/extensions.md) |
@@ -172,7 +175,7 @@ scripts beside it in `11_extensions/`, and it has tests too.
 
 | Example | Shows | Headless | By hand |
 |---|---|---|---|
-| [`button.rs`](rust/widgets/button.rs) | The stock button in every state: rest, hover, pressed, the ring, `accent`, `disabled`; the access rows; a button in the app's own colour off `button_palette` | ✓ | |
+| [`button.rs`](rust/widgets/button.rs) | The built-in button in every state: rest, hover, pressed, the ring, `accent`, `disabled`; the access rows; a button in the app's own colour off `button_palette` | ✓ | |
 | [`edit.rs`](rust/widgets/edit.rs) | The `edit` element: a multiline document read through its `on_change`, and the single-line `text_input_with`, its `change` and `submit` messages | ✓ | |
 | [`text.rs`](rust/widgets/text.rs) | The `text` element: spans shaped as one paragraph, decorations, families, `nowrap`, `max_lines` + `ellipsis`, line height | | |
 | [`image.rs`](rust/widgets/image.rs) | The `image` element: Fit sizing, kept aspect, rounded corners; a stream replaced every frame at the size `layout.scale` says (`update_image`), `nearest` beside `linear`, `contain` / `cover` | ✓ | |
@@ -182,8 +185,8 @@ scripts beside it in `11_extensions/`, and it has tests too.
 | [`fragment.rs`](rust/widgets/fragment.rs) | The `fragment` element: boxes a WGSL function paints — a gradient, a ring, a shimmer, a card with children; a heatmap reading a data texture the app replaces every frame and a ripple over an atlas-backed icon, the `image` input (V1) | ✓ | |
 | [`cells.rs`](rust/widgets/cells.rs) | The `cells` element: a terminal grid with a cursor and an `origin_line`, selecting in cells, copy trimming blanks, the screen scrolled under a selection, a box-drawn table drawn from the cell box | ✓ | |
 | [`virtual_list.rs`](rust/widgets/virtual_list.rs) | `widgets::uniform_list`, the same list by hand (`--by-hand`), and `widgets::list` for rows of no fixed height (`--variable`) | ✓ every mode | |
-| [`context_menu.rs`](rust/widgets/context_menu.rs) | Who gets a context menu: the stock one over a selectable scope, the app's own over a row, the editor's four, nothing over a plain box | ✓ | |
-| [`controls.rs`](rust/widgets/controls.rs) | The stock controls: a switch, checkboxes under a select-all that goes mixed, a radio group whose arrows move the choice, and two sliders whose `change` events the app stores — one in steps of 5, one in tenths with a `value_text` | ✓ the mixed box, the switch disabling the rows, the arrows, a press, Right, PageDown, End and a tenth down | drag a slider; Tab through them |
+| [`context_menu.rs`](rust/widgets/context_menu.rs) | Who gets a context menu: the built-in menu over a selectable scope, the app's own over a row, the editor's four, nothing over a plain box | ✓ | |
+| [`controls.rs`](rust/widgets/controls.rs) | The built-in controls: a switch, checkboxes under a select-all that goes mixed, a radio group whose arrows move the choice, and two sliders whose `change` events the app stores — one in steps of 5, one in tenths with a `value_text` | ✓ the mixed box, the switch disabling the rows, the arrows, a press, Right, PageDown, End and a tenth down | drag a slider; Tab through them |
 | [`select.rs`](rust/widgets/select.rs) | `widgets::select` over labels and `select_items` over `MenuItem`s: the field opens the core's own menu under itself, a choice is one `menu` event on the field, the app holds no open state | ✓ | |
 | [`table.rs`](rust/widgets/table.rs) | The table: `NodeSpec::table()` is a column whose rows' cells line up, each column as wide as its widest cell and the `grow` one taking the rest — no width picked by hand, nothing measured; the rows are clickable rows with a hover wash and a selected fill, a number right-aligned in its column, the header's cells sorting by the column pressed | ✓ the alignment, a row's click, a header's sort | |
 | [`menu_bar.rs`](rust/widgets/menu_bar.rs) | The application menu bar the frame declares: a `checked` row, an `enabled` one, and the same `menu` event whoever showed it | ✓ | |
@@ -208,12 +211,12 @@ scripts beside it in `11_extensions/`, and it has tests too.
 | [`enter_exit.rs`](rust/features/enter_exit.rs) | `enter` / `exit`: toasts that slide in and back out, the departing copy the core keeps | | Windows: drag the title bar mid-spring (W3) |
 | [`exit_budget.rs`](rust/features/exit_budget.rs) | The exit budget at its boundary: whole or not at all, the newest outranks the old, a virtual list keeps the picture small | | the boundary watch |
 | [`popup.rs`](rust/features/popup.rs) | `WindowKind::Popup`: a combobox whose list is taller than the window; `--dock off` by default so the frame stays small | | press in the owner, drag into the popup, release on an item |
-| [`theme.rs`](rust/features/theme.rs) | The token reference: every `Theme` role as a swatch over every stock widget that reads it; the devtools' base and accent icons are the switch | | |
+| [`theme.rs`](rust/features/theme.rs) | The token reference: every `Theme` role as a swatch over every built-in control that reads it; the devtools' base and accent icons are the switch | | |
 | [`backdrop.rs`](rust/features/backdrop.rs) | `Launcher::backdrop`: a library painted translucent over the backdrop (a live blur, or the desktop's tint; the wallpaper kui draws where the OS has neither), an opaque page beside it, both painted from what `env.window.backdrop` says the window got | ✓ | `--backdrop blur\|tinted\|transparent\|opaque`, `--dock off`, `KUI_BACKDROP_EMULATE=1` |
 | [`backdrop_blur.rs`](rust/features/backdrop_blur.rs) | `NodeSpec::backdrop_blur`: cards scrolling under a frosted toolbar and a rounded frosted badge, each a translucent `bg` over a blur of what the page drew there | ✓ the backdrop quads, their radius and corners | `--radius N`, `--backdrop blur`, `--dock off` |
 | [`modal.rs`](rust/features/modal.rs) | `modal`: a dialog over a form opening on its `initial_focus`, Tab confined to it, a confirm nested inside it that makes the dialog inert, Escape routed by tag and answered by the app, focus restored to the opener | ✓ | |
 | [`devtools_tab.rs`](rust/features/devtools_tab.rs) | A tab of the app's own in the devtools panel, in a tree-sitter inspector's shape: the source coloured by highlight group from a hand-written syntax tree, `devtools_tab_with` drawing the tree as an Inspector beside facts/events/tree — lazily, the closure runs only while the tab is on show — over the panel's tab body; hover both ways (a row lights its node's tokens, a token lights its path and scrolls the tab to it), a row's click selecting the token in the panel's tree, the panel's picker raised from the tab, the page's own button jumping to the tab (`set_devtools_tab`) | ✓ the laziness, the layout, both hovers, the doors, the pick, the jump | Ctrl+Shift+N to the Inspector, or the page's button; hover the source and the tree |
-| [`metrics.rs`](rust/features/metrics.rs) | The palette's other axis (T2): the stock set, `compact` and a scaled set switched by a click, the stock widgets rebuilt from each, and a card of the app's own that reads `ui.metrics()` for its radius and padding | ✓ | |
+| [`metrics.rs`](rust/features/metrics.rs) | The palette's other axis (T2): the stock set, `compact` and a scaled set switched by a click, the built-in controls rebuilt from each, and a card of the app's own that reads `ui.metrics()` for its radius and padding | ✓ | |
 | [`align.rs`](rust/features/align.rs) | Where the free space goes and what lines up (C13): a track of chips under the six main-axis alignments the buttons pick, the three spreads among them; a reading in three sizes at the top and on its baseline; and a `grow` card that keeps 16:9 beside squares sized from their height (C14) | ✓ the spreads' ends, the baselines, the ratios | resize the window: the card keeps its shape |
 | [`accessibility.rs`](rust/features/accessibility.rs) | Every accessibility prop in one window, the fixture the platform audit drives; `--dock off` by default | | `scripts/ax-audit.swift` (106 checks) |
 | [`transform.rs`](rust/features/transform.rs) | `rotate`, `scale` and `pivot` on any node (ADR 0043): a rounded, clipping card that tilts as it is dragged and springs back, its photo, badge and text turning with it and its hit region where it is drawn; a spinner and a pulse that are keyframes on a box; a chip that enters at `scale: 0.8` | ✓ the clip entry's angle after a notch and a drag, a press on the drawn card past its layout box, the spring settling | — |

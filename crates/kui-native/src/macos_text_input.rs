@@ -46,9 +46,9 @@
 //!   input-source indicator. Winit's cached rect can outlive its caret
 //!   even after the runner turns composition off.
 //!
-//! **What stays winit's.** A replacement range is ignored — winit's own
-//! TODO — so a dictation *revision* of words already committed appends
-//! instead of replacing. Writing Tools additionally wants the selected
+//! An external insert can revise words already committed (F288). A
+//! stock editor selects that range just before applying the commit.
+//! Marked text and key presses stay winit's. Writing Tools wants the selected
 //! text back (`attributedSubstringForProposedRange:`) and a real range on
 //! the insert that applies its result, which is the surrounding-text half
 //! of the protocol no window on kui has asked for; AutoFill wants an
@@ -65,7 +65,7 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::sync::OnceLock;
 
-use kui_core::{Core, Key};
+use kui_core::{Core, EditKey, InputEvent, Key, Mods};
 use objc2::encode::Encode;
 use objc2::rc::Retained;
 use objc2::runtime::{AnyClass, AnyObject, Bool, Imp, Method, Sel};
@@ -78,7 +78,7 @@ use crate::Waker;
 
 /// The stock editor's key, version, caret byte and selection bytes: what
 /// a UTF-16 count was made from.
-type CountedFrom = (Key, u64, usize, Option<(usize, usize)>);
+type CountedFrom = (kui_core::WindowId, Key, u64, usize, Option<(usize, usize)>);
 
 /// What one view answers the platform, stamped by the runner.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -102,7 +102,7 @@ struct State {
     facts: HashMap<usize, Facts>,
     /// Inserts the platform made outside a key press, by view, oldest
     /// first, waiting for the runner.
-    commits: Vec<(usize, String)>,
+    commits: Vec<(usize, Insert)>,
     waker: Option<Waker>,
 }
 
@@ -203,7 +203,13 @@ pub fn stamp(window: &Window, core: &Core) {
         let Some((caret, selection)) = core.edit.caret_and_selection(key) else {
             return false;
         };
-        let from = Some((key, core.edit.version(key), caret, selection));
+        let from = Some((
+            core.env.window.id,
+            key,
+            core.edit.version(key),
+            caret,
+            selection,
+        ));
         if facts.from == from {
             return false;
         }
@@ -258,8 +264,84 @@ pub fn discard_marked_text(window: &Window) {
 
 /// The inserts the platform made since the last drain, by view pointer,
 /// oldest first.
-pub fn take_commits() -> Vec<(usize, String)> {
+pub fn take_commits() -> Vec<(usize, Insert)> {
     STATE.with(|s| std::mem::take(&mut s.borrow_mut().commits))
+}
+
+pub struct Insert {
+    text: String,
+    /// Only a stock editor publishes document offsets. A custom sink
+    /// owns its text and still receives a plain commit.
+    replacement: Option<(kui_core::WindowId, Key, NSRange)>,
+}
+
+impl Insert {
+    fn new(text: String, range: NSRange, facts: Facts) -> Option<Self> {
+        let replacement = facts.from.and_then(|(window, key, ..)| {
+            (range.location != NSNotFound as usize).then_some((window, key, range))
+        });
+        if text.is_empty() && !replacement.is_some_and(|(.., r)| r.length != 0) {
+            return None;
+        }
+        Some(Self { text, replacement })
+    }
+
+    /// Resolve against the document at delivery: an earlier insert in
+    /// this same batch may have supplied the words being revised. Reject
+    /// a stale target or invalid range instead of editing another word.
+    pub fn prepare(
+        self,
+        core: &mut Core,
+        consumed: impl FnOnce(&InputEvent) -> bool,
+    ) -> Option<InputEvent> {
+        let event = if self.text.is_empty() {
+            InputEvent::Key(EditKey::Backspace, Mods::NONE)
+        } else {
+            InputEvent::Commit(self.text)
+        };
+        if let Some((window, key, range)) = self.replacement {
+            if core.env.window.id != window || core.edit.focused() != Some(key) {
+                return None;
+            }
+            let end = range.location.checked_add(range.length)?;
+            let (a, b) = if core.edit.is_secure(key) {
+                // Never copy a secret to resolve a range. AppKit sees
+                // only the current selection in displayed bullets.
+                let (caret, selection) = core.edit.caret_and_selection(key)?;
+                let (a, b) = selection.unwrap_or((caret, caret));
+                let bullet = kui_core::SECURE_BULLET.len_utf8();
+                if (a / bullet, b / bullet) != (range.location, end) {
+                    return None;
+                }
+                ((0, a), (0, b))
+            } else {
+                let text = core.edit.text(key)?;
+                let mut chars = text.chars();
+                let (mut units, mut line, mut byte) = (0, 0, 0);
+                let mut position = |target| {
+                    while units < target {
+                        let ch = chars.next()?;
+                        units += ch.len_utf16();
+                        if ch == '\n' {
+                            line += 1;
+                            byte = 0;
+                        } else {
+                            byte += ch.len_utf8();
+                        }
+                    }
+                    (units == target).then_some((line, byte))
+                };
+                (position(range.location)?, position(end)?)
+            };
+            if consumed(&event) {
+                return None;
+            }
+            core.edit.set_selection(key, a, b);
+        } else if consumed(&event) {
+            return None;
+        }
+        Some(event)
+    }
 }
 
 type KeyDownFn = unsafe extern "C-unwind" fn(&AnyObject, Sel, &AnyObject);
@@ -422,16 +504,16 @@ unsafe extern "C-unwind" fn insert_text_override(
     };
     // The same exclusion winit applies: a control character here is a
     // command, not text.
-    if text.is_empty() || text.chars().next().is_some_and(char::is_control) {
+    if text.chars().next().is_some_and(char::is_control) {
         return;
     }
     let ptr = this as *const AnyObject as usize;
     STATE.with(|s| {
         let mut s = s.borrow_mut();
-        if !s.facts.contains_key(&ptr) {
+        let Some(insert) = s.facts.get(&ptr).and_then(|f| Insert::new(text, range, *f)) else {
             return;
-        }
-        s.commits.push((ptr, text));
+        };
+        s.commits.push((ptr, insert));
         if let Some(w) = &s.waker {
             w.wake();
         }
@@ -493,6 +575,99 @@ unsafe extern "C-unwind" fn is_editable_override(this: &AnyObject, _sel: Sel) ->
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn editor(text: &str) -> (Core, Key, Facts) {
+        use kui_core::{EditOptions, NodeSpec, Size};
+        let mut core = Core::new();
+        let mut ui = core.frame(Size::new(400.0, 200.0), 1.0);
+        let key = ui.text_edit(
+            "dictation",
+            text,
+            &EditOptions {
+                autofocus: true,
+                multiline: true,
+                ..Default::default()
+            },
+            NodeSpec::column().fill().on_change("change"),
+        );
+        ui.finish();
+        let facts = Facts {
+            editable: true,
+            from: Some((
+                core.env.window.id,
+                key,
+                core.edit.version(key),
+                text.len(),
+                None,
+            )),
+            ..Facts::default()
+        };
+        (core, key, facts)
+    }
+
+    #[test]
+    fn a_revision_after_an_emoji_and_newline_is_one_undo_step() {
+        let (mut core, key, facts) = editor("🌍 go\nélan!");
+        let revision = Insert::new("été".into(), NSRange::new(6, 4), facts).unwrap();
+        let event = revision.prepare(&mut core, |_| false).unwrap();
+        assert_eq!(core.handle_input(event).len(), 1);
+        assert_eq!(core.edit.text(key).unwrap(), "🌍 go\nété!");
+        assert_eq!(
+            core.edit.caret_and_selection(key),
+            Some(("🌍 go\nété".len(), None))
+        );
+        core.handle_input(InputEvent::Key(EditKey::Undo, Mods::NONE));
+        assert_eq!(core.edit.text(key).unwrap(), "🌍 go\nélan!");
+    }
+
+    #[test]
+    fn a_popup_with_the_same_editor_key_cannot_receive_an_owner_revision() {
+        let (_, owner, facts) = editor("owner");
+        let (mut popup, key, _) = editor("popup");
+        assert_eq!(owner, key);
+        popup.env.window.id = kui_core::WindowId(42);
+        let revision = Insert::new("".into(), NSRange::new(0, 3), facts).unwrap();
+        assert!(revision.prepare(&mut popup, |_| false).is_none());
+        assert_eq!(popup.edit.text(key).unwrap(), "popup");
+    }
+
+    #[test]
+    fn revisions_in_one_batch_see_the_previous_commit() {
+        let (mut core, key, facts) = editor("");
+        for (text, range) in [
+            ("🙂 tea.", NSRange::new(NSNotFound as usize, 0)),
+            ("coffee", NSRange::new(3, 3)),
+            ("hot ", NSRange::new(3, 0)),
+            ("", NSRange::new(13, 1)),
+        ] {
+            let event = Insert::new(text.into(), range, facts)
+                .unwrap()
+                .prepare(&mut core, |_| false)
+                .unwrap();
+            assert_eq!(core.handle_input(event).len(), 1);
+        }
+        assert_eq!(core.edit.text(key).unwrap(), "🙂 hot coffee");
+    }
+
+    #[test]
+    fn a_bad_range_or_consumed_insert_leaves_the_selection_alone() {
+        let (mut core, key, facts) = editor("🙂 ok");
+        let before = core.edit.caret_and_selection(key);
+        for range in [
+            NSRange::new(1, 0),
+            NSRange::new(0, 1),
+            NSRange::new(2, 8),
+            NSRange::new(2, usize::MAX),
+        ] {
+            let revision = Insert::new("x".into(), range, facts).unwrap();
+            assert!(revision.prepare(&mut core, |_| false).is_none());
+        }
+        let revision = || Insert::new("x".into(), NSRange::new(3, 2), facts).unwrap();
+        assert!(revision().prepare(&mut core, |_| true).is_none());
+        assert_eq!(core.edit.caret_and_selection(key), before);
+        core.set_focus(None);
+        assert!(revision().prepare(&mut core, |_| false).is_none());
+    }
 
     #[test]
     fn appkit_has_no_anchor_or_accessory_when_the_caret_disappears() {

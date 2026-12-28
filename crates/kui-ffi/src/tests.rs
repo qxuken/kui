@@ -2992,6 +2992,27 @@ mod parity_headless {
         kui_ctx_free(ctx);
     }
 
+    #[test]
+    fn directory_load_returns_an_owned_list_of_bundled_families() {
+        let dir = ks(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../kui-cli/assets/fonts"
+        ));
+        let ctx = kui_ctx_new();
+        let mut list = std::ptr::null_mut();
+        let count = kui_font_load_dir_with_families(ctx, dir, &mut list);
+        assert_eq!(count, 3);
+        assert_eq!(count, kui_font_load_dir(ctx, dir));
+        kui_ctx_free(ctx);
+        assert_eq!(kui_value_len(list), 2);
+        for (index, expected) in ["Noto Sans", "Noto Sans Mono"].iter().enumerate() {
+            let mut name = ks("");
+            assert!(kui_value_as_str(kui_value_at(list, index), &mut name));
+            assert_eq!(s(name), *expected);
+        }
+        kui_value_free(list);
+    }
+
     /// The family names `kui_font_add_system` can take, listed — what
     /// Node's `systemFontFamilies()` answers. A short array is filled as
     /// far as it goes and the total still comes back, like every other
@@ -5635,5 +5656,37 @@ fn canvas_handlers_receive_clicks_and_drags() {
         assert!(found, "canvas handler not reached, drag={drag}");
     }
     kui_drawing_free(layer);
+    kui_ctx_free(ctx);
+}
+
+#[test]
+fn host_timer_is_replaced_and_polled_once() {
+    let ctx = kui_ctx_new();
+    let id = ks("save");
+    let msg = |s: &str| kui_value_str(ks(s));
+    kui_set_time(ctx, 10.0);
+    assert!(!kui_timer_next_frame(ctx, id, std::ptr::null_mut()));
+    assert!(!kui_timer_after(ctx, ks(""), 1.0, msg("invalid")));
+    assert!(kui_timer_after(ctx, id, 250.0, msg("old")));
+    assert_eq!(kui_next_frame_at(ctx), 10.25);
+    assert!(!kui_timer_at(ctx, id, f64::NAN, msg("invalid")));
+    assert_eq!(kui_next_frame_at(ctx), 10.25);
+    assert!(kui_timer_at(ctx, id, 10.5, msg("new")));
+    assert!(kui_timer_next_frame(ctx, ks("other"), msg("other")));
+    assert!(kui_timer_cancel(ctx, ks("other")));
+    assert!(!kui_timer_cancel(ctx, ks("other")));
+    let mut ev = KuiEvent::default();
+    for now in [10.25, 10.5, 11.0] {
+        kui_set_time(ctx, now);
+        kui_frame_begin(ctx, 200.0, 200.0, 1.0);
+        kui_frame_finish(ctx);
+        if now == 10.5 {
+            assert!(kui_poll_event(ctx, &raw mut ev));
+            assert_eq!(ev_kind(&ev), "timer");
+            assert_eq!(unsafe { &(*ev.payload).0 }.get_str("tag"), Some("new"));
+        }
+        assert!(!kui_poll_event(ctx, &raw mut ev));
+    }
+    assert!(kui_next_frame_at(ctx).is_infinite());
     kui_ctx_free(ctx);
 }

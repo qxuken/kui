@@ -598,6 +598,20 @@ function kui.http.try_client(opts)
   return true, install_http_client(client, true)
 end
 
+-- The task is registered before the next drain, even for a job which
+-- completes as it is submitted. Its bytes never enter the value inbox.
+function kui.fs.try_start(request, complete)
+  if type(complete) ~= "function" then return false, "fs.start expects a completion function", "invalid" end
+  local ok, job, id, take = kui.fs.__try_start(request)
+  if not ok then return false, job, id end
+  kui.spawn(function()
+    local done, result, code = kui.__try_await(id)
+    if done then result = take() end
+    complete(done, result, code)
+  end)
+  return true, job
+end
+
 --- The files under `dir` (waits): `{ skip = { ".git", "node_modules" },
 --- match = "**/src/*.ts", dirs = false }`, paths relative to `dir`.
 function kui.fs.try_walk(dir, opts)
@@ -794,7 +808,7 @@ plain(kui.secrets, { "get", "set", "delete" })
 plain(kui.json, { "decode", "encode" })
 plain(kui.toml, { "decode", "encode" })
 plain(kui.yaml, { "decode", "encode" })
-plain(kui.fs, { "read", "write", "append", "create", "temp_dir", "temp_file", "list", "lines", "walk", "mkdir", "remove", "rename" })
+plain(kui.fs, { "start", "bytes", "read", "write", "append", "create", "temp_dir", "temp_file", "list", "lines", "walk", "mkdir", "remove", "rename" })
 plain(kui.process, { "run", "spawn" })
 plain(kui.http, { "client", "configure", "request", "get", "post", "put", "patch", "delete", "head", "serve" })
 plain(kui.sqlite, { "open" })

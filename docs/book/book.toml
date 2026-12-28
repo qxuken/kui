@@ -1,6 +1,6 @@
 [book]
 title = "The kui book"
-description = "A first path through kui, one concept per chapter, each chapter a program in examples/rust/tutorial."
+description = "Build a Rust interface, test it without a window, add Lua plugins and run a Kit app. Try live examples in the browser."
 authors = ["The kui authors"]
 language = "en"
 src = "src"

@@ -85,11 +85,23 @@ impl Unseen {
         self.owed.get_or_insert(now);
     }
 
+    /// The loop already scheduled a throttled build for this window.
+    pub(crate) fn pending(&self) -> bool {
+        self.owed.is_some()
+    }
+
     /// A frame was built for the window — a drawn one, a redraw the
     /// platform delivered, or the one that brings the window back: it
     /// answers whatever was asked here.
     pub(crate) fn answered(&mut self) {
         self.owed = None;
+    }
+
+    /// Reading the next wake must not consume the frame. Another window
+    /// can schedule work for this one after its turn in the loop.
+    pub(crate) fn deadline(&self, grace: Duration) -> Option<Instant> {
+        let asked = self.owed?;
+        Some((asked + grace).max(self.last.map_or(asked, |t| t + GAP)))
     }
 
     /// At the loop's end: whether to build the frame now, and when the
@@ -98,10 +110,9 @@ impl Unseen {
     /// delivers none to, a [`GAP`] for one it may. Building it is the
     /// caller's.
     pub(crate) fn poll(&mut self, now: Instant, grace: Duration) -> (bool, Option<Instant>) {
-        let Some(asked) = self.owed else {
+        let Some(at) = self.deadline(grace) else {
             return (false, None);
         };
-        let at = (asked + grace).max(self.last.map_or(asked, |t| t + GAP));
         if now < at {
             return (false, Some(at));
         }
@@ -142,6 +153,23 @@ mod tests {
         u.ask(t);
         assert_eq!(u.poll(t, Duration::ZERO), (true, None), "at once");
         assert_eq!(u.poll(t, Duration::ZERO), (false, None), "and once");
+    }
+
+    #[test]
+    fn a_timer_rearmed_by_a_hidden_frame_keeps_its_paced_deadline() {
+        let now = Instant::now();
+        for grace in [Duration::ZERO, GAP] {
+            let mut u = Unseen::default();
+            u.ask(now);
+            let built = now + grace;
+            assert!(u.poll(built, grace).0);
+            u.ask(built);
+            assert!(u.pending());
+            assert_eq!(u.deadline(grace), Some(built + GAP));
+            assert_eq!(u.poll(built, grace), (false, Some(built + GAP)));
+            assert!(u.poll(built + GAP, grace).0);
+            assert!(!u.pending());
+        }
     }
 
     /// Wakes inside the gap are held to its end, where the loop wakes,

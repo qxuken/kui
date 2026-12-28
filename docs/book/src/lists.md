@@ -36,7 +36,7 @@ of its own, from the data:
 - **`ui.with_indexed(id, spec, ..)`** — the key is a number you own: an
   id, a database row.
 - **`ui.with_keyed("name", spec, ..)`** — the key is a string. The
-  stock widgets use their text this way, which is why a button is found
+  built-in controls use their text this way, which is why a button is found
   by its label.
 - **`ui.with(spec, ..)`** — the key is the position. Fine for a layout
   that does not change shape.

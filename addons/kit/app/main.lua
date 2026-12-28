@@ -36,6 +36,7 @@ function init()
   }
   for k, v in pairs(live.state) do m[k] = v end
   pages.state(m)
+  if kui.args[1] == "--topic" and kui.args[2] then pages.topic(m, kui.args[2]) end
   live.pace(m, timers)
   return m
 end
@@ -78,13 +79,9 @@ function update(msg)
   elseif k == "log" then live.log_line(m)
   elseif k == "find" then m.find = msg.change.text
   elseif k == "find_first" then
-    if m.find ~= "" then
-      local item = pages.find(m.find)[1]
-      if item then update({ kind = "page", change = { value = item.page }, card = item.card }) end
-    end
+    if m.find ~= "" then pages.topic(m, m.find) end
   elseif k == "page" then
-    m.page, m.find = msg.change.value, ""
-    if msg.card then kui.next_frame(function(env) env.reveal("demo." .. msg.card) end) end
+    pages.open(m, msg.change.value, msg.card, msg.axis)
   elseif k == "keys" then
     -- ⌥↑ the previous page, ⌥↓ the next: the key sink around the app hears
     -- what a focused control leaves.

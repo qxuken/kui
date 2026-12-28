@@ -289,6 +289,25 @@ fn a_turned_box_is_hit_where_it_is_drawn() {
 }
 
 #[test]
+fn a_reused_hit_slot_takes_the_new_transform_and_can_lose_it() {
+    let mut core = Core::new();
+    for (label, x) in [("right", 160.), ("middle", 80.), ("left", 0.)] {
+        frame(&mut core, |ui| {
+            let spec = NodeSpec::row().size(40., 20.).on_click(label);
+            ui.leaf_keyed(label, if x == 0. { spec } else { spec.dx(x) });
+        });
+        for sample in [0., 80., 160.] {
+            let events = click_at(&mut core, sample + 10., 10.);
+            if sample == x {
+                assert_eq!(messages(&events), vec![label]);
+            } else {
+                assert!(events.is_empty());
+            }
+        }
+    }
+}
+
+#[test]
 fn a_rounded_turned_box_still_misses_its_corner() {
     let mut core = Core::new();
     frame(&mut core, |ui| {

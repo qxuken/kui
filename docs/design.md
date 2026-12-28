@@ -16,6 +16,7 @@ recorded under [adr/](adr); this page is their consequences for an app.
   simple prop is one row (+ `npm run gen`); the composites (`pad`, `border`,
   overflow, `float`) keep per-binding shapes on purpose. Elements are the
   same set everywhere too: containers, text and rich spans, editors, images,
+  canvases (ordered layers of recorded drawings),
   fragments (a box a WGSL function paints), polygons (a fill of up to eight
   points), paths (any outline, SVG path data, filled and stroked), lines
   (segments, polylines and curves), buttons, titlebar (plain or with
@@ -415,12 +416,15 @@ recorded under [adr/](adr); this page is their consequences for an app.
   four and the SDF picks the corner's radius per fragment, so a tab, a
   header or an LCARS elbow is one box, and transitions ease each corner on
   its own.
-- **Fading and lifting are paint props, and honest about their limits.**
-  `opacity` (0..1) fades a node *and its whole subtree*: it multiplies down
-  the tree and into the alpha of every quad the subtree emits — box, border,
-  glyph, image, scrollbar, focus ring. It is a per-quad multiply, not an
-  offscreen composite, so a subtree whose own pieces overlap shows its seams
-  through the fade; and it changes nothing but paint, so a faded subtree
+- **Fading and lifting are paint props.** The native runner enables
+  [opacity groups](adr/0056-a-faded-subtree-is-drawn-as-one-picture.md)
+  with `Core::set_opacity_groups(true)`. A subtree with overlapping pieces
+  can then be drawn into a picture and faded once, so its label stays
+  opaque against its own fill as the whole button fades. A float paints
+  separately. Hosts without groups multiply each quad's alpha by the
+  inherited opacity. The [core](../crates/kui-core/src/runtime/groups.rs)
+  also skips the picture for a single quad or a group with backdrop blur.
+  In either case `opacity` affects only paint. A faded subtree
   still lays out, still takes clicks and is still read out (CSS's rule for
   `opacity: 0`, and the one that makes fading a live panel usable). It eases
   with `transition`, so `enter={{ opacity: 0 }}` fades a whole panel in, and
@@ -433,14 +437,14 @@ recorded under [adr/](adr); this page is their consequences for an app.
   `shadowColor` + `shadowBlur` / `shadowX` / `shadowY` / `shadowSpread` cast
   one drop shadow behind a node: the core emits the shape already offset,
   spread and inflated, and the shader softens the same SDF it uses for
-  rounded rects, so a shadow is one more quad in the same draw call rather
-  than a blur pass. The color is the switch — nothing draws without one.
+  rounded rects, so a shadow adds one quad and needs no blur pass.
+  The color is the switch — nothing draws without one.
   Outer shadows only, one per node, and none under the node itself: the
   node's box is knocked out of its shadow, as CSS's `box-shadow` is, so a
   translucent background, or a card its `opacity` fades, shows what lies
   under it and not its own shadow.
-  Both are decided in [ADR 0005](adr/0005-the-paint-vocabulary.md),
-  which also says why there are no gradient *props*.
+  [ADR 0005](adr/0005-the-paint-vocabulary.md) records the original paint
+  vocabulary.
 - **A fragment is a box a WGSL function paints.** What ADR 0005 declined to
   build one prop at a time — gradients (a linear or a radial one is a
   `gradient` row since ADR 0042), rings, noise, shimmer — an app
@@ -511,9 +515,15 @@ recorded under [adr/](adr); this page is their consequences for an app.
   your build reserved. `kui.h`'s "Who writes what" block tags every struct
   `[in]`, `[out]`, `[out[]]` or `[lib]`, which is what says whether adding
   a field to it is free or fatal ([ADR 0006](adr/0006-c-abi-versioning.md)).
-- **The renderer boundary is a flat quad list.** A backend implements "mirror
-  this RGBA atlas" and "draw these quads" — the wgpu backend does the whole UI
-  in one instanced draw call with an SDF shader for rounded rects/borders.
+- **The renderer reads a display list and an atlas.** The
+  [display list](../crates/kui-core/src/display.rs) holds quads in paint
+  order and tables for clips, textures, fragments and sprite draws.
+  The [wgpu renderer](../crates/kui-wgpu/src/lib.rs) batches consecutive
+  compatible quads into instanced draws. A pipeline or texture change can
+  split a batch. Each custom fragment has a draw of its own, even when it
+  shares a pipeline with its neighbour. Persistent sprite buffers have a
+  [separate draw path](../crates/kui-wgpu/src/sprites.rs). Opacity groups
+  and backdrop blur can require additional passes.
 
 ## Layout
 
@@ -616,8 +626,8 @@ the same offsets by name:
 does to the control it lands on), and `ui.scroll_offset(key)` /
 `ui.set_scroll(key, offset)` read and write a container's offset — the next
 layout clamps a written one, so `Vec2::ZERO` is "jump to the top" without
-knowing the content height. Clip rects ride on each quad and are applied in
-the shader, so the whole UI is still one draw call. Fully clipped nodes are
+knowing the content height. Each quad names a clip that the shader applies,
+so different clips can share a draw. Fully clipped nodes are
 culled from both drawing and hit-testing.
 
 Long lists: culling saves the *drawing*, not the building — a view that
@@ -744,12 +754,19 @@ the platform's binds the accelerators its rows declare. `cargo run -p kui-native
 --example menu_bar` is both, and `--example context_menu` the menus a
 right-click gets.
 
-Images: register RGBA pixels once (`resources.add_image`), then `ui.image(id,
-spec)` draws them through the same atlas page and draw call as glyphs (the
-page doubles up to 4096² when needed). `Fit` takes the pixel size, a `Fit`
+**Canvas.** Record shapes in local logical pixels with `Drawing::record`.
+`ui.canvas(&layers, spec)` paints them in order inside the node's clip.
+Give the canvas a size or let it grow. The layers share one input target
+and one accessible node. Cloning a drawing shares the commands, so the
+[book's chart](book/src/canvas.md) can keep the trace and replace just its
+marker. Use ordinary nodes for independently focusable controls.
+
+**Images.** When the app already has RGBA pixels, register them once with
+`resources.add_image` and draw them with `ui.image(id, spec)`. Small static
+images can share the glyph atlas. `Fit` takes the pixel size, a `Fit`
 height against a resolved width keeps aspect, and `style.radius` (all four
-corners, or per corner) rounds them. **The image is the canvas**
-([ADR 0025](adr/0025-the-image-is-the-canvas.md)): `update_image(id,
+corners, or per corner) rounds them. As in
+[ADR 0025](adr/0025-the-image-is-the-canvas.md), `update_image(id,
 w, h, rgba)` replaces the pixels in place — a video frame, a camera, a plot
 the app rasterised — and from then on the image draws from a texture of its
 own, as does one too big for a page; `ui.image_with(id, ImageOpts { sampling,

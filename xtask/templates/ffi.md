@@ -11,6 +11,13 @@ pointer) and `kui_wgpu.h` (kui's frame on a WebGPU device of your own).
 `kui/` is the Odin package, with `kui/glfw`, `kui/sdl3` and `kui/wgpu`
 the same three.
 
+For SDL3 composition, set `SDL_HINT_IME_IMPLEMENTED_UI` to `"composition"`
+before `SDL_Init`, then start text input for the window. Pass each SDL event to
+`kui_sdl3_event`, including key presses and focus changes. After each frame call
+`kui_sdl3_set_text_input_area(&input, window)` on the main thread so
+the system can position candidates at the caret. The Odin equivalents
+are `on_event` and `set_text_input_area` in `kui/sdl3`.
+
 The library without the runner - no kui_run, wgpu, winit or audio
 device, shared only, for a host that brings its own window - is
 `kui-ffi-core-{version}-<platform>`, a quarter of this archive's size.

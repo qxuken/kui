@@ -1409,6 +1409,14 @@ pub extern "C" fn kui_frame_finish(ptr: *mut KuiCtx) {
             // enter/leave from this frame changing what sits under a
             // still cursor.
             let pending = c.core().take_pending_events();
+            // Extensions can handle their own timers without posting
+            // an event for the host to poll.
+            if pending
+                .iter()
+                .any(|ev| ev.origin != kui_core::OriginId::HOST)
+            {
+                c.core().request_frame();
+            }
             c.absorb(pending);
             // The platform's accessibility bridge, when attached (backlog
             // F269): the frame's announcements, and its tree if it changed

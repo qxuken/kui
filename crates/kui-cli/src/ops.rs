@@ -327,63 +327,41 @@ pub fn background_owned(owner: Option<&Ops>, work: impl FnOnce() + Send + 'stati
     });
 }
 
-type FileJob = Box<dyn FnOnce() + Send>;
-
-/// Shared per run, only for directory walks and batch reads. Do not
-/// schedule subprocess pipes, HTTP handlers or SQLite waits here.
+/// Batch reads, walks and individual operations share one pool per run.
+/// Keep process pipes, HTTP handlers and SQLite waits on their own threads.
 #[derive(Default)]
-pub struct FileJobs(Mutex<Option<FileThreads>>);
-struct FileThreads {
-    send: std::sync::mpsc::Sender<FileJob>,
-    recv: Arc<Mutex<std::sync::mpsc::Receiver<FileJob>>>,
-    threads: Vec<std::thread::JoinHandle<()>>,
-}
+pub struct FileJobs(pub kui_native::system::io::FileService);
+
 impl FileJobs {
     pub fn submit(&self, ops: &Ops, id: u64, work: impl FnOnce() -> Answer + Send + 'static) {
-        let mut pool = self.0.lock().unwrap();
-        let pool = pool.get_or_insert_with(|| {
-            let (send, recv) = std::sync::mpsc::channel();
-            FileThreads {
-                send,
-                recv: Arc::new(Mutex::new(recv)),
-                threads: Vec::new(),
-            }
-        });
-        if pool.threads.len() < 4 {
-            let recv = pool.recv.clone();
-            let thread = std::thread::Builder::new()
-                .name("kui-files".into())
-                .spawn(move || {
-                    loop {
-                        let job = recv.lock().unwrap().recv();
-                        let Ok(job) = job else {
-                            break;
-                        };
-                        job();
-                    }
-                });
-            match thread {
-                Ok(handle) => pool.threads.push(handle),
-                Err(error) if pool.threads.is_empty() => {
-                    ops.answer(id, Err(error.to_string()));
-                    return;
-                }
-                Err(_) => {}
-            }
-        }
         let active = Active::new(ops);
-        let _ = pool.send.send(Box::new(move || {
+        if let Err(error) = self.0.execute(move || {
             if !active.0.closed() {
                 answer_job(&active.0, id, work);
             }
-        }));
+        }) {
+            ops.answer(id, Err(crate::modules::coded(error.code, error.message)));
+        }
     }
+
     pub fn shutdown(&self) {
-        if let Some(FileThreads { send, threads, .. }) = self.0.lock().unwrap().take() {
-            drop(send);
-            for thread in threads {
-                let _ = thread.join();
-            }
+        if !self.0.shutdown(std::time::Duration::from_secs(5)) {
+            eprintln!("kui: file shutdown timed out, cancelling unfinished requests");
+        }
+    }
+}
+
+impl Ops {
+    /// Hold the owner active until the accepted request has answered.
+    pub fn file_completion(&self, id: u64) -> impl FnOnce(Answer) + Send + 'static {
+        let active = Active::new(self);
+        move |answer| active.0.answer(id, answer)
+    }
+
+    /// Multiple chunk reports need just one view before the next frame.
+    pub fn file_progress(&self) {
+        if !self.closed() && !self.0.frame.swap(true, Ordering::AcqRel) {
+            self.ring();
         }
     }
 }
@@ -443,7 +421,6 @@ fn a_burst_wakes_once_and_file_work_stops_with_its_owner() {
     assert!(ops.wait_idle(std::time::Duration::from_secs(5)));
     assert_eq!(count.load(Ordering::Relaxed), 1);
     assert_eq!(ops.take().0.len(), 256);
-    assert!(files.0.lock().unwrap().as_ref().unwrap().threads.len() <= 4);
     ops.close();
     files.shutdown();
 }

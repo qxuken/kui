@@ -1,6 +1,6 @@
 //! A drop zone, declared rather than tracked
 //! (`docs/adr/0031-a-drop-zone-is-a-row-and-the-files-are-an-event.md`).
-//! Drag files in from the Finder:
+//! Drag files in from a file manager:
 //!
 //! - `on_drop`: the box is a zone, and the files over it arrive as four
 //!   phases of one event — `enter`, `move`, `leave`, `drop` — with their
@@ -18,6 +18,7 @@
 //!   what a drop's are, so the same list takes both.
 //!
 //! Run: cargo run -p kui-native --example drop [-- --headless]
+//! Use `-- --two-zones` for the 400 × 240 file drag probe (W19).
 
 use kui_devtools::{Drive, Example};
 use kui_native::event::DropPhase;
@@ -27,6 +28,9 @@ use kui_native::{
 
 #[derive(Default)]
 struct Drop {
+    two_zones: bool,
+    previous: Option<(kui_native::Key, DropPhase)>,
+    last: Option<(kui_native::Key, DropPhase, Option<Vec2>)>,
     /// What landed, newest last.
     landed: Vec<String>,
     /// The files over the zone right now, from `enter` / `leave`.
@@ -43,6 +47,24 @@ struct Drop {
 impl App for Drop {
     fn view(&mut self, ui: &mut Ui<'_>) {
         let t = ui.theme();
+        if self.two_zones {
+            ui.with(NodeSpec::row().fill(), |ui| {
+                for label in ["Left", "Right"] {
+                    ui.with_keyed(
+                        label,
+                        NodeSpec::column()
+                            .fill()
+                            .pad(16.)
+                            .bg(t.surface)
+                            .drop_bg(t.accent.with_alpha(0.35))
+                            .border(1., t.border)
+                            .on_drop(label),
+                        |ui| ui.text(label, TextStyle::new(16.)),
+                    );
+                }
+            });
+            return;
+        }
         if std::mem::take(&mut self.open) {
             // One ask at a time: a click while the dialog is up asks for
             // nothing more.
@@ -61,7 +83,7 @@ impl App for Drop {
                 .cross_align(Align::Start),
             |ui| {
                 ui.text(
-                    "on_drop + drop_bg · drag files from the Finder onto the zone",
+                    "on_drop + drop_bg · drag files from a file manager onto the zone",
                     TextStyle::new(12.0).color(t.muted),
                 );
                 ui.with_keyed(
@@ -197,6 +219,13 @@ impl App for Drop {
         };
         self.events += 1;
         let at = d.pos.map(|p| (p.x, p.y));
+        if self.two_zones {
+            let zone = ev.payload.get_str("tag").expect("drop zone name");
+            let point = at.map_or_else(String::new, |(x, y)| format!(" at ({x}, {y})"));
+            println!("{zone} {:?}{point} · {} file(s)", d.phase, d.paths.len());
+            self.previous = self.last.map(|(key, phase, _)| (key, phase));
+            self.last = Some((ev.key, d.phase, d.pos));
+        }
         match d.phase {
             DropPhase::Enter => {
                 self.hovering = d.paths;
@@ -217,13 +246,71 @@ impl App for Drop {
 }
 
 impl Example for Drop {
+    const FLAGS: &'static [(&'static str, &'static str)] = &[(
+        "--two-zones",
+        "log drag phases and logical positions across adjacent zones",
+    )];
+
+    fn dock(&self) -> kui_devtools::Dock {
+        if self.two_zones {
+            kui_devtools::Dock::Off
+        } else {
+            kui_devtools::Dock::Right
+        }
+    }
+
     fn window(&self) -> kui_devtools::Window {
+        if self.two_zones {
+            return kui_devtools::Window::default().size(400., 240.);
+        }
         kui_devtools::Window::default().size(460.0, 440.0)
     }
 
     /// Files in from the OS, headlessly: over the zone, over its button,
     /// over the banner the view showed, off every zone, and landed.
     fn headless(&mut self, core: &mut Core) -> Result<(), String> {
+        if self.two_zones {
+            use kui_native::InputEvent::{DragCancel, DragFiles, DropFiles};
+            let mut d = Drive::new(core, 400., 240.);
+            d.frame(self);
+            let left = d.key_of("Left").ok_or("no left zone")?;
+            let right = d.key_of("Right").ok_or("no right zone")?;
+            let paths = vec!["/tmp/a.txt".to_string()];
+            let over = |x| DragFiles {
+                paths: paths.clone(),
+                at: Vec2::new(x, 95.),
+            };
+            for (event, zone, phase, x) in [
+                (over(90.), left, DropPhase::Enter, Some(90.)),
+                (over(180.), left, DropPhase::Move, Some(180.)),
+                (over(300.), right, DropPhase::Enter, Some(300.)),
+                (DragCancel, right, DropPhase::Leave, None),
+                (over(300.), right, DropPhase::Enter, Some(300.)),
+                (
+                    DropFiles {
+                        paths: paths.clone(),
+                        at: Vec2::new(340., 95.),
+                    },
+                    right,
+                    DropPhase::Drop,
+                    Some(340.),
+                ),
+            ] {
+                let crossing = d.core.drop_target() == Some(left) && zone == right;
+                self.last = None;
+                d.input(self, event);
+                d.check(
+                    self.previous == crossing.then_some((left, DropPhase::Leave))
+                        && self.last == Some((zone, phase, x.map(|x| Vec2::new(x, 95.)))),
+                    "drag reached the expected zone, phase and logical point in order",
+                )?;
+                d.frame(self);
+            }
+            return d.check(
+                self.events == 7 && self.landed == paths && d.core.drop_target().is_none(),
+                "one drop and no hover",
+            );
+        }
         let mut d = Drive::new(core, 460.0, 440.0);
         d.frame(self);
         let zone = d.key_of("zone").ok_or("no zone")?;
@@ -351,4 +438,7 @@ impl Example for Drop {
     }
 }
 
-kui_devtools::main!(Drop::default());
+kui_devtools::main!(Drop {
+    two_zones: std::env::args().any(|arg| arg == "--two-zones"),
+    ..Drop::default()
+});

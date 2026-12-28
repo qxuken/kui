@@ -14,6 +14,116 @@ export const {
 } = native;
 export { createEncoder };
 
+// Native code queues channels without passing them through a JS callback
+// on a worker thread. The wake function below runs on this owner's loop.
+function fileError(code, message) {
+  return Object.assign(new Error(message), { code });
+}
+
+function fileOptions(request) {
+  const opts = { ...request };
+  const invalid = message => { throw fileError('invalid', message); };
+  const extra = {
+    write: ['data', 'createDirs'], read: ['maxBytes'], rename: ['to'],
+    remove: [], mkdir: [], stat: [], list: [],
+  };
+  if (typeof opts.op !== 'string' || !Object.hasOwn(extra, opts.op)) invalid('Unknown file operation');
+  for (const key of Object.keys(opts)) {
+    if (!['op', 'path', 'after', ...extra[opts.op]].includes(key)) {
+      invalid(`Unexpected ${opts.op} option: ${key}`);
+    }
+  }
+  for (const key of opts.op === 'rename' ? ['path', 'to'] : ['path']) {
+    if (typeof opts[key] !== 'string' || !opts[key] || opts[key].includes('\0')) invalid(`Invalid ${key}`);
+  }
+  for (const key of ['after', 'maxBytes']) {
+    if (opts[key] !== undefined && (!Number.isSafeInteger(opts[key]) || opts[key] < 0)) {
+      invalid(`Invalid ${key}`);
+    }
+  }
+  if (opts.op === 'write') {
+    if (opts.createDirs !== undefined && typeof opts.createDirs !== 'boolean') invalid('Expected boolean createDirs');
+    if (opts.data instanceof Channel) {
+      opts.channel = opts.data;
+      delete opts.data;
+    } else if (typeof opts.data === 'string') {
+      opts.text = opts.data;
+      delete opts.data;
+    } else if (!(opts.data instanceof Uint8Array)) {
+      invalid('Expected a byte channel, Uint8Array or string');
+    }
+  }
+  return opts;
+}
+
+export class FileService {
+  #owner = native.fileOwner();
+  #jobs = new Map();
+  #closing;
+  #drained;
+
+  #drain = () => {
+    for (let item; (item = native.fileNext(this.#owner));) {
+      const job = this.#jobs.get(item.id);
+      this.#jobs.delete(item.id);
+      if (item.code) job.reject(fileError(item.code, item.message));
+      else job.resolve(item.value);
+    }
+    if (!this.#jobs.size) {
+      native.fileIdle(this.#owner);
+      this.#drained?.();
+    }
+  };
+
+  get pending() { return this.#jobs.size; }
+
+  start(request) {
+    const opts = fileOptions(request);
+    if (this.#closing) throw fileError('closed', 'File service is shut down');
+    let ticket;
+    try {
+      ticket = native.fileStart(this.#owner, opts, this.#drain);
+    } catch (error) {
+      const parts = /^\[([a-z_]+)\] (.*)$/s.exec(error.message);
+      if (!parts) throw error;
+      throw fileError(parts[1], parts[2]);
+    }
+    const id = native.fileJob(ticket).id;
+    const result = new Promise((resolve, reject) => this.#jobs.set(id, { resolve, reject }));
+    return {
+      id, result,
+      cancel: () => native.fileCancel(ticket),
+      pending: () => native.fileJob(ticket).pending,
+      progress() {
+        const { done, total } = native.fileJob(ticket);
+        return { done, total };
+      },
+    };
+  }
+
+  shutdown(ms = 5000) {
+    if (this.#closing) return this.#closing;
+    if (!Number.isInteger(ms) || ms < 0 || ms > 0x7fffffff) {
+      throw fileError('invalid', 'Expected an integer shutdown budget in milliseconds');
+    }
+    this.#closing = new Promise(resolve => {
+      let timer;
+      const finish = drained => {
+        clearTimeout(timer);
+        this.#drained = undefined;
+        native.fileStop(this.#owner, drained ? undefined : this.#drain);
+        resolve(drained);
+      };
+      if (!this.pending || !ms) finish(!this.pending);
+      else {
+        this.#drained = () => finish(true);
+        timer = setTimeout(() => finish(false), ms);
+      }
+    });
+    return this.#closing;
+  }
+}
+
 // N-API converts arguments before Rust can mark a failed recording. Cancel
 // here too in case the callback catches a conversion error. Fixed signatures
 // avoid allocating an argument array for each primitive.
@@ -280,6 +390,21 @@ KuiWindow.prototype.setView = function setView(tree, window) {
   reportUnknown(this, unknown, unknownTokens);
 };
 
+// An effect can schedule a timer while libuv is already waiting. Wake
+// only the loop driving this surface. A headless Ctx can also stand in
+// for a window in runWindowed tests.
+const retimePump = new WeakMap();
+for (const Surface of [KuiWindow, Ctx]) {
+  for (const name of ['after', 'at', 'nextFrame']) {
+    const schedule = Surface.prototype[name];
+    Surface.prototype[name] = function (...args) {
+      const accepted = schedule.apply(this, args);
+      if (accepted) retimePump.get(this)?.(name === 'nextFrame');
+      return accepted;
+    };
+  }
+}
+
 // `measureText(content, style, maxWidth)`: the text crosses the way a
 // frame's does — one encoded `<text>` element — so the label a view
 // measures is flattened and styled by exactly the code that lowers the one
@@ -341,6 +466,48 @@ KuiWindow.prototype.span = span;
  *  (`setDevtoolsDock('window')`): what `windows()` lists it as, and what
  *  the loop never asks the app to draw. */
 export const DEVTOOLS_WINDOW = 'kui-devtools';
+
+// Function components run immediately. Only the synchronous view can
+// skip their construction. The encoder still sees ordinary JSX and
+// resolves tokens, lazy choices and event messages on every submission.
+let memoScope;
+
+/** Reuse a pure JSX builder's result under one key in the current view.
+ *  Each dependency is compared with Object.is. Include all model, event
+ *  and surface data the builder reads and treat the result as immutable.
+ *  An outer hit skips the entire body, including any nested memo calls. */
+export function memo(key, deps, render) {
+  const scope = memoScope;
+  if (!scope) throw new Error('kui: memo() belongs in a createApp or runWindowed view');
+  if (!(typeof key === 'string' && key.length) && !Number.isSafeInteger(key)) {
+    throw new TypeError('kui: memo key must be a nonempty string or safe integer');
+  }
+  if (!Array.isArray(deps) || typeof render !== 'function') {
+    throw new TypeError('kui: memo(key, deps, render) requires a dependency array and a function');
+  }
+  const next = scope.next ??= new Map();
+  if (next.has(key)) throw new Error(`kui: duplicate memo key ${JSON.stringify(key)} in one scope`);
+  const old = scope.previous?.get(key);
+  if (old && old.deps.length === deps.length && old.deps.every((v, i) => Object.is(v, deps[i]))) {
+    next.set(key, old);
+    return old.tree;
+  }
+  const snapshot = Array.from(deps);
+  const inner = { previous: old?.children };
+  memoScope = inner;
+  try {
+    const tree = render();
+    if (typeof tree?.then === 'function') {
+      // Report the misuse here even if the suspended builder later fails.
+      Promise.resolve(tree).catch(() => {});
+      throw new TypeError('kui: memo render must be synchronous');
+    }
+    next.set(key, { deps: snapshot, tree, children: inner.next });
+    return tree;
+  } finally {
+    memoScope = scope;
+  }
+}
 
 /** A branch built only when it can be shown (ADR 0069): `render()` when
  *  the parent offers the room `needs` names (`{ w, h }`, either or both) —
@@ -567,6 +734,9 @@ function createLoop({ init, update, view, tick, windows, teardown }, opts, surfa
         lastTick = t;
         nextTick = t + every;
       }
+      // A relative timer in update starts at the tick being processed,
+      // even when advance() catches up several ticks before one draw.
+      stamp?.((catchUp ? lastTick : t) / 1000);
       // `every` beside `now`: the cadence this tick fired on, so a model
       // can tell a 16 ms reading from a 1000 ms one (backlog F59).
       const msg = typeof tick.msg === 'function' ? tick.msg(t, every) : tick.msg;
@@ -624,6 +794,7 @@ function createLoop({ init, update, view, tick, windows, teardown }, opts, surfa
   // a window lays out on its own schedule, and its next turn redraws
   // (ADR 0069, decision 15).
   const lowersAtOnce = surface instanceof Ctx;
+  let memos;
   let redrawing = false;
   function draw() {
     dirty = false;
@@ -634,12 +805,27 @@ function createLoop({ init, update, view, tick, windows, teardown }, opts, surfa
     // has none — its view is not one frame's.
     surface.beginFrameCause?.();
     const declared = windows ? windows(model) : undefined;
-    for (const name of open()) {
-      surface.useWindow?.(name);
-      const tree = view(model, name, surface);
-      show(name === 'main' ? withWindows(tree, declared) : tree, name);
+    // Only keys used by the complete, successfully submitted draw survive.
+    // A failed builder or encoder cannot publish a partial cache. Restore
+    // the caller's scope even if another app renders inside this view.
+    const previous = memos;
+    memos = undefined;
+    let next;
+    const outer = memoScope;
+    try {
+      for (const name of open()) {
+        surface.useWindow?.(name);
+        const scope = { previous: previous?.get(name) };
+        memoScope = scope;
+        const tree = view(model, name, surface);
+        show(name === 'main' ? withWindows(tree, declared) : tree, name);
+        if (scope.next) (next ??= new Map()).set(name, scope.next);
+      }
+      memos = next;
+    } finally {
+      memoScope = outer;
+      surface.useWindow?.();
     }
-    surface.useWindow?.();
     if (lowersAtOnce && !redrawing && surface.rerunOwed?.()) {
       redrawing = true;
       try {
@@ -773,6 +959,7 @@ function createLoop({ init, update, view, tick, windows, teardown }, opts, surfa
     teardown() {
       if (tornDown) return;
       tornDown = true;
+      memos = undefined;
       teardown?.(model);
     },
     /** What `update` (and `init`) returned besides the model since the
@@ -1088,7 +1275,22 @@ export function runWindowed(config, opts = {}) {
   const pace = pacer({ busyMs, idleMs: Math.max(opts.idlePumpMs ?? 32, busyMs), quietMs: opts.quietMs ?? 500 });
   app.render();
   return new Promise((resolve, reject) => {
+    let pending;
+    let wakeAt;
+    const park = (delay) => {
+      wakeAt = at() + delay;
+      pending = setTimeout(pump, delay);
+    };
+    retimePump.set(win, (immediate) => {
+      // During a pump the normal scheduling pass below reads fresh deadlines.
+      if (pending === undefined) return;
+      const due = immediate ? 0 : win.nextDeadlineMs();
+      if (due === null || at() + due >= wakeAt) return;
+      clearTimeout(pending);
+      park(Math.max(1, due));
+    });
     const pump = () => {
+      pending = undefined;
       let alive;
       let worked;
       let animating;
@@ -1152,10 +1354,10 @@ export function runWindowed(config, opts = {}) {
       // back where it was.
       let wait = app[BUDGET](busyMs, gap, animating);
       if (due !== null) wait = Math.min(wait, Math.max(1, due));
-      setTimeout(pump, wait);
+      park(wait);
     };
     pump();
-  });
+  }).finally(() => retimePump.delete(win));
 }
 
 /**

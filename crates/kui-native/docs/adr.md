@@ -41,7 +41,7 @@ reference and the task index this crate carries (ADR 0071).
 - [0031 A drop zone is a row, and the files are an event](https://github.com/qxuken/kui/blob/main/docs/adr/0031-a-drop-zone-is-a-row-and-the-files-are-an-event.md)
 - [0032 A devtools tab: a slot for an extension, a lazy subtree for the host](https://github.com/qxuken/kui/blob/main/docs/adr/0032-a-devtools-tab-mounts-a-slot.md)
 - [0033 A table is a column whose cells align](https://github.com/qxuken/kui/blob/main/docs/adr/0033-a-table-is-a-column-whose-cells-align.md)
-- [0034 Stock controls over the roles: checkbox, radio group, switch, slider](https://github.com/qxuken/kui/blob/main/docs/adr/0034-stock-controls-over-the-roles.md)
+- [0034 Built-in controls for checkboxes, radio groups, switches and sliders](https://github.com/qxuken/kui/blob/main/docs/adr/0034-stock-controls-over-the-roles.md)
 - [0035 A rounded background is joined by meeting](https://github.com/qxuken/kui/blob/main/docs/adr/0035-a-rounded-background-is-joined-by-meeting.md)
 - [0036 An event handler gets the window its event came from](https://github.com/qxuken/kui/blob/main/docs/adr/0036-an-event-handler-gets-its-window.md)
 - [0037 A family is named where the text declares it](https://github.com/qxuken/kui/blob/main/docs/adr/0037-a-family-is-named.md)

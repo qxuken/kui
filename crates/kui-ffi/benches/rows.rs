@@ -412,6 +412,42 @@ fn ffi_components_1k_replayed_props_kept(bencher: divan::Bencher) {
     kui_ctx_free(ctx);
 }
 
+// F283: same geometry and properties through the box and image doors.
+// Keep begin and finish in the timing, including storage reclamation.
+#[path = "../tests/support/spec_rows.rs"]
+mod spec_rows;
+use spec_rows::{Rows, Shape};
+
+fn spec_rows_bench(bencher: divan::Bencher, shape: Shape, memo: bool, keyframes: bool) {
+    let rows = Rows::new(shape, keyframes);
+    rows.warm(memo);
+    bencher.bench_local(|| {
+        rows.begin();
+        rows.build(memo);
+        rows.finish();
+    });
+}
+
+#[divan::bench]
+fn spec_rows_plain(bencher: divan::Bencher) {
+    spec_rows_bench(bencher, Shape::Box, false, false);
+}
+
+#[divan::bench]
+fn spec_rows_replay_boxes(bencher: divan::Bencher) {
+    spec_rows_bench(bencher, Shape::Box, true, false);
+}
+
+#[divan::bench]
+fn spec_rows_replay_images(bencher: divan::Bencher) {
+    spec_rows_bench(bencher, Shape::Image, true, false);
+}
+
+#[divan::bench]
+fn spec_rows_replay_keyframes(bencher: divan::Bencher) {
+    spec_rows_bench(bencher, Shape::Box, true, true);
+}
+
 fn main() {
     divan::main();
 }

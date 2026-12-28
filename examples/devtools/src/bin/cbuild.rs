@@ -352,8 +352,9 @@ fn build_and_round(release: bool, run: bool) -> Result<(), String> {
     // anywhere. The rpath is what the host resolves the library's name
     // through — `@rpath/libkui_ffi.dylib`, the soname on ELF (kui-ffi's
     // build.rs sets both) — and it names the uplifted copy in
-    // `target/<profile>/`, which only a root build of kui-ffi writes and
-    // so is always the `runner` one. Before the name was set, rustc's
+    // `target/<profile>/`, which cbuild writes with `runner` enabled.
+    // Building kui-ffi itself without `runner` needs a separate target
+    // directory to keep that copy. Before the name was set, rustc's
     // default named `deps/libkui_ffi.dylib` by absolute path, and any
     // build of a crate depending on kui-ffi without `runner` rewrote that
     // file under the hosts. On Windows the link is against the import

@@ -145,3 +145,27 @@ jobs:
       - name: Build and run the C examples
         if: ${{ !cancelled() && !inputs.http_only }}
         run: cargo xtask cbuild --run
+
+      # Uses the C build's library on a detached NSView. No AX trust prompt.
+      - name: Check AppKit scroll areas and VoiceOver actions
+        if: runner.os == 'macOS' && !inputs.http_only
+        run: |
+          clang -fobjc-arc -framework AppKit -Icrates/kui-ffi/include scripts/ax-scroll-probe.m \
+            -Ltarget/debug -lkui_ffi -Wl,-rpath,"$PWD/target/debug" -o target/ax-scroll-probe
+          target/ax-scroll-probe --require-scroll-area
+
+      # Windows resolves kui_run and kui_run_with as the C hosts start,
+      # even in headless mode. Do not rebuild the DLL between checks.
+      - name: Keep the Windows C hosts runnable after example builds
+        if: runner.os == 'Windows' && !inputs.http_only
+        shell: bash
+        run: |
+          check_hosts() {
+            target/debug/counter.exe --headless
+            target/debug/host.exe --headless target/debug/panel.dll
+          }
+          # Same package set as the combined headless smoke build (W16).
+          cargo build --locked -p kui-ffi -p kui-lua -p kui-native --examples
+          check_hosts
+          cargo run --locked -p kui-lua --example lua_panel -- --headless
+          check_hosts

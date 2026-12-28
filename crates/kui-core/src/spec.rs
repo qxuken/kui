@@ -1038,17 +1038,35 @@ impl NodeSpec {
             access,
             interact,
         } = self;
-        let events = match (events, reuse.events.as_deref_mut()) {
-            (Some(source), Some(target)) => {
-                target.clone_from_reusing(source);
-                reuse.events
-            }
-            (Some(source), None) => Some(source.clone()),
-            (None, _) => None,
-        };
-        reuse.anim.clone_from(anim);
+        // Option<Box<T>>::clone_from reuses the outer allocation. For groups
+        // with owned buffers, restore the inner storage as well.
+        if let (Some(source), Some(target)) = (events, &mut reuse.events) {
+            target.clone_from_reusing(source);
+        } else {
+            reuse.events.clone_from(events);
+        }
+        if let (Some(source), Some(target)) = (anim, &mut reuse.anim) {
+            target.keyframes.clone_from(&source.keyframes);
+            **target = AnimSpec {
+                keyframes: std::mem::take(&mut target.keyframes),
+                ..**source
+            };
+        } else {
+            reuse.anim.clone_from(anim);
+        }
         reuse.access.clone_from(access);
-        reuse.interact.clone_from(interact);
+        if let (Some(source), Some(target)) = (interact, &mut reuse.interact) {
+            target.transform.clone_from(&source.transform);
+            target.when.clone_from(&source.when);
+            **target = InteractSpec {
+                transform: target.transform.take(),
+                when: target.when.take(),
+                gradient: source.gradient.clone(),
+                ..**source
+            };
+        } else {
+            reuse.interact.clone_from(interact);
+        }
         Self {
             layout: *layout,
             style: *style,
@@ -1066,7 +1084,7 @@ impl NodeSpec {
             cursor: *cursor,
             hidden: *hidden,
             track_layout: *track_layout,
-            events,
+            events: reuse.events,
             anim: reuse.anim,
             access: reuse.access,
             interact: reuse.interact,
@@ -1344,6 +1362,10 @@ pub struct EventSpec {
     /// and assistive technology still reach a focusable node in it — it
     /// is the pointer's press alone that stops moving focus.
     pub keep_focus: bool,
+    /// A primary press within this key sink focuses the sink even when
+    /// the press lands on a focusable child. Selection still follows the
+    /// press. Applies only with `on_key` on this node.
+    pub keep_keyboard: bool,
 }
 
 impl Drop for EventSpec {
@@ -1369,6 +1391,7 @@ impl EventSpec {
             scroll_axes,
             scroll_mods,
             keep_focus,
+            keep_keyboard,
         } = source;
         let common = self.handlers.len().min(handlers.len());
         for ((handler, value), (src_handler, src_value)) in self.handlers.iter_mut().zip(handlers) {
@@ -1383,6 +1406,7 @@ impl EventSpec {
         self.scroll_axes = *scroll_axes;
         self.scroll_mods = *scroll_mods;
         self.keep_focus = *keep_focus;
+        self.keep_keyboard = *keep_keyboard;
     }
 
     /// The group as a node that declares none of it — what
@@ -1395,6 +1419,7 @@ impl EventSpec {
         scroll_axes: ScrollAxes::Both,
         scroll_mods: crate::input::KeyMods::NONE,
         keep_focus: false,
+        keep_keyboard: false,
     };
 
     /// The message `handler` was declared with, if it was.
@@ -1645,17 +1670,20 @@ pub struct AccessSpec {
     /// `description` prop sets, and what the `tooltip` prop sets on the way
     /// to drawing the same string.
     pub description: Option<Label>,
-    /// For checkbox / radio / switch roles: the on state.
+    /// The on state of a toggle, checklist item or checkable cell.
     pub checked: bool,
+    /// Distinguishes an explicitly unchecked list item or cell from one
+    /// that has no checkmark. Set by [`NodeSpec::checked`].
+    pub checked_set: bool,
     /// For a checkbox: neither on nor off, like the select-all box over a
     /// list some of whose rows are selected. Wins over `checked`, which it
     /// leaves as it was.
     pub mixed: bool,
-    /// The current one of a set: a `Role::Tab`, a picked `Role::ListItem`,
-    /// the `Role::Link` for the page you are on. A tab reports the state
-    /// either way; a row or a link reports it only where it is set (see
-    /// [`crate::access`]).
+    /// A selected tab, list item or table row, or the current page's link.
+    /// Tabs also report when unselected (see [`crate::access`]).
     pub selected: bool,
+    /// The list or table allows more than one selected row.
+    pub multiselectable: bool,
     /// For a node that shows and hides something: expanded, or collapsed.
     /// None = it does not expand, and says nothing about it.
     pub expanded: Option<bool>,
@@ -1713,6 +1741,12 @@ pub struct AccessSpec {
 }
 
 impl AccessSpec {
+    /// Keep direct `checked = true` declarations working alongside
+    /// `NodeSpec::checked(false)`, which also marks the state present.
+    pub(crate) fn declared_checked(&self) -> Option<bool> {
+        (self.checked_set || self.checked).then_some(self.checked)
+    }
+
     /// The group as a node that declares none of it — what
     /// `NodeSpec`'s accessor hands back when the box is `None`.
     pub const EMPTY: Self = Self {
@@ -1721,8 +1755,10 @@ impl AccessSpec {
         label: None,
         description: None,
         checked: false,
+        checked_set: false,
         mixed: false,
         selected: false,
+        multiselectable: false,
         expanded: None,
         value_now: None,
         value_min: None,
@@ -3238,9 +3274,12 @@ impl NodeSpec {
         self
     }
 
-    /// The on state for a checkbox / radio / switch role.
+    /// The on state for a checkbox, radio or switch. On a list item or
+    /// cell, pass false for an unchecked item and omit for a plain one.
     pub fn checked(mut self, checked: bool) -> Self {
-        self.access_mut().checked = checked;
+        let access = self.access_mut();
+        access.checked = checked;
+        access.checked_set = true;
         self
     }
 
@@ -3250,9 +3289,16 @@ impl NodeSpec {
         self
     }
 
-    /// The current one of a set (see the `selected` field).
+    /// Whether this tab, list item, table row or link is selected.
     pub fn selected(mut self, selected: bool) -> Self {
         self.access_mut().selected = selected;
+        self
+    }
+
+    /// Announce that this list or table allows multiple selected rows.
+    /// Mark each selected row with [`Self::selected`].
+    pub fn multiselectable(mut self) -> Self {
+        self.access_mut().multiselectable = true;
         self
     }
 
@@ -3375,6 +3421,17 @@ impl NodeSpec {
     #[inline]
     pub fn key_sink(self) -> Self {
         self.on_key(Value::Null)
+    }
+
+    /// Focus this key sink on primary presses inside it, including presses
+    /// on clickable children. A terminal pane can receive Space and Enter
+    /// while its grid still handles selection. An editor or a nested key
+    /// sink owns its own keyboard. A toolbar's [`Self::keep_focus`] still
+    /// preserves the previous focus and selection. Requires [`Self::on_key`]
+    /// or [`Self::key_sink`] on this node.
+    pub fn keep_keyboard(mut self) -> Self {
+        self.events_mut().keep_keyboard = true;
+        self
     }
 
     /// Delivers releases to this key sink as well as presses (see the
@@ -4014,7 +4071,7 @@ impl TextStyle {
 }
 
 /// Hand-written so that a group whose box was allocated but left at its
-/// defaults — `.checked(false)` on a fresh spec — equals one whose box was
+/// defaults — `.selected(false)` on a fresh spec — equals one whose box was
 /// never allocated at all. The derived version compared `None` against
 /// `Some(EMPTY)` and called them different, which is a difference the boxing
 /// introduced rather than one a caller declared.
@@ -4126,6 +4183,7 @@ mod size_tests {
                 events.scroll_axes = ScrollAxes::Y;
                 events.scroll_mods = crate::input::KeyMods::NONE.with_shift();
                 events.keep_focus = true;
+                events.keep_keyboard = true;
                 assert_eq!(
                     source.clone_reusing(SpecStorage {
                         events: Some(old),
@@ -4175,7 +4233,8 @@ mod size_tests {
     /// An allocated-but-default group is still equal to no group at all.
     #[test]
     fn an_empty_group_equals_no_group() {
-        assert_eq!(NodeSpec::default().checked(false), NodeSpec::default());
+        assert_eq!(NodeSpec::default().selected(false), NodeSpec::default());
+        assert_ne!(NodeSpec::default().checked(false), NodeSpec::default());
     }
 
     /// A node that declares events pays for the rows it declares, not for a

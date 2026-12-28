@@ -292,6 +292,9 @@ pub(crate) fn spec_of(
     if s.keep_focus != 0 {
         spec.events_mut().keep_focus = true;
     }
+    if s.keep_keyboard != 0 {
+        spec = spec.keep_keyboard();
+    }
     if let Some(tag) = unsafe { s.on_focus.as_ref() } {
         spec = spec.on_focus(tag.0.clone());
     }
@@ -531,8 +534,11 @@ pub(crate) fn spec_of(
     if !s.label.ptr.is_null() && s.label.len > 0 {
         spec = spec.label(kstr(s.label).as_ref());
     }
-    if s.checked != 0 {
-        spec.access_mut().checked = true;
+    if s.checked != 0 || s.checked_set != 0 {
+        spec = spec.checked(s.checked != 0);
+    }
+    if s.multiselectable != 0 {
+        spec = spec.multiselectable();
     }
     if s.selected != 0 {
         spec.access_mut().selected = true;

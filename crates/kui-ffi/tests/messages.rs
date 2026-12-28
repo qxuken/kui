@@ -314,3 +314,31 @@ fn access_queries_only_copy_the_requested_data() {
     assert_eq!(tree.alloc + tree.realloc, 0);
     assert!(one.alloc + one.realloc < 10);
 }
+
+#[path = "support/spec_rows.rs"]
+mod spec_rows;
+
+#[test]
+fn warm_spec_rows_reuse_boxes_names_keyframes_and_transformed_hits() {
+    use spec_rows::{Rows, Shape};
+    let mut clean = true;
+    for (name, shape, memo, keyframes) in [
+        ("plain", Shape::Box, false, false),
+        ("boxes", Shape::Box, true, false),
+        ("images", Shape::Image, true, false),
+        ("keyframes", Shape::Box, true, true),
+    ] {
+        let rows = Rows::new(shape, keyframes);
+        rows.warm(memo);
+        for _ in 0..3 {
+            let (_, begin) = measure(|| rows.begin());
+            let (answer, build) = measure(|| rows.build(memo));
+            let (_, finish) = measure(|| rows.finish());
+            assert_eq!(answer, i32::from(!memo));
+            // Report every case when running this fixture against older code.
+            eprintln!("{name}: begin {begin:?}, build {build:?}, finish {finish:?}");
+            clean &= [begin, build, finish] == [Counts::default(); 3];
+        }
+    }
+    assert!(clean, "warm rows should allocate and free nothing");
+}

@@ -176,7 +176,8 @@ local TONE_BAR: {string:string} = { ok = "ok", warn = "warn", danger = "danger",
 
 local record Shown
   message: string
-  since: number
+  duration: number
+  hovered: boolean
 end
 
 -- How long a toast stays when the host says nothing, in ms.
@@ -200,33 +201,25 @@ function M.toast(c: Ctx, p: P): kui.Node
   local message = str(p.message) or ""
   local role = (tone == "ok" or tone == "warn" or tone == "danger") and tone
     or (tone == "accent" and "accent_text" or (tone == "info" and "focus" or "muted"))
-  -- It goes by itself after `duration` ms (0 keeps it), counted from when
-  -- its message first showed and again from when the pointer leaves it:
-  -- a frame asked for at the deadline, and in that frame a node whose
-  -- first layout raises `dismiss` as its close button would.
+  -- Hover cancels expiry. Leaving starts a fresh duration, as does
+  -- changing the message. An ordinary redraw keeps the same deadline.
   local env = c.env
-  local now = env.now or 0
   local st = ctx.state(c, function(): Shown return {} end)
-  if st.message ~= message or not st.since then st.message, st.since = message, now end
-  local ok, over = pcall(env.is_hovered, "toast")
-  if ok and over then st.since = now end
+  local group = "kit.toast." .. tostring(c.inst)
+  local hovered = env.is_group_hovered(group)
   local ms = (p.duration or TOAST_MS) as number
-  local expire: kui.Node = nil
-  if ms > 0 then
-    local due = st.since + ms / 1000
-    if now >= due then
-      -- A float, out of the row's flow: in it the node took a gap of the
-      -- row's, and on the frame it came (the toast's last, held as it
-      -- leaves) the close button moved 10 px left, then slid.
-      expire = column { key = "expire", float = { anchor = "parent" }, width = 0, height = 0,
-        on_layout = act(c, "toast.expire") }
+  if st.message ~= message or st.duration ~= ms or st.hovered ~= hovered then
+    st.message, st.duration, st.hovered = message, ms, hovered
+    if ms > 0 and not hovered then
+      env.after("expire", ms, act(c, "toast.expire"))
     else
-      env.request_frame_at(due)
+      env.cancel_timer("expire")
     end
   end
   local inline = p.inline == true
   return row(surface(c, {
     key = "toast",
+    hover_group = group,
     -- Its own bottom-right corner on the window's, 16 px in: with `self`
     -- left at its start the toast hung off past the window's corner. In a
     -- `toaster` it is one of a column there, not a float of its own, so
@@ -257,19 +250,18 @@ function M.toast(c: Ctx, p: P): kui.Node
     row { width = "grow", live = "polite", ctx.text(c, message, { wrap = "word" }) },
     -- One action on what just happened (Undo), quiet beside the message.
     str(p.action) and row {
-      key = "action", role = "button", label = str(p.action_name) or str(p.action), height = "$kitCtl", min_width = "fit",
+      key = "action", hover_group = group, role = "button", label = str(p.action_name) or str(p.action), height = "$kitCtl", min_width = "fit",
       pad = { x = 8 }, cross_align = "center", radius = "$kitRadius", hover_bg = ref(c, "raised_hover"),
       pressed_bg = ref(c, "raised_press"), cursor = "pointer", on_click = act(c, "toast.action"),
       ctx.caption(c, str(p.action), { color = ref(c, "fg") }),
     } or nil,
     row {
-      key = "dismiss", role = "button", label = "Dismiss", width = 20, height = 20, main_align = "center",
+      key = "dismiss", hover_group = group, role = "button", label = "Dismiss", width = 20, height = 20, main_align = "center",
       cross_align = "center", radius = "$kitRadius", hover_bg = ref(c, "hover"), cursor = "pointer",
       on_click = act(c, "toast.dismiss"),
       icons.node(c, "x", 12, "muted"),
     },
     },
-    expire,
   }))
 end
 

@@ -41,6 +41,8 @@ members = [
 ]
 
 [patch.crates-io]
+# F274. Keep the AppKit scroll area and VoiceOver actions in both desktop hosts.
+accesskit_macos = { path = "third_party/accesskit/macos" }
 # Use the zbus 6 adapter until AccessKit publishes one. See third_party/accesskit.
 accesskit_unix = { path = "third_party/accesskit/unix" }
 

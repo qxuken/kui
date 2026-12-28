@@ -76,6 +76,16 @@ impl HitWriter {
         self.regions.get_mut(self.written)
     }
 
+    fn turn(&mut self, turn: Option<crate::input::HitTurn>) -> Option<Box<crate::input::HitTurn>> {
+        let turn = turn?;
+        if let Some(mut slot) = self.previous().and_then(|h| h.turn.take()) {
+            *slot = turn;
+            Some(slot)
+        } else {
+            Some(Box::new(turn))
+        }
+    }
+
     fn clone_message(
         &mut self,
         message: &Value,
@@ -292,13 +302,14 @@ impl Core {
             .on_hover()
             .map(|v| hits.clone_message(v, |h| h.hover.take()));
         let drop = self.hit_drop(i, hits);
+        let turn = hits.turn(turn);
         hits.push(HitRegion {
             press_to,
             key: self.tree.keys[i],
             origin: self.tree.origins[i],
             rect,
             clip,
-            turn: turn.map(Box::new),
+            turn,
             shape,
             payload,
             drag,
@@ -348,12 +359,13 @@ impl Core {
             self.edit.line_offset(key, inner_w * scale, &mut sess.fonts)
         };
         let drop = self.hit_drop(i, hits);
+        let turn = hits.turn(turn);
         hits.push(HitRegion {
             key,
             origin: self.tree.origins[i],
             rect,
             clip,
-            turn: turn.map(Box::new),
+            turn,
             // A field's corners round its hit too (ADR 0026).
             shape: if spec.style.radius != crate::display::SQUARE {
                 crate::input::HitShape::Rounded(spec.style.radius)
@@ -820,6 +832,7 @@ impl Core {
         // keeps for them, and for whatever may depart next (backlog C110).
         self.settle_rooms();
         self.replay_finish_frame();
+        self.finish_timers();
         self.submenu_frame_end();
         // An exit named for a removal is for this frame's departures,
         // which `emit_frame` has collected (backlog F136).
@@ -993,7 +1006,9 @@ impl Core {
         if !self.pending_scroll_labels.is_empty() {
             self.resolve_scroll_labels();
         }
-        if !self.reuse_layout() {
+        use super::layout_reuse::Reuse;
+        let reuse = self.reuse_layout();
+        if !matches!(reuse, Reuse::Whole) {
             {
                 let sess = &mut *self.session.state();
                 let mut measure = Measure {
@@ -1003,15 +1018,28 @@ impl Core {
                     edit: &mut self.edit,
                     resources: &sess.resources,
                 };
-                layout::compute(
-                    &mut self.tree,
-                    &mut measure,
-                    &mut self.scroll,
-                    self.viewport,
-                    self.scale,
-                );
+                if let Reuse::Panel(panel) = &reuse {
+                    layout::compute_around(
+                        &mut self.tree,
+                        &mut measure,
+                        &mut self.scroll,
+                        self.viewport,
+                        self.scale,
+                        panel.clone(),
+                    );
+                } else {
+                    layout::compute(
+                        &mut self.tree,
+                        &mut measure,
+                        &mut self.scroll,
+                        self.viewport,
+                        self.scale,
+                    );
+                }
             }
-            self.save_layout();
+            if matches!(reuse, Reuse::Miss) {
+                self.save_layout();
+            }
         }
         // What each node's `when` entries matched, kept for the next
         // frame, and its `query` where that moved (ADR 0069).
@@ -1307,7 +1335,7 @@ impl Core {
     /// ring) at its end — and the hit and scroll regions the
     /// next input is tested against, in the same order.
     fn emit_frame(&mut self, source: FrameSource) {
-        self.paint_cache_on = self.layout_reuse.begin_paint();
+        self.paint_cache_on = self.layout_reuse.begin_paint(&self.tree.pos);
         let scale = self.scale;
         let mut hits = HitWriter {
             regions: std::mem::take(&mut self.interaction.hits),
@@ -2565,7 +2593,7 @@ impl Core {
                 continue;
             }
             // A stop that names no position is the node's own place, 0.
-            let offsets = crate::keyframes::offsets(frames);
+            let offsets = crate::keyframes::short_offsets(frames);
             let Some(track) =
                 crate::keyframes::track(frames, &offsets, [0.0; 4], |k| k.offset_lanes())
             else {

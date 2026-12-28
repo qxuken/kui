@@ -127,11 +127,16 @@ kit.button(ui, {label = "Run", variant = .Primary, on_press = Run{}})
 kui play
 ```
 
-The gallery is carried inside the runner. From a repository checkout,
-`kui run --watch addons/kit/app` opens the same app for editing.
+The gallery is carried inside the runner. Try `kui play kit.table` to
+open a component or `kui play minColumn` for an editable layout.
+**Playground** shows the preview and its Lua source together. Change
+the labels, direction and spacing, then choose **Save main.lua…**
+and select a folder for the reproduction. Run `kui run` there.
+From a repository checkout, `kui run --watch addons/kit/app` opens the
+same gallery for editing.
 
-`app/` is Kit on the `kui` runner (ADR 0064): every component on ten
-pages, Kit's design system on four more, a worker building 100,000 rows
+`app/` is Kit on the `kui` runner (ADR 0064). It includes component
+demos, the playground, four design system pages, a worker building 100,000 rows
 as a channel, live chart and log feeds, and an HTTP server — a living
 reference, and the template for an app of your own (`kui run --watch
 addons/kit/app`, then edit a card). A feed's timer runs only while the

@@ -379,6 +379,9 @@ static int surface(void) {
     check(kui_font_add(ui, junk, sizeof junk) == 0, "garbage is not a font");
     check(kui_font_load_file(ui, KUI_STR("/nonexistent.ttf")) == 0, "missing font file");
     check(kui_font_load_dir(ui, KUI_STR("/nonexistent")) == 0, "missing font dir");
+    KuiValue *loaded_names = NULL;
+    check(kui_font_load_dir_with_families(ui, KUI_STR("/nonexistent"), &loaded_names) == 0 &&
+          !loaded_names, "missing font dir has no family list");
     check(kui_font_reload_system(ui) == 0, "a rescan with nothing installed since finds nothing");
     {
         uint64_t fb[1] = {kui_font_add_system(ui, KUI_STR("Menlo"))};
@@ -396,6 +399,26 @@ static int surface(void) {
     check(k.image != 0, "kui_image_add");
     k.sound = kui_sound_add(ui, junk, sizeof junk);
     check(k.sound != 0, "kui_sound_add");
+
+    {
+        KuiCtx *clock = kui_ctx_new();
+        kui_set_time(clock, 1.0);
+        check(kui_timer_after(clock, KUI_STR("fire"), 250, kui_value_str(KUI_STR("old")))
+              && kui_next_frame_at(clock) == 1.25, "timer delay is in milliseconds");
+        check(kui_timer_at(clock, KUI_STR("fire"), 1.5, kui_value_str(KUI_STR("new")))
+              && kui_next_frame_at(clock) == 1.5, "replacing a timer moves its deadline");
+        check(kui_timer_next_frame(clock, KUI_STR("skip"), kui_value_str(KUI_STR("skip")))
+              && kui_timer_cancel(clock, KUI_STR("skip")), "cancel a next-frame timer");
+        kui_set_time(clock, 1.5);
+        kui_frame_begin(clock, 320, 240, 1);
+        kui_frame_finish(clock);
+        KuiEvent timer = KUI_EVENT_INIT;
+        KuiStr msg;
+        check(kui_poll_event(clock, &timer) && ev_is(&timer, "timer")
+              && kui_event_message(&timer, &msg) && kui_str_eq(msg, "new")
+              && !kui_poll_event(clock, &timer), "only the replacement fires");
+        kui_ctx_free(clock);
+    }
 
     /* Two frames on a clock: the second leaves the keyframes mid-flight. */
     kui_set_time(ui, 0.0);
@@ -570,6 +593,12 @@ static int surface(void) {
     {
         KuiValue *props = kui_value_map();
         kui_value_map_set(props, KUI_STR("on_press"), kui_value_str(KUI_STR("pressed")));
+        check(kui_slot_contributors(ui, KUI_STR("surface.toolbar")) == 0,
+              "an empty slot needs no wrapper");
+        check(!kui_ctx_share_extension(ui, KUI_STR("missing"), KUI_STR("other"), NULL, 0, NULL, 0),
+              "a missing script cannot be shared");
+        check(!kui_ctx_set_contributions(ui, KUI_STR("missing"), NULL, 0),
+              "a missing provider cannot be refreshed");
         check(kui_slot(ui, KUI_STR("surface.toolbar"), props) == 0,
               "kui_slot with nothing contributing answers 0");
         kui_value_free(props);
@@ -690,6 +719,8 @@ static int surface(void) {
      * would on Linux, where AT-SPI takes none), and a detach with nothing
      * attached leaves the reading alone. */
     check(!kui_access_attach(NULL, NULL), "kui_access_attach refuses a NULL context");
+    kui_access_window_state(ui, -12, 20, 800, 600, true);
+    kui_access_set_waker(ui, NULL, NULL);
     kui_access_detach(ui);
 
     /* Audio without a device: commands queue for the host to apply. */
@@ -2224,7 +2255,40 @@ static int surface(void) {
  * so C and Rust and JavaScript can print the same thing.
  */
 
+static void file_jobs(void) {
+    const uint8_t bytes[] = {0, 255, 42};
+    KuiChannel *ch = kui_channel_bytes(bytes, sizeof bytes);
+    size_t len = 0;
+    const uint8_t *view = kui_channel_get_bytes(ch, &len);
+    check(view && len == sizeof bytes && !memcmp(view, bytes, len), "binary channel");
+    kui_channel_free(ch);
+
+    KuiFiles *files = kui_files_new(NULL);
+    KuiValue *request = kui_value_map(), *result = NULL;
+    kui_value_map_set(request, KUI_STR("op"), kui_value_str(KUI_STR("stat")));
+    kui_value_map_set(request, KUI_STR("path"), kui_value_str(KUI_STR(".")));
+    uint64_t id = kui_files_start(files, request, NULL, &result);
+    check(id && !result, "accepted stat");
+    bool cancelled = kui_files_cancel(files, id);
+    check(kui_files_shutdown(files, 5000), "drained file service");
+    uint64_t done, total;
+    check(kui_files_progress(files, id, &done, &total) && !done && !total, "stat progress");
+    check(kui_files_poll(files, &result, &ch) == id && !ch, "one stat reply");
+    KuiStr text;
+    check(kui_value_as_str(kui_value_get(result, KUI_STR(cancelled ? "code" : "kind")), &text)
+          && kui_str_eq(text, cancelled ? "cancelled" : "dir"), "stat or cancellation");
+    kui_value_free(result);
+    check(!kui_files_start(files, request, NULL, &result)
+          && kui_value_as_str(kui_value_get(result, KUI_STR("code")), &text)
+          && kui_str_eq(text, "closed"), "post-shutdown rejection");
+    kui_value_free(result);
+    check(!kui_files_poll(files, &result, &ch) && !result && !ch, "no duplicate or rejected reply");
+    kui_value_free(request);
+    kui_files_free(files);
+}
+
 int main(void) {
     if (!abi_ok()) return 1;
+    file_jobs();
     return surface();
 }

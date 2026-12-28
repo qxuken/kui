@@ -166,8 +166,17 @@ pub fn parse_with(
 /// Every stop's position: declared `at`s kept, the rest spread evenly
 /// between the nearest declared neighbours (0 and 1 at the ends).
 pub fn offsets(frames: &[Keyframe]) -> Vec<f32> {
+    short_offsets(frames).into_vec()
+}
+
+// The common two-stop cycle fits with room for the two implicit endpoints.
+// Long tracks spill only for the slots they actually animate.
+pub(crate) type Stops = smallvec::SmallVec<[(f32, [f32; 4]); 4]>;
+
+pub(crate) fn short_offsets(frames: &[Keyframe]) -> smallvec::SmallVec<[f32; 4]> {
     let n = frames.len();
-    let mut out: Vec<f32> = frames.iter().map(|f| f.at.unwrap_or(f32::NAN)).collect();
+    let mut out: smallvec::SmallVec<[f32; 4]> =
+        frames.iter().map(|f| f.at.unwrap_or(f32::NAN)).collect();
     if n == 0 {
         return out;
     }
@@ -210,8 +219,8 @@ pub(crate) fn track(
     offsets: &[f32],
     base: [f32; 4],
     pick: impl Fn(&Keyframe) -> Option<[f32; 4]>,
-) -> Option<Vec<(f32, [f32; 4])>> {
-    let mut out: Vec<(f32, [f32; 4])> = Vec::with_capacity(frames.len() + 2);
+) -> Option<Stops> {
+    let mut out = Stops::new();
     for (f, &at) in frames.iter().zip(offsets) {
         if let Some(v) = pick(f) {
             out.push((at, v));
@@ -274,8 +283,26 @@ mod tests {
         let f = [Keyframe::default().at(0.5).radius(8.0)];
         let o = offsets(&f);
         let t = track(&f, &o, [2.0; 4], |k| k.radius.map(|r| [r; 4])).unwrap();
-        assert_eq!(t, vec![(0.0, [2.0; 4]), (0.5, [8.0; 4]), (1.0, [2.0; 4])]);
+        assert_eq!(
+            t.as_slice(),
+            &[(0.0, [2.0; 4]), (0.5, [8.0; 4]), (1.0, [2.0; 4])]
+        );
         assert!(track(&f, &o, [0.0; 4], |k| k.bg.map(|_| [0.0; 4])).is_none());
+    }
+
+    #[test]
+    fn a_long_track_spills_without_losing_its_implicit_endpoints() {
+        let frames: Vec<_> = (1..=8)
+            .map(|i| Keyframe::default().at(i as f32 / 10.).radius(i as f32))
+            .collect();
+        let offsets = short_offsets(&frames);
+        let stops = track(&frames, &offsets, [9.; 4], |k| k.radius.map(|r| [r; 4])).unwrap();
+        assert_eq!(stops.len(), 10);
+        assert_eq!(stops[0], (0., [9.; 4]));
+        assert_eq!(stops[9], (1., [9.; 4]));
+        for (i, stop) in stops.iter().enumerate().take(9).skip(1) {
+            assert_eq!(*stop, (i as f32 / 10., [i as f32; 4]));
+        }
     }
 
     #[test]

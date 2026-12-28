@@ -197,6 +197,7 @@ mod canvas;
 mod channel;
 mod convert;
 mod dialogs;
+mod files;
 mod focus;
 mod frame;
 mod input;
@@ -219,6 +220,7 @@ pub use access::*;
 pub use canvas::*;
 pub use channel::*;
 pub use dialogs::*;
+pub use files::*;
 pub use focus::*;
 pub use frame::*;
 pub use input::*;
@@ -1036,6 +1038,60 @@ pub extern "C" fn kui_next_frame_at(ptr: *mut KuiCtx) -> f64 {
         unsafe { ctx(ptr) }
             .and_then(|c| c.core().next_frame_at())
             .unwrap_or(f64::INFINITY)
+    })
+}
+
+// Take ownership even when the context, id or deadline is invalid.
+fn schedule_timer(
+    ptr: *mut KuiCtx,
+    id: KuiStr,
+    message: *mut KuiValue,
+    schedule: impl FnOnce(&mut Core, &str, Value) -> bool,
+) -> bool {
+    guard(false, || {
+        let Some(message) = take_msg(message) else {
+            return false;
+        };
+        let Some(c) = (unsafe { ctx(ptr) }) else {
+            return false;
+        };
+        schedule(c.core(), &kstr(id), message)
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn kui_timer_after(
+    ptr: *mut KuiCtx,
+    id: KuiStr,
+    ms: f64,
+    message: *mut KuiValue,
+) -> bool {
+    schedule_timer(ptr, id, message, |core, id, msg| core.after(id, ms, msg))
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn kui_timer_at(
+    ptr: *mut KuiCtx,
+    id: KuiStr,
+    seconds: f64,
+    message: *mut KuiValue,
+) -> bool {
+    schedule_timer(ptr, id, message, |core, id, msg| core.at(id, seconds, msg))
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn kui_timer_next_frame(
+    ptr: *mut KuiCtx,
+    id: KuiStr,
+    message: *mut KuiValue,
+) -> bool {
+    schedule_timer(ptr, id, message, Core::next_frame)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn kui_timer_cancel(ptr: *mut KuiCtx, id: KuiStr) -> bool {
+    guard(false, || {
+        unsafe { ctx(ptr) }.is_some_and(|c| c.core().cancel_timer(&kstr(id)))
     })
 }
 

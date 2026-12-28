@@ -480,3 +480,18 @@ the control, Tab after it is the ring's own, from the control; ADR 0011's
 `crates/kui-core/tests/keys.rs` (a stop pressed has the keyboard and the
 sink its chords; a `keepFocus` surface leaves it on the sink; dead space
 gives it the sink) and `tests/key_bubbling.rs`.
+
+## Amendment for selectable panes (F214, 2026-12-28)
+
+An `onKey` sink can opt into `keepKeyboard` to take keyboard focus on a
+primary press inside it, even on a clickable descendant. A terminal can
+therefore receive Space and Enter while its grid handles selection. A
+press still clears a previous selection or starts a drag as usual. The
+nearest sink decides, editors keep their caret, and Tab traversal stays
+unchanged. Use `keepFocus` on a toolbar when both the existing focus and
+the selection must survive the press.
+
+Rust uses `.keep_keyboard()`, JSX uses `keepKeyboard`, and Lua, C and Odin
+use `keep_keyboard`. C and Odin hosts must recompile against the current
+header (the field was added in ABI 44). A zeroed field retains the default
+behaviour from decision 9.

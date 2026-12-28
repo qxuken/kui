@@ -240,6 +240,28 @@ fn a_value_waits_for_the_composition_and_lands_at_its_commit() {
     assert_eq!(text(&core, key), "");
 }
 
+/// A press can end composition without a commit (backlog FZ20).
+#[test]
+fn a_press_releases_the_value_held_during_composition() {
+    let mut core = Core::new();
+    let o = opts();
+    let key = frame(&mut core, "a", &o);
+    core.edit.set_selection(key, (0, 0), (0, 1));
+    core.handle_input(InputEvent::Preedit("か".into(), None));
+    frame(&mut core, "!", &o);
+    assert_eq!(core.edit.preedit(key), Some("か"));
+    assert_eq!(text(&core, key), "");
+
+    core.handle_input(InputEvent::CursorMoved(kui_core::Vec2::new(10.0, 200.0)));
+    core.handle_input(InputEvent::MouseDown {
+        button: kui_core::MouseButton::Primary,
+        clicks: 1,
+    });
+    assert_eq!(core.edit.preedit(key), None);
+    frame(&mut core, "!", &o);
+    assert_eq!(text(&core, key), "!");
+}
+
 /// A commit, then a composition begun before the next frame — what
 /// continuous typing through an input method is — then the composition
 /// abandoned: the value the model declared for the commit lands on the
@@ -540,6 +562,45 @@ fn a_composition_over_a_selection_says_the_selection_went() {
     // A composition with nothing selected changes no committed text.
     let heard = changes(core.handle_input(InputEvent::Preedit("か".into(), None)));
     assert!(heard.is_empty(), "{heard:?}");
+}
+
+#[test]
+fn marking_the_existing_word_keeps_hardware_input_at_the_ime_caret() {
+    let mut core = Core::new();
+    let key = frame(&mut core, "", &opts());
+    type_str(&mut core, "a");
+    // Android's Latin IME marks the word again after each hardware key.
+    for (word, next) in [("a", "b"), ("ab", "c"), ("abc", "d")] {
+        core.edit.set_selection(key, (0, 0), (0, word.len()));
+        core.preview_ime_replacement(key, word, Some((word.len(), word.len())));
+        type_str(&mut core, next);
+        assert_eq!(text(&core, key), format!("{word}{next}"));
+    }
+    core.edit.set_selection(key, (0, 0), (0, 4));
+    core.preview_ime_replacement(key, "abcd", Some((2, 2)));
+    press(&mut core, EditKey::Backspace);
+    assert_eq!(text(&core, key), "acd");
+    assert_eq!(caret(&core, key), (1, None));
+}
+
+#[test]
+fn cancelling_an_unchanged_ime_word_keeps_the_latest_caret() {
+    let mut core = Core::new();
+    let key = frame(&mut core, "say 日本 now", &opts());
+    core.edit.set_selection(key, (0, 4), (0, 10));
+    core.preview_ime_replacement(key, "日本", Some((6, 6)));
+    core.preview_ime_replacement(key, "日本", Some((3, 3)));
+    core.handle_input(InputEvent::Preedit(String::new(), None));
+    assert_eq!(caret(&core, key), (7, None));
+    assert_eq!(core.edit.preedit(key), None);
+    assert_eq!(core.edit.history(key), (false, false));
+
+    core.edit.set_selection(key, (0, 4), (0, 10));
+    core.preview_ime_replacement(key, "にほん", None);
+    core.handle_input(InputEvent::Preedit(String::new(), None));
+    assert_eq!(text(&core, key), "say 日本 now");
+    assert_eq!(caret(&core, key), (4, None));
+    assert_eq!(core.edit.history(key), (false, false));
 }
 
 #[test]

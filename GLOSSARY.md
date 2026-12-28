@@ -102,13 +102,19 @@ The word a host loads an extension under, which fronts every component
 name it provides: `fs` in `fs/panel`.
 _Avoid_: prefix, scope
 
+**Built-in control**:
+A control the core draws directly, such as a button, checkbox or slider.
+Every binding can place it without loading an extension. Rust exposes
+these controls through `widgets::` ([ADR 0034](docs/adr/0034-stock-controls-over-the-roles.md)).
+_Avoid_: stock control, component
+
 **Component**:
 Something an extension provides by name and a view places with
 `component("ns/name", props, children)`, as often as it likes. Its
 `on_*` props are the messages its events arrive as. An extension's
 `view` is its component `root`.
 _Avoid_: slot (since ADR 0067 that is a place many extensions append
-to), widget (that is what the core draws)
+to), built-in control
 
 **Slot**:
 A place a view declares by name (`slot("app.toolbar", props)`) where every

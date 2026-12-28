@@ -1,7 +1,6 @@
 # Status / next
 
-What v0 does not do, by area, with the ADR or backlog entry each limit
-belongs to.
+What v0 supports and where its limits are, by area.
 
 **Paint.** Fill, border, four radii, group opacity and one outer drop shadow
 per node ([ADR 0005](adr/0005-the-paint-vocabulary.md)), and one stroke
@@ -47,18 +46,29 @@ click is a button to a screen reader, so name it. A photo drawn smaller
 than it is is drawn from a level the core halves it to
 ([ADR 0044](adr/0044-an-image-drawn-smaller-is-drawn-from-a-level.md)),
 one level per quad and no trilinear blend, so a size animated across a
-power of two steps in sharpness there. A raster the app made — a frame of video, a plot, a
-page — is an `image` whose pixels it replaces; there is no drawing-command
-canvas and no callback over the GPU. A faded subtree is drawn as one
-picture and faded once (ADR 0056); a float under it fades on its own, and a
-host renderer that has not asked for groups fades each quad. There is no z-index: floats stack in the order they open, siblings in tree
+power of two steps in sharpness there.
+
+**Canvas and images.** [A canvas](book/src/canvas.md) paints recorded
+drawings in order in one clipped layout and input node. Each drawing is
+immutable. A chart can keep its grid and trace while replacing its cursor
+layer. The app handles picking individual shapes within that node. Use
+separate controls for independent focus and accessibility. For a video
+frame, page or plot already in RGBA pixels, keep an `image` and replace
+its pixels with `update_image`. Neither path exposes a GPU callback.
+
+**Compositing.** A float under a faded subtree fades on its own, and a
+host renderer that has not asked for groups fades each quad. There is
+no z-index: floats stack in the order they open, siblings in tree
 order, `overSiblings` puts one sibling over the rest, and `floatsInOrder`
 stacks the floats under a node in tree order, as a drawing's items.
-A fragment is one draw call of its own, so a hundred of them is about 0.7% of
-a 120 Hz frame and ten thousand is the wrong tool; it cannot read what is
-behind it (a `backdropBlur` box drawn over it can blur it), sample anything
-but its own parameters, run a second pass, or hit-test per pixel — its edge is its box, like everything
-else here.
+
+The [wgpu renderer](../crates/kui-wgpu/src/lib.rs) batches compatible quads
+in paint order. Each custom fragment has its own draw and may
+[sample one image](../crates/kui-core/tests/images.rs) with `kui_sample(uv)`
+or `kui_sample_nearest(uv)`. It cannot read the scene behind it, run a
+second pass or hit-test per pixel. Its hit target is the box. A separate
+`backdropBlur` box can blur the scene behind it.
+
 A frame can be read back as pixels (`capture`,
 [ADR 0054](adr/0054-a-frame-is-drawn-again-to-be-read.md)) by drawing it
 again on a device with no window, so a capture is what the window shows
@@ -89,19 +99,18 @@ two facts the OS reports — the appearance picks a base, the accent recolours
 the family that comes off it
 ([ADR 0019](adr/0019-a-theme-derived-from-appearance-and-accent.md), and
 the Theme table in [docs/props.md](props.md) for every role and its value
-on both bases). The core still acts on the appearance exactly as much as it
-did before, which is not at all; the **widgets** do, so a button, a context
-menu, a tooltip, a field, the scrollbars, the focus ring and a `<text>` with no
-`color` all follow the OS without an app writing a line about it. `ui.theme()`
+on both bases). Stock widgets, scrollbars and the focus ring use the theme.
+For text, an explicit `color` wins. Otherwise the nearest `textColor`
+(`NodeSpec::text_color` in Rust) supplies the colour, falling back to the
+theme's `fg`. A [`when` rule](../crates/kui-core/tests/when.rs) can change
+the inherited colour, for example when a row is hovered. `ui.theme()`
 in Rust, `env.theme` in Lua, `ctx.theme()` in Node, `kui_theme` in C — the
 same twenty-three roles, generated from one table. Three sources, defaulting
 to the OS for both facts: follow it, follow its light/dark with an accent of
 your own (`set_accent`), or pin a palette that follows nothing (`set_theme`).
 An unknown appearance takes the dark base, which is exactly what kui painted
-before there were themes — so a host that reports nothing sees no change. What
-this is **not** is a cascade: there is no inherited colour, no `var()`, no
-numbered ramp. A role is read off `ui` and put in a `bg`, and an app's own
-non-role colours — a highlighter's keywords, a chart's series — stay the app's.
+before there were themes. An app can still set its own colours for a
+highlighter's keywords or a chart's series.
 
 **Metrics.** The palette's other axis: the sizes the stock widgets are built
 from — a button's padding and text, every stock surface's radius, a menu's
@@ -244,13 +253,12 @@ press outside it or Escape is the same `dismiss` a `modal` node gets and
 closes nothing: the app stops declaring the window.
 
 **A popup is the exception, not the default.** It costs an OS surface, a
-swapchain, a `Core` and an accessibility adapter, where a float costs one
-tree and one draw call — so a dropdown, a tooltip and a context menu stay
+swapchain, a `Core` and an accessibility adapter. A float uses the existing
+window's tree and display list. Dropdowns, tooltips and drawn menus can stay
 in-window (`FloatConfig::fit` flips across the anchor and clamps what still
-overflows, a `modal` float takes the dismiss) until they provably do not
-fit. The three cases that do not are what the kind exists for: a list
-taller than the window, a menu near an edge with nowhere in-window to sit,
-and a panel the user wants beside the app.
+overflows, a `modal` float takes the dismiss). Use a popup for a list
+taller than the window, a menu near an edge with nowhere in-window to sit
+or a panel the user wants beside the app.
 
 A window can be **translucent** (`Launcher::backdrop`, backlog F126), by
 effect: the desktop as it is, a live blur of what is behind it, or the
@@ -268,8 +276,16 @@ F129): kui-wgpu draws such a frame offscreen and blurs the region under
 the box at reduced resolution; a renderer that cannot read its frame back
 draws the box unblurred, and the radius does not tween.
 
-There is no window **position** an app can declare or read, no app-modal
-window (decision 10 keeps modality per window), and no native menu bar.
+**Menus.** The [native runner](../crates/kui-native/src/menus.rs) uses
+the macOS application menu bar when available, choosing the focused
+window's declaration or the first window with one. Other platforms draw
+the same declaration in the window. A host can request the drawn bar
+with `Core::set_native_menu_bar(false)`. Native context menus have a
+separate switch, `Core::set_native_menus`. See the
+[menu bar example](../examples/rust/widgets/menu_bar.rs).
+
+There is no window **position** an app can declare or read and no app-modal
+window (decision 10 keeps modality per window).
 Non-activating is a request, not a guarantee: on macOS a window that is
 ordered front becomes key, so the runner hands the keyboard straight back
 to the owner — the owner's `focused` stays true, but the popup does hold

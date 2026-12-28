@@ -49,7 +49,7 @@ use crate::geom::{Rect, Size, Vec2};
 use crate::key::Key;
 use crate::line::Stroke;
 use crate::runtime::{Core, FillAnswer};
-use crate::slot::{Children, Fill, Instance};
+use crate::slot::{Children, Contribution, Fill, Instance};
 use crate::spec::{NodeSpec, TextStyle};
 use crate::text::Span;
 use crate::tree::OriginId;
@@ -260,6 +260,36 @@ impl<'a> Ui<'a> {
         }
     }
 
+    /// Register another namespace over a loaded interpreter, with its own
+    /// components and initial contributions. See [`crate::Extensions::share_extension`].
+    pub fn share_extension(
+        &mut self,
+        source: &str,
+        namespace: &str,
+        components: Vec<String>,
+        contributions: Vec<Contribution>,
+    ) -> Result<OriginId, String> {
+        self.core.taint_kept("it shared an extension");
+        self.filler
+            .as_deref_mut()
+            .ok_or_else(|| format!("cannot share `{source}` without an extension list"))?
+            .share_extension(source, namespace, components, contributions)
+    }
+
+    /// Replace a loaded extension's slot contributions for subsequent
+    /// placements. See [`crate::Extensions::set_contributions`].
+    pub fn set_contributions(
+        &mut self,
+        namespace: &str,
+        contributions: Vec<Contribution>,
+    ) -> Result<(), String> {
+        self.core.taint_kept("it set slot contributions");
+        self.filler
+            .as_deref_mut()
+            .ok_or_else(|| format!("cannot update `{namespace}` without an extension list"))?
+            .set_contributions(namespace, contributions)
+    }
+
     /// Runs `f` as the fill of `slot` under `origin`: nodes it opens are
     /// tagged with the origin, keyed under the slot's key, and closed
     /// for it if it leaves any open. What a `Fill` implementation calls
@@ -412,7 +442,8 @@ impl<'a> Ui<'a> {
         // not kept, nothing inside is kept either.
         let can_keep = self.core.keeping() || !self.core.recording_busy();
         let found = if can_keep {
-            self.core.take_replayable_instance(key, deps, false)
+            self.core
+                .take_replayable_instance(key, deps, false, self.filler.as_deref())
         } else {
             Err((
                 FillAnswer::NotKept,
@@ -448,7 +479,7 @@ impl<'a> Ui<'a> {
     }
 
     fn memo_push(&mut self, key: Key, mut kept: crate::runtime::replay::Kept) {
-        self.core.note_layout_replay();
+        let start = self.core.tree.len();
         let scope = self.core.memo_enter(key, None);
         let mut ops = kept.take_ops();
         for op in &mut ops {
@@ -456,13 +487,27 @@ impl<'a> Ui<'a> {
         }
         kept.put_ops(ops);
         self.core.keep_again(kept);
+        self.core.note_layout_replay(start);
         self.core.memo_leave(scope, false);
+    }
+
+    /// Count the components [`Self::slot`] would ask for without placing
+    /// anything. Check this before opening a wrapper that would otherwise
+    /// leave a gap when the slot is empty.
+    pub fn slot_contributors(&self, name: &str) -> usize {
+        let count = self
+            .filler
+            .as_deref()
+            .map_or(0, |f| f.slot_contributors(name));
+        self.core
+            .note_read(|| crate::runtime::replay::Read::SlotContributors(name.into(), count));
+        count
     }
 
     /// A contribution slot (ADR 0067): every component the loaded
     /// extensions contribute to `name` is placed here, as siblings in the
-    /// current container — no wrapper; wrap the slot for a box — in load
-    /// order and then each contribution's `order`. Each gets `props`, and
+    /// current container, by `order` with ties in load order. Wrap the
+    /// slot for a box. Each gets `props`, and
     /// its instance's `slot` says where it is. `name` is any string, by
     /// the convention `owner.place` (`app.toolbar`), never read as a
     /// namespace. Each contribution is an instance keyed by the slot (its
@@ -470,7 +515,12 @@ impl<'a> Ui<'a> {
     /// a plugin leaves the others' keys, focus and scroll where they were;
     /// each is kept and replayed on its own. Its events arrive as the
     /// messages `props` declares, with `from` naming the provider. Answers
-    /// how many were placed; an empty slot is silent.
+    /// how many were placed. An empty slot is silent.
+    ///
+    /// For conditional UI inside a memo or a kept component, branch on
+    /// [`Self::slot_contributors`] before placement. It tracks changes
+    /// to the count. Replay refreshes the slot itself without rerunning
+    /// surrounding code that tested this method's return value.
     ///
     /// ```rust,ignore
     /// ui.slot("app.toolbar", &Value::map([("onRun", Msg::Run.into())]));
@@ -683,7 +733,10 @@ impl<'a> Ui<'a> {
                 .as_deref_mut()
                 .is_some_and(|f| f.placed(name, key, props, placer, slot_now));
             let replayed = if !fresh && !keeping {
-                match self.core.take_replayable_instance(key, props, heard) {
+                match self
+                    .core
+                    .take_replayable_instance(key, props, heard, self.filler.as_deref())
+                {
                     Ok(kept) => {
                         let filler = self.filler.as_deref_mut().map(shorter_fill);
                         self.core.replay_instance(&slot, kept, filler, &mut placed);
@@ -711,7 +764,10 @@ impl<'a> Ui<'a> {
         } else if let Some(filler) = self.filler.as_deref_mut() {
             let heard = filler.placed(name, key, props, placer, slot_now);
             if !fresh && !keeping {
-                match self.core.take_replayable_instance(key, props, heard) {
+                match self
+                    .core
+                    .take_replayable_instance(key, props, heard, Some(filler))
+                {
                     Ok(kept) => {
                         self.core
                             .replay_instance(&slot, kept, Some(filler), &mut placed);
@@ -1025,6 +1081,27 @@ impl<'a> Ui<'a> {
     /// a toast's expiry, with no thread and nothing owed in between.
     pub fn request_frame_at(&mut self, at: f64) {
         self.core.request_frame_at(at);
+    }
+
+    /// Schedule a one-shot message after `ms` milliseconds. See [`Core::after`].
+    /// A replay keeps the deadline. Unmounting the instance cancels it.
+    pub fn after(&mut self, id: &str, ms: f64, message: Value) -> bool {
+        self.core.after(id, ms, message)
+    }
+
+    /// Schedule at a frame-clock time in seconds. See [`Core::at`].
+    pub fn at(&mut self, id: &str, at: f64, message: Value) -> bool {
+        self.core.at(id, at, message)
+    }
+
+    /// Schedule for the following frame. See [`Core::next_frame`].
+    pub fn next_frame(&mut self, id: &str, message: Value) -> bool {
+        self.core.next_frame(id, message)
+    }
+
+    /// Cancel this instance's named timer. See [`Core::cancel_timer`].
+    pub fn cancel_timer(&mut self, id: &str) -> bool {
+        self.core.cancel_timer(id)
     }
 
     /// Asks for this frame, once drawn, written to `path` as a picture

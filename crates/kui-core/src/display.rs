@@ -145,9 +145,9 @@ pub enum QuadKind {
     /// one — and `uv[0]` the begin marker's index. `clip` is the entry
     /// that clips nothing: what the group drew was clipped as it was drawn.
     GroupEnd,
-    /// An instanced drawing. The marker covers the canvas and uv[0]
-    /// indexes DisplayList::sprite_draws. With uv[3] set, uv[1..3] holds
-    /// the logical canvas origin as f32 bits for exact fractional scaling.
+    /// An instanced drawing. The marker covers the canvas and `uv[0]`
+    /// indexes [`DisplayList::sprite_draws`]. With `uv[3]` set, `uv[1..3]`
+    /// holds the logical canvas origin as `f32` bits for exact fractional scaling.
     /// Requires a sprite-aware backend.
     Sprites,
 }

@@ -337,7 +337,7 @@ pub fn book(check: bool) -> Result<()> {
         ),
         (
             "widgets",
-            "One element or one stock widget, in every state it has.",
+            "One element or one built-in control, in every state it has.",
         ),
         (
             "features",

@@ -46,12 +46,14 @@ fn main() {
         println!("cargo:rerun-if-changed={}", path.display());
         let mut text = read(path);
         if name.starts_with("book/") {
-            text = expand_includes(&text, path.parent().unwrap());
+            text = expand_includes(&link_examples(&text), path.parent().unwrap());
         }
         // howto.md links the book's contents where the repository keeps
         // them; the bundle keeps the chapters under `book/`.
         let text = if name == "howto.md" {
-            text.replace("](book/src/", "](book/")
+            source_links(&text.replace("](book/src/", "](book/"), "../")
+        } else if name.starts_with("adr/") {
+            source_links(&text.replace("](../book/src/", "](../book/"), "../../")
         } else {
             text
         };
@@ -65,6 +67,44 @@ fn main() {
     let out = PathBuf::from(std::env::var("OUT_DIR").unwrap()).join("docs.bin.gz");
     std::fs::write(&out, gz.finish().unwrap()).unwrap();
     bundle_gallery(&root);
+}
+
+// The source tree and changelog are outside the CLI bundle.
+fn source_links(text: &str, prefix: &str) -> String {
+    let repo = env!("CARGO_PKG_REPOSITORY");
+    let mut text = text.to_owned();
+    for dir in ["packages/lua", "addons/kit", "crates/kui-dx11"] {
+        text = text.replace(
+            &format!("]({prefix}{dir})"),
+            &format!("]({repo}/tree/main/{dir})"),
+        );
+    }
+    text.replace(&format!("]({prefix}"), &format!("]({repo}/blob/main/"))
+}
+
+/// The interactive Examples part stays on the book site (ADR 0071).
+/// Rewrite links before expanding includes so code samples stay verbatim.
+fn link_examples(chapter: &str) -> String {
+    let chapter = chapter.replace(
+        "href=\"live/",
+        concat!("href=\"", env!("CARGO_PKG_HOMEPAGE"), "/live/"),
+    );
+    let mut parts = chapter.split("](examples/");
+    let mut out = String::from(parts.next().unwrap());
+    for part in parts {
+        if let Some(end) = part.find([')', '#', '?'])
+            && let Some(page) = part[..end].strip_suffix(".md")
+        {
+            out.push_str(concat!("](", env!("CARGO_PKG_HOMEPAGE"), "/examples/"));
+            out.push_str(page);
+            out.push_str(".html");
+            out.push_str(&part[end..]);
+        } else {
+            out.push_str("](examples/");
+            out.push_str(part);
+        }
+    }
+    out
 }
 
 /// Kit's gallery, the same app `kui play` and `kui run addons/kit/app` open.

@@ -194,3 +194,125 @@ date: 2026-09-28
   it may also be, asked like any other, and otherwise passed. The
   latch keeps the modifiers with the targets. Pinned by
   `tests/scroll_mods.rs`.
+
+## Embedded GLFW and SDL3 hosts (F272, 2026-12-28)
+
+The [generated GLFW](../../crates/kui-ffi/include/kui_glfw.h) and
+[SDL3](../../crates/kui-ffi/include/kui_sdl3.h) adapters can take the
+source and start of a gesture from the host. In C call
+`kui_glfw_next_scroll` or `kui_sdl3_next_scroll` immediately before
+forwarding each known event on that window. Odin uses `next_scroll` in
+either adapter. The hint expires after one scroll callback. A chained
+GLFW callback can supply it before kui's installed callback runs.
+
+```c
+/* The host paired this SDL event with its native input metadata. */
+kui_sdl3_next_scroll(&input, precise ? 10.0f : 0.0f, finger_down);
+kui_sdl3_scroll(&input, &event.wheel);
+```
+
+- Pass zero for wheel lines, including fractional wheel steps. Pass
+  the number of window points per callback unit for a swipe. Use 1
+  for raw points and 10 for the tenths delivered by
+  [GLFW on Wayland](https://github.com/glfw/glfw/blob/3.5.1/src/wl_window.c#L1605-L1607),
+  [SDL on Wayland](https://github.com/libsdl-org/SDL/blob/release-3.4.20/src/video/wayland/SDL_waylandevents.c#L1108-L1138)
+  or [precise SDL Cocoa events](https://github.com/libsdl-org/SDL/blob/release-3.4.20/src/video/cocoa/SDL_cocoamouse.m#L582-L584).
+  The adapter divides by `coord_scale` once. Use 1 when the frame uses
+  window points, even on a display with twice as many framebuffer pixels.
+- Set `finger_down` at a new contact, including a zero-delta start.
+  This clears the axis lock and leaves target selection for the first
+  movement. On Cocoa, use the original event's
+  `hasPreciseScrollingDeltas` and `phase == NSEventPhaseBegan`.
+  A momentum start continues the previous target.
+  [GLFW Cocoa](https://github.com/glfw/glfw/blob/3.5.1/src/cocoa_window.m#L589-L601)
+  scales precise deltas by 0.1 and skips zero-delta callbacks. If your
+  host observes a start with no movement, forward an explicit zero
+  scroll with the contact hint or carry the start to the next movement
+  of that gesture. A chained callback alone misses that start.
+  Pair the metadata
+  with the event before queueing it. Reading the current AppKit event
+  while draining SDL's queue can pick up a later gesture.
+- With only a callback delta, macOS and hosts that set `wayland = true`
+  infer a swipe from a fractional delta. Whole deltas continue it until
+  a gap over 200 ms. A whole first delta still looks like a notch and a
+  second contact during a glide can look like more momentum. A fractional
+  wheel can also look like a swipe. X11 and Windows default to lines.
+  Select Wayland from the connected backend, since XWayland uses X11.
+
+### Replaying a swipe and checking a device
+
+The [pointer test](../../examples/c/tools/pointer.c) replays continuous
+Wayland motion through both adapters and the core's pixel input path.
+At frame scales 1× and 2× the first three events moved the inner list
+23 points with or without hints. After 5 more points of momentum and a
+new 10-point swipe over the outer list, the offsets were 28/10 with
+hints and 38/0 without. A notch after a pause added 48 points to the
+outer list in both cases. Both GLFW and SDL3 headers must be present.
+
+The [macOS probe](../../scripts/scroll-probe.m) takes vertical AppKit
+events, applies the Cocoa conversions in GLFW 3.5.1 and SDL 3.4.20 and
+calls the two kui adapters. It does not open either library's event
+loop. Run from the repository root with both headers on the include path.
+
+```sh
+cargo build --locked -p kui-ffi
+clang -fobjc-arc -framework AppKit $(pkg-config --cflags glfw3 sdl3) \
+  -Icrates/kui-ffi/include scripts/scroll-probe.m -Ltarget/debug \
+  -lkui_ffi -Wl,-rpath,"$PWD/target/debug" -o target/scroll-probe
+target/scroll-probe
+```
+
+Synthetic AppKit events yielded these inner/outer offsets in points
+for both adapters at both scales. The first precise delta was a whole
+callback unit, indistinguishable from one notch without metadata.
+
+| Event | Hinted | Callback alone |
+| --- | --- | --- |
+| Contact over inner | 10/0 | 48/0 |
+| Momentum with pointer over outer | 20/0 | 48/48 |
+| New contact, then movement | 20/10 | 48/96 |
+| One notch after a pause | 20/58 | 48/144 |
+
+For a physical test, run `target/scroll-probe --live`. Swipe down the
+list on the left, move to the right during momentum and immediately
+swipe again. Pause, then turn the wheel one notch. Click to reset.
+The two colours mark input regions. Read offsets in the terminal,
+GLFW first and SDL second in both the bare and hinted columns. The
+trace records scale, precision, phase, momentum and callback deltas.
+
+**Physical events on macOS 27.2.1 at 2×, 2026-12-29.** The probe
+recorded 429 precise trackpad events. Both adapters agreed on offsets
+with and without hints throughout those swipes. A new contact on the
+right followed the end of momentum by 347 ms, beyond the 200 ms fallback
+gap. This run did not exercise a fast handoff.
+
+The first mouse run hit the top of the list. The live probe now starts
+both offsets at 3000 so there is room to move either way. The last pair
+of numbers is the core reference from the original AppKit delta.
+
+In the final 2× run all 1,863 trackpad events matched the core with
+source and phase hints. Without hints, 302 samples differed. A precise
+first delta of 1 moved the list 10 points with hints and 48 without.
+Seven live crossings followed vertical momentum by 756–1433 ms. None
+met the 200 ms threshold. A separate replay kept the timestamps and
+deltas of a 109-event double swipe but moved the simulated pointer
+across the divider during the glide. The next contact came 65 ms after
+momentum ended. At both 1× and 2× the hinted offsets matched the
+runner's gesture and axis-lock logic throughout. The final inner/outer
+offsets were 3283/1115 with hints and 1398/3000 without them.
+
+The wheel supplied 88 non-precise events. For an isolated 0.100006-line
+movement the hinted GLFW path moved 4.8 points, matching the core.
+Without hints it moved 1 point. SDL's Cocoa conversion rounded the
+delta to a whole line, moving 48 points. Phase hints cannot recover
+a discarded fraction. The replay verifies that a host retaining the
+original line delta can put it in a copy of the SDL wheel event and
+call `kui_sdl3_next_scroll(&s, 0, false)` before forwarding it.
+That restored 4.8 points at both scales.
+
+These probes apply the Cocoa conversions to AppKit events. Compare
+physical travel through the real GLFW, SDL3 and native event loops at
+1× and 2× on macOS and Wayland. Record the device, backend, source
+and phase fields and the results with and without hints. For a separate
+native notch check, run `cargo run -p kui-native --example wheel_feel`
+with the standard preset, glide and acceleration off.

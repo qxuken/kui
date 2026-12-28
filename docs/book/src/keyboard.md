@@ -18,7 +18,7 @@ Escape then Tab moves on from it, and Ctrl+M (Ctrl+Shift+M on macOS)
 turns "Tab moves focus" on for the window; `ui.tab_moves_focus()` reads
 it, for a status label.
 
-You get all of that without writing anything. The stock widgets are in
+You get all of that without writing anything. The built-in controls are in
 the ring. A plain box joins it with `.focusable()`.
 
 ```rust,noplayground
@@ -45,9 +45,16 @@ ring is useful.
 ## Keys are events on a sink
 
 A key press is data, like a click. It is delivered to a **key sink**: a
-box with `.on_key(msg)`. The press goes to the focused node and bubbles
-up to the nearest sink above it. So a sink at the root hears every key,
-whatever is focused inside it.
+box with `.on_key(msg)`. The focused node gets the first chance to act
+on a key. For example, a focused button handles Space and Enter. Keys
+the node leaves unhandled bubble up to the nearest sink.
+
+A click on a button normally gives it keyboard focus. In a terminal pane
+you may want Space and Enter to keep reaching the pane after a click.
+On the development branch, add `.keep_keyboard()` to the pane with
+`.on_key(msg)`. The button still receives clicks and the user can drag
+to select text. For a toolbar button that should leave both focus and
+selection where they were, use `.keep_focus()`.
 
 The message is yours, like a button's — except a sink sends it on every
 key rather than on a click, with the key inside it under `key`. This app has one sink, so one

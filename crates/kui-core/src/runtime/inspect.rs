@@ -283,9 +283,21 @@ fn spec_rows(
         a.description.as_deref().unwrap_or("—").to_string(),
         a.description.is_some(),
     );
-    row("access", "checked", yes(a.checked), a.checked);
+    let checked = a.declared_checked();
+    row(
+        "access",
+        "checked",
+        checked.map_or("—".into(), yes),
+        checked.is_some(),
+    );
     row("access", "mixed", yes(a.mixed), a.mixed);
     row("access", "selected", yes(a.selected), a.selected);
+    row(
+        "access",
+        "multiselectable",
+        yes(a.multiselectable),
+        a.multiselectable,
+    );
     row(
         "access",
         "expanded",

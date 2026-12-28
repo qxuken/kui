@@ -578,3 +578,30 @@ pub extern "C" fn kui_channel_lanes_window(
         true
     })
 }
+
+/// Make a byte channel by copying the supplied bytes once.
+#[unsafe(no_mangle)]
+pub extern "C" fn kui_channel_bytes(data: *const u8, len: usize) -> *mut KuiChannel {
+    guard(std::ptr::null_mut(), || {
+        let bytes = if len == 0 {
+            Vec::new()
+        } else if data.is_null() {
+            return std::ptr::null_mut();
+        } else {
+            unsafe { std::slice::from_raw_parts(data, len) }.to_vec()
+        };
+        Box::into_raw(Box::new(KuiChannel(Channel::bytes(bytes))))
+    })
+}
+
+/// Borrow a byte channel's storage. NULL for tables or a missing channel.
+#[unsafe(no_mangle)]
+pub extern "C" fn kui_channel_get_bytes(ch: *const KuiChannel, len: *mut usize) -> *const u8 {
+    guard(std::ptr::null(), || {
+        let bytes = unsafe { ch.as_ref() }.and_then(|ch| ch.0.as_bytes());
+        if let Some(out) = unsafe { len.as_mut() } {
+            *out = bytes.map_or(0, <[u8]>::len);
+        }
+        bytes.map_or(std::ptr::null(), <[u8]>::as_ptr)
+    })
+}

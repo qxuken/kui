@@ -59,6 +59,34 @@ A window loads `libxkbcommon`, the X11 or Wayland
 client libraries and Vulkan or EGL at run time. macOS and Windows need only
 a Rust toolchain.
 
+## Background file jobs
+
+Keep one `kui_native::system::io::FileService` per run. Submit a request
+from an event handler, then post its result back to your app and wake the
+loop from the completion closure. Both completion and optional progress
+hooks run on a worker. Use `submit_with_id` for a shared inbox. Its
+completion receives the job ID even if the worker finishes before
+the submitter receives the ticket.
+
+```rust
+use kui_native::system::io::{Error, FileService, Job, Options, Output, Request};
+use kui_native::channel::Channel;
+
+fn save(files: &FileService, csv: Channel,
+        post: impl FnOnce(Result<Output, Error>) + Send + 'static) -> Result<Job, Error> {
+    files.submit(Request::Write {
+        path: "table.csv".into(), data: csv, create_dirs: false,
+    }, Options::default(), post)
+}
+```
+
+`Job::progress` reports bytes copied and expected for a save. A successful
+`Job::cancel` prevents publication. The original stays in place until the
+temporary file is synced and renamed. Call `files.shutdown(budget)` at exit
+to drain the pool. Dropping the service requests immediate cancellation.
+See the [file service contract](../../docs/adr/drafts/the-cores-io-asks.md#contract-for-hosts)
+for reads, listings, metadata, path conflicts and dependency ordering.
+
 ## Example
 
 ```rust

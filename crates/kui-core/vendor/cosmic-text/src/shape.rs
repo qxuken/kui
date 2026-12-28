@@ -1,4 +1,5 @@
 // Modified for kui to embed this source as a private module.
+// Modified for kui to enable the fallback coverage check after an initial miss.
 // SPDX-License-Identifier: MIT OR Apache-2.0
 // Modified for kui to key cached runs by direction and satisfy workspace lints.
 
@@ -328,7 +329,9 @@ fn shape_run(
         )
     };
 
-    //TODO: improve performance!
+    if !missing.is_empty() {
+        font_iter.note_missing();
+    }
     while !missing.is_empty() {
         let Some(font) = font_iter.next() else {
             break;

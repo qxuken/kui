@@ -67,7 +67,24 @@ fn scan(previous: &[Arc<source::Source>]) -> Scan {
 
 fn prepare_catalog(locale: String, mut db: Database, previous: &[Arc<source::Source>]) -> Scan {
     let sources = install_sources(&mut db, previous);
-    let fonts = Arc::new(FontCatalog::from_platform_sources(locale, db, FAMILIES));
+    let coverage: HashMap<_, _> = sources
+        .values()
+        .map(|s| (Arc::as_ptr(s).addr(), s.clone()))
+        .collect();
+    let fonts = Arc::new(
+        FontCatalog::from_platform_sources(locale, db, FAMILIES).with_fallback_coverage(
+            move |face, ch| {
+                // The catalog retains its binary sources, so these addresses
+                // are unique across additions and stable when a rescan rekeys.
+                let Source::Binary(source) = &face.source else {
+                    return true;
+                };
+                coverage
+                    .get(&Arc::as_ptr(source).addr())
+                    .is_none_or(|s| s.may_cover(face.index, ch))
+            },
+        ),
+    );
     Scan {
         fonts,
         sources: sources.into_values().collect(),
@@ -82,8 +99,13 @@ fn install_sources(db: &mut Database, previous: &[Arc<source::Source>]) -> Sourc
     let sources = by_file(db, CATALOG_FILES_PER_WORKER, |file, _| {
         // Font collections have one source for many faces. Read the
         // collection once, but validate each face's own metrics.
-        let indices = db.with_face_data(file.representative_face, |bytes, _| {
-            measurable_indices(bytes, &file.indices)
+        let (indices, coverage) = db.with_face_data(file.representative_face, |bytes, _| {
+            let indices = measurable_indices(bytes, &file.indices)?;
+            let coverage = indices
+                .iter()
+                .filter_map(|&i| source::Coverage::new(bytes, i))
+                .collect();
+            Some((indices, coverage))
         })??;
         let revision = std::fs::metadata(&file.path)
             .ok()
@@ -93,7 +115,12 @@ fn install_sources(db: &mut Database, previous: &[Arc<source::Source>]) -> Sourc
         {
             return Some(source.clone());
         }
-        Some(source::Source::new(file.path.clone(), indices, revision))
+        Some(source::Source::with_coverage(
+            file.path.clone(),
+            indices,
+            revision,
+            coverage,
+        ))
     });
     let mut faces = Vec::with_capacity(db.len());
     let mut invalid = Vec::new();

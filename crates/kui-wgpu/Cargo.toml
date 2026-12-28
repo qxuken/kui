@@ -68,3 +68,8 @@ harness = false
 [[bench]]
 name = "groups"
 harness = false
+
+# Changing full-frame image uploads (ADR 0025, W21). Prints CPU phase timings.
+[[bench]]
+name = "stream_upload"
+harness = false

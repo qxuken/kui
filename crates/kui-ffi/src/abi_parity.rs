@@ -121,6 +121,7 @@ c_type! {
     f64 => "double", usize => "size_t", std::ffi::c_void => "void",
     KuiStr => "KuiStr", KuiCtx => "KuiCtx", KuiValue => "KuiValue",
     KuiSpec => "KuiSpec", KuiSizing => "KuiSizing", KuiTextStyle => "KuiTextStyle", KuiSpan => "KuiSpan",
+    KuiContribution => "KuiContribution",
     KuiCell => "KuiCell", KuiMenuItem => "KuiMenuItem", KuiMenu => "KuiMenu",
     KuiMenuAction => "KuiMenuAction", KuiTextHit => "KuiTextHit",
     KuiCaretRect => "KuiCaretRect", KuiLayoutRect => "KuiLayoutRect",
@@ -140,7 +141,9 @@ c_type! {
     KuiFileFilter => "KuiFileFilter", KuiFileDialog => "KuiFileDialog",
     KuiWindowCommand => "KuiWindowCommand", KuiDrawData => "KuiDrawData",
     KuiWaker => "KuiWaker",
+    KuiFiles => "KuiFiles",
     ViewFn => "KuiViewFn",
+    Option<AccessWakeFn> => "KuiAccessWakeFn",
     KuiDrawing => "KuiDrawing",
     KuiSpriteBuffer => "KuiSpriteBuffer",
     KuiVertexShader => "KuiVertexShader",
@@ -626,6 +629,7 @@ fn asserts() -> (String, Vec<&'static str>) {
             KUI_ACCESS_HAS_ROW_COUNT,
             KUI_ACCESS_HAS_COLUMN_COUNT,
             KUI_ACCESS_CELLS_FOCUS,
+            KUI_ACCESS_MULTISELECTABLE,
         ]
     );
 
@@ -915,6 +919,9 @@ fn asserts() -> (String, Vec<&'static str>) {
         scale_y: f32 => "float",
         host_hit: u32 => "uint32_t",
         track_layout: u32 => "uint32_t",
+        keep_keyboard: u32 => "uint32_t",
+        checked_set: u32 => "uint32_t",
+        multiselectable: u32 => "uint32_t",
     });
 
     abi_struct!(o, KuiAccessNode {
@@ -1421,6 +1428,11 @@ fn every_entry_point_is_pinned() {
     let pinned: BTreeSet<&str> = pinned.into_iter().collect();
     let declared = header_declares();
 
+    // All entry points in run.rs are gated by the runner feature. Derive
+    // this subset while reading the exports so a new runner API cannot
+    // make the runner-less host expect a prototype it never links.
+    let runner = include_str!("run.rs");
+    let mut expected = declared.clone();
     let mut exported = BTreeSet::new();
     for src in [
         include_str!("lib.rs"),
@@ -1429,13 +1441,14 @@ fn every_entry_point_is_pinned() {
         include_str!("canvas.rs"),
         include_str!("channel.rs"),
         include_str!("dialogs.rs"),
+        include_str!("files.rs"),
         include_str!("focus.rs"),
         include_str!("frame.rs"),
         include_str!("input.rs"),
         include_str!("menu.rs"),
         include_str!("perf.rs"),
         include_str!("resources.rs"),
-        include_str!("run.rs"),
+        runner,
         include_str!("scrolling.rs"),
         include_str!("select.rs"),
         include_str!("size.rs"),
@@ -1451,33 +1464,10 @@ fn every_entry_point_is_pinned() {
                 .unwrap();
             if name.starts_with("kui_") {
                 exported.insert(name);
+                if cfg!(not(feature = "runner")) && src == runner {
+                    expected.remove(name);
+                }
             }
-        }
-    }
-    // The runner's seventeen are pinned only in a build that has them.
-    let runner = [
-        "kui_run",
-        "kui_run_with",
-        "kui_on_teardown",
-        "kui_set_icon",
-        "kui_set_app_id",
-        "kui_decode_image",
-        "kui_decode_animation",
-        "kui_animation_at",
-        "kui_capture",
-        "kui_encode_image",
-        "kui_show_in_folder",
-        "kui_open_external",
-        "kui_animation_encoder_new",
-        "kui_animation_encoder_add",
-        "kui_animation_encoder_finish",
-        "kui_animation_encoder_free",
-        "kui_pixels_free",
-    ];
-    let mut expected = declared.clone();
-    if cfg!(not(feature = "runner")) {
-        for name in runner {
-            expected.remove(name);
         }
     }
     assert_eq!(
@@ -1686,7 +1676,9 @@ fn an_in_struct_s_size_is_the_abi_s() {
         // eight bytes each, and past the end, 904 + 8. ABI 42: `host_hit`
         // (backlog F233) past the end, so 912 + 4 rounds up to 920.
         // ABI 43 fills the last four bytes with track_layout.
-        ("KuiSpec", 920, 43),
+        // ABI 44 appends keep_keyboard, so 920 + 4 rounds up to 928.
+        // ABI 45 adds two u32 fields, so 932 rounds up to 936.
+        ("KuiSpec", 936, 45),
         ("KuiGradientStop", 8, 24),
         ("KuiGradient", 32, 24),
         ("KuiSizing", 8, 16),

@@ -20,6 +20,38 @@ fn collection(faces: [Vec<u8>; 2]) -> Vec<u8> {
 }
 
 #[test]
+fn a_bundled_collection_reports_primary_names_and_keeps_aliases_for_lookup() {
+    let dir = tempfile::tempdir().unwrap();
+    // Repurpose the fixture's Windows en-US full name as a second family
+    // name in another language. The primary family remains "Kui First".
+    let mut first = font_face("Kui First", 400, true, false);
+    let full_name = first
+        .windows(8)
+        .position(|record| record == [0, 3, 0, 1, 4, 9, 0, 4])
+        .unwrap();
+    first[full_name + 4..full_name + 8].copy_from_slice(&[4, 12, 0, 1]);
+    let bytes = collection([font_face("Kui Second", 400, false, false), first]);
+    std::fs::write(dir.path().join("families.ttc"), bytes).unwrap();
+
+    // The separate metadata scan used by Kawoosh's shipped-font picker.
+    let mut metadata = fontdb::Database::new();
+    metadata.load_fonts_dir(dir.path());
+    let old: std::collections::BTreeSet<_> = metadata
+        .faces()
+        .filter_map(|face| face.families.first().map(|(name, _)| name.clone()))
+        .collect();
+    let mut core = Core::new();
+    core.session()
+        .set_font_loader(std::rc::Rc::new(super::Loader));
+    let (count, families) = core.load_fonts_dir_with_families(dir.path());
+    assert_eq!(count, 2);
+    assert_eq!(families, ["Kui First", "Kui Second"]);
+    assert!(families.into_iter().eq(old));
+    let primary = core.add_system_font("Kui First").unwrap();
+    assert_eq!(core.add_system_font("Kui First Italic"), Some(primary));
+}
+
+#[test]
 fn bundled_faces_outlive_the_directory() {
     let dir = tempfile::tempdir().unwrap();
     // More than one batch, with an unusable first face in a collection.
@@ -160,4 +192,49 @@ fn a_changed_collection_replaces_its_faces_and_keeps_app_fonts() {
     assert!(core.add_system_font("Kui Alternate").is_some());
     assert_eq!(core.font_family(bundled), Some("Kui App"));
     assert!(core.add_system_font("Kui App").is_some());
+}
+
+#[test]
+fn a_late_fallback_or_a_later_registration_can_supply_a_missing_character() {
+    use kui_core::testing::mono_han_face;
+    let dir = tempfile::tempdir().unwrap();
+    let mut db = fontdb::Database::new();
+    for i in 0..48 {
+        let path = dir.path().join(format!("{i}.ttf"));
+        std::fs::write(&path, font_face(&format!("Latin {i}"), 400, false, false)).unwrap();
+        db.load_font_file(path).unwrap();
+    }
+    let initial = super::prepare_catalog("en-US".into(), db.clone(), &[]);
+    let mut core = Core::new_in(&Session::with_font_catalog(initial.fonts));
+    let latin = core.add_system_font("Latin 0").unwrap();
+    let style = TextStyle::new(20.).font(latin);
+    let measure = |core: &mut Core, style: &TextStyle| {
+        // As with every catalog change, each window invalidates its old
+        // shaped runs at the start of its next frame.
+        core.frame(kui_core::Size::new(200., 100.), 1.).finish();
+        core.measure_text("字", style, None).width
+    };
+    assert_eq!(measure(&mut core, &style), 10.);
+    assert_eq!(initial.sources.iter().filter(|s| s.prepared()).count(), 1);
+    core.add_font_data(mono_han_face("Added")).unwrap();
+    assert_eq!(core.measure_text("字", &style, None).width, 14.);
+    let large = TextStyle::new(40.).font(latin);
+    assert_eq!(core.measure_text("字", &large, None).width, 28.);
+    assert_eq!(measure(&mut core, &style), 14.);
+
+    let path = dir.path().join("last.ttc");
+    std::fs::write(
+        &path,
+        collection([
+            font_face("Latin 48", 400, false, false),
+            mono_han_face("Last"),
+        ]),
+    )
+    .unwrap();
+    db.load_font_file(path).unwrap();
+    let late = super::prepare_catalog("en-US".into(), db, &initial.sources);
+    let mut core = Core::new_in(&Session::with_font_catalog(late.fonts));
+    let style = TextStyle::new(20.).font(core.add_system_font("Latin 0").unwrap());
+    assert_eq!(measure(&mut core, &style), 14.);
+    assert_eq!(late.sources.iter().filter(|s| s.prepared()).count(), 2);
 }

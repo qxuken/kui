@@ -5,18 +5,35 @@ date: 2026-10-25
 
 # The core reaches the system only through kui-native's `system` module
 
-> **Proposed (2026-10-25), grilled, not built; backlog C-sys. Its
-> number and its backlog id are given when it lands, after Kit.** From
-> the user, after F203 put `show_in_folder` in kui-native: "all system calls
-> and integrations should go through the native layer". An audit of
+## What shipped
+
+Alpha.80 followed the [C-sys extraction plan](../../core-system-extraction-plan.md).
+The general `Platform` trait and `with_platform` constructors below stayed
+in the proposal. `Platform` names the [platform conventions](../../../crates/kui-core/src/rules.rs).
+
+- `Core::new` and [`Session::new`](../../../crates/kui-core/src/session.rs)
+  use a portable fallback font and `Platform::Other`. A host can pass font
+  bytes to `Session::with_fonts`.
+- [`kui_native::system`](../../../crates/kui-native/src/system.rs) provides
+  `new_core` and `new_session` with installed fonts, an SVG file resolver,
+  a recording host and native conventions. Use `configure_recording` for
+  recording from the environment and `load_dtcg` for token files.
+- Since alpha.81 the [native font loader](../../../crates/kui-native/src/system/fonts.rs)
+  prepares immutable font snapshots on demand.
+
+The [asynchronous file service](the-cores-io-asks.md) supports Rust, C,
+Odin, Node and the desktop Lua runner. The general Core API remains a proposal.
+
+## Original proposal (2026-10-25)
+
+> **C-sys.** From the user, after F203 put `show_in_folder` in kui-native:
+> "all system calls and integrations should go through the native layer".
+> An audit of
 > `kui-core` found four groups that do not — fonts, the perf recorder,
 > the devtools and the clocks — and a grilling over one conversation
-> settled how each moves. **Waits on** Kit
-> (`claude/kui-tools-design-system-b8ffa1`) landing on main: that branch
-> takes ADRs from 0059 on (it is writing 0067 now) and backlog ids from
-> C59 on, and touches the same files in
-> kui-ffi, kui-native and the core. [draft ADR I](the-cores-io-asks.md)
-> builds on this one.
+> settled how each moves. The plan waited for Kit to land on main because
+> the two changes touched the same files in kui-ffi, kui-native and the
+> core.
 
 ## Context
 

@@ -1,10 +1,11 @@
 # Further Wasm size candidates
 
-**Research only; optimization work has stopped.** The later robustness review
-reverted embedded-font compression and kept the earlier build/shader/dependency
-changes. None of the prototypes in this note was adopted. Size projections
-below use the pre-rollback baseline; see the
-[review decision](wasm-size.md#robustness-review-and-rollback-2026-11-13).
+**Historical research.** None of these prototypes shipped. The
+[rollback](https://github.com/qxuken/kui/blob/a943f12a7a2b0e31d9a38249d7ee9408a0b142ff/docs/wasm-size.md#L806-L814)
+removed the experimental LZMA decoder and font caches. The current
+[browser host](../crates/kui-web/host.rs) embeds TTF bytes directly.
+See [current web builds](wasm-size.md#current-web-builds) for instructions.
+All size projections below assume the decoder was still present.
 
 Investigated 2026-11-13 against the working tree after the web release profile,
 Binaryen 133, built-in shader validation, font-library alignment, and lossless
@@ -15,7 +16,7 @@ package/target selections.
 
 The remaining graph does not expose another obvious large, unused default
 feature switch. Subsequent controlled measurements are recorded in the
-[current profile](wasm-size.md#current-profile-and-next-candidates-2026-11-13).
+[pre-rollback profile](wasm-size.md#pre-rollback-profile-and-next-candidates-2026-11-13).
 They reject the stable-sort experiment below: the counter grows by 4,695 raw
 and 1,703 gzip bytes. Compact WGSL diagnostics save about 35–36 KB raw.
 The larger opportunity is lossless storage of the Lua runner's Kit sources,
@@ -28,30 +29,29 @@ existing behavior.
 ### Lossless Kit source storage in the browser runner
 
 The WASI runner uses the shared [Kit loader](../crates/kui-runner/src/kit.rs)
-through [app.rs](../crates/kui-runner/src/app.rs). Its 18 source inclusions
-occupy 291,242 bytes, all found byte-for-byte in the baseline shipping module.
-The full Lua-source census, also including the adapter prelude, argument
-helpers, and browser application wrapper, is 331,787 bytes. The probe keeps
-those latter inclusions unchanged and compresses only Kit's 18 sources.
+through [app.rs](../crates/kui-runner/src/app.rs). At the baseline its 18
+source inclusions occupied 291,242 bytes, all found byte-for-byte in the
+module. The full Lua-source census, also including the adapter prelude,
+argument helpers and browser application wrapper, was 331,787 bytes.
+The probe compressed only Kit's 18 sources.
 
-Concatenating those sources and using the font pipeline's LZMA settings gives
-60,182 bytes. The isolated WASI prototype restores exact bytes into a bounded
-buffer, stores it once, and hands the loader slices with the same chunk names.
-It leaves the native CLI loader and public adapter API unchanged. This uses
-the decoder already linked for browser fonts; no new runtime codec is needed.
-The prototype's actual module saving is smaller than the payload saving,
-because source indexing and loading add code/data.
-[Existing font decoder](../examples/web/bundled_fonts.rs),
-[existing lazy preload and chunk naming](../crates/kui-runner/src/kit.rs)
+Concatenating those sources and using the font experiment's LZMA settings
+gave 60,182 bytes. The isolated WASI prototype restored exact bytes into a
+bounded buffer, stored it once and handed the loader slices with the same
+chunk names. It left the native CLI loader and public adapter API unchanged.
+The prototype reused
+the [experimental font decoder](https://github.com/qxuken/kui/blob/a943f12a7a2b0e31d9a38249d7ee9408a0b142ff/docs/wasm-size.md#L531-L548).
+Indexing and loading code reduced the net saving. A new comparison would
+also have to count the cost of adding a decoder.
 
 Adoption should retain `package.preload`/`require` behavior, original UTF-8,
 all whitespace and source line numbers, and `set_name` values. Use generated
 offset/length metadata, exact decoded-equality checks in generation and CI,
-bounded decoding, and a source-update preflight like the font cache check.
+bounded decoding, and a source-update preflight like the former font cache check.
 Measure initialization cost and memory: decoded source must remain valid for
 the lifetime of preload closures. This is an artifact-size reduction, not a
 claim that decoded source needs less memory. Browser smoke outcomes and exact
-artifact measurements are in the current-profile report.
+artifact measurements are in the pre-rollback profile.
 
 ### Use unstable sorting for three totally ordered font lists
 

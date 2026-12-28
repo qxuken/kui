@@ -181,6 +181,7 @@ local TONE_BAR = { ok = "ok", warn = "warn", danger = "danger", accent = "accent
 
 
 
+
 local TOAST_MS = 5000
 
 
@@ -203,31 +204,23 @@ function M.toast(c, p)
    (tone == "accent" and "accent_text" or (tone == "info" and "focus" or "muted"))
 
 
-
-
    local env = c.env
-   local now = env.now or 0
    local st = ctx.state(c, function() return {} end)
-   if st.message ~= message or not st.since then st.message, st.since = message, now end
-   local ok, over = pcall(env.is_hovered, "toast")
-   if ok and over then st.since = now end
+   local group = "kit.toast." .. tostring(c.inst)
+   local hovered = env.is_group_hovered(group)
    local ms = (p.duration or TOAST_MS)
-   local expire = nil
-   if ms > 0 then
-      local due = st.since + ms / 1000
-      if now >= due then
-
-
-
-         expire = column({ key = "expire", float = { anchor = "parent" }, width = 0, height = 0,
-on_layout = act(c, "toast.expire"), })
+   if st.message ~= message or st.duration ~= ms or st.hovered ~= hovered then
+      st.message, st.duration, st.hovered = message, ms, hovered
+      if ms > 0 and not hovered then
+         env.after("expire", ms, act(c, "toast.expire"))
       else
-         env.request_frame_at(due)
+         env.cancel_timer("expire")
       end
    end
    local inline = p.inline == true
    return row(surface(c, {
       key = "toast",
+      hover_group = group,
 
 
 
@@ -258,19 +251,18 @@ escape = true, } or nil,
       row({ width = "grow", live = "polite", ctx.text(c, message, { wrap = "word" }) }),
 
       str(p.action) and row({
-         key = "action", role = "button", label = str(p.action_name) or str(p.action), height = "$kitCtl", min_width = "fit",
+         key = "action", hover_group = group, role = "button", label = str(p.action_name) or str(p.action), height = "$kitCtl", min_width = "fit",
          pad = { x = 8 }, cross_align = "center", radius = "$kitRadius", hover_bg = ref(c, "raised_hover"),
          pressed_bg = ref(c, "raised_press"), cursor = "pointer", on_click = act(c, "toast.action"),
          ctx.caption(c, str(p.action), { color = ref(c, "fg") }),
       }) or nil,
       row({
-         key = "dismiss", role = "button", label = "Dismiss", width = 20, height = 20, main_align = "center",
+         key = "dismiss", hover_group = group, role = "button", label = "Dismiss", width = 20, height = 20, main_align = "center",
          cross_align = "center", radius = "$kitRadius", hover_bg = ref(c, "hover"), cursor = "pointer",
          on_click = act(c, "toast.dismiss"),
          icons.node(c, "x", 12, "muted"),
       }),
       }),
-      expire,
    }))
 end
 

@@ -236,16 +236,11 @@ on_char :: proc(ui: ^kui.Ui, r: rune) {
 // round again - kui_run's rule. Every button goes through
 // kui.input_mouse_button, GLFW's button n as kui's n.
 //
-// Scroll: GLFW's deltas are a wheel's lines, to kui.input_wheel - except
-// on macOS, where GLFW hands a device with precise deltas (a trackpad) as
-// its points scaled by 0.1 and a wheel's whole: there a delta with a
-// fraction, or one in a gesture that had one, goes ten times over to
-// kui.input_scroll_gesture, held to its axis. A gesture begins, as
-// kui_run's do, on the first event, after a pause of 0.2 s, when lines
-// turn to points or back, and for a wheel when the pointer moved. GLFW
-// reports no touch phase, so a finger put down mid-glide continues the
-// glide's gesture until a pause; kui_glfw.h says the rest of what it
-// cannot follow.
+// Scroll: call next_scroll before forwarding a known event. Otherwise
+// macOS and opt-in Wayland infer a swipe from a fraction, keeping that
+// choice for 0.2 s between events. A whole first delta looks like a wheel,
+// and a new finger during momentum needs an explicit boundary. Windows
+// and X11 default to wheel lines.
 
 // What the pointer procs keep. Zero it, set ui, and keep it as long as the
 // window sends to it.
@@ -257,6 +252,8 @@ State :: struct {
 	// and X11 they are pixels: a host that scales its UI by
 	// glfw.GetWindowContentScale sets that scale here.
 	coord_scale: f32,
+	// Set on a Wayland connection to infer swipes from fractional deltas.
+	wayland: bool,
 	// The rest is the procs' own.
 	// The pointer, logical px.
 	x, y:        f32,
@@ -265,6 +262,8 @@ State :: struct {
 	scroll_kind: int,
 	scroll_at:   f64,
 	scroll_owed: bool,
+	scroll_known, scroll_down: bool,
+	scroll_unit: f32,
 	// A swipe's axis lock: 0 undecided, 1 x, 2 y.
 	lock_axis:   int,
 	lock_live:   bool,
@@ -362,26 +361,40 @@ lock :: proc(s: ^State, dx, dy: ^f32, now: f64) {
 	}
 }
 
-// One scroll event at `now` seconds, in the library's units (+y up). A
-// gesture begins - and picks the scroller the rest go to - on the first
-// event, after a pause, when the kind changes, and for a wheel when the
-// pointer moved since its last notch. Lines go to kui.input_wheel, whose
-// whole notches glide; on macOS a swipe's points (the library's 0.1
-// undone) go to kui.input_scroll_gesture, held to their axis.
+// Supply metadata for one callback. Use 0 for wheel lines, 10 for
+// precise Cocoa or continuous Wayland deltas divided by ten and 1 for
+// raw window points. Only a new contact sets finger_down, never momentum.
+next_scroll :: proc(s: ^State, points_per_unit: f32, finger_down: bool) {
+	s.scroll_known = true
+	s.scroll_unit = points_per_unit
+	s.scroll_down = finger_down
+}
+
 @(private)
 scroll :: proc(s: ^State, dx, dy: f64, now: f64) {
-	if dx == 0 && dy == 0 do return
-	fresh := s.scroll_kind == 0 || now < s.scroll_at || now - s.scroll_at > GAP
-	kind := 1
-	when ODIN_OS == .Darwin {
-		if dx != f64(i64(dx)) || dy != f64(i64(dy)) || (!fresh && s.scroll_kind == 2) do kind = 2
+	known := s.scroll_known
+	down := known && s.scroll_down
+	s.scroll_known = false
+	if !down && dx == 0 && dy == 0 do return
+	fresh := down || s.scroll_kind == 0 || now < s.scroll_at || now - s.scroll_at > GAP
+	scaled := ODIN_OS == .Darwin || s.wayland
+	points: f32
+	if known {
+		points = s.scroll_unit
+	} else if scaled && (dx != f64(i64(dx)) || dy != f64(i64(dy)) || (!fresh && s.scroll_kind == 2)) {
+		points = 10
 	}
-	if fresh || kind != s.scroll_kind do s.scroll_owed = true
+	kind := 2 if points > 0 else 1
+	if fresh || kind != s.scroll_kind {
+		s.scroll_owed = true
+		s.lock_live = false
+	}
 	s.scroll_kind = kind
 	s.scroll_at = now
+	if dx == 0 && dy == 0 do return
 	px, py := f32(dx), f32(dy)
 	if kind == 2 {
-		u := 10 / unit(s)
+		u := points / unit(s)
 		px *= u
 		py *= u
 		lock(s, &px, &py, now)

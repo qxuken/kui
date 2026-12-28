@@ -76,7 +76,8 @@ date: 2026-10-28
 5. **Keys are the host's to route, by a documented rule and no new
    door**: to the context the last press landed in — a surface's, while
    its `kui_keyboard_wants` says so — and to the main one otherwise.
-   Focus is per context, so a surface is a Tab ring of its own.
+   Focus is per context. A directly interactive surface has its own Tab
+   ring. A control mirrored in the HUD follows decision 8 instead.
 6. **The windowed runner does not open one.** `kui_run`, Rust's
    `Launcher` and Node's `runWindowed` have no world to draw a surface
    into: a declared surface raises a `surface-without-host` warning once
@@ -86,6 +87,49 @@ date: 2026-10-28
    sharing one atlas across a session means taking it out of
    `Core::output` and re-keying `CachedText`, a large refactor for a cost
    nobody has measured. Reopened if a measurement shows one.
+
+8. **Expose interactive islands through controls in the host window**
+   (F273). Attach the accessibility bridge to the main context once.
+   For each action on an island that a user should be able to reach,
+   declare a stable, named control in the main UI. Give it the same
+   role, state and action as the artwork. Its key includes the island's
+   identity and action, so camera motion leaves keyboard focus intact.
+   The HUD handles keyboard, pointer and accessibility activation once.
+   Both views read the resulting state from the same model.
+
+## Mirroring a moving surface
+
+The headless example in `crates/kui-access/examples/island.rs` draws
+a docking panel in a surface context. The host overlays it with
+transparent controls and a visible keyboard focus ring. Run it from
+the repository root with the platform adapter disabled.
+
+```sh
+cargo run -p kui-access --no-default-features --example island
+```
+
+1. Lay out the island first. In C, mark each tile with `track_layout`
+   and read `kui_layout_of` after `kui_frame_finish`. These rectangles
+   are in the island's logical pixels. Texture resolution affects only
+   rendering.
+2. Apply the host's placement and clip the result to the visible part
+   of the control and the window. Use window **logical** pixels for
+   HUD controls. The bridge applies the window scale once. Recalculate
+   on every camera, layout or visibility change, including frames when
+   the island itself did not change.
+3. Omit hidden controls from the HUD. If the focused control disappears,
+   move focus to an appropriate remaining control. A zero-area node can
+   still accept keyboard and accessibility actions. When a surface is
+   heavily skewed or partly occluded, overlapping bounding boxes may
+   give the wrong pointer target. Offer a visible control in a separate
+   HUD panel when a reliable overlay is impractical.
+4. Draw the HUD over the texture and publish only the HUD's tree. Keep
+   one keyboard focus order across ordinary and mirrored controls. An
+   input consumed by a mirror must not also reach the surface context.
+
+The example checks the translated AccessKit tree as the panel moves,
+shrinks, clips and disappears. It exercises the action request path
+without testing a particular screen reader.
 
 ## Consequences
 
@@ -107,17 +151,18 @@ date: 2026-10-28
   are.
 - The reference hosts (F234) draw one context's draw data into a
   texture; an island is that, with a world transform the host owns.
-- A screen reader does not reach an island (backlog F269). The
-  accessibility bridge a host attaches (`kui_access_attach`) is the main
-  context's, on the host's window; an island's context is not bridged,
-  because its nodes' rects are in the host's world and have no place in
-  the window until the host projects them. Bridging one later takes the
-  host giving the four corners of the island's quad in window px each
-  frame, and the bridge grafting the island's tree under a node of the
-  main one with its rects projected through them.
+- An island with no HUD controls has no representation in the window's
+  accessibility tree. A decorative texture needs none. Hosts that want
+  accessible controls own the mapping and keep both views in sync.
 
 ## Considered and turned down
 
+- **Project and graft the entire island tree.** Four window-space corners
+  would locate a flat quad, but the host still knows which controls are
+  occluded, where input goes and which objects have left the scene.
+  Grafting also requires mapping node IDs and action requests across
+  contexts and coordinating independent focus rings. Host controls reuse
+  the window's existing action routing and focus order without a new API.
 - **A `surface` row in one context** (the backlog's sketch): shared focus
   and atlas, declared inline beside the HUD. Turned down for the core
   work it needs — a layout pass per surface root, ranged emission, a hit

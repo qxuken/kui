@@ -509,8 +509,14 @@ extern "C" {
  *
  * ABI 43 adds KuiSpec.track_layout in the 64-bit tail padding. Recompile
  * and zero-initialize the field to keep the default.
+ *
+ * ABI 44 appends KuiSpec.keep_keyboard (928 bytes on 64-bit, from 920).
+ * Recompile hosts and zero-initialize it for the default.
+ *
+ * ABI 45 appends checked_set and multiselectable to KuiSpec (936 bytes
+ * on 64-bit). Recompile hosts and zero-initialize both for the defaults.
  */
-#define KUI_ABI_VERSION 43u
+#define KUI_ABI_VERSION 45u
 uint32_t kui_abi_version(void);
 
 /* -- Who writes what ------------------------------------------------------
@@ -1066,7 +1072,8 @@ typedef struct KuiSpec {
      * accessible name (empty = none; a button, link, tab or heading is then
      * named by the text inside it, an image or icon button has no name and
      * the core warns). checked: a checkbox / radio / switch role's on
-     * state (selected / expanded are below). value_*: a slider, progress or meter role's position and range, each present
+     * state (see checked_set below for list items and cells). value_*:
+     * a slider, progress or meter role's position and range, each present
      * when its KUI_VALUE_* bit is in value_set. */
     uint32_t role;
     KuiStr label;
@@ -1653,6 +1660,15 @@ typedef struct KuiSpec {
     /* Non-zero retains the rect for kui_layout_of without requiring
      * an event handler (trackLayout). ABI 43. */
     uint32_t track_layout;
+    /* Non-zero with on_key focuses this sink on a primary press inside
+     * it, preserving normal pointer selection (keepKeyboard). ABI 44. */
+    uint32_t keep_keyboard;
+    /* A list item or cell with checked != 0 is checked. Set checked_set
+     * with checked == 0 to announce unchecked. Omit both for a plain row.
+     * multiselectable declares a list or table that allows more than one
+     * selected row. Both fields were added in ABI 45. */
+    uint32_t checked_set;
+    uint32_t multiselectable;
 } KuiSpec;
 
 /* KuiSpec.pivot_set bits: which of pivot_x / pivot_y hold. ABI 27. */
@@ -1868,6 +1884,7 @@ enum {
     KUI_ACCESS_HAS_ROW_COUNT = 1u << 23,
     KUI_ACCESS_HAS_COLUMN_COUNT = 1u << 24,
     KUI_ACCESS_CELLS_FOCUS = 1u << 25,
+    KUI_ACCESS_MULTISELECTABLE = 1u << 26,
 };
 
 /* [out[]] One queued announcement (kui_take_announcements): something to say
@@ -2344,8 +2361,10 @@ typedef struct KuiSpan {
  * Its size follows its declaration every frame: a change arrives as
  * KUI_CMD_SET_SIZE. Feed it input in its own logical px once you have
  * un-projected the pointer onto it, kui_input_cursor_left when the ray
- * misses; send keys to the context the last press landed in. It closes
- * with the window that declared it. kui_run opens nothing for one and
+ * misses. Send keys to the context the last press landed in. For controls
+ * mirrored in the HUD (see kui_access_attach), the main context handles
+ * input, including keys. Do not forward a second press to the island.
+ * It closes with the declaring window. kui_run opens nothing for one and
  * warns surface-without-host.
  *
  * Any other value opens a normal window - so a host built against a later
@@ -2713,11 +2732,14 @@ size_t kui_pack_instances(KuiCtx *ctx, uint8_t *out, size_t len);
  * a wheel's lines or a trackpad's points, its gestures begun after a
  * 0.2 s pause, on state the host owns. kui_glfw_install sets every GLFW
  * callback, chained to the host's; kui_sdl3_event forwards every SDL
- * event it knows. Odin has kui/glfw and kui/sdl3.
+ * event it knows, including SDL_EVENT_TEXT_EDITING for composition.
+ * After each frame call kui_sdl3_set_text_input_area(&input, window)
+ * on the main thread to position the candidate list at the caret.
+ * Odin has kui/glfw and kui/sdl3.
  *
  * Screen readers: kui_access_attach(ctx, the window's native handle) once,
- * after making the window, and the turn above carries the rest (backlog
- * F269; see the Accessibility section).
+ * after making the window. On Linux also supply kui_access_window_state
+ * and kui_access_set_waker (see the Accessibility section).
  *
  * When to run a turn at all: on input, while kui_owed(ctx) is non-zero
  * (a transition, an autoscroll), and when your model changed. Between
@@ -3403,6 +3425,10 @@ bool kui_tokens_dtcg_error(KuiCtx *ctx, KuiStr *out);
  * never copying the whole. */
 typedef struct KuiChannelBuilder KuiChannelBuilder;
 typedef struct KuiChannel KuiChannel;
+/* Copy arbitrary bytes once. The getter borrows them until channel_free,
+ * writes the length and returns NULL for a table or a missing channel. */
+KuiChannel *kui_channel_bytes(const uint8_t *data, size_t len);
+const uint8_t *kui_channel_get_bytes(const KuiChannel *ch, size_t *len);
 /* A builder with no columns; kui_channel_finish consumes it. */
 KuiChannelBuilder *kui_channel_new(void);
 /* Add a column of count values, copied; false on a NULL builder. */
@@ -3516,6 +3542,18 @@ float kui_scale(KuiCtx *ctx);
  * reaches it. */
 void kui_request_frame_at(KuiCtx *ctx, double at);
 double kui_next_frame_at(KuiCtx *ctx);
+/* One-shot messages. An ID is local to the current window and component
+ * instance. Reusing the ID replaces its pending message. Replay keeps
+ * the deadline and unmount cancels it. The first three calls consume
+ * message even on failure. An empty ID or invalid time returns false.
+ * Poll for event "timer" with the original message after the frame.
+ * after uses milliseconds, at uses seconds on the kui_now clock.
+ * next_frame requests the following frame. cancel returns whether the
+ * owner had a pending message with this ID. */
+bool kui_timer_after(KuiCtx *ctx, KuiStr id, double ms, KuiValue *message);
+bool kui_timer_at(KuiCtx *ctx, KuiStr id, double seconds, KuiValue *message);
+bool kui_timer_next_frame(KuiCtx *ctx, KuiStr id, KuiValue *message);
+bool kui_timer_cancel(KuiCtx *ctx, KuiStr id);
 /* The exit the node `key` leaves by if it leaves in the frame that
  * finishes next (backlog F136), over the `exit` its spec declared: a card
  * a button throws aside is removed in the same frame, with no frame drawn
@@ -3938,7 +3976,7 @@ void kui_list_end(KuiCtx *ctx);
  * The plugin's code runs in your process, on your thread, on your frame.
  * Loading it is trusting it exactly as much as linking it would be. */
 bool kui_ctx_add_extension(KuiCtx *ctx, KuiStr namespace_, KuiStr path);
-/* Why the last kui_ctx_add_extension said false; false (out untouched)
+/* Why the last add, share or contribution update failed. False (out untouched)
  * when it succeeded or none has run. Borrowed until the next call. */
 bool kui_ctx_extension_error(KuiCtx *ctx, KuiStr *out);
 /* How many are loaded. Their origins are 1..=n in the order added; an
@@ -4194,6 +4232,10 @@ uint64_t kui_font_load_file(KuiCtx *ctx, KuiStr path);
 /* Loads every font file under a folder (recursively) for kui_font_add_system;
  * returns the number of faces added. */
 size_t kui_font_load_dir(KuiCtx *ctx, KuiStr dir);
+/* As above, also returns this load's sorted, unique primary family names
+ * in *families. Free the list with kui_value_free. NULL when no faces
+ * load. Pass NULL for families if only the face count is needed. */
+size_t kui_font_load_dir_with_families(KuiCtx *ctx, KuiStr dir, KuiValue **families);
 /* Scans the system's fonts again - kui scans them once a process - so a font
  * installed while the app runs is found; returns how many faces came and
  * went, 0 when nothing did, and a change raises a `fonts` event on each
@@ -5157,6 +5199,37 @@ void kui_waker_wake_at(const KuiWaker *w, double ms);
 void kui_waker_wake_named(const KuiWaker *w, KuiStr name);
 KuiWaker *kui_waker_clone(const KuiWaker *w);
 void kui_waker_free(KuiWaker *w);
+
+/* File jobs. One owner thread per service. The service clones the runner
+ * waker and wakes on an empty-to-ready transition. Pass NULL for polling
+ * in your own loop. Drain until poll returns zero on every wake. */
+typedef struct KuiFiles KuiFiles;
+KuiFiles *kui_files_new(const KuiWaker *wake);
+/* Request is a map with UTF-8 path and op (read, write, list, stat, remove,
+ * rename, mkdir). Paths are relative to the working directory at submission.
+ * Optional after (an earlier ID) orders execution and delivery even on
+ * failure. read accepts max_bytes (default 256 MiB). write requires a byte
+ * channel and accepts create_dirs (default false). rename requires to.
+ * Inputs may be freed immediately. Returns a service-local ID or zero on
+ * rejection with an owned error map if requested. No reply on rejection. */
+uint64_t kui_files_start(KuiFiles *files, const KuiValue *request, const KuiChannel *data,
+                         KuiValue **error);
+/* Consume one ID. Both outputs are optional, owned by you, NULL if absent.
+ * result has ok and on failure code and message. stat adds kind (file,
+ * dir, other), size and modified (Unix ms, 0 if unavailable). data holds
+ * read bytes or a list table (name, kind, size, modified). Free with
+ * kui_value_free and kui_channel_free respectively. */
+uint64_t kui_files_poll(KuiFiles *files, KuiValue **result, KuiChannel **data);
+/* True prevents commitment. Expect one cancelled reply in that case. */
+bool kui_files_cancel(const KuiFiles *files, uint64_t id);
+/* Bytes or entries, total zero if unknown. False after poll or unknown ID. */
+bool kui_files_progress(const KuiFiles *files, uint64_t id, uint64_t *done, uint64_t *total);
+/* Stop accepting, wait up to ms, cancel on timeout (false). Poll or wait
+ * again for final replies. Free discards outstanding replies and requests
+ * cancellation without waiting. Committed work can finish after free.
+ * Drain successfully before unloading the library. */
+bool kui_files_shutdown(const KuiFiles *files, uint32_t ms);
+void kui_files_free(KuiFiles *files);
 /* -- Accessibility ---------------- */
 /* The access tree of the last finished frame: fills out with up to cap
  * nodes in tree order (root first) and returns the total count, so a short
@@ -5230,9 +5303,8 @@ void kui_input_access_text(KuiCtx *ctx, uint64_t key, uint32_t action,
  * is answered by the next finished frame, and kui_owed has
  * KUI_OWED_REQUESTED set until it is. On macOS and Windows the ask also
  * posts the platform's empty event (what glfwPostEmptyEvent posts), so a
- * loop asleep in glfwWaitEvents or SDL_WaitEvent wakes for it; on Linux it
- * arrives on a thread of the bridge's own, so wait with a timeout there
- * (glfwWaitEventsTimeout) while attached.
+ * loop asleep in glfwWaitEvents or SDL_WaitEvent wakes for it. On Linux
+ * use kui_access_set_waker below or wait with a timeout while attached.
  *
  * False for a NULL or borrowed context (a kui_run callback's), a handle the
  * platform does not take, a view that already has a bridge, and a library
@@ -5241,9 +5313,26 @@ void kui_input_access_text(KuiCtx *ctx, uint64_t key, uint32_t action,
  * and env.system.assistive's "unknown"; do so before destroying the
  * window. kui_ctx_free detaches too.
  *
- * An island's context (ADR 0076) is not bridged: its nodes are drawn in the
- * host's world and have no rect in the window. */
+ * For an island (ADR 0076), attach only to the host window. Mirror each
+ * action as a named control with a stable key in that context. Read the
+ * island's track_layout rects with kui_layout_of, map them to the visible
+ * bounds in window logical px, and position the HUD controls there with
+ * KUI_FLOAT_VIEWPORT. Update on movement. Omit hidden controls and move
+ * focus with kui_focus if its target disappears. */
 bool kui_access_attach(KuiCtx *ctx, void *native_handle);
+/* AT-SPI (Linux and BSD): supply the client area's origin and size in
+ * physical screen pixels and the window's keyboard focus after attaching
+ * and on move, resize, scale and focus changes. Where the compositor
+ * withholds screen positions (Wayland), pass zero for x and y. */
+void kui_access_window_state(KuiCtx *ctx, float x, float y, float w, float h, bool focused);
+/* AT-SPI queues requests on a worker thread. wake(user) on that thread
+ * must only post a nonblocking event (e.g. glfwPostEmptyEvent), never
+ * call back into kui. Keep user alive until replacing or clearing wake
+ * (NULL), detaching or freeing the context returns. Check kui_owed before
+ * each wait, including just after registration. Both calls do nothing
+ * without an attached bridge or on platforms other than AT-SPI. */
+typedef void (*KuiAccessWakeFn)(void *user);
+void kui_access_set_waker(KuiCtx *ctx, KuiAccessWakeFn wake, void *user);
 void kui_access_detach(KuiCtx *ctx);
 /* Styled button with hover/press states; payload consumed (may be NULL). */
 void kui_button(KuiCtx *ctx, KuiStr label, KuiValue *payload);
@@ -5895,6 +5984,21 @@ typedef struct KuiContribution {
     int32_t order;
 } KuiContribution;
 
+/* Share a loaded Lua interpreter under a new namespace with its own
+ * components and contributions. Call on the owning context before running
+ * the host. Both arrays are copied. NULL is valid only with count zero.
+ * False on error (kui_ctx_extension_error). */
+bool kui_ctx_share_extension(KuiCtx *ctx, KuiStr source, KuiStr namespace_,
+                             const KuiStr *components, size_t component_count,
+                             const KuiContribution *rows, size_t count);
+/* Replace one loaded provider's contributions before placing slots.
+ * An empty array removes all of them. Rows are copied. False on error
+ * (kui_ctx_extension_error), leaving the old list intact. */
+bool kui_ctx_set_contributions(KuiCtx *ctx, KuiStr namespace_,
+                               const KuiContribution *rows, size_t count);
+/* Number of placements a slot would make, without building any nodes. */
+size_t kui_slot_contributors(KuiCtx *ctx, KuiStr name);
+
 KUI_EXT_EXPORT uint32_t kui_ext_abi(void);
 KUI_EXT_EXPORT const char *kui_ext_name(void);
 KUI_EXT_EXPORT void *kui_ext_init(void);
@@ -5987,8 +6091,8 @@ int32_t kui_memo_indexed(KuiCtx *ctx, uint64_t index, const KuiValue *deps, KuiV
 
 /* A contribution slot, declared at the cursor (ADR 0067): every component
  * the loaded extensions contribute to `name` (kui_ext_contributions, a
- * script's `contributes`) is placed here as siblings - in load order, then
- * by `order` - with no box of its own around them; wrap the call in one if
+ * script's `contributes`) is placed here as siblings by ascending `order`.
+ * Ties follow load order. The slot has no box, so wrap the call in one if
  * you want one. The name is a space of its own, never read as
  * namespace/component: any string, by the convention owner.place, owner
  * the declarer's stable name. Each contribution is an instance keyed by
