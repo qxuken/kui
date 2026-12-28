@@ -2059,7 +2059,7 @@ dependencies = [
 
 [[package]]
 name = "kui-access"
-version = "0.1.0-alpha.94"
+version = "0.1.0-alpha.95"
 dependencies = [
  "accesskit",
  "accesskit_consumer",
@@ -2075,14 +2075,14 @@ dependencies = [
 
 [[package]]
 name = "kui-addon-schema"
-version = "0.1.0-alpha.94"
+version = "0.1.0-alpha.95"
 dependencies = [
  "mlua",
 ]
 
 [[package]]
 name = "kui-book-web"
-version = "0.1.0-alpha.94"
+version = "0.1.0-alpha.95"
 dependencies = [
  "image",
  "image-webp",
@@ -2100,7 +2100,7 @@ dependencies = [
 
 [[package]]
 name = "kui-channel"
-version = "0.1.0-alpha.94"
+version = "0.1.0-alpha.95"
 dependencies = [
  "kui-value",
  "mlua",
@@ -2109,7 +2109,7 @@ dependencies = [
 
 [[package]]
 name = "kui-cli"
-version = "0.1.0-alpha.94"
+version = "0.1.0-alpha.95"
 dependencies = [
  "apple-native-keyring-store",
  "argon2",
@@ -2146,7 +2146,7 @@ dependencies = [
 
 [[package]]
 name = "kui-core"
-version = "0.1.0-alpha.94"
+version = "0.1.0-alpha.95"
 dependencies = [
  "bitflags 2.13.2",
  "bytemuck",
@@ -2182,7 +2182,7 @@ dependencies = [
 
 [[package]]
 name = "kui-cosmic-text-tests"
-version = "0.1.0-alpha.94"
+version = "0.1.0-alpha.95"
 dependencies = [
  "bitflags 2.13.2",
  "fontdb",
@@ -2205,7 +2205,7 @@ dependencies = [
 
 [[package]]
 name = "kui-derive"
-version = "0.1.0-alpha.94"
+version = "0.1.0-alpha.95"
 dependencies = [
  "kui-core",
  "proc-macro2",
@@ -2215,7 +2215,7 @@ dependencies = [
 
 [[package]]
 name = "kui-devtools"
-version = "0.1.0-alpha.94"
+version = "0.1.0-alpha.95"
 dependencies = [
  "cc",
  "kui-native",
@@ -2224,7 +2224,7 @@ dependencies = [
 
 [[package]]
 name = "kui-dx11"
-version = "0.1.0-alpha.94"
+version = "0.1.0-alpha.95"
 dependencies = [
  "bytemuck",
  "kui-core",
@@ -2234,7 +2234,7 @@ dependencies = [
 
 [[package]]
 name = "kui-ffi"
-version = "0.1.0-alpha.94"
+version = "0.1.0-alpha.95"
 dependencies = [
  "bytemuck",
  "divan",
@@ -2247,7 +2247,7 @@ dependencies = [
 
 [[package]]
 name = "kui-fuzz"
-version = "0.1.0-alpha.94"
+version = "0.1.0-alpha.95"
 dependencies = [
  "arbitrary",
  "image",
@@ -2260,7 +2260,7 @@ dependencies = [
 
 [[package]]
 name = "kui-kit"
-version = "0.1.0-alpha.94"
+version = "0.1.0-alpha.95"
 dependencies = [
  "kui-core",
  "kui-lua",
@@ -2270,7 +2270,7 @@ dependencies = [
 
 [[package]]
 name = "kui-lua"
-version = "0.1.0-alpha.94"
+version = "0.1.0-alpha.95"
 dependencies = [
  "divan",
  "kui-addon-schema",
@@ -2287,7 +2287,7 @@ dependencies = [
 
 [[package]]
 name = "kui-metal"
-version = "0.1.0-alpha.94"
+version = "0.1.0-alpha.95"
 dependencies = [
  "block2 0.6.2",
  "bytemuck",
@@ -2309,7 +2309,7 @@ dependencies = [
 
 [[package]]
 name = "kui-native"
-version = "0.1.0-alpha.94"
+version = "0.1.0-alpha.95"
 dependencies = [
  "accesskit_android",
  "accesskit_ios",
@@ -2360,7 +2360,7 @@ dependencies = [
 
 [[package]]
 name = "kui-node"
-version = "0.1.0-alpha.94"
+version = "0.1.0-alpha.95"
 dependencies = [
  "kui-core",
  "kui-ffi",
@@ -2373,7 +2373,7 @@ dependencies = [
 
 [[package]]
 name = "kui-runner"
-version = "0.1.0-alpha.94"
+version = "0.1.0-alpha.95"
 dependencies = [
  "crc32fast",
  "flate2",
@@ -2401,7 +2401,7 @@ dependencies = [
 
 [[package]]
 name = "kui-trace"
-version = "0.1.0-alpha.94"
+version = "0.1.0-alpha.95"
 dependencies = [
  "kui-channel",
  "kui-value",
@@ -2410,7 +2410,7 @@ dependencies = [
 
 [[package]]
 name = "kui-value"
-version = "0.1.0-alpha.94"
+version = "0.1.0-alpha.95"
 dependencies = [
  "kui-derive",
  "mlua",
@@ -2418,7 +2418,7 @@ dependencies = [
 
 [[package]]
 name = "kui-web"
-version = "0.1.0-alpha.94"
+version = "0.1.0-alpha.95"
 dependencies = [
  "js-sys",
  "kui-core",
@@ -2433,7 +2433,7 @@ dependencies = [
 
 [[package]]
 name = "kui-web-lua"
-version = "0.1.0-alpha.94"
+version = "0.1.0-alpha.95"
 dependencies = [
  "kui-core",
  "kui-lua",
@@ -2445,7 +2445,7 @@ dependencies = [
 
 [[package]]
 name = "kui-wgpu"
-version = "0.1.0-alpha.94"
+version = "0.1.0-alpha.95"
 dependencies = [
  "bytemuck",
  "kui-core",
@@ -6050,7 +6050,7 @@ checksum = "ec7a2a501ed189703dba8b08142f057e887dfc4b2cc4db2d343ac6376ba3e0b9"
 
 [[package]]
 name = "xtask"
-version = "0.1.0-alpha.94"
+version = "0.1.0-alpha.95"
 dependencies = [
  "anyhow",
  "clap",

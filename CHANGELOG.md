@@ -21,6 +21,71 @@ listed under both (backlog F61, from the alpha.12 field reports: the list
 is what the release knows it broke, and a fix it did not think of as one
 was the first bare bump to break an app in five releases).
 
+## 0.1.0-alpha.95 (2026-12-29)
+
+**What breaks.**
+
+- Recompile C and Odin hosts and plugins against **ABI 45**. On 64-bit
+  targets, `KuiSpec` grew from 920 to 936 bytes. Zero-initialize the new
+  `keep_keyboard`, `checked_set` and `multiselectable` fields to keep
+  the defaults.
+- Exhaustive Rust matches on `Event` and `EventKind` need a `Timer` arm.
+  Read the original message through `UiEvent::message`.
+- Rust literals for `AccessSpec` need `checked_set` and `multiselectable`.
+  Add `multiselectable` to `AccessNode` and conformance `NodeRow` literals.
+  These fields default to false in ordinary views.
+- On a list item or cell, `checked(false)` now tells a screen reader
+  that the item is unchecked. Omit `checked` for a plain item. In C and
+  Odin, pair a false `checked` with `checked_set` to announce unchecked.
+
+**What you can delete.**
+
+- Remove the per-frame deadline check for a toast. Schedule a one-shot
+  message with `after`, `at` or `next_frame`. Reusing the ID replaces the
+  pending message for that owner. Replay preserves the deadline and
+  unmounting a component cancels its timers.
+- Replace a dedicated file worker with `FileService`. Rust, Node, C, Odin
+  and the desktop Lua runner can read, write and list files in the
+  background, track progress and cancel pending work.
+- Remove the separate Lua interpreter for each extension namespace when
+  the extensions can share state. Hosts can replace contributions after
+  load and count them before placing a slot.
+- Use `keepKeyboard` on a pane with `onKey` to keep keyboard focus while
+  selecting text inside it. Linux hosts can replace periodic accessibility
+  polling with `kui_access_set_waker` and report window bounds and focus
+  with `kui_access_window_state`.
+
+**What changed.**
+
+- Node windows reuse their last view for core animations. Use `memo` to
+  skip building unchanged JSX subtrees when a sibling changes.
+- Loading a font refreshes cached text measurements. A directory load can
+  return the family names it found. Fallback skips faces whose character
+  maps rule out a missing glyph.
+- Desktop file drags track the pointer across drop zones on Windows,
+  X11 and Wayland. GLFW and SDL3 handle long key names without crashing.
+  SDL3 forwards composition and can position the candidate list at the caret.
+- macOS applies text revisions to the requested range. Android preserves
+  the caret when the keyboard marks an existing word and aligns
+  accessibility bounds with touch targets.
+- Lists and tables can announce multiple selection. The macOS adapter
+  exposes scroll areas and directional actions to VoiceOver. Applications
+  using crates.io need the [macOS workspace patch](https://github.com/qxuken/kui/blob/v0.1.0-alpha.95/third_party/accesskit/macos/README.md#applications-outside-this-workspace)
+  for those scroll actions. The [Linux patch](https://github.com/qxuken/kui/blob/v0.1.0-alpha.95/third_party/accesskit/README.md#using-kui-from-cratesio)
+  still applies.
+- Run `kui play minColumn` to edit a Kit layout, preview it and export
+  a runnable Lua app. The book adds runnable conditions and canvas
+  examples. Example links work in the CLI and npm bundles.
+
+### Native verification
+
+On an Apple M3 Pro, the Rust and Node suite passed 4,137 tests with
+32 ignored. All 61 Rust and 13 Node examples drew 120 frames in each
+theme. All 43 headless checks, 106 macOS accessibility checks and 11
+C checks passed. The AppKit probe verified scroll actions in all four
+directions, reveal and focus. C and Odin matched the reference on all
+68 scenes and passed both GPU blending modes.
+
 ## 0.1.0-alpha.94 (2026-12-28)
 
 **What breaks.**
