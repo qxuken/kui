@@ -4,6 +4,9 @@
 The game runs on the viewer. Killing the server during flight replaces the
 store document while the same guest continues to draw into its slot.
 
+The [protocol follow-up](remote-protocols.md) measures the cost of fetching
+assets and explains what the launcher provisions locally.
+
 ## One placement, two lifetimes
 
 The host sends an empty divider marked `local_surface = "Solar-Shift"`.
