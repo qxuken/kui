@@ -36,6 +36,7 @@ local function contains(node, body)
     if contains(child, body) then return true end
   end
 end
+connected = false
 for _, k in ipairs(selected) do
   local spec = model.rooms[k].spec
   assert(contains(switch(k), spec.samples[spec.count]))
@@ -52,7 +53,6 @@ table.sort(samples)
 print(("2000 warm switches, %d requests, p50 %.0f us, p95 %.0f us, p99 %.0f us")
   :format(#requests, samples[1000], samples[1900], samples[1980]))
 assert(#requests==0)
-connected=false
 switch("print")
 for i=1,20 do
   on_event({intent={kind="input",field="body"},change={text="test "..i}})
@@ -63,10 +63,30 @@ connected=true
 stream_id=2
 publish()
 assert(#requests==1 and requests[1].source=="launch" and requests[1].kind=="page")
-for i=1,21 do
+while #requests > 0 do
   local req=table.remove(requests,1)
   update({collection=req})
   publish()
 end
 print("print count",model.rooms.print.count,"launch count",model.rooms.launch.count,"remaining requests",#requests)
 assert(model.rooms.print.count==32 and model.rooms.launch.count==36 and #requests==0)
+
+-- A client exactly at the retention boundary can resume. One change
+-- further back needs a snapshot of the requested window and the tail.
+local function resume(actor, since)
+  return collection_exchange(actor, {kind="watch",source="studio",op="probe",starts={1},since=since})
+end
+for i=1,129 do
+  local result=collection_exchange("A", {kind="set",source="studio",id=1,field="heart",
+    value=i%2==1,op="vote"..i})
+  assert(result.receipt.decision=="accepted")
+end
+local a,b=resume("A",1),resume("B",1)
+assert(a.clock==129 and #a.changes==1 and a.changes[1].fields.heart)
+assert(not b.changes[1].fields.heart and a.changes[1].fields.hearts==b.changes[1].fields.hearts)
+local expired=resume("B",0)
+assert(expired.clock==129 and not expired.changes and #expired.pages==2)
+local starts={}
+for _,part in ipairs(expired.pages) do starts[part.start]=#part.rows end
+assert(starts[1]==64 and starts[999937]==64)
+print("128 changes resumed, 129 replaced two pages, independent votes with shared totals")

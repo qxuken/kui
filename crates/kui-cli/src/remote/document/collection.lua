@@ -84,27 +84,57 @@ local function open(p)
   end
 end
 
+local function install(v, item)
+  local k = page(v, item.id)
+  if v.pages[k] then
+    v.pages[k][item.id - k + 1] = item
+  elseif item.id == k and k == page(v, v.count) then
+    store(v, k, {item})
+  end
+end
+
 local function receive(p)
   assert(type(p.key) == "string" and math.type(p.page_size) == "integer" and p.page_size > 0
     and p.page_size <= 256, "Invalid collection bounds")
   if not d or d.session ~= host_session or d.key ~= p.key then open(p) end
-  if d.stream ~= stream_id then d.stream, d.waiting = stream_id, nil end
+  if d.stream ~= stream_id then
+    d.stream, d.waiting, d.watch, d.interest, d.subscribing = stream_id, nil, nil, nil, nil
+    d.recover = p.shared and d.sent
+  end
   local r = p.reply
   local v = assert(d.views[r.source or p.key], "Unknown reply source")
+  if r.clock then
+    if d.watch ~= r.op then return end
+    d.subscribing = nil
+  end
+  local old_count = v.count
   v.count = p.counts and p.counts[v.key] or p.count
-  if r.rows then store(v, r.start, r.rows) end
-  if r.row then
-    local id = r.row.id
-    local k = page(v, id)
-    if v.pages[k] then
-      v.pages[k][id - k + 1] = r.row
-    elseif id == k and id == v.count then
-      store(v, k, { r.row })
-    end
+  if r.rows then
+    store(v, r.start, r.rows)
+    v.clock = v.clock or r.version
+  end
+  if r.row then install(v, r.row) end
+  if r.clock then
+    for _, part in ipairs(r.pages or {}) do store(v, part.start, part.rows) end
+    for _, item in ipairs(r.changes or {}) do install(v, item) end
+    v.clock = r.clock
+  end
+  if old_count < v.count and v.follow and not v.target then v.target = v.count end
+  if r.missing and r.op == d.recover then
+    -- This session retains all outcomes. No record means the original
+    -- request never committed. Retry the same operation ID.
+    d.waiting, d.recover = nil, nil
+    return
   end
   local head = d.queue[1]
   if head and head.source == v.key and r.op == head.op then
-    d.sent = nil
+    if p.shared and not r.receipt then return end
+    if r.receipt then
+      local recovered = d.recover == r.op
+      v.result = (recovered and "Recovered · " or "Last receipt · ") .. r.receipt.decision ..
+        (r.receipt.id and (" #" .. r.receipt.id .. " · r" .. r.receipt.revision) or "")
+    end
+    d.sent, d.recover = nil, nil
     table.remove(d.queue, 1)
     if head.kind == "append" then
       for i, item in ipairs(v.inserts) do
@@ -123,6 +153,21 @@ local function receive(p)
   if d.waiting == r.op then d.waiting = nil end
 end
 
+-- Interest is replaceable. Its ID is a generation, separate from the
+-- serialized outbox. Coalesce rapid selections while a watch is pending.
+local function subscribe(env, p)
+  if not connected or not p.shared or d.subscribing or not next(s.pages) then return end
+  local starts = {}
+  for start in pairs(s.pages) do starts[#starts+1] = start end
+  table.sort(starts)
+  local signature = s.key .. ":" .. table.concat(starts, ",")
+  if d.interest == signature then return end
+  d.watch, d.interest, d.subscribing = token(), signature, true
+  local req = { kind = "watch", source = s.key, starts = starts, since = s.clock or 0, op = d.watch }
+  forward({ action_id = p.on_collection.action_id, event_slot = "collection", collection = req })
+  env.request_frame_for("collection subscription")
+end
+
 local function request(env, p, need)
   if not connected or d.waiting then return end
   local function read(v, start)
@@ -139,6 +184,9 @@ local function request(env, p, need)
     end
   end
   if not req then return end
+  if d.recover and req.op == d.recover then
+    req = { kind = "recover", source = req.source, op = req.op }
+  end
   d.waiting = req.op
   if req.kind ~= "page" and req.op ~= d.sent then
     d.sent = req.op
@@ -151,7 +199,11 @@ end
 local function assigned(item, field)
   for i = #d.queue, 1, -1 do
     local q = d.queue[i]
-    if q.source == s.key and q.kind == "set" and q.id == item.id and q.field == field then return q.value, true end
+    if q.source == s.key and q.kind == "set" and q.id == item.id and q.field == field then
+      -- The reattached snapshot may already contain a later writer's revision.
+      if q.op == d.recover and q.base and item.revision > q.base then return item.fields[field], true end
+      return q.value, true
+    end
   end
   return item.fields[field], false
 end
@@ -170,8 +222,8 @@ local function assign(item, field, desired, base)
     table.insert(d.queue, { kind = "set", source = s.key, op = token(), id = item.id,
       field = field, value = desired, base = base })
   end
-  s.measured[item] = nil
-  s.errors[tostring(item.id)] = nil
+  s.measured[item], s.result = nil, nil
+  if base then s.errors[tostring(item.id)] = nil end
   checkpoint()
   return true
 end
@@ -203,7 +255,7 @@ local function submit()
   table.insert(d.queue, { kind = "append", op = op, source = s.key, values = values })
   checkpoint()
   for field in pairs(values) do s.inputs[field] = "" end
-  s.follow, s.mark = true, nil
+  s.follow, s.mark, s.result = true, nil, nil
   jump(s.count)
 end
 
@@ -244,6 +296,12 @@ function on_event(msg)
   elseif action.kind == "toggle" then
     local item = get(s, msg.id)
     if item and (d.props.flags or {})[action.field] then assign(item, action.field, not assigned(item, action.field)) end
+  elseif action.kind == "discard" and msg.id then
+    local item = get(s, msg.id)
+    if item then s.measured[item] = nil end
+    if s.editing and s.editing.item.id == msg.id then s.editing = nil end
+    s.errors[tostring(msg.id)], s.hint, s.result = nil, nil, nil
+    checkpoint()
   elseif action.kind == "edit" or action.kind == "discard" then
     for i, item in ipairs(s.inserts) do
       if item.origin == msg.origin and item.error then
@@ -277,6 +335,7 @@ local function project(item)
     end
     local failure = s.errors[tostring(item.id)]
     c.error = failure and failure.message
+    c.attempt = failure and failure.value
     for field, opts in pairs(d.props.flags or {}) do
       local v, pending = assigned(item, field)
       c.pending[field] = pending
@@ -294,6 +353,7 @@ local function project(item)
 end
 
 local function visible(n, c)
+  if n.conflict ~= nil and n.conflict ~= (c.attempt ~= nil) then return false end
   if n.scope and not n.scope[s.key] then return false end
   if n.form and n.form ~= (s.editing and "edit" or "new") then return false end
   if n.activate and n.activate.kind == "select" and n.activate.field and not d.views[c.fields[n.activate.field]] then return false end
@@ -428,7 +488,13 @@ local function window(env, p)
     for _, item in ipairs(s.pages[start] or {}) do include(item) end
   end
   local latest = s.count == 0 or hi == page(s, s.count)
-  if latest then for _, item in ipairs(s.inserts) do include(item) end end
+  if latest then
+    local seen = {}
+    for _, item in ipairs(items) do if item.origin then seen[item.origin] = true end end
+    for _, item in ipairs(s.inserts) do
+      if not seen[item.origin] then include(item) end
+    end
+  end
 
   local dest
   if target then
@@ -483,6 +549,7 @@ local function window(env, p)
     if first <= 20 and lo > 1 then need = lo - s.size
     elseif last >= #items - 20 and not latest then need = hi + s.size end
   end
+  subscribe(env, p)
   request(env, p, need)
   s.built = visible
   s.loading = need ~= nil
@@ -498,8 +565,8 @@ local function number(n)
   end
 end
 
-function view(env)
-  if document.name ~= "kui/collection" then return document end
+function collection_apply()
+  if document.name ~= "kui/collection" then return end
   local p = document.props
   if not connected and d then d.waiting = nil end
   if connected and (not d or d.props ~= p) then
@@ -514,13 +581,19 @@ function view(env)
     end
     for _, src in ipairs(p.sources or {}) do d.views[src.key].fields = src.fields or {} end
   end
+end
+
+function view(env)
+  if document.name ~= "kui/collection" then return document end
+  collection_apply()
+  local p = document.props
   if not s then return column {} end
   if s.viewport ~= env.viewport_w then env.request_frame_for("collection width") end
   s.viewport = env.viewport_w
   s.list = window(env, p)
   local cached = 0
   for _, rows in pairs(s.pages) do cached = cached + #rows end
-  local status = s.hint
+  local status = s.hint or (not s.editing and s.result or nil)
   if not connected then
     status = (s.target and "Unavailable offline" or "Offline") .. "   ·   " .. #d.queue .. " queued   ·   Reconnecting…"
   elseif s.target then
@@ -532,6 +605,6 @@ function view(env)
   return render(document.children.layout[1], {
     state = connected and "online" or "offline", count = number(s.count), queued = #d.queue,
     cached = cached, drawn = s.built, center = number(s.center), status = status, fields = s.fields,
-    editing = s.editing and s.editing.item.id,
+    editing = s.editing and s.editing.item.id, client = p.client, clock = s.clock or 0,
   })
 end

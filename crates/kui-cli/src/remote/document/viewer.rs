@@ -207,7 +207,15 @@ pub(in crate::remote) fn connect(options: Options) -> Result<i32, String> {
     let (ext, intents) = bridge().map_err(|e| e.to_string())?;
     let lua = ext.lua().clone();
     if let Some(dir) = &options.outbox_dir {
-        install_outbox(&lua, dir.clone(), options.addr.port()).map_err(|e| e.to_string())?;
+        install_outbox(
+            &lua,
+            options
+                .client
+                .as_ref()
+                .map_or_else(|| dir.clone(), |name| dir.join(name)),
+            options.addr.port(),
+        )
+        .map_err(|e| e.to_string())?;
     }
     let mut extensions = Extensions::new();
     extensions.push_as("app", Box::new(ext))?;
@@ -234,6 +242,7 @@ pub(in crate::remote) fn connect(options: Options) -> Result<i32, String> {
         generation: 1,
         online: false,
         optimistic: true,
+        drop_receipt: false,
         down: Lane::default(),
         pending: VecDeque::new(),
         mount: Mount::default(),
@@ -245,7 +254,7 @@ pub(in crate::remote) fn connect(options: Options) -> Result<i32, String> {
         bytes: 0,
     };
     eprintln!(
-        "kui connect: document mode, F1/F2 latency, F3 link profile, F4 disconnect, F5 optimistic controls (or Ctrl+1..5)"
+        "kui connect: document mode, F1/F2 latency, F3 link profile, F4 disconnect, F5 optimistic controls, F6 drop next shared receipt (or Ctrl+1..6)"
     );
     kui_native::app("Kui document")
         .size(w as f64, h as f64)
@@ -271,6 +280,7 @@ struct Viewer {
     generation: u64,
     online: bool,
     optimistic: bool,
+    drop_receipt: bool,
     down: Lane,
     pending: VecDeque<(Instant, usize, Box<Snapshot>)>,
     mount: Mount,
@@ -371,6 +381,11 @@ impl Viewer {
         globals
             .set("host_session", snapshot.session.to_string())
             .map_err(invalid)?;
+        // Several frames may arrive before the next draw. Fold each receipt
+        // and subscribed revision into local state in delivery order.
+        if let Ok(apply) = globals.get::<mlua::Function>("collection_apply") {
+            apply.call::<()>(()).map_err(invalid)?;
+        }
         self.mount = mount;
         if snapshot.ack >= self.inflight {
             self.inflight = 0
@@ -450,7 +465,13 @@ impl Viewer {
             match event {
                 Event::Connected(g, net) if g == self.generation => {
                     self.net = Some(net);
-                    self.send(Request::Follow)?;
+                    let join = match &self.options.client {
+                        Some(name) => Request::Join {
+                            client: name.clone(),
+                        },
+                        None => Request::Follow,
+                    };
+                    self.send(join)?;
                 }
                 Event::Closed(g, e) if g == self.generation => return Err(invalid(e)),
                 Event::Frame(g, time, len, snap) if g == self.generation => {
@@ -465,12 +486,36 @@ impl Viewer {
         }
         while self.pending.front().is_some_and(|(due, ..)| *due <= now) {
             let (_, bytes, snap) = self.pending.pop_front().unwrap();
+            if self.drop_receipt
+                && snap
+                    .root
+                    .props
+                    .get("reply")
+                    .is_some_and(|r| r["changed"] == true && r["receipt"].is_object())
+            {
+                self.drop_receipt = false;
+                eprintln!("kui connect: dropping committed receipt and disconnecting");
+                self.detach(self.options.offline);
+                break;
+            }
             self.apply(snap, bytes)?;
         }
         self.flush(false)
     }
     fn control(&mut self, n: u8) {
-        if n == 5 && self.collection() {
+        if n == 6 {
+            if self
+                .snapshot
+                .as_ref()
+                .is_some_and(|s| s.root.props.get("shared") == Some(&Value::Bool(true)))
+            {
+                self.drop_receipt = !self.drop_receipt;
+                eprintln!(
+                    "kui connect: drop next write receipt = {}",
+                    self.drop_receipt
+                );
+            }
+        } else if n == 5 && self.collection() {
             return;
         } else if n == 5 {
             self.optimistic = !self.optimistic;
@@ -541,8 +586,8 @@ impl App for Viewer {
     fn on_input(&mut self, event: &InputEvent) -> bool {
         if let InputEvent::KeyDown(k) | InputEvent::KeyUp(k) = event {
             let n = match k.code {
-                KeyCode::F(n @ 1..=5) => n,
-                KeyCode::Char(c @ '1'..='5') if k.mods.ctrl => c as u8 - b'0',
+                KeyCode::F(n @ 1..=6) => n,
+                KeyCode::Char(c @ '1'..='6') if k.mods.ctrl => c as u8 - b'0',
                 _ => return false,
             };
             if matches!(event, InputEvent::KeyDown(_)) && !k.repeat {
@@ -562,7 +607,9 @@ impl App for Viewer {
         ui.configure_root(NodeSpec::column().fill());
         crate::kit::seed(ui, self.kit);
         let p = self.options.profile;
-        let status = if self.online {
+        let status = if self.drop_receipt {
+            "F6 · Drop next receipt"
+        } else if self.online {
             "Live"
         } else if self.snapshot.is_some() {
             "Offline · local drafts"
@@ -591,7 +638,10 @@ impl App for Viewer {
             "Confirmed"
         };
         let title = if self.collection() {
-            "Kui collection".to_owned()
+            self.options.client.as_ref().map_or_else(
+                || "Kui collection".to_owned(),
+                |name| format!("Kui · {name}"),
+            )
         } else {
             format!("Kui document  /  F5 {mode}")
         };

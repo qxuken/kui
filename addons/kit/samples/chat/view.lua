@@ -16,7 +16,7 @@ end
 
 local function card(flags)
   local icons = { "♥", "★", "+" }
-  local votes = { show = "confirmed", height = 26, gap = 6, cross_align = "center" }
+  local votes = { conflict = false, show = "confirmed", height = 26, gap = 6, cross_align = "center" }
   for i, field in ipairs(flags) do
     votes[i] = row { key = field, role = "button", label = icons[i] .. " on", height = 24,
       pad = { x = 9 }, radius = 7, gap = 6, cross_align = "center", cursor = "pointer",
@@ -38,9 +38,14 @@ local function card(flags)
         label("Saving…", 11, "#ffcb87", false, { pending = "body" }), gap(),
         label("Local", 12, soft, false, { metric = "id", prefix = "#" }) },
       text("", { bind = "body", size = 15, color = "#dde0eb", wrap = "word" }),
+      text("", { metric = "attempt", prefix = "Your edit   ·   ", conflict = true, size = 14,
+        color = "#ffcb87", wrap = "word" }),
       row { height = 30, gap = 6, cross_align = "center",
         row(votes),
-        row { show = "confirmed", height = 30, gap = 6, cross_align = "center",
+        row { conflict = true, gap = 6, height = 30, cross_align = "center",
+          button("Review", { kind = "edit", field = "body" }, true),
+          button("Keep theirs", { kind = "discard" }) },
+        row { show = "confirmed", conflict = false, height = 30, gap = 6, cross_align = "center",
           button("Edit", { kind = "edit", field = "body" }),
           button("Thread", { kind = "select", field = "thread" }),
           label("", 12, "#ff9d97", false, { metric = "error" }) },
@@ -122,8 +127,9 @@ local function layout(m, archive)
       row { width = "grow", height = 52, gap = 10, cross_align = "center",
         button("Back", { kind = "select", field = "parent" }),
         label("", 19, ink, true, { bind = "title" }),
-        label("", 13, dim, false, { bind = "topic", min_view = 958 }),
-        gap(), button("Latest", { kind = "jump", index = "last" }) },
+        label("", 13, dim, false, { bind = "topic", min_view = 1040 }),
+        gap(), label("", 14, lilac, true, { metric = "client" }),
+        label("", 12, soft, false, { metric = "clock", prefix = "v" }), button("Latest", { kind = "jump", index = "last" }) },
       compact(m),
       column { slot = "items" },
       row { width = "grow", height = 50, pad = { x = 10 }, gap = 10, radius = 10, bg = "#303344",
@@ -145,7 +151,7 @@ return function(m, me, flags, archive, page_size)
   for _, name in ipairs(flags) do toggles[name] = { tally = name .. "s" } end
   for key, room in pairs(m.rooms) do counts[key] = room.count end
   return component("kui/collection", {
-    key = "nightshift", initial = "studio", sources = m.sources, counts = counts,
+    shared = true, key = "nightshift", initial = "studio", sources = m.sources, counts = counts,
     count = counts.studio, page_size = page_size, spacing = 8, editable = { body = true },
     flags = toggles, append = { inputs = { body = { required = true, max_bytes = 2000 } },
       defaults = { author = me.name, initials = me.avatar, tint = me.color, time = "Now", surface = "#2a2841" } },

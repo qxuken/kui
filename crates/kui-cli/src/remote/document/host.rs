@@ -35,6 +35,16 @@ enum Assignment {
 #[derive(serde::Serialize, serde::Deserialize)]
 #[serde(tag = "kind", rename_all = "lowercase", deny_unknown_fields)]
 enum CollectionRequest {
+    Watch {
+        op: String,
+        source: String,
+        starts: Vec<u32>,
+        since: u64,
+    },
+    Recover {
+        op: String,
+        source: String,
+    },
     Page {
         op: String,
         #[serde(skip_serializing_if = "Option::is_none")]
@@ -234,6 +244,13 @@ struct State {
     error: Option<String>,
 }
 impl State {
+    fn shared(&self) -> bool {
+        self.root.as_ref().is_some_and(|root| {
+            matches!(&root.kind, Kind::Component(name) if name == "kui/collection")
+                && root.props.get("shared") == Some(&Value::Bool(true))
+        })
+    }
+
     fn capture(&mut self, lua: &Lua, table: Table) -> mlua::Result<()> {
         let mut b = Builder {
             lua,
@@ -324,9 +341,9 @@ impl Publisher {
             "kui serve: trusted local demo. Open with kui connect {} --mode document",
             listener.local_addr().unwrap()
         );
-        let mut peer: Option<Peer> = None;
+        let mut peers: Vec<Peer> = Vec::new();
         loop {
-            if peer.is_none() {
+            if peers.is_empty() || (peers.len() < 8 && self.state.borrow().shared()) {
                 match listener.accept() {
                     Ok((s, _)) => {
                         let io = Transport::start(
@@ -336,7 +353,11 @@ impl Publisher {
                             Snapshot::encode,
                         )
                         .map_err(|e| e.to_string())?;
-                        peer = Some(Peer {
+                        peers.push(Peer {
+                            client: "Local".into(),
+                            replies: Default::default(),
+                            watch: None,
+                            checked: 0,
                             io,
                             session,
                             last: Instant::now(),
@@ -354,17 +375,19 @@ impl Publisher {
                     Err(e) => return Err(e.to_string()),
                 }
             }
-            if let Some(p) = &mut peer {
-                match p.drain(&self) {
-                    Ok(true) => runner.waker().wake(),
-                    Ok(false) => (),
-                    Err(e) => {
-                        eprintln!("kui serve: {e}, app retained");
-                        peer = None
+            peers.retain_mut(|peer| match peer.drain(&self) {
+                Ok(changed) => {
+                    if changed {
+                        runner.waker().wake();
                     }
+                    true
                 }
-            }
-            let wait = if peer.is_some() { 4 } else { 40 };
+                Err(e) => {
+                    eprintln!("kui serve: {e}, app retained");
+                    false
+                }
+            });
+            let wait = if peers.is_empty() { 40 } else { 4 };
             if !runner.turn_until(Instant::now() + Duration::from_millis(wait)) {
                 return Ok(());
             }
@@ -372,16 +395,22 @@ impl Publisher {
             if let Some(e) = state.error.take() {
                 return Err(e);
             }
-            if let Some(p) = &mut peer
-                && !p.publish(&state)
-            {
-                peer = None
-            }
+            peers.retain_mut(|p| match p.publish(&state, &self.lua) {
+                Ok(keep) => keep,
+                Err(e) => {
+                    eprintln!("kui serve: {e}");
+                    false
+                }
+            });
         }
     }
 }
 
 struct Peer {
+    client: String,
+    replies: std::collections::VecDeque<(u64, u64, Value)>,
+    watch: Option<Value>,
+    checked: u64,
     io: Transport<Request, Snapshot<Body>>,
     follow: bool,
     previous: Option<Node>,
@@ -408,6 +437,11 @@ impl Peer {
                     self.attached = true;
                     self.follow = matches!(req, Request::Follow);
                 }
+                Ok(Request::Join { client }) if !self.attached && super::valid_client(&client) => {
+                    self.attached = true;
+                    self.follow = true;
+                    self.client = client;
+                }
                 Ok(Request::Applied(id)) if id > self.applied && id <= self.sent => {
                     self.applied = id;
                     self.last = Instant::now();
@@ -420,7 +454,29 @@ impl Peer {
                 }) if self.attached && seq > self.ack => {
                     self.ack = seq;
                     self.stamp = stamp;
-                    if let Some(msg) = host.state.borrow().message(id, data) {
+                    let msg = host.state.borrow().message(id, data);
+                    if host.state.borrow().shared() {
+                        // Keep each peer's replies isolated. An operation can
+                        // finish while another socket is out of frame credit.
+                        if self.replies.len() >= WINDOW as usize {
+                            return Err(invalid("too many pending replies"));
+                        }
+                        let req = msg
+                            .and_then(|mut m| m.get_mut("collection").map(Value::take))
+                            .ok_or_else(|| invalid("invalid collection action"))?;
+                        let reply = self.exchange(&host.lua, &req)?;
+                        if req["kind"] == "watch" && reply["clock"].is_u64() {
+                            let mut interest = req;
+                            interest["since"] = reply["clock"].clone();
+                            self.watch = Some(interest);
+                        }
+                        if reply["changed"] == true {
+                            host.state.borrow_mut().revision += 1;
+                        }
+                        self.replies.push_back((seq, stamp, reply));
+                        return Ok(false);
+                    }
+                    if let Some(msg) = msg {
                         let lua = &host.lua;
                         let event = lua.globals().get::<Function>("on_event").map_err(invalid)?;
                         event
@@ -440,12 +496,66 @@ impl Peer {
         Ok(false)
     }
 
-    fn publish(&mut self, state: &State) -> bool {
-        let Some(root) = &state.root else { return true };
-        let mark = (state.revision, self.ack);
-        if !self.attached || self.published == Some(mark) || self.sent - self.applied >= WINDOW {
-            return true;
+    fn exchange(&self, lua: &Lua, req: &Value) -> io::Result<Value> {
+        let handler = lua
+            .globals()
+            .get::<Function>("collection_exchange")
+            .map_err(invalid)?;
+        let result = handler
+            .call::<Table>((self.client.as_str(), lua.to_value(req).map_err(invalid)?))
+            .map_err(invalid)?;
+        lua.from_value(mlua::Value::Table(result)).map_err(invalid)
+    }
+
+    fn publish(&mut self, state: &State, lua: &Lua) -> io::Result<bool> {
+        let Some(root) = &state.root else {
+            return Ok(true);
+        };
+        if !self.attached || self.sent - self.applied >= WINDOW {
+            return Ok(true);
         }
+        let mut ack = self.ack;
+        let mut stamp = std::mem::take(&mut self.stamp);
+        let personal;
+        let root = if state.shared() {
+            let mut reply = if self.sent == 0 {
+                self.checked = state.revision;
+                self.exchange(lua, &serde_json::json!({"kind":"initial"}))?
+            } else if let Some((seq, time, reply)) = self.replies.pop_front() {
+                ack = seq;
+                stamp = time;
+                reply
+            } else {
+                if self.checked == state.revision {
+                    return Ok(true);
+                }
+                self.checked = state.revision;
+                let Some(watch) = &self.watch else {
+                    return Ok(true);
+                };
+                let result = self.exchange(lua, watch)?;
+                if result["clock"] == watch["since"] {
+                    return Ok(true);
+                }
+                self.watch.as_mut().unwrap()["since"] = result["clock"].clone();
+                result
+            };
+            let mut view = root.clone();
+            for key in ["counts", "count", "client"] {
+                if let Some(v) = reply.get_mut(key) {
+                    view.props.insert(key.into(), v.take());
+                    reply.as_object_mut().unwrap().remove(key);
+                }
+            }
+            view.props.insert("reply".into(), reply);
+            personal = view;
+            &personal
+        } else {
+            if self.published == Some((state.revision, ack)) {
+                return Ok(true);
+            }
+            root
+        };
         if self.sent == self.applied {
             self.last = Instant::now()
         }
@@ -454,18 +564,18 @@ impl Peer {
             self.previous = Some(root.clone());
         }
         self.sent += 1;
-        self.published = Some(mark);
-        self.io
+        self.published = Some((state.revision, ack));
+        Ok(self
+            .io
             .frames
             .try_send(Snapshot {
                 session: self.session,
                 id: self.sent,
-                ack: self.ack,
-                // Periodic updates do not measure the last action again.
-                stamp: std::mem::take(&mut self.stamp),
+                ack,
+                stamp,
                 root: body,
             })
-            .is_ok()
+            .is_ok())
     }
 }
 

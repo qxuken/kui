@@ -21,6 +21,9 @@ const MAX_DOCUMENT: usize = 4 << 20;
 enum Request {
     Attach,
     Follow,
+    Join {
+        client: String,
+    },
     Applied(u64),
     Invoke {
         id: ActionId,
@@ -37,6 +40,13 @@ struct Snapshot<T = Node> {
     ack: u64,
     stamp: u64,
     root: T,
+}
+
+pub(super) fn valid_client(name: &str) -> bool {
+    (1..=24).contains(&name.len())
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
 }
 
 impl Request {

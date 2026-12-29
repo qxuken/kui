@@ -56,30 +56,38 @@ local directory = {
     count = 2, samples = { "I’ll cover navigation and offline mode.", "I can show how we resolve edits." } },
 }
 
-local function message(m, id)
+local function message(m, id, actor)
   local seed = (id * 48271 + 37) % 2147483647
   local saved, change = m.posts[id], m.edits[id]
   local body = change and change.body or saved and saved.text or m.spec.samples[id] or
     string.format(phrases[seed % #phrases + 1], subjects[(seed // 113) % #subjects + 1])
   local counts = saved and { 0, 0, 0 } or { seed % 8, (seed // 17) % 5, (seed // 127) % 3 }
-  local mine = m.reactions[id] or { false, false, false }
-  local person = people[saved and #people or (seed // 19) % 5 + 1]
+  local votes = m.reactions[id] or {}
+  for _, choice in pairs(votes) do
+    for i, active in ipairs(choice) do if active then counts[i] = counts[i] + 1 end end
+  end
+  local mine = votes[actor] or { false, false, false }
+  local person = people[(seed // 19) % 5 + 1]
+  if saved then
+    person = saved.actor == actor and people[#people] or
+      { name = saved.actor, avatar = saved.actor:sub(1, 2), color = "#9bd6ff" }
+  end
   local fields = { body = body, author = person.name, initials = person.avatar, tint = person.color,
-    surface = saved and "#2a2841" or "#222531", edited = change and "edited" or "",
+    surface = saved and saved.actor == actor and "#2a2841" or "#222531", edited = change and ("r" .. change.revision .. " · " .. change.actor) or "r0",
     time = os.date("%d %b  %H:%M", saved and saved.at or m.epoch - (m.spec.count - id) * 90) }
   for i, field in ipairs(flags) do
-    fields[field], fields[field .. "s"] = mine[i], counts[i] + (mine[i] and 1 or 0)
+    fields[field], fields[field .. "s"] = mine[i], counts[i]
   end
   fields.thread = m.links[id]
   return { id = id, origin = saved and saved.op, revision = change and change.revision or 0, fields = fields }
 end
 
-local function page(m, start)
+local function page(m, start, actor)
   local rows = {}
   for id = start, math.min(m.count, start + page_size - 1) do
-    rows[#rows + 1] = message(m, id)
+    rows[#rows + 1] = message(m, id, actor)
   end
-  return { start = start, rows = rows }
+  return { start = start, rows = rows, version = m.clock }
 end
 
 function init()
@@ -88,13 +96,13 @@ function init()
     local parent = m.rooms[room.parent]
     if parent then parent.links[room.root] = room.key end
     m.rooms[room.key] = { spec = room, count = room.count, epoch = os.time(), links = {},
-      posts = {}, accepted = {}, reactions = {}, edits = {} }
+      posts = {}, receipts = {}, reactions = {}, edits = {}, clock = 0, history = {} }
     table.insert(m.sources, { key = room.key, preload = room.preload,
       fields = { server = room.server, title = room.title, parent = room.parent,
         topic = room.topic or ("Thread in " .. parent.spec.title .. "   ·   #" .. room.root),
         placeholder = "Message " .. room.title } })
   end
-  m.reply = page(m.rooms.studio, archive - page_size + 1)
+  m.reply = page(m.rooms.studio, archive - page_size + 1, "Local")
   m.reply.source = "studio"
   return m
 end
@@ -104,51 +112,116 @@ local function validate(body)
   if #body > 2000 or not body:find("%S") then return "Use 1–2,000 bytes of text" end
 end
 
-local function apply(m, req)
-  if not m or #req.op > 80 then return end
-  if req.kind == "page" and req.start > 0 and req.start <= m.count
-      and (req.start - 1) % page_size == 0 then
-    return page(m, req.start)
-  end
-  -- A receipt may have been lost. Never reapply an old edit over a newer one.
-  local accepted = m.accepted[req.op]
-  if accepted then return { row = message(m, accepted) } end
+local function write(m, actor, req)
   if req.kind == "append" then
     local body = req.values.body or ""
     local err = validate(body)
-    if err then return { error = err } end
+    if err then return nil, err end
     m.count = m.count + 1
-    m.accepted[req.op] = m.count
-    m.posts[m.count] = { op = req.op, text = body, at = os.time() }
-    return { row = message(m, m.count) }
+    m.posts[m.count] = { op = req.op, text = body, at = os.time(), actor = actor }
+    return m.count
   end
-  if req.kind ~= "set" or req.id < 1 or req.id > m.count then return end
   local id = req.id
+  if req.kind ~= "set" or id < 1 or id > m.count then return nil, "Unknown row" end
   if req.field == "body" and type(req.value) == "string" then
-    -- This demo explicitly allows editing any received row. Identity stays server-owned.
-    local current = message(m, id)
+    -- The demo lets both writers replace any body. Votes never invalidate a body.
+    local current = m.edits[id] and m.edits[id].revision or 0
+    if req.base ~= current then return id, "Changed elsewhere" end
     local err = validate(req.value)
-    if req.base ~= current.revision then err = "Changed elsewhere. Review your edit." end
-    if err then return { row = current, error = err } end
-    m.edits[id] = { revision = current.revision + 1, body = req.value }
+    if err then return id, err end
+    m.edits[id] = { revision = current + 1, body = req.value, actor = actor }
   elseif type(req.value) == "boolean" then
-    local mine = m.reactions[id] or { false, false, false }
     local index
     for i, field in ipairs(flags) do if field == req.field then index = i end end
-    if not index then return end
-    mine[index], m.reactions[id] = req.value, mine
-  else return end
-  m.accepted[req.op] = id
-  return { row = message(m, id) }
+    if not index then return id, "Unknown flag" end
+    local votes = m.reactions[id] or {}
+    local mine = votes[actor] or { false, false, false }
+    mine[index] = req.value
+    votes[actor], m.reactions[id] = mine, votes
+  else return id, "Unknown field" end
+  return id
+end
+
+local function start_of(id)
+  return ((id-1) // page_size) * page_size + 1
+end
+
+-- Resume a peer's cached windows from their last installed cursor. Rebuild
+-- just those pages if the changed-ID ring no longer covers the gap.
+local retention = 128
+local function watch(m, actor, req)
+  if #req.starts > 6 then return { error = "Too many windows" } end
+  local wanted = { [start_of(m.count)] = true }
+  for _, start in ipairs(req.starts) do
+    if start > 0 and start <= m.count and start_of(start) == start then wanted[start] = true end
+  end
+  local r = { clock = m.clock }
+  if req.since > m.clock or m.clock - req.since > retention then
+    r.pages = {}
+    for start in pairs(wanted) do table.insert(r.pages, page(m, start, actor)) end
+  elseif req.since < m.clock then
+    local changed = {}
+    for seq = req.since + 1, m.clock do
+      local id = m.history[seq % retention]
+      if wanted[start_of(id)] then changed[id] = true end
+    end
+    local ids = {}
+    for id in pairs(changed) do table.insert(ids, id) end
+    table.sort(ids)
+    r.changes = {}
+    for _, id in ipairs(ids) do table.insert(r.changes, message(m, id, actor)) end
+  end
+  return r
+end
+
+-- The decision is immutable. The row next to it always reflects the latest
+-- authority, even if another writer committed since the original decision.
+local function outcome(m, actor, req)
+  local ledger = m.receipts[actor] or {}
+  m.receipts[actor] = ledger
+  local receipt = ledger[req.op]
+  local changed = false
+  if not receipt then
+    if req.kind == "recover" then return { missing = true } end
+    local id, err = write(m, actor, req)
+    if not err then
+      changed = true
+      m.clock = m.clock + 1
+      m.history[m.clock % retention] = id
+    end
+    receipt = { id = id, decision = err and "rejected" or "accepted", error = err, clock = m.clock,
+      revision = id and (m.edits[id] and m.edits[id].revision or 0) }
+    ledger[req.op] = receipt
+  end
+  return { receipt = receipt, changed = changed, error = receipt.error,
+    row = receipt.id and message(m, receipt.id, actor) }
+end
+
+-- Called on the runner thread. The adapter supplies the connection's demo
+-- identity separately from the validated request and routes replies privately.
+function collection_exchange(actor, req)
+  local key = req.source or "studio"
+  local m, r = model.rooms[key]
+  if not m or (req.op and #req.op > 80) then
+    r = { error = "Unknown collection or operation" }
+  elseif req.kind == "initial" then
+    r = page(m, start_of(m.count), actor)
+  elseif req.kind == "watch" then
+    r = watch(m, actor, req)
+  elseif req.kind == "page" then
+    if req.start > 0 and req.start <= m.count and start_of(req.start) == req.start then
+      r = page(m, req.start, actor)
+    else r = { error = "Unknown page" } end
+  else
+    r = outcome(m, actor, req)
+  end
+  r.op, r.source, r.client, r.count, r.counts = req.op, key, actor, model.rooms.studio.count, {}
+  for k, room in pairs(model.rooms) do r.counts[k] = room.count end
+  return r
 end
 
 function update(msg)
-  local req = msg.collection
-  if not req then return end
-  local key = req.source or "studio"
-  local reply = apply(model.rooms[key], req) or { error = "Unknown collection or operation" }
-  reply.op, reply.source = req.op, key
-  model.reply = reply
+  if msg.collection then model.reply = collection_exchange("Local", msg.collection) end
 end
 
 function view()

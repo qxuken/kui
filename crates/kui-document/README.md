@@ -85,7 +85,7 @@ The host computes labels, colors, defaults, permissions and validation.
 The viewer has a fixed set of interactions. There is no chaining of
 actions, predicate language, general arithmetic or remote code loading.
 
-The transport carries one opaque action ID and three request shapes.
+The basic collection uses one opaque action ID and three request shapes.
 `page` takes an aligned start index. `append` carries only a map of text
 inputs. `set` carries a row ID, field name and boolean or text. Text edits
 include a base revision. Each request carries a source key and operation
@@ -113,8 +113,30 @@ restores the host value and keeps the attempted text for review via Edit.
 This prototype assumes a fixed directory, dense one-based IDs per source,
 and a shared template. Keep the page size stable. Change `template_revision`
 when a layout change invalidates height measurements. There is no support
-for deleting or reordering rows, joining sources, or live multiwriter
-updates. The wire requires matching builds. See the
+for deleting or reordering rows or joining sources. The wire requires
+matching builds.
+
+### Shared collections
+
+Nightshift opts in with `shared = true` and a host-side
+`collection_exchange(actor, request)` handler. The document server
+multiplexes up to eight viewers on one runner. Each has independent
+frame credit, patch history, replies and one replaceable subscription.
+Two additional request shapes use the same collection action.
+
+* `watch(source, starts, since, op)` names the selected source, up to six
+  cached page starts, the last installed source clock and a generation ID.
+  The host includes the tail and pushes changes for this interest until
+  replaced. The viewer ignores deltas for obsolete generations. Nightshift
+  retains the last 128 changed row IDs per source. A larger gap replaces
+  those windows. Switching sources paints locally even while offline.
+* `recover(source, op)` looks up a write under the connection's actor in
+  the current host session. A receipt preserves the original decision and
+  revision. The accompanying row uses the latest server value. A missing
+  receipt permits retry with the original ID only because the demo keeps
+  every decision for the session. A new host session resets the viewer.
+
+See the
 [research and experiments](../../docs/remote-collections.md).
 
 ## Node addon

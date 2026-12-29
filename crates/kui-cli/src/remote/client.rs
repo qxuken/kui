@@ -27,6 +27,7 @@ pub(super) struct Options {
     pub offline: Duration,
     pub disconnect_after: Option<Duration>,
     pub stats: bool,
+    pub client: Option<String>,
     pub outbox_dir: Option<std::path::PathBuf>,
 }
 fn parse(args: &[String]) -> Result<Options, String> {
@@ -38,6 +39,7 @@ fn parse(args: &[String]) -> Result<Options, String> {
         offline: Duration::from_secs(3),
         disconnect_after: None,
         stats: false,
+        client: None,
         outbox_dir: None,
     };
     let mut has_addr = false;
@@ -72,6 +74,16 @@ fn parse(args: &[String]) -> Result<Options, String> {
             "--offline" => options.offline = Duration::from_millis(number(600_000)?),
             "--disconnect-after" => {
                 options.disconnect_after = Some(Duration::from_millis(number(86_400_000)?))
+            }
+            "--client" => {
+                let name = value()?;
+                if !super::document::valid_client(name) {
+                    return Err(
+                        "expected a 1–24 character client name using letters, digits, - or _"
+                            .into(),
+                    );
+                }
+                options.client = Some(name.clone());
             }
             "--stats" => options.stats = true,
             "--outbox-dir" => options.outbox_dir = Some(value()?.into()),

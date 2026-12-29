@@ -134,8 +134,7 @@ fn preferences_keeps_edits_across_connections_and_routes_only_current_actions() 
     assert!(config.is_file());
 }
 
-#[test]
-fn collection_pages_and_retries_are_idempotent() {
+fn chat_server() -> (Server, SocketAddr) {
     let app = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../addons/kit/samples/chat");
     let mut sv = Server(
         Command::new(env!("CARGO_BIN_EXE_kui"))
@@ -157,6 +156,12 @@ fn collection_pages_and_retries_are_idempotent() {
                 .ok()
         })
         .unwrap();
+    (sv, addr)
+}
+
+#[test]
+fn collection_pages_and_retries_are_idempotent() {
+    let (_server, addr) = chat_server();
     let connect = || {
         let mut sock = TcpStream::connect(addr).unwrap();
         sock.set_read_timeout(Some(Duration::from_secs(8))).unwrap();
@@ -251,4 +256,111 @@ fn collection_pages_and_retries_are_idempotent() {
         json!({"kind":"set","source":"studio","id":1,"field":"author","value":"spoof","base":0,"op":"no"}),
     );
     assert!(bad["reply"]["error"].is_string());
+}
+
+// Two independent Follow streams. Only the changing properties are needed
+// here, so a full document sent instead of a delta also fails the test.
+struct Client {
+    socket: TcpStream,
+    action: u64,
+    seq: u64,
+}
+
+impl Client {
+    fn join(addr: SocketAddr, name: &str) -> Self {
+        let mut socket = TcpStream::connect(addr).unwrap();
+        socket
+            .set_read_timeout(Some(Duration::from_secs(8)))
+            .unwrap();
+        socket.write_all(b"KUI-DOC1").unwrap();
+        send(&mut socket, json!({"Join":{"client":name}}));
+        let initial = receive(&mut socket);
+        assert_eq!(initial.root.props["client"], name);
+        Self {
+            socket,
+            action: initial.root.events["collection"].id.into(),
+            seq: 0,
+        }
+    }
+
+    fn invoke(&mut self, data: serde_json::Value) {
+        self.seq += 1;
+        send(
+            &mut self.socket,
+            json!({"Invoke":{"id":self.action,"seq":self.seq,"stamp":self.seq,"data":data}}),
+        );
+    }
+
+    fn next(&mut self) -> serde_json::Value {
+        let mut len = [0; 4];
+        self.socket.read_exact(&mut len).unwrap();
+        let mut bytes = vec![0; u32::from_le_bytes(len) as usize];
+        self.socket.read_exact(&mut bytes).unwrap();
+        let frame: serde_json::Value =
+            serde_json::from_reader(flate2::read::ZlibDecoder::new(bytes.as_slice())).unwrap();
+        send(&mut self.socket, json!({"Applied":frame["id"]}));
+        frame["root"]["edit"]["Properties"]["reply"].clone()
+    }
+
+    fn watch(&mut self, key: &str, name: &str, since: u64) -> serde_json::Value {
+        self.invoke(json!({"kind":"watch","op":name,"source":key,"since":since,"starts":[1]}));
+        let reply = self.next();
+        assert_eq!(reply["op"], name);
+        reply
+    }
+}
+
+#[test]
+fn subscription_and_receipt_survive_a_lost_reply_and_a_later_writer() {
+    let (_server, addr) = chat_server();
+    let mut a = Client::join(addr, "Alice");
+    let mut b = Client::join(addr, "Bob");
+    assert_eq!(a.watch("studio", "a0", 0)["clock"], 0);
+    assert_eq!(b.watch("studio", "b0", 0)["clock"], 0);
+
+    let edit = |op: &str, base: u64, text: &str| {
+        json!({
+            "kind":"set", "source":"studio", "id":1, "field":"body","op":op,"base":base,"value":text
+        })
+    };
+    a.invoke(edit("lost", 0, "first"));
+    let mut len = [0; 4];
+    a.socket.read_exact(&mut len).unwrap();
+    drop(a); // The mutation committed but the viewer never processed its receipt.
+
+    let push = b.next();
+    assert_eq!(push["op"], "b0");
+    assert!(push.get("receipt").is_none());
+    assert_eq!(push["changes"][0]["fields"]["body"], "first");
+    b.invoke(edit("second", 1, "newer"));
+    assert_eq!(b.next()["receipt"]["revision"], 2);
+    assert_eq!(b.next()["clock"], 2);
+
+    let recover = json!({"kind":"recover","op":"lost","source":"studio"});
+    b.invoke(recover.clone());
+    assert_eq!(b.next()["missing"], true);
+    let mut a = Client::join(addr, "Alice");
+    a.invoke(recover);
+    let answer = a.next();
+    assert_eq!(answer["receipt"]["decision"], "accepted");
+    assert_eq!(answer["receipt"]["revision"], 1);
+    assert_eq!(answer["row"]["revision"], 2);
+    assert_eq!(answer["row"]["fields"]["body"], "newer");
+
+    a.invoke(edit("offline", 0, "unseen draft"));
+    let rejected = a.next();
+    assert_eq!(rejected["receipt"]["decision"], "rejected");
+    assert_eq!(rejected["row"]["fields"]["body"], "newer");
+    a.watch("print", "aside", 0);
+    b.invoke(edit("third", 2, "latest"));
+    assert_eq!(b.next()["receipt"]["revision"], 3);
+    assert_eq!(b.next()["clock"], 3);
+    // No studio push should have appeared in Alice's print stream.
+    let caught_up = a.watch("studio", "a1", 2);
+    assert_eq!(caught_up["clock"], 3);
+    assert_eq!(caught_up["changes"][0]["fields"]["body"], "latest");
+    a.invoke(json!({"kind":"recover","op":"offline","source":"studio"}));
+    let saved = a.next();
+    assert_eq!(saved["receipt"], rejected["receipt"]);
+    assert_eq!(saved["row"]["revision"], 3);
 }

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Compare remote Preferences or run one sample with --console, --chat or --checklist."""
+"""Compare remote Preferences or run --console, --chat, --chat --pair or --checklist."""
 
 import os
 from pathlib import Path
@@ -27,6 +27,11 @@ def main():
         print("Pass kui connect options to the viewer(s). Preferences defaults:", *DEFAULTS)
         print("Individual samples use 350 ms latency and a 12000 ms outage.")
         return
+    pair = "--pair" in flags
+    if pair:
+        flags.remove("--pair")
+        if "--chat" not in flags or "--client" in flags:
+            raise SystemExit("--pair uses --chat and assigns the two client names.")
     sizes = {"--chat": "1100x780", "--checklist": "780x580", "--console": "1060x790"}
     selected = [flag for flag in flags if flag in sizes]
     if len(selected) > 1 or "--mode" in flags:
@@ -34,15 +39,16 @@ def main():
     sample = selected[0] if selected else None
     if sample:
         flags.remove(sample)
-        flags = ["--size", sizes[sample], "--latency", "350", "--offline", "12000", *flags]
+        flags = ["--size", "680x670" if pair else sizes[sample], "--latency", "350", "--offline", "12000", *flags]
     subprocess.run(["cargo", "build", "--locked", "--release", "-p", "kui-cli"],
                    cwd=ROOT, check=True)
     target = ROOT / os.environ.get("CARGO_TARGET_DIR", "target")
     kui = target / "release" / ("kui.exe" if os.name == "nt" else "kui")
     children = []
 
-    def start(*args):
-        child = subprocess.Popen([kui, *args], cwd=ROOT, text=True, stderr=subprocess.PIPE)
+    def start(*args, position=None):
+        env = {**os.environ, "KUI_WINDOW_AT": position} if position else None
+        child = subprocess.Popen([kui, *args], cwd=ROOT, text=True, stderr=subprocess.PIPE, env=env)
         children.append(child)
         return child
 
@@ -68,11 +74,16 @@ def main():
                         break
                 else:
                     raise SystemExit(f"{mode} server exited before listening")
-                viewer = start("connect", addr, "--mode", mode, *DEFAULTS, *flags)
-                viewers.append(viewer)
-                for child in (server, viewer):
-                    threading.Thread(target=log, args=(mode, child.stderr), daemon=True).start()
+                threading.Thread(target=log, args=(mode, server.stderr), daemon=True).start()
+                for name, position in ([("Alice", "10,65"), ("Bob", "705,65")] if pair else [(None, None)]):
+                    identity = ["--client", name] if name else []
+                    viewer = start("connect", addr, "--mode", mode, *DEFAULTS, *flags, *identity,
+                                   position=position)
+                    viewers.append(viewer)
+                    threading.Thread(target=log, args=(name or mode, viewer.stderr), daemon=True).start()
             controls = "F3 cycles profiles. F4 cuts the socket."
+            if sample == "--chat":
+                controls += " F6 drops the next committed receipt and disconnects."
             if sample in (None, "--console"):
                 controls += " F5 toggles prediction in document mode."
             print(controls, "Close all viewers or press Ctrl+C to stop.", flush=True)

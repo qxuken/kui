@@ -45,13 +45,15 @@ Viewer options:
   --kbps K               kilobits/sec per direction (0 for unlimited)
   --disconnect-after MS  cut the first live connection once after MS
   --offline MS           simulated outage duration (default 3000)
+  --client NAME          document demo identity (letters, digits, dash, underscore)
   --stats                log frames, bytes and input feedback time
   --outbox-dir DIR       keep unsent collection operations for this host session
 
 F1/F2 lower/raise one-way latency by 25 ms, F3 cycles link profiles,
 F4 cuts the socket and reconnects. Ctrl+1 through Ctrl+4 also work.
 In document mode F5 or Ctrl+5 toggles optimistic control updates.
-One viewer at a time. The app lives until it exits or you stop serve.
+F6 or Ctrl+6 drops the next accepted shared write receipt and disconnects.
+Shared collections support multiple viewers. Other apps accept one. The app lives until it exits or you stop serve.
 Local TCP has no authentication or encryption. Use only for trusted demos.
 ";
 

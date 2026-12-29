@@ -1,19 +1,38 @@
 # Nightshift · chat prototype
 
-Can a native viewer switch between cached collections, edit existing
-rows and preserve drafts without knowing what a channel is?
+## Two writers on one server
 
-Run this from the repository root to build and launch the release demo.
+From the repository root, launch two release viewers with independent links.
 
 ```sh
-python3 scripts/compare-remote.py --chat
+python3 scripts/compare-remote.py --chat --pair --offline 25000 --stats
 ```
 
-The simulator starts at 350 ± 35 ms each way and 256 kbps. Add `--stats`
-to log response times and compressed document sizes. Close the viewer to
-stop the demo server and discard the session.
+Alice and Bob share the same archive. Each starts at 350 ± 35 ms each way
+and 256 kbps. Only the focused window responds to simulator shortcuts.
+Use **Ctrl+4** and **Ctrl+6** if the OS captures function keys.
 
-## Try it
+1. **Concurrent edits.** In both windows, click **Edit** on #1000000 in
+   **# studio**. Type different text in each before saving. Press **F4**
+   in Alice, then save in both windows. Bob commits r1 while Alice is
+   offline for 25 seconds. On reconnect Alice sees Bob's text and her
+   attempted edit together. Choose **Review** to revise her draft against
+   the current row, then save. Both windows should show r2. Choose
+   **Keep theirs** instead to discard the attempted edit.
+2. **Lost acknowledgment.** Press **F6** in Alice before saving an edit
+   on a fresh row, such as #999999. The viewer drops the next accepted
+   write receipt and disconnects. Wait until Bob sees Alice's r1, then
+   edit that row in Bob and save before Alice returns. Alice should show
+   **Recovered · accepted #999999 · r1** and Bob's r2 on the card.
+3. **Different subscriptions.** Switch Alice to **# print** while Bob
+   edits in **# studio**. Return to studio. The cached view opens
+   immediately and catches up. Try a heart from each viewer. They share
+   the total and keep separate selections.
+
+Close both viewers to stop the server. Use `--chat` alone for one larger
+window with a 12-second outage. Add `--stats` for timing and wire sizes.
+
+## Other things to try
 
 1. Wait for dots beside **# print** and **Print proofs**. Keep a draft in
    **# studio**. Press **F4** or **Ctrl+4** and switch to **# print**.
@@ -25,7 +44,7 @@ stop the demo server and discard the session.
 3. In **# studio**, click **Halfway** or enter `327680` in **Message ID**. Scroll, then
    resize the window. The sidebar shows cached messages and drawn cards.
    The scrollbar covers adjacent loaded pages. Use IDs for long jumps.
-4. Click **Latest** and press **F4** or **Ctrl+4** for a 12-second outage.
+4. Click **Latest** and press **F4** or **Ctrl+4** to go offline.
    Send two messages, then click a heart on an earlier message. Watch the
    cards, count and outbox as the connection returns. Cached pages still
    work offline. A jump outside the cache waits for the network.
@@ -51,13 +70,13 @@ target/release/kui connect 127.0.0.1:7891 --mode document --latency 350 --jitter
 Disconnect, send something and quit before reconnecting. Repeat just the
 `connect` command with the same directory and running server. Pending
 operations and rejected cards use a plaintext JSON file scoped to the
-port and server session. The viewer removes it when both lists empty.
+port, client name and server session. The viewer removes it when both lists empty.
 Unsubmitted composer text stays in memory.
 
 ## What crosses the socket
 
 * The [server](main.lua) generates the original million messages by ID
-  and holds new posts, reactions and send receipts in memory. The
+  and holds new posts, edits, reactions and write receipts in memory. The
   [view](view.lua) describes the whole window and the item template.
 * The [installed collection viewer](../../../../crates/kui-cli/src/remote/document/collection.lua)
   measures wrapped text locally. It retains up to six pages of 64 messages
@@ -72,17 +91,13 @@ Run `python3 scripts/compare-remote.py --checklist` to try a different
 [server app](../checklist/main.lua) with the same viewer binary. Both use
 the same [document and operations](../../../../crates/kui-document/README.md#collection-experiment).
 
-In one release run the directory, layout and first studio page took
-6,834 bytes compressed. Three background pages added 2,994 bytes.
-The offline edit received a 306-byte confirmation. See the
-[experiment notes](../../../../docs/remote-collections.md) for the local
-switching probe and research links.
+See the [experiment notes](../../../../docs/remote-collections.md) for
+the recovery tests, local switching probe and research links.
 
-The two servers are logical workspaces on one trusted loopback process.
-Five channels and three linked threads share one viewer. The demo allows
-editing anyone’s message and keeps the original attribution. This is a
-test permission. A real host would authorize edits per user and record
-the editor. The connection has no authentication or encryption. The
-archive is synthetic, and the process keeps changes and receipts in memory.
-A restart resets the session. Cached pages and unsent drafts live in the
-viewer window. Only the optional outbox survives a viewer restart.
+The two workspaces share one trusted loopback process. The demo allows
+editing anyone's message. A card keeps its original author and shows the
+last editor with its revision. Client names are self-declared. The connection
+has no authentication or encryption. The archive is synthetic. The host
+keeps all changes and receipts in memory until the session ends. Cached
+pages and drafts live in the viewer. Only the optional outbox survives a
+viewer restart against the same running host.

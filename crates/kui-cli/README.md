@@ -98,13 +98,19 @@ toward the geometry limit.
 
 ## Native remote window
 
-This prototype uses a single viewer and unencrypted, unauthenticated TCP on
-loopback. Use matching builds on a trusted machine with an app you trust.
+The prototype uses unencrypted, unauthenticated TCP on loopback.
+Only shared collection apps support multiple viewers. Use matching builds on a trusted machine with an app you trust.
 Anyone who can reach the port can operate the app.
 
 ### Try a virtual chat timeline
 
-Run `python3 scripts/compare-remote.py --chat` for [Nightshift](../../addons/kit/samples/chat).
+Run `python3 scripts/compare-remote.py --chat --pair --offline 25000` for
+[the Nightshift conflict and recovery walkthrough](../../addons/kit/samples/chat/README.md).
+Both windows use the same server. When connecting by hand, give each
+viewer a distinct name with `kui connect ADDRESS --mode document --client NAME`.
+Names scope demo reactions and receipts. Anyone can claim a name.
+
+Run `python3 scripts/compare-remote.py --chat` for one larger window.
 Jump to a message by ID, press F4, send two messages and react to a third.
 The installed collection component queues the operations and retries them
 when the same server reconnects. The sample README covers the optional
@@ -193,6 +199,7 @@ already processed. Check that your pending change and search are still there.
 | F3 | Cycle through local, 40 ± 10 ms at 5,000 kbps, and 100 ± 35 ms at 256 kbps. |
 | F4 | Close the socket, wait three seconds by default, then reconnect. |
 | F5 / Ctrl+5 | In document mode, toggle prediction for switches and value controls. Text editing and split drags stay local. |
+| F6 / Ctrl+6 | Arm or cancel a one-shot disconnect on the next accepted shared collection write. Its receipt is dropped. |
 
 Ctrl+1 through Ctrl+4 do the same. For a repeatable test, close the viewer,
 leave `serve` running and launch this viewer instead.
