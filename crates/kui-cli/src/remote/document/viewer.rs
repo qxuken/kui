@@ -26,6 +26,7 @@ use std::{
 /// native apps. No received bytes are loaded as a Lua chunk.
 #[derive(Default)]
 struct Mount {
+    surface: Option<String>,
     selector: Option<ActionId>,
     actions: BTreeMap<ActionId, Action>,
     values: BTreeMap<ActionId, Value>,
@@ -33,6 +34,25 @@ struct Mount {
 }
 impl Mount {
     fn node(&mut self, lua: &Lua, n: &Node, online: bool) -> mlua::Result<Table> {
+        // Project only an empty placement. Never forward remote props,
+        // callbacks or children to the installed guest. One instance per page.
+        if let Some(id) = self.surface.as_deref()
+            && n.kind == Kind::Row
+            && n.groups.is_empty()
+            && n.events.is_empty()
+            && n.props.get("local_surface").and_then(Value::as_str) == Some(id)
+        {
+            let props = lua.create_table()?;
+            props.set("key", "viewer-surface")?;
+            props.set("fresh", true)?;
+            props.set("id", id)?;
+            props.set("online", online)?;
+            self.surface = None;
+            return lua
+                .globals()
+                .get::<mlua::Function>("component")?
+                .call(("guest/surface", props));
+        }
         let t = lua.create_table()?;
         let name = match &n.kind {
             Kind::Column => "column",
@@ -239,6 +259,10 @@ pub(in crate::remote) fn connect(options: Options) -> Result<i32, String> {
         crate::kit::NAMESPACE,
         Box::new(crate::kit::extension().map_err(|e| e.to_string())?),
     )?;
+    if let Some((_, dir)) = &options.surface {
+        let guest = super::surface::extension(dir, options.stats).map_err(|e| e.to_string())?;
+        extensions.add("guest", Box::new(guest))?;
+    }
     let (tx, rx) = mpsc::sync_channel(WINDOW as usize + 2);
     let now = Instant::now();
     let (w, h) = options.size;
@@ -248,6 +272,7 @@ pub(in crate::remote) fn connect(options: Options) -> Result<i32, String> {
         options.layout_major,
     );
     let app = Viewer {
+        restart: std::env::var_os("KUI_DEMO_RESTART"),
         assets,
         child: None,
         choice: None,
@@ -289,6 +314,7 @@ pub(in crate::remote) fn connect(options: Options) -> Result<i32, String> {
 }
 
 struct Viewer {
+    restart: Option<std::ffi::OsString>,
     child: Option<std::process::Child>,
     assets: resources::Client,
     choice: Option<String>,
@@ -356,7 +382,10 @@ impl Viewer {
         }
     }
     fn materialize(&self, base: &Node, online: bool) -> io::Result<(Mount, Table)> {
-        let mut mount = Mount::default();
+        let mut mount = Mount {
+            surface: self.options.surface.as_ref().map(|(id, _)| id.clone()),
+            ..Mount::default()
+        };
         let mut copy;
         let display = if base.props.get("local_presentation") == Some(&Value::Bool(true)) {
             copy = base.clone();
@@ -614,7 +643,15 @@ impl Viewer {
         self.flush(false)
     }
     fn control(&mut self, n: u8) {
-        if n == 6 {
+        if n == 7 {
+            if let Some(marker) = self.restart.clone() {
+                std::thread::spawn(move || {
+                    if let Err(e) = std::fs::write(marker, "manual") {
+                        eprintln!("kui connect: restart failed: {e}");
+                    }
+                });
+            }
+        } else if n == 6 {
             if self
                 .snapshot
                 .as_ref()
@@ -695,6 +732,8 @@ impl App for Viewer {
     fn on_input(&mut self, event: &InputEvent) -> bool {
         if let InputEvent::KeyDown(k) | InputEvent::KeyUp(k) = event {
             let n = match k.code {
+                KeyCode::F(7) if self.restart.is_some() => 7,
+                KeyCode::Char('7') if k.mods.ctrl && self.restart.is_some() => 7,
                 KeyCode::F(n @ 1..=6) => n,
                 KeyCode::Char(c @ '1'..='6') if k.mods.ctrl => c as u8 - b'0',
                 _ => return false,

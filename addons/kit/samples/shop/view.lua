@@ -186,7 +186,7 @@ return function(m, lots, q)
         gap(), kit.segmented({ key = "style", local_selector = remote_document, label = "Storefront", value = m.style,
           options = { { label = "Shelf", value = "Shelf" }, { label = "Shell", value = "Shell" },
             { label = "Bulk", value = "Bulk" } }, on_change = { kind = "style" } }) },
-      rule(),
+      row { width = "grow", height = 1, bg = "#d2d3c7", local_surface = remote_document and "Solar-Shift" },
       page,
       not m.busy and m.phase == "cart" and summary(m, q) or row {},
       row { width = "grow", gap = 10, when = collapse, code("KUI   /   DEMO STORE", dim, 11),

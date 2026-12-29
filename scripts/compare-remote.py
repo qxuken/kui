@@ -39,6 +39,7 @@ def main():
         print("Pass kui connect options to the viewer(s). Preferences defaults:", *DEFAULTS)
         print("Shop: --cold uses a private empty cache, --basic skips resources and local play, --layout-major 1 simulates a mismatch.")
         print("Shop: --ledger PATH keeps orders across runs. Review offers two host crash points.")
+        print("Shop: Solar Shift runs inline. F7 restarts the server independently of the socket.")
         print("Individual samples use 350 ms latency and a 12000 ms outage.")
         return
     pair = "--pair" in flags
@@ -79,6 +80,8 @@ def main():
             env["KUI_WINDOW_AT"] = position
         if sample == "--shop" and args[0] == "serve":
             env["KUI_RESOURCE_DIR"] = str(SAMPLES / "shop/resources")
+        if sample == "--shop" and args[0] == "connect":
+            env["KUI_DEMO_RESTART"] = str(restart)
         child = subprocess.Popen([kui, *args], cwd=ROOT, text=True, stderr=subprocess.PIPE, env=env)
         children.append(child)
         return child
@@ -86,8 +89,8 @@ def main():
     with tempfile.TemporaryDirectory(prefix="kui-compare-") as directory:
         try:
             if sample == "--shop" and not basic:
-                if "--local-app" not in flags:
-                    flags += ["--local-app", f"Solar-Shift={ROOT / 'examples/lua/apps/solar-shift'}"]
+                if "--local-app" not in flags and "--surface" not in flags:
+                    flags += ["--surface", f"Solar-Shift={ROOT / 'examples/lua/apps/solar-shift'}"]
                 if "--resource-lock" not in flags:
                     flags += ["--resource-lock", str(SAMPLES / "shop/viewer-lock.json")]
                 if "--resource-cache" not in flags:
@@ -105,6 +108,7 @@ def main():
                     app, args = SAMPLES / "preferences", ["--config", config]
                 if sample == "--shop":
                     ledger = ledger or Path(directory) / "shop-prototype.sqlite"
+                    restart = Path(directory) / "restart-host"
                     fault = Path(directory) / "kill-host"
                     args = ["--db", ledger, "--fault", fault]
                     print(f"Shop ledger {ledger}", flush=True)
@@ -121,24 +125,33 @@ def main():
                 controls += " F6 drops the next committed receipt and disconnects."
             if sample in (None, "--console", "--shop"):
                 controls += " F5 toggles prediction in document mode."
+            if sample == "--shop":
+                controls += " F7 or Ctrl+7 kills and restarts the shop host."
             print(controls, "Close all viewers or press Ctrl+C to stop.", flush=True)
             while any(v.poll() is None for v in viewers):
                 if any(s.poll() is not None for s in servers) or any(v.poll() for v in viewers):
                     raise SystemExit("A comparison process exited unexpectedly.")
-                if sample == "--shop" and fault.exists():
-                    # The host is suspended inside or just past the SQLite transaction.
+                if sample == "--shop" and (fault.exists() or restart.exists()):
+                    # The checkout fault suspends a transaction. F7 works independently.
                     # Only kill the child we launched. Leave the real viewer connected.
                     server.kill()
                     server.wait()
-                    point = fault.read_text()
-                    fault.unlink()
-                    db = sqlite3.connect(ledger)
+                    point = f"{fault.read_text()} commit" if fault.exists() else "manually"
+                    for marker in (fault, restart):
+                        if marker.exists():
+                            marker.unlink()
+                    # A manual kill can even arrive during database startup.
                     try:
-                        count, last = db.execute("SELECT count(*), max(receipt) FROM orders").fetchone()
-                    finally:
-                        db.close()
-                    print(f"[shop] killed pid {server.pid} {point} commit, {count} orders, "
-                          f"last receipt {last}. Restarting on {addr}…", flush=True)
+                        db = sqlite3.connect(ledger)
+                        try:
+                            count, last = db.execute("SELECT count(*), max(receipt) FROM orders").fetchone()
+                            summary = f"{count} orders, last receipt {last}"
+                        finally:
+                            db.close()
+                    except sqlite3.Error as error:
+                        summary = f"ledger unavailable ({error})"
+                    print(f"[shop] killed pid {server.pid} {point}, {summary}. "
+                          f"Restarting on {addr}…", flush=True)
                     time.sleep(2)
                     children.remove(server)
                     server, _ = listen(start, app, mode, args, addr)

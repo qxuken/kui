@@ -59,14 +59,34 @@ python3 scripts/compare-remote.py --shop --stats --offline 20000 --ledger target
 sqlite3 -readonly target/port-roast-prototype.sqlite 'SELECT receipt, operation, placed FROM orders'
 ```
 
-## Play during a cut
+## Fly inside the shop
 
-Press Ctrl+4 and then **Play Solar Shift**. Click in the new window to start,
-move vertically to catch crystals and click to pause. The installed game has
-its own process and frame clock. Closing the game re-enables Play. The shop
-advertises only the ID. The launcher supplies the trusted local directory to
-the viewer. Omit the mapping when connecting manually or use `--basic` to
-skip this and the downloaded resources.
+The default launcher gives the viewer one trusted local app. The page
+supplies an empty slot. **Play Solar Shift** loads the installed game
+inside that slot. Click the sky to launch, move vertically to catch crystals
+and avoid red mines. Click again to pause, resume or retry.
+
+1. Resize the window, or use **Expand** and **Compact** above the playfield.
+   **Hide** suspends the guest and **Show Solar Shift** brings it back.
+2. Try Ctrl+4 while flying. The shop goes offline. You can also open and
+   start the game during the outage if the shop has already loaded.
+3. Press Ctrl+7 or F7. The launcher kills its own shop server, waits two
+   seconds and starts another on the same port. Try this while disconnected.
+   Compare the crystal count and game phase across the reconnect. The game
+   keeps running, so a mine can still end the flight. Unreviewed carts are
+   volatile. The ledger survives the restart.
+
+```sh
+# Slow connection used for the timing check
+python3 scripts/compare-remote.py --shop --latency 1100 --jitter 150 --kbps 64 --offline 8500 --stats
+
+# Compare the original separate-window launch
+python3 scripts/compare-remote.py --shop --local-app Solar-Shift=examples/lua/apps/solar-shift
+```
+
+The [inline experiment](../../../../docs/remote-surface.md) shares a UI thread
+with the page and runs trusted local source only. With no approved mapping
+the slot stays a divider. `--basic` skips local play and downloaded resources.
 
 ## What this tests
 
@@ -107,7 +127,7 @@ of the network connection.
 
 ```sh
 KUI_RESOURCE_DIR=addons/kit/samples/shop/resources target/release/kui serve addons/kit/samples/shop --mode document -- --db "$PWD/target/port-roast-prototype.sqlite"
-target/release/kui connect --mode document --local-app Solar-Shift=examples/lua/apps/solar-shift --resource-lock addons/kit/samples/shop/viewer-lock.json --resource-cache target/shop-cache --latency 350 --jitter 35 --kbps 256 --stats
+target/release/kui connect --mode document --surface Solar-Shift=examples/lua/apps/solar-shift --resource-lock addons/kit/samples/shop/viewer-lock.json --resource-cache target/shop-cache --latency 350 --jitter 35 --kbps 256 --stats
 ```
 
 This trusted loopback demo has a single shopper. The [SQLite ledger](ledger.lua)

@@ -29,6 +29,7 @@ pub(super) struct Options {
     pub stats: bool,
     pub resource_lock: Option<std::path::PathBuf>,
     pub resource_cache: Option<std::path::PathBuf>,
+    pub surface: Option<(String, std::path::PathBuf)>,
     pub local_app: Option<(String, std::path::PathBuf)>,
     pub layout_major: u32,
     pub client: Option<String>,
@@ -46,6 +47,7 @@ fn parse(args: &[String]) -> Result<Options, String> {
         resource_lock: None,
         resource_cache: None,
         layout_major: 2,
+        surface: None,
         local_app: None,
         client: None,
         outbox_dir: None,
@@ -93,10 +95,10 @@ fn parse(args: &[String]) -> Result<Options, String> {
                 }
                 options.client = Some(name.clone());
             }
-            "--local-app" => {
+            "--local-app" | "--surface" => {
                 let (id, dir) = value()?
                     .split_once('=')
-                    .ok_or("--local-app expects ID=DIR")?;
+                    .ok_or_else(|| format!("{flag} expects ID=DIR"))?;
                 if !super::document::valid_client(id) || dir.is_empty() {
                     return Err("invalid local app ID or directory".into());
                 }
@@ -104,7 +106,12 @@ fn parse(args: &[String]) -> Result<Options, String> {
                 if !path.is_dir() {
                     return Err("expected a trusted local app directory".into());
                 }
-                options.local_app = Some((id.to_owned(), path));
+                let app = Some((id.to_owned(), path));
+                if flag == "--surface" {
+                    options.surface = app;
+                } else {
+                    options.local_app = app;
+                }
             }
             "--resource-lock" => options.resource_lock = Some(value()?.into()),
             "--resource-cache" => options.resource_cache = Some(value()?.into()),

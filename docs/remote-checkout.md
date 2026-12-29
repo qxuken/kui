@@ -64,7 +64,8 @@ active quote already supplies the lookup, so a new wire opcode can wait.
 
 ## A playable page
 
-The running example gives the page one optional property, `local_app`.
+The [inline follow-up](remote-surface.md) is now the default in the shop.
+The original separate-window experiment uses one optional property, `local_app`.
 The viewer checks the ID against its own explicit `--local-app ID=DIR`,
 draws a native Play control and starts the trusted local app in another
 window on user activation. The document supplies no paths, flags, code or

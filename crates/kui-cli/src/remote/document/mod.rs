@@ -4,6 +4,7 @@ mod host;
 mod patch;
 mod presentation;
 mod resources;
+mod surface;
 mod viewer;
 
 pub(crate) use host::Publisher;
