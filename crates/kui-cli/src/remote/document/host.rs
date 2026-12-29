@@ -23,6 +23,13 @@ struct Handler {
     enabled: bool,
 }
 
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(untagged)]
+enum Assignment {
+    Flag(bool),
+    Text(String),
+}
+
 // An installed collection provider has one request slot. Only these fields
 // can be supplied by the viewer. Actor, page size and authority stay here.
 #[derive(serde::Serialize, serde::Deserialize)]
@@ -30,17 +37,25 @@ struct Handler {
 enum CollectionRequest {
     Page {
         op: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        source: Option<String>,
         start: u32,
     },
     Append {
         op: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        source: Option<String>,
         values: std::collections::BTreeMap<String, String>,
     },
     Set {
         op: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        source: Option<String>,
         id: u32,
         field: String,
-        value: bool,
+        value: Assignment,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        base: Option<u32>,
     },
 }
 

@@ -1,7 +1,7 @@
 # Nightshift · chat prototype
 
-Can a native viewer insert a complete message card offline, then reconcile
-it with a million-message history using only a document and data updates?
+Can a native viewer switch between cached collections, edit existing
+rows and preserve drafts without knowing what a channel is?
 
 Run this from the repository root to build and launch the release demo.
 
@@ -15,15 +15,22 @@ stop the demo server and discard the session.
 
 ## Try it
 
-1. Click **Halfway** or enter `327680` in **Message ID**. Scroll, then
+1. Wait for dots beside **# print** and **Print proofs**. Keep a draft in
+   **# studio**. Press **F4** or **Ctrl+4** and switch to **# print**.
+   Type a different draft, click **Edit** on a received message and **Save**.
+   The original print draft returns. Check the edited row after reconnect.
+2. Click **Thread** on studio message #999998 and **Back** to return.
+   Try **Orbit** to switch to **# general**. An arrow means the destination
+   needs a fetch. **# launch** starts cold so you can see the offline gap.
+3. In **# studio**, click **Halfway** or enter `327680` in **Message ID**. Scroll, then
    resize the window. The sidebar shows cached messages and drawn cards.
    The scrollbar covers adjacent loaded pages. Use IDs for long jumps.
-2. Click **Latest** and press **F4** or **Ctrl+4** for a 12-second outage.
+4. Click **Latest** and press **F4** or **Ctrl+4** for a 12-second outage.
    Send two messages, then click a heart on an earlier message. Watch the
    cards, count and outbox as the connection returns. Cached pages still
    work offline. A jump outside the cache waits for the network.
-3. Send `/reject` to try **Edit** and **Discard** on a rejected card.
-4. **F3** or **Ctrl+3** cycles link profiles. **F1** and **F2** adjust delay.
+5. Send `/reject` to try **Edit** and **Discard** on a rejected card.
+6. **F3** or **Ctrl+3** cycles link profiles. **F1** and **F2** adjust delay.
 
 ## Recover after quitting the viewer
 
@@ -54,10 +61,10 @@ Unsubmitted composer text stays in memory.
   [view](view.lua) describes the whole window and the item template.
 * The [installed collection viewer](../../../../crates/kui-cli/src/remote/document/collection.lua)
   measures wrapped text locally. It retains up to six pages of 64 messages
-  plus local inserts and builds cards within 220 px of the visible area.
+  per source plus local inserts and builds cards within 220 px of the visible area.
   Queued and confirmed rows share a template and stable operation ID.
 * The server maps a message to flat fields. The viewer appends form values,
-  assigns flags, and requests pages. Replaying an accepted append returns
+  assigns booleans or versioned text, and requests pages. Replaying an accepted append returns
   the same row. Assigning the same flag twice leaves the count unchanged.
   The wire carries neither Lua source nor bytecode.
 
@@ -65,18 +72,17 @@ Run `python3 scripts/compare-remote.py --checklist` to try a different
 [server app](../checklist/main.lua) with the same viewer binary. Both use
 the same [document and operations](../../../../crates/kui-document/README.md#collection-experiment).
 
-| Compressed reply | Original installed chat UI | Generic collection |
-| --- | ---: | ---: |
-| Layout and last 64 rows | 2,762 B | 5,405 B |
-| Page around #500,000 | 2,019 B | 2,662 B |
-| Append a paragraph | 286 B | 338 B |
-| Heart on that paragraph | 286 B | 337 B |
+In one release run the directory, layout and first studio page took
+6,834 bytes compressed. Three background pages added 2,994 bytes.
+The offline edit received a 306-byte confirmation. See the
+[experiment notes](../../../../docs/remote-collections.md) for the local
+switching probe and research links.
 
-These are individual release runs with length prefixes. The example text
-is repetitive and compresses well. The generic document includes the
-layout and more fields per row. Later replies reuse the layout.
-
-The experiment uses one viewer, one room and a trusted loopback connection
-without authentication or encryption. Restarting the server resets the room.
-The viewer handles one operation at a time, prioritizing queued changes over
-page fetches. A large outbox can delay an uncached jump.
+The two servers are logical workspaces on one trusted loopback process.
+Five channels and three linked threads share one viewer. The demo allows
+editing anyone’s message and keeps the original attribution. This is a
+test permission. A real host would authorize edits per user and record
+the editor. The connection has no authentication or encryption. The
+archive is synthetic, and the process keeps changes and receipts in memory.
+A restart resets the session. Cached pages and unsent drafts live in the
+viewer window. Only the optional outbox survives a viewer restart.

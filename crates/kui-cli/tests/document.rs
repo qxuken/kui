@@ -217,4 +217,38 @@ fn collection_pages_and_retries_are_idempotent() {
     );
     assert_eq!(rejected["count"], 1_000_001);
     assert!(rejected["reply"]["error"].is_string());
+
+    // IDs are local to a source. A late retry cannot revert a subsequent edit.
+    let edit = |op: &str, base: u32, value: &str| json!({"source":"print","kind":"set","id":1,"field":"body","base":base,"value":value,"op":op});
+    let changed = invoke(&mut sock, 5, edit("edit-1", 0, "first"));
+    assert_eq!(changed["reply"]["source"], "print");
+    assert_eq!(changed["reply"]["row"]["revision"], 1);
+    let conflict = invoke(&mut sock, 6, edit("stale", 0, "old draft"));
+    assert!(conflict["reply"]["error"].is_string());
+    assert_eq!(conflict["reply"]["row"]["fields"]["body"], "first");
+    invoke(&mut sock, 7, edit("edit-2", 1, "newer"));
+    let late = invoke(&mut sock, 8, edit("edit-1", 0, "first"));
+    assert!(late["reply"].get("error").is_none());
+    assert_eq!(late["reply"]["row"]["fields"]["body"], "newer");
+    assert_eq!(late["reply"]["row"]["revision"], 2);
+    let other = invoke(
+        &mut sock,
+        9,
+        json!({"kind":"page","source":"proofs","start":1,"op":"read"}),
+    );
+    assert_eq!(other["reply"]["rows"][0]["revision"], 0);
+    assert_eq!(other["reply"]["source"], "proofs");
+    let sent = invoke(
+        &mut sock,
+        10,
+        json!({"kind":"append","source":"proofs","op":"post-1","values":{"body":"reply"}}),
+    );
+    assert_eq!(sent["counts"]["proofs"], 4);
+    assert_eq!(sent["counts"]["studio"], 1_000_001);
+    let bad = invoke(
+        &mut sock,
+        11,
+        json!({"kind":"set","source":"studio","id":1,"field":"author","value":"spoof","base":0,"op":"no"}),
+    );
+    assert!(bad["reply"]["error"].is_string());
 }

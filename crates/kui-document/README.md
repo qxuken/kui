@@ -68,12 +68,16 @@ Only ordinary rows, columns and text are needed in these trees.
 
 | Declaration | Local behavior |
 | --- | --- |
+| `activate = {kind = "select", key = "b"}` | Select a source using its stable key |
+| `activate = {kind = "select", field = "link"}` | Select the key held in the current row or source |
+| `scope = {a = true, b = true}` | Include a node for these source keys |
+| `activate = {kind = "edit", field = "title"}` | Bind the editor to a row while preserving its separate new-item draft |
 | `slot = "items"` | Insert the scrollable viewport into the layout |
 | `editor = "title"` | Hold a text draft under that name |
 | `bind = "title"` | Read one literal field of this row into a text node |
 | `metric = "queued"` | Display a viewer value, optionally with a prefix or suffix |
 | `show = "failed"` | Include this node in a specific delivery state |
-| `activate = {kind = "append"}` | Snapshot the named inputs, display the row and clear the inputs |
+| `activate = {kind = "append"}` | Submit the current form as an insert or a field assignment when editing |
 | `activate = {kind = "toggle", field = "done"}` | Flip a declared flag locally and queue the desired boolean |
 
 Bindings have no expression syntax. Values never become declarations.
@@ -83,7 +87,8 @@ actions, predicate language, general arithmetic or remote code loading.
 
 The transport carries one opaque action ID and three request shapes.
 `page` takes an aligned start index. `append` carries only a map of text
-inputs. `set` carries a row ID, field name and boolean. Each has an operation
+inputs. `set` carries a row ID, field name and boolean or text. Text edits
+include a base revision. Each request carries a source key and operation
 ID. The host validates requests against its own data and replies with the
 same operation ID and a page, canonical row or error. Each sample deduplicates
 appends for the life of the server. The viewer overlays pending values until
@@ -91,13 +96,26 @@ their receipts arrive. A flag can name a tally that follows its change.
 Repeated unsent toggles cancel, while an in-flight assignment must resolve
 before a later reversal can be retired.
 
-This is one append-only collection per window with dense one-based IDs
-and up to six cached pages. The layout may use fixed-height blocks and
-wrapping text inside stacks with one flexible column. Keep the page size
-and item shape stable within a session, or change the template revision
-(`template_revision`) for a layout change. There is no support for
-arbitrary sorting, deleting confirmed rows, joining collections or
-resolving concurrent writers. The wire format requires matching builds.
+The directory (`sources`) supplies opaque keys, metadata, and optional
+preload hints. The host provides per-source `counts` and the initial key.
+A document without a directory has a single implicit source. One view is
+selected at a time. Selection never requires acknowledgment. Data requests
+and replies are addressed separately from the active view. An operation
+can reconcile a hidden row without changing the selected source.
+
+Each source retains up to six cached pages, scroll position, form inputs
+and one active row edit. The queue is shared and ordered. A missing
+foreground page can go before unsent writes. An in-flight operation
+finishes or retries first. Background preloads come last. The viewer
+projects pending assignments over authoritative rows. A stale text edit
+restores the host value and keeps the attempted text for review via Edit.
+
+This prototype assumes a fixed directory, dense one-based IDs per source,
+and a shared template. Keep the page size stable. Change `template_revision`
+when a layout change invalidates height measurements. There is no support
+for deleting or reordering rows, joining sources, or live multiwriter
+updates. The wire requires matching builds. See the
+[research and experiments](../../docs/remote-collections.md).
 
 ## Node addon
 

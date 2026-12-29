@@ -741,4 +741,80 @@ mod tests {
         assert_eq!(correction.data["value"], false);
         assert!(intents.try_recv().is_err());
     }
+
+    #[test]
+    fn selection_keeps_drafts_and_routes_late_edits_to_hidden_rows() {
+        let (ext, intents) = bridge().unwrap();
+        let lua = ext.lua();
+        lua.load(r#"
+            connected, stream_id, host_session = true, 1, "1"
+            local function noop() end
+            env = { viewport_w = 500, viewport_h = 500, scroll_geometry = noop,
+                request_frame_for = noop, set_scroll = noop, shift_scroll = noop }
+            function publish(reply)
+                document = {name = "kui/collection", props = {
+                    key = "catalog", page_size = 8, initial = "a",
+                    sources = {{key = "a"}, {key = "b"}}, counts = {a=1, b=1},
+                    reply = reply, on_collection = {action_id = 9},
+                    append = {inputs = {title = {required = true}}}, editable = {title = true}
+                }, children = {
+                    layout = {column {
+                        row {activate = {kind="select",key="a"}}, row {activate = {kind="select",key="b"}},
+                        row {editor="title", activate={kind="append"}}, column {slot="items"},
+                        text("", {metric="queued"})
+                    }},
+                    item = {row {height=32, activate={kind="edit",field="title"}, text("", {bind="title"})}}
+                }}
+                return view(env)
+            end
+            function page(key)
+                return {source=key, start=1, rows={{id=1, revision=0, fields={title=key}}}}
+            end
+            function type_into(layout, value)
+                local change = layout[3].on_change
+                change.change = {text=value}
+                on_event(change)
+            end
+            local a = publish(page("a"))
+            type_into(a, "draft A")
+            local layout = publish(page("b"))
+            connected = false
+            on_event(layout[2].on_click)
+            local b = view(env)
+            assert(b[3].value == "" and b[4][1][1][1].value == "b")
+            type_into(b, "draft B")
+            on_event(b[4][1][1].on_click)
+            b = view(env)
+            assert(b[3].value == "b")
+            type_into(b, "revised B")
+            on_event(b[3].on_submit)
+            b = view(env)
+            assert(b[4][1][1][1].value == "revised B" and b[3].value == "draft B")
+            on_event(b[1].on_click)
+            local previous = view(env)
+            assert(previous[3].value == "draft A" and previous[4][1][1][1].value == "a")
+            assert(previous[5].value == "1")
+        "#).exec().unwrap();
+        assert!(intents.try_recv().is_err());
+        lua.load("connected, stream_id = true, 2; publish(page('a'))")
+            .exec()
+            .unwrap();
+        let edit = intents.try_recv().unwrap().data;
+        assert_eq!(edit["source"], "b");
+        assert_eq!(edit["base"], 0);
+        assert_eq!(edit["value"], "revised B");
+        lua.globals()
+            .set("op", edit["op"].as_str().unwrap())
+            .unwrap();
+        lua.load(r#"
+            local a = publish({op=op, source="b", row={id=1, revision=1, fields={title="remote B"}}, error="stale"})
+            assert(a[3].value == "draft A" and a[4][1][1][1].value == "a" and a[5].value == "0")
+            on_event(a[2].on_click)
+            local b = view(env)
+            assert(b[4][1][1][1].value == "remote B" and b[3].value == "draft B")
+            on_event(b[4][1][1].on_click)
+            assert(view(env)[3].value == "revised B")
+        "#).exec().unwrap();
+        assert!(intents.try_recv().is_err());
+    }
 }

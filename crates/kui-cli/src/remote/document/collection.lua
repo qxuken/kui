@@ -1,153 +1,196 @@
--- Installed collection provider. The document supplies ordinary layout nodes,
--- field names, and one intent per control. No expression or script evaluation.
-local s, serial = nil, 0
+-- One selected source, many local views. Only data crosses the wire.
+-- s is the active view. Network receipts always resolve their own target.
+local d, s, serial = nil, nil, 0
 local function token()
   serial = serial + 1
   return viewer_id .. "-" .. serial
 end
 
-local function page(id)
-  return ((id - 1) // s.size) * s.size + 1
+local function page(v, id)
+  return ((math.max(1, id) - 1) // v.size) * v.size + 1
 end
 
-local function touch(start)
-  s.tick = s.tick + 1
-  s.used[start] = s.tick
+local function touch(v, start)
+  v.tick = v.tick + 1
+  v.used[start] = v.tick
 end
 
-local function store(start, rows)
+local function store(v, start, rows)
   local n, victim, oldest = 0, nil, math.huge
-  s.pages[start] = rows
-  touch(start)
-  for k, seen in pairs(s.used) do
+  v.pages[start] = rows
+  touch(v, start)
+  for k, seen in pairs(v.used) do
     n = n + 1
-    if k ~= page(s.count) and seen < oldest then victim, oldest = k, seen end
+    if k ~= page(v, v.count) and seen < oldest then victim, oldest = k, seen end
   end
-  if n > 6 then s.pages[victim], s.used[victim] = nil, nil end
+  if n > 6 then v.pages[victim], v.used[victim] = nil, nil end
 end
 
-local function get(id)
-  local k = page(id)
-  return s.pages[k] and s.pages[k][id - k + 1]
+local function get(v, id)
+  local k = page(v, id)
+  return v.pages[k] and v.pages[k][id - k + 1]
 end
 
 local function jump(id)
-  id = math.min(s.count, math.max(1, id))
-  s.target = id
-  s.hint = nil
+  s.target, s.hint = math.min(s.count, math.max(1, id)), nil
 end
 
--- Only requests and failed form submissions survive a viewer restart.
+-- A single ordered outbox, with explicit addresses on every operation.
 local function checkpoint()
   if not save_outbox then return end
-  local data
-  if #s.queue + #s.inserts > 0 then
-    data = { key = s.key, queue = s.queue, inserts = s.inserts, sent = s.sent }
+  local saved = {}
+  for key, v in pairs(d.views) do
+    if #v.inserts > 0 or next(v.errors) then
+      saved[key] = { inserts = v.inserts, errors = v.errors }
+    end
   end
-  s.disk_error = not pcall(save_outbox, tonumber(s.session), data)
+  local data
+  if #d.queue > 0 or next(saved) then
+    data = { key = d.key, queue = d.queue, views = saved, sent = d.sent }
+  end
+  d.disk_error = not pcall(save_outbox, tonumber(d.session), data)
+end
+
+local function open(p)
+  local old = d
+  d = { session = host_session, key = p.key, queue = {}, views = {} }
+  for _, src in ipairs(p.sources or { {key = p.key} }) do
+    local count = p.counts and p.counts[src.key] or p.count
+    local v = { key = src.key, size = p.page_size, count = count, used = {}, pages = {}, tick = 0,
+      inputs = {}, inserts = {}, errors = {}, center = math.max(1, count), target = count }
+    assert(not d.views[src.key], "Duplicate source")
+    d.views[src.key] = v
+    local before = old and old.key == p.key and old.views[src.key]
+    if before then
+      v.inputs, v.inserts = before.inputs, before.inserts
+      for _, item in ipairs(v.inserts) do item.error = "Session ended" end
+      v.hint = "Session changed. Review unsaved work."
+    end
+  end
+  s = assert(d.views[p.initial or p.key], "Missing selection")
+  if not old and load_outbox then
+    local ok, data = pcall(load_outbox, tonumber(d.session))
+    if ok and data and data.key == p.key and data.views then
+      for key, saved in pairs(data.views) do
+        local v = d.views[key]
+        if v then v.inserts, v.errors = saved.inserts, saved.errors end
+      end
+      for _, req in ipairs(data.queue) do
+        if d.views[req.source] then table.insert(d.queue, req) end
+      end
+      d.sent = data.sent
+    end
+    d.disk_error = not ok
+  end
 end
 
 local function receive(p)
   assert(type(p.key) == "string" and math.type(p.page_size) == "integer" and p.page_size > 0
-    and p.page_size <= 256 and math.type(p.count) == "integer" and p.count >= 0, "Invalid collection bounds")
-  if not s or s.session ~= host_session or s.key ~= p.key then
-    local old = s
-    s = { session = host_session, key = p.key, size = p.page_size, count = p.count,
-      used = {}, pages = {}, tick = 0, queue = {}, inserts = {}, inputs = {},
-      center = math.max(1, p.count), target = p.count }
-    if old and old.key == p.key then
-      -- Keep old submissions editable without replaying across sessions.
-      s.hint = "Server restarted. Check unsaved changes."
-      s.inputs, s.inserts = old.inputs, old.inserts
-      for _, item in ipairs(s.inserts) do item.error = "Session ended" end
-    elseif load_outbox then
-      local ok, data = pcall(load_outbox, tonumber(s.session))
-      if ok and data and data.key == p.key then
-        s.inserts, s.queue, s.sent = data.inserts, data.queue, data.sent
-      end
-      s.disk_error = not ok
-    end
-  end
-  if s.stream ~= stream_id then s.stream, s.waiting = stream_id, nil end
+    and p.page_size <= 256, "Invalid collection bounds")
+  if not d or d.session ~= host_session or d.key ~= p.key then open(p) end
+  if d.stream ~= stream_id then d.stream, d.waiting = stream_id, nil end
   local r = p.reply
-  s.count = p.count
-  if r.rows then store(r.start, r.rows) end
+  local v = assert(d.views[r.source or p.key], "Unknown reply source")
+  v.count = p.counts and p.counts[v.key] or p.count
+  if r.rows then store(v, r.start, r.rows) end
   if r.row then
     local id = r.row.id
-    local k = page(id)
-    if s.pages[k] then
-      s.pages[k][id - k + 1] = r.row
-    elseif id == k and id == s.count then
-      store(k, { r.row })
+    local k = page(v, id)
+    if v.pages[k] then
+      v.pages[k][id - k + 1] = r.row
+    elseif id == k and id == v.count then
+      store(v, k, { r.row })
     end
   end
-  local head = s.queue[1]
-  if head and r.op == head.op then
-    s.sent = nil
-    table.remove(s.queue, 1)
+  local head = d.queue[1]
+  if head and head.source == v.key and r.op == head.op then
+    d.sent = nil
+    table.remove(d.queue, 1)
     if head.kind == "append" then
-      for i, item in ipairs(s.inserts) do
+      for i, item in ipairs(v.inserts) do
         if item.origin == head.op then
-          if r.error then item.error = r.error else table.remove(s.inserts, i) end
+          if r.error then item.error = r.error else table.remove(v.inserts, i) end
           break
         end
       end
-      if s.follow and not s.target then s.target = s.count end
+      if v.follow or (v.target and not v.previous) then v.target = v.count end
     elseif r.error then
-      s.hint = r.error
+      v.hint = r.error
+      if head.base then v.errors[tostring(head.id)] = { message = r.error, value = head.value } end
     end
     checkpoint()
   end
-  if s.waiting == r.op then s.waiting = nil end
+  if d.waiting == r.op then d.waiting = nil end
 end
 
 local function request(env, p, need)
-  if not connected or s.waiting then return end
-  local req = s.queue[1]
-  if not req and need and not s.pages[need] then
-    req = { kind = "page", op = token(), start = need }
+  if not connected or d.waiting then return end
+  local function read(v, start)
+    return { kind = "page", source = v.key, op = token(), start = start }
+  end
+  local req = d.queue[1]
+  if need and not s.pages[need] and (not req or (s.target and not d.sent)) then
+    req = read(s, need)
+  end
+  if not req then
+    for _, src in ipairs(p.sources or {}) do
+      local v = d.views[src.key]
+      if src.preload and v.count > 0 and not next(v.pages) then req = read(v, page(v, v.count)) break end
+    end
   end
   if not req then return end
-  s.waiting = req.op
-  if req.kind == "set" and req.op ~= s.sent then
-    s.sent = req.op
+  d.waiting = req.op
+  if req.kind ~= "page" and req.op ~= d.sent then
+    d.sent = req.op
     checkpoint()
   end
   forward({ action_id = p.on_collection.action_id, event_slot = "collection", collection = req })
   env.request_frame_for("collection request")
 end
 
--- The last assignment wins locally. The server sees a desired value, never
--- a relative change that might be applied twice after a lost receipt.
-local function flag(item, field)
-  for i = #s.queue, 1, -1 do
-    local q = s.queue[i]
-    if q.kind == "set" and q.id == item.id and q.field == field then return q.value, true end
+local function assigned(item, field)
+  for i = #d.queue, 1, -1 do
+    local q = d.queue[i]
+    if q.source == s.key and q.kind == "set" and q.id == item.id and q.field == field then return q.value, true end
   end
   return item.fields[field], false
 end
 
-local function toggle(item, field)
-  if not item or not (s.props.flags or {})[field] or type(item.fields[field]) ~= "boolean" then return end
-  local desired = not flag(item, field)
-  for i = #s.queue, 1, -1 do
-    local q = s.queue[i]
-    if q.kind == "set" and q.id == item.id and q.field == field and q.op ~= s.sent then
-      table.remove(s.queue, i)
+local function assign(item, field, desired, base)
+  if not item or type(item.fields[field]) ~= type(desired) then return end
+  for i = #d.queue, 1, -1 do
+    local q = d.queue[i]
+    if q.source == s.key and q.kind == "set" and q.id == item.id and q.field == field and q.op ~= d.sent then
+      table.remove(d.queue, i)
       break
     end
   end
-  if flag(item, field) ~= desired then
-    if #s.queue >= 256 then s.hint = "Outbox full" return end
-    table.insert(s.queue, { kind = "set", op = token(), id = item.id, field = field, value = desired })
+  if assigned(item, field) ~= desired then
+    if #d.queue >= 256 then s.hint = "Outbox full" return end
+    table.insert(d.queue, { kind = "set", source = s.key, op = token(), id = item.id,
+      field = field, value = desired, base = base })
   end
+  s.measured[item] = nil
+  s.errors[tostring(item.id)] = nil
   checkpoint()
+  return true
 end
 
-local function append()
-  local form = s.props.append
+local function submit()
+  local form = d.props.append
   if not form then return end
-  if #s.inserts >= 64 or #s.queue >= 256 then s.hint = "Outbox full" return end
+  local edit = s.editing
+  if edit then
+    local field, value = edit.field, edit.value
+    if not value:find("%S") or #value > (form.inputs[field].max_bytes or math.huge) then
+      s.hint = "Check the length of your edit" return
+    end
+    if assign(get(s, edit.item.id) or edit.item, field, value, edit.base) then
+      s.editing, s.hint = nil, nil
+    end
+    return
+  end
+  if #s.inserts >= 64 or #d.queue >= 256 then s.hint = "Outbox full" return end
   local values = {}
   for field, rules in pairs(form.inputs) do
     local v = s.inputs[field] or ""
@@ -157,7 +200,7 @@ local function append()
   end
   local op = token()
   table.insert(s.inserts, { origin = op, values = values })
-  table.insert(s.queue, { kind = "append", op = op, values = values })
+  table.insert(d.queue, { kind = "append", op = op, source = s.key, values = values })
   checkpoint()
   for field in pairs(values) do s.inputs[field] = "" end
   s.follow, s.mark = true, nil
@@ -166,9 +209,29 @@ end
 
 function on_event(msg)
   if not s or not msg.intent then return forward(msg) end
+  if msg.source and msg.source ~= s.key then return end
   local action = msg.intent
-  if action.kind == "input" then s.inputs[action.field], s.hint = msg.change.text, nil
-  elseif action.kind == "append" then append()
+  if action.kind == "input" then
+    if s.editing and action.field == s.editing.field then s.editing.value = msg.change.text
+    else s.inputs[action.field] = msg.change.text end
+    s.hint = nil
+  elseif action.kind == "select" then
+    local next_view = d.views[action.key]
+    if next_view and next_view ~= s then
+      s = next_view
+      s.restore = true
+    end
+  elseif action.kind == "append" then submit()
+  elseif action.kind == "cancel" then s.editing, s.hint = nil, nil
+  elseif action.kind == "edit" and msg.id then
+    local item = get(s, msg.id)
+    if not item or not (d.props.editable or {})[action.field] then return end
+    if s.editing then s.hint = "Finish the current edit first" return end
+    local value, pending = assigned(item, action.field)
+    if pending then s.hint = "Waiting for the previous edit" return end
+    local failed = s.errors[tostring(item.id)]
+    s.editing = { field = action.field, item = item, base = item.revision, value = failed and failed.value or value }
+    s.hint = nil
   elseif action.kind == "jump" then
     local id = action.index or tonumber((s.inputs[action.field] or ""):match("^%s*(%d+)%s*$"))
     if id == "last" then id = s.count end
@@ -178,7 +241,9 @@ function on_event(msg)
       s.mark = id ~= s.count and id or nil
       jump(id)
     end
-  elseif action.kind == "toggle" then toggle(get(msg.id), action.field)
+  elseif action.kind == "toggle" then
+    local item = get(s, msg.id)
+    if item and (d.props.flags or {})[action.field] then assign(item, action.field, not assigned(item, action.field)) end
   elseif action.kind == "edit" or action.kind == "discard" then
     for i, item in ipairs(s.inserts) do
       if item.origin == msg.origin and item.error then
@@ -207,8 +272,13 @@ local function project(item)
   local c = { id = item.id, origin = item.origin, error = item.error, pending = {} }
   if item.id then
     c.state, c.fields = "confirmed", copy(item.fields)
-    for field, opts in pairs(s.props.flags or {}) do
-      local v, pending = flag(item, field)
+    for field in pairs(d.props.editable or {}) do
+      c.fields[field], c.pending[field] = assigned(item, field)
+    end
+    local failure = s.errors[tostring(item.id)]
+    c.error = failure and failure.message
+    for field, opts in pairs(d.props.flags or {}) do
+      local v, pending = assigned(item, field)
       c.pending[field] = pending
       if v ~= c.fields[field] then
         c.fields[field] = v
@@ -217,19 +287,33 @@ local function project(item)
     end
   else
     c.state = item.error and "failed" or connected and "pending" or "queued"
-    c.fields = copy(s.props.append.defaults or {})
+    c.fields = copy(d.props.append.defaults or {})
     for k, v in pairs(item.values) do c.fields[k] = v end
   end
   return c
 end
 
 local function visible(n, c)
+  if n.scope and not n.scope[s.key] then return false end
+  if n.form and n.form ~= (s.editing and "edit" or "new") then return false end
+  if n.activate and n.activate.kind == "select" and n.activate.field and not d.views[c.fields[n.activate.field]] then return false end
   return (not n.min_view or s.viewport >= n.min_view) and (not n.max_view or s.viewport < n.max_view)
     and (not n.show or n.show == c.state) and (not n.pending or (c.pending and c.pending[n.pending]))
 end
 
 local function literal(n, c)
   local v
+  if n.metric == "badge" then
+    local src = d.views[n.source]
+    if src then
+      for _, op in ipairs(d.queue) do if op.source == src.key then return "Queued" end end
+      if src.editing or next(src.errors) then return "Edit" end
+      for field in pairs(d.props.append and d.props.append.inputs or {}) do
+        if (src.inputs[field] or "") ~= "" then return "Draft" end
+      end
+      return next(src.pages) and "•" or "↓"
+    end
+  end
   if n.bind then v = c.fields[n.bind] elseif n.metric then v = c[n.metric] end
   if type(v) ~= "string" and type(v) ~= "number" and type(v) ~= "boolean" then return n.value end
   return (n.prefix or "") .. tostring(v) .. (n.suffix or "")
@@ -239,10 +323,13 @@ local function render(n, c)
   if not visible(n, c) then return end
   if n.slot == "items" then return s.list end
   if n.editor then
-    return edit { key = n.editor, width = "grow", value = s.inputs[n.editor] or "",
-      placeholder = n.placeholder, label = n.label, size = n.size, color = n.color, autofocus = n.autofocus,
-      on_change = { intent = { kind = "input", field = n.editor } },
-      on_submit = n.activate and { intent = n.activate } or nil }
+    local a = s.editing and s.editing.field == n.editor and s.editing
+    local placeholder = c.fields[n.bind_placeholder] or n.placeholder
+    local id = s.key .. "/" .. n.editor .. (a and "/" .. a.item.id or "")
+    return edit { key = id, width = "grow", value = a and a.value or s.inputs[n.editor] or "",
+      placeholder = placeholder, label = n.label or placeholder, size = n.size, color = n.color, autofocus = n.autofocus,
+      on_change = { source = s.key, intent = { kind = "input", field = n.editor } },
+      on_submit = n.activate and { source = s.key, intent = n.activate } or nil }
   end
   local t = {}
   for k, v in pairs(n) do
@@ -257,7 +344,13 @@ local function render(n, c)
   end
   if n.focus_bg and c.id and c.id == s.mark then t.bg = n.focus_bg end
   if n.activate then
-    t.on_click = { intent = n.activate, id = c.id, origin = c.origin }
+    local intent = n.activate
+    if intent.kind == "select" then
+      local key = intent.key or c.fields[intent.field]
+      intent = {kind = "select", key = key}
+      if key == s.key then t.bg = n.active_bg or t.bg end
+    end
+    t.on_click = { source = s.key, intent = intent, id = c.id, origin = c.origin }
     if n.label and c.id then t.label = n.label .. " " .. c.id end
   end
   return t
@@ -310,13 +403,13 @@ local function window(env, p)
   local top = g and g.offset.y or 0
   local need, target = nil, s.target
   if target then
-    if target == 0 or get(target) then
+    if target == 0 or get(s, target) then
       s.center, s.target = math.max(1, target), nil
     else
-      need, target = page(target), nil
+      need, target = page(s, target), nil
     end
   end
-  local k = page(s.center)
+  local k = page(s, s.center)
   local lo, hi = k, k
   while s.pages[lo - s.size] do lo = lo - s.size end
   while s.pages[hi + s.size] do hi = hi + s.size end
@@ -334,12 +427,14 @@ local function window(env, p)
   for start = lo, hi, s.size do
     for _, item in ipairs(s.pages[start] or {}) do include(item) end
   end
-  local latest = s.count == 0 or hi == page(s.count)
+  local latest = s.count == 0 or hi == page(s, s.count)
   if latest then for _, item in ipairs(s.inserts) do include(item) end end
 
   local dest
   if target then
     dest = target == s.count and total or offsets[target - lo + 1]
+  elseif s.restore then
+    dest = s.follow and latest and total or s.offset or 0
   elseif s.previous then
     local old = s.previous
     if old.latest and latest and top >= old.total - old.vh - 2 then
@@ -356,12 +451,13 @@ local function window(env, p)
   end
   if dest then
     local y = math.min(math.max(0, total - vh), math.max(0, dest))
-    if target or math.abs(top - y) > 0.5 then
-      if target then env.set_scroll(key, 0, y) else env.shift_scroll(key, y - top, y - top) end
+    if target or s.restore or math.abs(top - y) > 0.5 then
+      if target or s.restore then env.set_scroll(key, 0, y) else env.shift_scroll(key, y - top, y - top) end
       top = y
     end
   end
   if not g then env.request_frame_for("collection geometry") end
+  s.offset, s.restore = top, false
   s.previous = { lo = lo, width = width, offsets = offsets, heights = heights, total = total, vh = vh, latest = latest }
   s.follow = latest and top >= total - vh - 3
 
@@ -373,7 +469,7 @@ local function window(env, p)
       if not first and y > 0 then rows[#rows+1] = column { key = "lead", height = y } end
       first, last = first or i, i
       if item.id then
-        touch(page(item.id))
+        touch(s, page(s, item.id))
         if y <= top + vh / 2 then s.center = item.id end
       end
       rows[#rows+1] = build(item, heights[i])
@@ -405,15 +501,20 @@ end
 function view(env)
   if document.name ~= "kui/collection" then return document end
   local p = document.props
-  if not connected and s then s.waiting = nil end
-  if not s or s.props ~= p then
-    if connected then receive(p) end
-    if not s then return column {} end
-    s.props, s.template, s.spacing = p, document.children.item[1], p.spacing or 0
-    if s.revision ~= p.template_revision or not s.measured then
-      s.revision, s.measured = p.template_revision, setmetatable({}, {__mode = "k"})
+  if not connected and d then d.waiting = nil end
+  if connected and (not d or d.props ~= p) then
+    receive(p)
+    d.props = p
+    for _, v in pairs(d.views) do
+      v.template, v.spacing = document.children.item[1], p.spacing or 0
+      if v.revision ~= p.template_revision or not v.measured then
+        v.revision, v.measured = p.template_revision, setmetatable({}, {__mode = "k"})
+      end
+      v.fields = {}
     end
+    for _, src in ipairs(p.sources or {}) do d.views[src.key].fields = src.fields or {} end
   end
+  if not s then return column {} end
   if s.viewport ~= env.viewport_w then env.request_frame_for("collection width") end
   s.viewport = env.viewport_w
   s.list = window(env, p)
@@ -421,15 +522,16 @@ function view(env)
   for _, rows in pairs(s.pages) do cached = cached + #rows end
   local status = s.hint
   if not connected then
-    status = "Offline   ·   " .. #s.queue .. " queued   ·   Reconnecting…"
+    status = (s.target and "Unavailable offline" or "Offline") .. "   ·   " .. #d.queue .. " queued   ·   Reconnecting…"
   elseif s.target then
     status = "Fetching #" .. s.target .. "…"
   elseif not status and s.loading then
     status = "Loading…"
   end
-  if s.disk_error then status = "Outbox storage unavailable · Keep this window open" end
+  if d.disk_error then status = "Outbox storage unavailable · Keep this window open" end
   return render(document.children.layout[1], {
-    state = connected and "online" or "offline", count = number(s.count), queued = #s.queue,
-    cached = cached, drawn = s.built, center = number(s.center), status = status, fields = {},
+    state = connected and "online" or "offline", count = number(s.count), queued = #d.queue,
+    cached = cached, drawn = s.built, center = number(s.center), status = status, fields = s.fields,
+    editing = s.editing and s.editing.item.id,
   })
 end

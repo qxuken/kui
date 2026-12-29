@@ -13,7 +13,7 @@ end
 
 function update(msg)
   local r, m = msg.collection, model
-  if not r then return end
+  if not r or (r.source and r.source ~= "preflight") then return end
   local reply
   if r.kind == "page" and r.start == 1 then
     reply = { start = 1, rows = m.rows }
@@ -25,7 +25,7 @@ function update(msg)
       m.rows[row.id], m.accepted[r.op] = row, row
     end
     if row then reply = { row = row } end
-  elseif r.kind == "set" and r.field == "done" and m.rows[r.id] then
+  elseif r.kind == "set" and r.field == "done" and type(r.value) == "boolean" and m.rows[r.id] then
     m.rows[r.id].fields.done = r.value
     reply = { row = m.rows[r.id] }
   end
