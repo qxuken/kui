@@ -398,6 +398,18 @@ fn main() -> ExitCode {
         return exit(packed.and_then(run_packed));
     }
     let mut argv: Vec<String> = std::env::args().skip(1).collect();
+    if argv == ["__surface-worker"] {
+        return exit(
+            remote::document::worker::child()
+                .map(|_| 0)
+                .map_err(|e| e.to_string()),
+        );
+    }
+    if let [cmd, path] = argv.as_slice()
+        && cmd == "__surface-bench"
+    {
+        return exit(remote::document::worker::bench(std::path::Path::new(path)));
+    }
     if let [cmd, dir] = argv.as_slice()
         && cmd == "__stage-desktop"
     {

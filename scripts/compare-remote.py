@@ -39,7 +39,7 @@ def main():
         print("Pass kui connect options to the viewer(s). Preferences defaults:", *DEFAULTS)
         print("Shop: --cold uses a private empty cache, --basic skips resources and local play, --layout-major 1 simulates a mismatch.")
         print("Shop: --ledger PATH keeps orders across runs. Review offers two host crash points.")
-        print("Shop: Solar Shift runs inline. F7 restarts the server independently of the socket.")
+        print("Shop: Solar Shift runs in a worker. --inline-guest compares the original trusted Lua VM. F7 restarts the host.")
         print("Shop: --transport tries QUIC then TCP + TLS (requires uv). F8 toggles simulated UDP loss.")
         print("Individual samples use 350 ms latency and a 12000 ms outage.")
         return
@@ -56,6 +56,9 @@ def main():
     cold = sample == "--shop" and "--cold" in flags
     basic = sample == "--shop" and "--basic" in flags
     transport = sample == "--shop" and "--transport" in flags
+    inline = sample == "--shop" and "--inline-guest" in flags
+    if inline:
+        flags.remove("--inline-guest")
     if transport:
         flags.remove("--transport")
     ledger = None
@@ -85,6 +88,8 @@ def main():
         if sample == "--shop" and args[0] == "serve":
             env["KUI_RESOURCE_DIR"] = str(SAMPLES / "shop/resources")
         if sample == "--shop" and args[0] == "connect":
+            if inline:
+                env["KUI_DEMO_INLINE"] = "1"
             env["KUI_DEMO_RESTART"] = str(restart)
             env["KUI_DEMO_SAVES"] = str(target / "shop-saves")
             if transport:

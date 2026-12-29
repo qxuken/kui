@@ -6,9 +6,13 @@ trusted, loopback prototype. It tests whether the guest, its permissions and
 the connection can have independent lifetimes. They can. A network reconnect
 replaces the page. Stop ends the guest session. Only an approved save outlives Stop.
 
+**Update.** [The worker follow-up](remote-worker.md) moves the packed
+guest into a child process, measures input latency and tests QUIC streams.
+The original in-process implementation remains available with `--inline-guest`.
+
 ## The pack is local
 
-The launcher builds a regular `.kui` archive. In one release run the game,
+The launcher builds a regular `.kui` archive. In the original release run the game,
 sprites, config and manifest together weighed **5,572 bytes** compressed.
 The page names `Solar-Shift`. Only the viewer decides which local bytes
 satisfy that name. No Lua, Wasm or game assets traverse the shop connection.
@@ -55,7 +59,7 @@ Uploading those bytes is another action with a named destination.
 | --- | --- | --- |
 | Layout, drawing, accessibility, animation | A clipped surface, its own actions, local clock and frame requests | Subset |
 | Input | `input.pointer` inside the surface. Focused keys, IME and gamepads are separate | Pointer position and clicks |
-| Assets | `assets.images` reads bundled PNGs up to 2 MiB each. Fonts and sound need separate resource limits | PNGs |
+| Assets | Bundled PNGs up to 2 MiB each are baseline. External reads require a separate grant. Fonts and sound need separate resource limits | PNGs |
 | Private state | `storage.private` with a quota. Future SQLite and temporary storage share the app budget | One optional slot |
 | Local computation | Math, string operations, formats, codecs, hashes and random bytes within CPU and memory limits | Lua subset |
 | Timers and workers | Count, lifetime and CPU budget per instance. No ambient worker privileges | Frame requests only |
@@ -88,7 +92,7 @@ Compare the same flight's cold start, binary size, peak memory and frame
 gaps against Lua before putting a Wasm engine in every viewer. No Wasm
 runtime or cross-language binary ABI is implemented here.
 
-**This is not a sandbox.** Lua shares a process and UI thread with the
+**This is not a sandbox.** In the original inline mode, Lua shares a process and UI thread with the
 viewer, can return UI trees and has no hard execution or allocation limit.
 The consent UI sits inside the page. For untrusted packs we need trusted
 viewer chrome outside page control, verified publisher and origin binding,

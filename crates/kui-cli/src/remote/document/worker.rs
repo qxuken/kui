@@ -1,0 +1,279 @@
+//! Prototype. Can the viewer keep drawing when a guest stops answering?
+//! One outstanding frame, no blocking pipe calls or child waits on the UI.
+use super::super::{invalid, packet, read_packet};
+use super::surface::{self, Source};
+use mlua::{Function, Lua, LuaString, UserData, UserDataMethods};
+use std::{
+    io::{self, Write},
+    path::Path,
+    process::{Command, Stdio},
+    rc::Rc,
+    sync::{Arc, mpsc},
+    thread,
+    time::{Duration, Instant},
+};
+
+const FRAME: usize = 2 << 20;
+const TICK: usize = 4096;
+const PACK: usize = 8 << 20;
+enum Watch {
+    Running,
+    Idle,
+    Stop,
+}
+
+struct Worker {
+    tx: mpsc::SyncSender<(Instant, Vec<u8>)>,
+    rx: mpsc::Receiver<(Vec<u8>, f64)>,
+    watch: mpsc::Sender<Watch>,
+}
+
+impl Drop for Worker {
+    fn drop(&mut self) {
+        let _ = self.watch.send(Watch::Stop);
+    }
+}
+impl Worker {
+    fn launch(pack: Arc<[u8]>) -> Self {
+        let (tx, inputs) = mpsc::sync_channel::<(Instant, Vec<u8>)>(1);
+        let (outputs, rx) = mpsc::sync_channel(1);
+        let (watch, events) = mpsc::channel();
+        let timer = watch.clone();
+        thread::spawn(move || {
+            let run = || -> io::Result<()> {
+                let mut child = Command::new(std::env::current_exe()?)
+                    .arg("__surface-worker")
+                    .env_clear()
+                    .stdin(Stdio::piped())
+                    .stdout(Stdio::piped())
+                    .spawn()?;
+                let mut input = child.stdin.take().unwrap();
+                let mut output = child.stdout.take().unwrap();
+                eprintln!("kui worker: started pid {}", child.id());
+                thread::spawn(move || {
+                    let pump = || -> io::Result<()> {
+                        input.write_all(&packet(&pack, PACK)?)?;
+                        for (start, bytes) in inputs {
+                            timer.send(Watch::Running).map_err(invalid)?;
+                            input.write_all(&packet(&bytes, TICK)?)?;
+                            let reply = read_packet(&mut output, FRAME)?;
+                            timer.send(Watch::Idle).map_err(invalid)?;
+                            outputs
+                                .try_send((reply, start.elapsed().as_secs_f64() * 1000.))
+                                .map_err(invalid)?;
+                        }
+                        Ok(())
+                    };
+                    if let Err(e) = pump() {
+                        eprintln!("kui worker: pipe closed ({e})");
+                    }
+                    let _ = timer.send(Watch::Stop);
+                });
+                let mut active = false;
+                loop {
+                    let event = if active {
+                        match events.recv_timeout(Duration::from_millis(500)) {
+                            Ok(v) => v,
+                            Err(_) => {
+                                eprintln!("kui worker: 500 ms frame deadline exceeded");
+                                break;
+                            }
+                        }
+                    } else {
+                        events.recv().unwrap_or(Watch::Stop)
+                    };
+                    match event {
+                        Watch::Stop => break,
+                        Watch::Running => active = true,
+                        Watch::Idle => active = false,
+                    }
+                }
+                let _ = child.kill();
+                let status = child.wait()?;
+                eprintln!("kui worker: reaped pid {} ({status})", child.id());
+                Ok(())
+            };
+            if let Err(e) = run() {
+                eprintln!("kui worker: {e}");
+            }
+        });
+        Self { tx, rx, watch }
+    }
+}
+
+impl UserData for Worker {
+    fn add_methods<M: UserDataMethods<Self>>(methods: &mut M) {
+        methods.add_method("send", |_, s, bytes: LuaString| {
+            if bytes.as_bytes().len() > TICK {
+                return Err(mlua::Error::runtime("oversized guest tick"));
+            }
+            s.tx.try_send((Instant::now(), bytes.as_bytes().to_vec()))
+                .map_err(mlua::Error::external)
+        });
+        methods.add_method("poll", |lua, s, ()| match s.rx.try_recv() {
+            Ok((bytes, ms)) => Ok((Some(lua.create_string(bytes)?), ms)),
+            Err(mpsc::TryRecvError::Empty) => Ok((None, 0.0)),
+            Err(mpsc::TryRecvError::Disconnected) => Err(mlua::Error::runtime("guest stopped")),
+        });
+        methods.add_method("stop", |_, s, ()| {
+            let _ = s.watch.send(Watch::Stop);
+            Ok(())
+        });
+    }
+}
+
+pub(super) fn install(lua: &Lua, pack: Arc<[u8]>) -> mlua::Result<()> {
+    lua.globals().set(
+        "launch_worker",
+        lua.create_function(move |_, ()| Ok(Worker::launch(pack.clone())))?,
+    )?;
+    lua.load(include_str!("worker-client.lua"))
+        .set_name("@surface/client")
+        .exec()
+}
+
+// The child receives the exact inspected bytes. No save filename or server socket.
+pub(crate) fn child() -> mlua::Result<()> {
+    let mut input = io::stdin().lock();
+    let mut output = io::stdout().lock();
+    let lua = Lua::new();
+    lua.set_memory_limit(24 << 20)?;
+    let pack = Source::pack(read_packet(&mut input, PACK)?)?;
+    surface::runtime(&lua, Rc::new(pack))?;
+    let tick: Function = lua
+        .load(include_str!("worker-guest.lua"))
+        .set_name("@surface/guest")
+        .eval()?;
+    while let Ok(bytes) = read_packet(&mut input, TICK) {
+        let reply: LuaString = tick.call(lua.create_string(bytes)?)?;
+        output.write_all(&packet(&reply.as_bytes(), FRAME)?)?;
+        output.flush()?;
+    }
+    Ok(())
+}
+
+// Pace actual pointer input and record when the matching guest result has
+// been built by the viewer. Drive uses the native layout path without a GPU.
+pub(crate) fn bench(path: &Path) -> Result<i32, String> {
+    use kui_native::{App, Core, NodeSpec, Ui, Value, testing::Drive};
+    use std::cell::Cell;
+    struct Page;
+    impl App for Page {
+        fn view(&mut self, ui: &mut Ui<'_>) {
+            ui.configure_root(NodeSpec::column().fill().pad(30.));
+            ui.leaf_keyed("header", NodeSpec::row().height(80.));
+            ui.component(
+                "guest/surface",
+                &Value::map([("id", Value::str("Solar-Shift")), ("online", true.into())]),
+            );
+        }
+    }
+    fn summary(mut x: Vec<f64>) -> String {
+        x.sort_by(f64::total_cmp);
+        if x.is_empty() {
+            return "-".into();
+        }
+        format!("{:.3}/{:.3}", x[x.len() / 2], x[(x.len() * 95 - 1) / 100])
+    }
+    for (hz, isolated) in [(120, true), (120, false), (60, false), (60, true)] {
+        let ext =
+            surface::configured("Solar-Shift", path, false, isolated).map_err(|e| e.to_string())?;
+        let lua = ext.lua().clone();
+        let sample = Rc::new(Cell::new(None));
+        let latest = sample.clone();
+        let report = lua
+            .create_function(move |_, v: (usize, f64, usize)| {
+                latest.set(Some(v));
+                Ok(())
+            })
+            .map_err(|e| e.to_string())?;
+        let globals = lua.globals();
+        globals
+            .set("surface_sample", report)
+            .map_err(|e| e.to_string())?;
+        globals.set("surface_seq", 0).map_err(|e| e.to_string())?;
+        let mut d = Drive::new(Core::new(), 1060., 730.).framing();
+        d.extension("guest", ext)?;
+        let mut page = Page;
+        d.frame(&mut page);
+        let key = d
+            .key_named("Play Solar Shift")
+            .ok_or("expected shop surface")?;
+        d.click_key(&mut page, key);
+        let key = d
+            .key_named("Play without saves")
+            .ok_or("missing guest prompt")?;
+        d.click_key(&mut page, key);
+        let label = if isolated { "guest-canvas" } else { "flight" };
+        let until = Instant::now() + Duration::from_secs(2);
+        while d.key_of(label).is_none() {
+            if Instant::now() > until {
+                return Err(format!("no canvas {:?}", d.warnings()));
+            }
+            thread::sleep(Duration::from_millis(2));
+            d.frame(&mut page);
+        }
+        let key = d.key_of(label).unwrap();
+        let rect = d.rect_of(key).ok_or("no play area")?;
+        d.click_key(&mut page, key);
+        let mut inputs = vec![Instant::now()];
+        let mut age = vec![];
+        let mut cost = vec![];
+        let mut ipc = vec![];
+        let mut bytes = vec![];
+        let clock = Instant::now();
+        let warmup = hz / 2;
+        let samples = 3 * hz;
+        for i in 1..=warmup + samples {
+            let dt = 1. / hz as f64;
+            thread::sleep(
+                (clock + Duration::from_secs_f64(dt * i as f64))
+                    .saturating_duration_since(Instant::now()),
+            );
+            d.advance(dt);
+            globals.set("surface_seq", i).map_err(|e| e.to_string())?;
+            let y = rect.y + rect.h * (0.32 + 0.09 * (i as f32 * dt as f32 * 8.).sin());
+            sample.set(None);
+            let begin = Instant::now();
+            inputs.push(begin);
+            d.move_to(&mut page, rect.x + rect.w * 0.5, y);
+            let end = Instant::now();
+            if i > warmup {
+                cost.push((end - begin).as_secs_f64() * 1000.);
+                if let Some((index, ms, len)) = sample.get() {
+                    age.push((end - inputs[index]).as_secs_f64() * 1000.);
+                    if isolated {
+                        ipc.push(ms);
+                        bytes.push(len as f64);
+                    }
+                }
+            }
+        }
+        if !d
+            .texts_under("surface-frame")
+            .iter()
+            .any(|line| line == "CLICK TO PAUSE")
+        {
+            return Err(format!(
+                "expected an active flight, got {:?}",
+                d.texts_under("surface-frame")
+            ));
+        }
+        println!(
+            "{} {hz} Hz, results {}/{samples}, median/p95 ms, UI {}, input-to-output {}, round trip {}, response B {}",
+            if isolated { "worker" } else { "inline" },
+            age.len(),
+            summary(cost),
+            summary(age),
+            summary(ipc),
+            summary(bytes)
+        );
+        let key = d.key_named("Stop").ok_or("missing stop")?;
+        d.click_key(&mut page, key);
+        let warnings = d.warnings();
+        if !warnings.is_empty() {
+            return Err(format!("{warnings:?}"));
+        }
+    }
+    Ok(0)
+}

@@ -62,7 +62,7 @@ async def relay(left, right, watch=None):
         right[1].close()
 
 
-async def run(host_port, blocked, folder):
+async def run(host_port, blocked, folder, benchmark=None):
     cert, key = identity(folder)
     tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     tls.load_cert_chain(cert, key)
@@ -136,7 +136,10 @@ async def run(host_port, blocked, folder):
     print(f"Bridge {LOOP}:{client.sockets[0].getsockname()[1]}", flush=True)
     try:
         async with tcp, client:
-            await client.serve_forever()
+            if benchmark:
+                await benchmark(port, cert, trust)
+            else:
+                await client.serve_forever()
     finally:
         quic.close()
 

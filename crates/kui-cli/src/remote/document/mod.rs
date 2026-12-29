@@ -6,6 +6,7 @@ mod presentation;
 mod resources;
 mod surface;
 mod viewer;
+pub(crate) mod worker;
 
 pub(crate) use host::Publisher;
 pub(super) use viewer::connect;

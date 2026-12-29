@@ -3,6 +3,6 @@
   "id": "Solar-Shift",
   "runtime": "lua-source",
   "abi": { "major": 1, "minor": 0 },
-  "required": ["input.pointer", "assets.images"],
+  "required": ["input.pointer"],
   "optional": ["storage.private"]
 }

@@ -66,7 +66,14 @@ supplies only a slot ID. **Play Solar Shift** shows the required permissions.
 Decline leaves the game unloaded. Play without saves keeps it in memory.
 Allow saves & play enables one 1 KiB high score file per pack digest in
 `target/shop-saves`. Stop ends that grant. The next launch asks again.
-Only try this with trusted local code.
+The default pack now runs in a child process. **Revoke saves** stops
+persistence mid-flight. **Hang** spins the child until its 500 ms deadline.
+**Heap limit** requests more than the allowed 24 MiB of Lua memory. Try
+changing the shop theme while the worker is stuck. **Restart** asks again
+and starts a fresh game. Only try this with trusted local code.
+
+Compare the [worker measurements](../../../../docs/remote-worker.md) with
+`python3 scripts/compare-remote.py --shop --inline-guest --stats`.
 
 Click the sky to launch, move vertically to catch crystals
 and avoid red mines. Click again to pause, resume or retry.
@@ -98,8 +105,8 @@ seconds. Ctrl+7 restarts the shop on that route. Ctrl+8 again restores UDP
 and forces a new attach. Only the local test adapter drops packets.
 See the [transport and permission notes](../../../../docs/remote-capabilities.md).
 
-The [inline experiment](../../../../docs/remote-surface.md) shares a UI thread
-with the page and runs trusted local source only. With no approved mapping
+The [original inline experiment](../../../../docs/remote-surface.md) and
+explicit directory mappings share a UI thread with the page. With no approved mapping
 the slot stays a divider. `--basic` skips local play and downloaded resources.
 
 ## What this tests

@@ -13,26 +13,35 @@ local function end_save()
 end
 
 local function start(allow_save)
+  local slot
+  if allow_save and new_save then slot, revoke = new_save() end
+  saving = slot ~= nil
+  if new_worker then guest = new_worker(slot) return end
   -- Small portable subset for trusted canvas apps. Guest callbacks live in
   -- their own environment so a guest cannot replace the surface handlers.
   local app = {
     assert=assert, error=error, ipairs=ipairs, pairs=pairs, next=next,
     tostring=tostring, tonumber=tonumber, type=type, select=select,
     math=math, table=table, string=string, utf8=utf8,
-    kui={args=kui.args, images=kui.images}, column=column, row=row, text=text,
+    kui={args=kui.args, images=kui.images, storage=slot}, column=column, row=row, text=text,
     drawing=drawing, canvas=canvas,
   }
-  if allow_save and new_save then app.kui.storage, revoke = new_save() end
-  saving = app.kui.storage ~= nil
   start_guest(app)
   assert(type(app.view) == "function", "guest needs view(env)")
   if app.init then app.model = app.init() end
   guest = app
 end
 
-local function fail(err)
+local function stop()
+  if new_worker and guest then guest.stop() end
   end_save()
-  failure = true
+  guest, failure, previous = nil, nil, nil
+  requested, opened, saving, large = false, false, false, false
+  frames, elapsed, last, longest = 0, 0, 0, 0
+end
+local function fail(err)
+  stop()
+  failure, opened = true, true
   print("kui surface: " .. tostring(err))
 end
 
@@ -48,10 +57,15 @@ function on_event(msg)
     local ok, err = pcall(start, msg.surface == "save")
     if not ok then fail(err) end
   elseif msg.surface == "stop" then
+    stop()
+  elseif msg.surface=="restart" and failure then
+    stop()
+    reviewing=true
+  elseif new_worker and guest and saving and msg.surface=="revoke" then
     end_save()
-    guest, failure, previous = nil, nil, nil
-    requested, opened, saving, large = false, false, false, false
-    frames, elapsed, last, longest = 0, 0, 0, 0
+    guest.revoke()
+  elseif new_worker and guest and msg.surface=="hang" then guest.fault(1)
+  elseif new_worker and guest and msg.surface=="heap" then guest.fault(2)
   elseif msg.surface == "toggle" and guest then
     opened, previous, requested = not opened, nil, false
   elseif msg.surface == "resize" then
@@ -74,7 +88,6 @@ end
 local function consent(title)
   local access = {"Draw and animate inside this area"}
   if needs_pointer then access[#access+1] = "Read pointer and clicks here" end
-  if needs_images then access[#access+1] = "Load bundled PNGs" end
   return column { width="grow", gap=12, pad=20, radius=8, bg="#202038",
     text("LOCAL APP   /   SURFACE 1.0   /   " .. (pack_id or "LOCAL FOLDER"),
       {family="mono", color="#a0f5dd", size=12, bold=true}),
@@ -82,7 +95,7 @@ local function consent(title)
     text(table.concat(access, "   ·   "), {color="#fcf9f1", size=14}),
     new_save and text("Optional   ·   Read and write one private 1 KiB save on this device. It stays after Stop.",
       {color="#cdcde1", size=14}) or row {},
-    text("Only run local apps you trust. Stop ends access for this session.", {color="#cdcde1", size=13}),
+    text("Only run apps you trust. Stop ends this session and its access.", {color="#cdcde1", size=13}),
     row { width="grow", gap=10, when={{width={below=460}, dir="column"}},
       action("Play without saves", "once", true),
       new_save and action("Allow saves & play", "save") or row {},
@@ -112,16 +125,16 @@ local function stage(env, p)
     local frame = {
       viewport_w = w, viewport_h = h, now = elapsed,
       scale = env.scale,
-      add_image = needs_images and function(...)
+      add_image = function(...)
         local id = env.add_image(...)
         handles[id] = true
         return id
-      end or nil,
-      update_image = needs_images and env.update_image or nil,
-      remove_image = needs_images and function(id)
+      end,
+      update_image = env.update_image,
+      remove_image = function(id)
         env.remove_image(id)
         handles[id] = nil
-      end or nil,
+      end,
       request_frame_for = function(reason)
         requested = true
         env.request_frame_for(reason)
@@ -132,6 +145,7 @@ local function stage(env, p)
       end,
     }
     local ok, tree = pcall(guest.view, frame)
+    if ok and not new_worker and surface_sample then surface_sample(surface_seq or elapsed,0,0) end
     if ok then
       content = column { key="surface-frame", width="grow", height=h, clip=true,
         on_layout={surface="layout"}, tree }
@@ -150,17 +164,21 @@ local function stage(env, p)
   local active = guest or failure
   return column { width="grow", radius=8, clip=true, bg="#202038",
     row { width="grow", height=46, gap=10, pad={x=12}, cross_align="center",
-      env.viewport_w >= 600 and text(saving and "SAVE ON" or "LOCAL",
+      saving and new_worker and action("Revoke saves", "revoke") or
+      env.viewport_w >= 600 and text(saving and "SAVE ON" or (new_worker and "WORKER" or "LOCAL"),
         {size=12, family="mono", bold=true, color="#a0f5dd"}) or row {},
       env.viewport_w >= 470 and text(link, {size=13, color=p.online and "#e1e1f2" or "#ffcf69"}) or row {},
-      env.viewport_w >= 875 and text(hint, {size=12, family="mono", color="#b8b8cf"}) or row {},
+      env.viewport_w >= (new_worker and opened and (saving and 1140 or 1040) or 875) and text(hint, {size=12, family="mono", color="#b8b8cf"}) or row {},
       row { width="grow" },
-      env.viewport_w > 690 and text(detail, {size=12, family="mono", color="#cbcbe0"}) or row {},
+      env.viewport_w > (new_worker and opened and 880 or 690) and text(detail, {size=12, family="mono", color="#cbcbe0"}) or row {},
+      opened and new_worker and guest and action("Hang", "hang") or row {},
+      opened and new_worker and guest and action("Heap limit", "heap") or row {},
+      failure and action("Restart", "restart", true) or row {},
       opened and not failure and action(large and "Compact" or "Expand", "resize") or row {},
       active and action("Stop", "stop") or row {},
       not active and action("Play " .. title, "review", true) or
         (not failure and action(opened and "Hide" or "Show", "toggle") or row {}) },
-    opened and failure and text("This installed app could not run inside the page.",{color="#ffffff"}) or content }
+    opened and failure and text(new_worker and "Worker stopped. Access ended. Restart to review permissions." or "This installed app could not run inside the page.",{color="#ffffff"}) or content }
 end
 
 components = { surface = stage }

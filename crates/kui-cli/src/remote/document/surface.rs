@@ -10,6 +10,7 @@ use std::{
     io::{self, Read, Write},
     path::{Path, PathBuf},
     rc::Rc,
+    sync::Arc,
 };
 
 #[derive(Deserialize)]
@@ -60,9 +61,9 @@ fn read(path: &Path, limit: usize) -> io::Result<Vec<u8>> {
     Ok(b)
 }
 
-enum Source {
+pub(super) enum Source {
     Folder(PathBuf),
-    Pack(ZipReader, String),
+    Pack(ZipReader, Arc<[u8]>),
 }
 impl Source {
     fn open(path: &Path) -> io::Result<Self> {
@@ -71,8 +72,11 @@ impl Source {
         }
         // Pin the exact bytes across inspection, approval and launch.
         let bytes = read(path, 8 << 20)?;
-        let digest = sha256_hex(&bytes);
-        Ok(Self::Pack(ZipReader::open(bytes.into())?, digest))
+        Self::pack(bytes)
+    }
+    pub(super) fn pack(bytes: Vec<u8>) -> io::Result<Self> {
+        let bytes: Arc<[u8]> = bytes.into();
+        Ok(Self::Pack(ZipReader::open(bytes.clone())?, bytes))
     }
     fn member(&self, name: &str, limit: usize) -> io::Result<Vec<u8>> {
         if !is_safe_name(name) {
@@ -137,12 +141,13 @@ fn storage(lua: &Lua, path: PathBuf, grant: Grant) -> mlua::Result<Table> {
     Ok(slot)
 }
 
-fn prepare(lua: &Lua, path: &Path, id: &str) -> mlua::Result<()> {
+fn prepare(lua: &Lua, path: &Path, id: &str, isolated: bool) -> mlua::Result<()> {
     let source = Rc::new(Source::open(path)?);
     let globals = lua.globals();
-    let (pointer, images) = match &*source {
-        Source::Folder(_) => (true, true), // Legacy, explicitly mapped local tree.
-        Source::Pack(_, digest) => {
+    let pointer = match &*source {
+        Source::Folder(_) => true, // Legacy, explicitly mapped local tree.
+        Source::Pack(_, bytes) => {
+            let digest = sha256_hex(bytes);
             let manifest: Manifest = serde_json::from_slice(&source.member("surface.json", 8192)?)
                 .map_err(mlua::Error::external)?;
             manifest.check(id).map_err(mlua::Error::runtime)?;
@@ -164,16 +169,25 @@ fn prepare(lua: &Lua, path: &Path, id: &str) -> mlua::Result<()> {
                     })?,
                 )?;
             }
-            let needs = |name: &str| manifest.required.iter().any(|s| s == name);
-            (needs("input.pointer"), needs("assets.images"))
+            let pointer = manifest.required.iter().any(|s| s == "input.pointer");
+            if isolated {
+                globals.set("needs_pointer", pointer)?;
+                super::worker::install(lua, bytes.clone())?;
+                return Ok(());
+            }
+            pointer
         }
     };
     globals.set("needs_pointer", pointer)?;
-    globals.set("needs_images", images)?;
+    runtime(lua, source)
+}
+
+pub(super) fn runtime(lua: &Lua, source: Rc<Source>) -> mlua::Result<()> {
+    let globals = lua.globals();
     let kui = lua.create_table()?;
     kui.set("args", lua.create_table()?)?;
     globals.set("kui", kui.clone())?;
-    if images {
+    {
         let assets = source.clone();
         let fs = lua.create_table()?;
         fs.set(
@@ -202,13 +216,26 @@ fn prepare(lua: &Lua, path: &Path, id: &str) -> mlua::Result<()> {
 }
 
 pub(super) fn extension(id: &str, path: &Path, stats: bool) -> mlua::Result<LuaExtension> {
+    configured(
+        id,
+        path,
+        stats,
+        std::env::var_os("KUI_DEMO_INLINE").is_none(),
+    )
+}
+pub(super) fn configured(
+    id: &str,
+    path: &Path,
+    stats: bool,
+    isolated: bool,
+) -> mlua::Result<LuaExtension> {
     LuaExtension::from_source_with("surface", include_str!("surface.lua"), |lua| {
         lua.globals().set("surface_stats", stats)?;
         lua.globals().set(
             "can_restart",
             std::env::var_os("KUI_DEMO_RESTART").is_some(),
         )?;
-        if let Err(err) = prepare(lua, path, id) {
+        if let Err(err) = prepare(lua, path, id, isolated) {
             eprintln!("kui surface: {err}");
             lua.globals()
                 .set("unavailable", "Installed pack unavailable or incompatible")?;
