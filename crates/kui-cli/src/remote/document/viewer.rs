@@ -261,8 +261,14 @@ pub(in crate::remote) fn connect(options: Options) -> Result<i32, String> {
         crate::kit::NAMESPACE,
         Box::new(crate::kit::extension().map_err(|e| e.to_string())?),
     )?;
+    let mut early_input = None;
+    let mut surface_vm = None;
     if let Some((id, dir)) = &options.surface {
         let guest = super::surface::extension(id, dir, options.stats).map_err(|e| e.to_string())?;
+        if std::env::var_os("KUI_DEMO_POLLED").is_none() {
+            surface_vm = Some(guest.lua().clone());
+            early_input = super::worker::input_hook(guest.lua());
+        }
         extensions.add("guest", Box::new(guest))?;
     }
     let (tx, rx) = mpsc::sync_channel(WINDOW as usize + 2);
@@ -274,6 +280,8 @@ pub(in crate::remote) fn connect(options: Options) -> Result<i32, String> {
         options.layout_major,
     );
     let app = Viewer {
+        surface_vm,
+        early_input,
         gate: std::env::var_os("KUI_DEMO_UDP"),
         pulse: None,
         restart: std::env::var_os("KUI_DEMO_RESTART"),
@@ -326,6 +334,8 @@ struct Pulse {
 }
 
 struct Viewer {
+    surface_vm: Option<Lua>,
+    early_input: Option<mlua::Function>,
     gate: Option<std::ffi::OsString>,
     pulse: Option<Pulse>,
     restart: Option<std::ffi::OsString>,
@@ -802,6 +812,9 @@ fn connection_notice(ui: &mut Ui<'_>, online: bool, pending: usize, rejected: bo
 
 impl App for Viewer {
     fn setup(&mut self, waker: Waker) {
+        if let Some(vm) = &self.surface_vm {
+            vm.set_app_data(waker.clone());
+        }
         self.wake = Some(waker)
     }
     fn on_input(&mut self, event: &InputEvent) -> bool {
@@ -835,6 +848,9 @@ impl App for Viewer {
                 Err(e) => eprintln!("kui connect: local app launch failed: {e}"),
             }
         }
+    }
+    fn after_input(&mut self, core: &mut kui_core::Core) {
+        super::worker::dispatch(self.early_input.as_ref(), core);
     }
     fn before_frame(&mut self, core: &mut kui_core::Core) {
         if let Some(child) = &mut self.child {

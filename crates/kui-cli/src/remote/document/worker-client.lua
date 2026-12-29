@@ -95,37 +95,64 @@ function new_worker(slot)
   local function update(msg)
     if msg.guest_click and #clicks<2000 then clicks=clicks..pack("<s1",msg.guest_click) end
   end
+  -- Early input may overtake the next paint, never a previous delta.
+  -- Keep one completed reply until image handles can be updated in view.
+  local staged,early,w,h,s
+  local function point(pt)
+    if pt and state.key then return pack("<s1ffff",state.key,pt.x,pt.y,pt.w,pt.h) end
+    return pack("<s1ffff","",0,0,0,0)
+  end
+  local function submit(now,pt,sample,notify)
+    submitted=surface_seq or now
+    proc:send(pack("<B",fault)..init..pack("<ffdf",w,h,now,s)..pt..clicks,notify)
+    pending,last,init,clicks,fault=true,sample,pack("<Bs2",0,""),"",0
+  end
+  local function input(now,pt)
+    if not state.key or early then return end
+    local pos=point(pt)
+    local sample=pack("<fff",w,h,s)..pos
+    if sample==last and clicks=="" then return end
+    if pending then
+      local data,ms=proc:poll()
+      if not data then return end
+      staged={data,ms,submitted}
+    end
+    submit(now,pos,sample,true)
+    early=true
+  end
+  local function accept(env,data,ms,seq)
+    decode(data,env,state)
+    if surface_sample then surface_sample(seq,ms,#data) end
+    if surface_stats then
+      times[#times+1],total=ms,total+#data
+      if #times==120 then
+        table.sort(times)
+        print(("kui worker: 120 replies, median %.3f ms, p95 %.3f ms, mean %.0f B")
+          :format(times[60],times[114],total/120))
+        times,total={},0
+      end
+    end
+  end
   local function view(env)
+    if staged then accept(env,table.unpack(staged)) staged=nil end
     if pending then
       local data,ms=proc:poll()
       if data then
-        decode(data,env,state)
+        accept(env,data,ms,submitted)
         pending=false
-        if surface_sample then surface_sample(submitted,ms,#data) end
-        if surface_stats then
-          times[#times+1],total=ms,total+#data
-          if #times==120 then
-            table.sort(times)
-            print(("kui worker: 120 replies, median %.3f ms, p95 %.3f ms, mean %.0f B")
-              :format(times[60],times[114],total/120))
-            times,total={},0
-          end
-        end
       end
     end
-    local pt=state.key and env.pointer_in and env.pointer_in("guest-canvas")
-    local point=pt and pack("<s1ffff",state.key,pt.x,pt.y,pt.w,pt.h) or pack("<s1ffff","",0,0,0,0)
-    local w,h,s=env.viewport_w,env.viewport_h,env.scale or 1
-    local sample=pack("<fff",w,h,s)..point
-    if not pending and (fault>0 or state.animate or last~=sample or #clicks>0) then
-      submitted=surface_seq or env.now
-      proc:send(pack("<B",fault)..init..pack("<ffdf",w,h,env.now,s)..point..clicks)
-      pending,last,init,clicks,fault=true,sample,pack("<Bs2",0,""),"",0
+    local pos=point(state.key and env.pointer_in and env.pointer_in("guest-canvas"))
+    w,h,s=env.viewport_w,env.viewport_h,env.scale or 1
+    local sample=pack("<fff",w,h,s)..pos
+    if not pending and (fault>0 or (state.animate and not early) or last~=sample or #clicks>0) then
+      submit(env.now,pos,sample)
     end
-    if pending then env.request_frame_for("worker") end
+    early=false
+    if pending or state.animate then env.request_frame_for("worker") end
     return state.tree or text("Starting worker…",{size=14,color="#fcf9f1"})
   end
-  return {view=view, update=update, stop=function() proc:stop() end,
+  return {input=input,view=view, update=update, stop=function() proc:stop() end,
     revoke=function()
       state.slot=nil
       init=pack("<Bs2",3,"")

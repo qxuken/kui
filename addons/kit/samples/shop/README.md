@@ -18,6 +18,18 @@ Ctrl+5 also work.
 
 ![Shelf with three coffee bags and a server basket summary](shots/shelf.png)
 
+## Split traffic and local Wasm
+
+```sh
+python3 scripts/compare-remote.py --shop --split --drop-font --wasm --stats
+```
+
+This version needs Go and Rust's `wasm32-unknown-unknown` target. It drops
+one font packet on a private simulated link. Play Solar Shift, then try
+Ctrl+8 to switch between QUIC and TCP while the game runs. The
+[design draft](../../../../docs/remote-design.md) includes standalone launch,
+the shared-stream comparison and the measurements.
+
 ## Try the boundary
 
 1. Press **Ctrl+4**. Select one bag of each coffee. The controls update

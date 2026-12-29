@@ -10,6 +10,8 @@ replaces the page. Stop ends the guest session. Only an approved save outlives S
 guest into a child process, measures input latency and tests QUIC streams.
 The original in-process implementation remains available with `--inline-guest`.
 
+The [design draft](remote-design.md) separates app placement from connectivity and exercises a local Wasm pack with and without a document.
+
 ## The pack is local
 
 The launcher builds a regular `.kui` archive. In the original release run the game,

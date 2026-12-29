@@ -45,6 +45,14 @@ local function fail(err)
   print("kui surface: " .. tostring(err))
 end
 
+function surface_input(now,x,y,w,h)
+  if not (new_worker and guest and opened and previous and needs_pointer) then return end
+  local pt
+  if x>=0 and x<w and y>=0 and y<h then pt={x=x,y=y,w=w,h=h} end
+  local ok,err=pcall(guest.input,elapsed+math.max(0,now-previous),pt)
+  if not ok then fail(err) end
+end
+
 function on_event(msg)
   if msg.surface == "layout" then
     width = msg.layout.w
@@ -89,7 +97,7 @@ local function consent(title)
   local access = {"Draw and animate inside this area"}
   if needs_pointer then access[#access+1] = "Read pointer and clicks here" end
   return column { width="grow", gap=12, pad=20, radius=8, bg="#202038",
-    text("LOCAL APP   /   SURFACE 1.0   /   " .. (pack_id or "LOCAL FOLDER"),
+    text((wasm_guest and "WASM" or "LUA") .. "   /   SURFACE 1.0   /   " .. (pack_id or "LOCAL FOLDER"),
       {family="mono", color="#a0f5dd", size=12, bold=true}),
     text("Allow " .. title .. " to run?", {color="#fcf9f1", size=23, bold=true}),
     text(table.concat(access, "   ·   "), {color="#fcf9f1", size=14}),
@@ -103,8 +111,8 @@ local function consent(title)
 end
 
 local function stage(env, p)
-  local h = math.floor(math.max(270,math.min(large and 880 or 470,
-    large and env.viewport_h - 174 or env.viewport_h * .51)))
+  local h = math.floor(math.max(270,math.min((large or p.standalone) and 880 or 470,
+    p.standalone and env.viewport_h - 82 or large and env.viewport_h - 174 or env.viewport_h * .51)))
   local w = math.max(1, math.floor(width or env.viewport_w))
   local title = p.id:gsub("-", " ")
   if not guest then
@@ -157,15 +165,15 @@ local function stage(env, p)
       end
     else fail(tree) end
   end
-  local link = p.online and (p.route or "Host live") or "No host reply"
-  local hint = p.route and "Ctrl+8 UDP   Ctrl+4 cut   Ctrl+7 restart" or
+  local link = p.standalone and "On device" or p.online and (p.route or "Host live") or "No host reply"
+  local hint = p.standalone and "" or p.route and "Ctrl+8 UDP   Ctrl+4 cut   Ctrl+7 restart" or
     (can_restart and "Ctrl+4 cut   Ctrl+7 restart" or "Ctrl+4 cut")
   local detail = opened and ("%d × %d"):format(w,h) or "Works offline"
   local active = guest or failure
   return column { width="grow", radius=8, clip=true, bg="#202038",
     row { width="grow", height=46, gap=10, pad={x=12}, cross_align="center",
       saving and new_worker and action("Revoke saves", "revoke") or
-      env.viewport_w >= 600 and text(saving and "SAVE ON" or (new_worker and "WORKER" or "LOCAL"),
+      env.viewport_w >= 600 and text(saving and "SAVE ON" or (wasm_guest and "WASM" or new_worker and "WORKER" or "LOCAL"),
         {size=12, family="mono", bold=true, color="#a0f5dd"}) or row {},
       env.viewport_w >= 470 and text(link, {size=13, color=p.online and "#e1e1f2" or "#ffcf69"}) or row {},
       env.viewport_w >= (new_worker and opened and (saving and 1140 or 1040) or 875) and text(hint, {size=12, family="mono", color="#b8b8cf"}) or row {},
@@ -174,7 +182,7 @@ local function stage(env, p)
       opened and new_worker and guest and action("Hang", "hang") or row {},
       opened and new_worker and guest and action("Heap limit", "heap") or row {},
       failure and action("Restart", "restart", true) or row {},
-      opened and not failure and action(large and "Compact" or "Expand", "resize") or row {},
+      not p.standalone and opened and not failure and action(large and "Compact" or "Expand", "resize") or row {},
       active and action("Stop", "stop") or row {},
       not active and action("Play " .. title, "review", true) or
         (not failure and action(opened and "Hide" or "Show", "toggle") or row {}) },

@@ -1,0 +1,8 @@
+{
+  "format": 1,
+  "id": "Solar-Shift",
+  "runtime": "wasm32",
+  "abi": {"major": 1, "minor": 0},
+  "required": ["input.pointer"],
+  "optional": []
+}

@@ -41,6 +41,8 @@ def main():
         print("Shop: --ledger PATH keeps orders across runs. Review offers two host crash points.")
         print("Shop: Solar Shift runs in a worker. --inline-guest compares the original trusted Lua VM. F7 restarts the host.")
         print("Shop: --transport tries QUIC then TCP + TLS (requires uv). F8 toggles simulated UDP loss.")
+        print("Shop: --split or --single-stream uses the Go IP simulator. Add --tcp or --drop-font for matched loss.")
+        print("Shop: --polled compares previous input scheduling. --wasm runs the local Wasm edition.")
         print("Individual samples use 350 ms latency and a 12000 ms outage.")
         return
     pair = "--pair" in flags
@@ -61,6 +63,21 @@ def main():
         flags.remove("--inline-guest")
     if transport:
         flags.remove("--transport")
+    def take(flag):
+        if sample == "--shop" and flag in flags:
+            flags.remove(flag)
+            return True
+        return False
+
+    single, split, tcp, loss = map(take, ("--single-stream", "--split", "--tcp", "--drop-font"))
+    polled, wasm = take("--polled"), take("--wasm")
+    if single and split:
+        raise SystemExit("Select one stream configuration")
+    if wasm and (basic or inline or "--surface" in flags or "--local-app" in flags):
+        raise SystemExit("--wasm needs the shop worker")
+    lab = single or split or tcp or loss
+    transport = transport or lab
+    cold = cold or loss
     ledger = None
     if sample == "--shop" and "--ledger" in flags:
         i = flags.index("--ledger")
@@ -68,17 +85,21 @@ def main():
             raise SystemExit("--ledger requires a database path")
         ledger = Path(flags[i + 1]).resolve()
         del flags[i:i + 2]
-    if cold:
+    if "--cold" in flags and cold:
         flags.remove("--cold")
     if basic:
         flags.remove("--basic")
     if sample:
         flags.remove(sample)
         flags = ["--size", "680x670" if pair else sizes[sample], "--latency", "350", "--offline", "12000", *flags]
-    subprocess.run(["cargo", "build", "--locked", "--release", "-p", "kui-cli"],
+    features = ["--features", "surface-wasm"] if wasm else []
+    subprocess.run(["cargo", "build", "--locked", "--release", "-p", "kui-cli", *features],
                    cwd=ROOT, check=True)
     target = ROOT / os.environ.get("CARGO_TARGET_DIR", "target")
     kui = target / "release" / ("kui.exe" if os.name == "nt" else "kui")
+    if lab:
+        helper = target / "shop-link"
+        subprocess.run(["go", "build", "-o", helper, "."], cwd=ROOT / "scripts/shop-link", check=True)
     children = []
 
     def start(*args, position=None):
@@ -88,6 +109,8 @@ def main():
         if sample == "--shop" and args[0] == "serve":
             env["KUI_RESOURCE_DIR"] = str(SAMPLES / "shop/resources")
         if sample == "--shop" and args[0] == "connect":
+            if polled:
+                env["KUI_DEMO_POLLED"] = "1"
             if inline:
                 env["KUI_DEMO_INLINE"] = "1"
             env["KUI_DEMO_RESTART"] = str(restart)
@@ -103,8 +126,11 @@ def main():
             if sample == "--shop" and not basic:
                 if "--local-app" not in flags and "--surface" not in flags:
                     packs = Path(directory) / "packs"
-                    subprocess.run([kui, "pack", ROOT / "examples/lua/apps/solar-shift",
-                                    "--format", "kui", "--out", packs], cwd=ROOT, check=True)
+                    if wasm:
+                        subprocess.run([sys.executable, ROOT / "scripts/pack-flight.py", packs], cwd=ROOT, check=True)
+                    else:
+                        subprocess.run([kui, "pack", ROOT / "examples/lua/apps/solar-shift",
+                                        "--format", "kui", "--out", packs], cwd=ROOT, check=True)
                     pack, = packs.glob("*.kui")
                     flags += ["--surface", f"Solar-Shift={pack}"]
                 if "--resource-lock" not in flags:
@@ -133,9 +159,12 @@ def main():
                 viewer_addr = addr
                 if transport:
                     udp_gate = Path(directory) / "block-udp"
-                    bridge = subprocess.Popen(
-                        ["uv", "run", "--script", ROOT / "scripts/shop-path.py",
-                         addr.split(":")[1], udp_gate], cwd=ROOT, stdout=subprocess.PIPE, text=True)
+                    port = addr.split(":")[1]
+                    adapter = ["uv", "run", "--script", ROOT / "scripts/shop-path.py", port, udp_gate]
+                    if lab:
+                        adapter = [helper, "-host", port, "-gate", udp_gate]
+                        adapter += [flag for active, flag in [(single, "-single"), (tcp, "-tcp"), (loss, "-loss")] if active]
+                    bridge = subprocess.Popen(adapter, cwd=ROOT, stdout=subprocess.PIPE, text=True)
                     children.append(bridge)
                     line = bridge.stdout.readline()
                     if not line.startswith("Bridge "):

@@ -36,7 +36,11 @@ impl Manifest {
         if self.format != 1 || self.id != id {
             return Err("Pack identity or format mismatch");
         }
-        if self.runtime != "lua-source" || self.abi.major != 1 || self.abi.minor > 0 {
+        if !(self.runtime == "lua-source"
+            || cfg!(feature = "surface-wasm") && self.runtime == "wasm32")
+            || self.abi.major != 1
+            || self.abi.minor > 0
+        {
             return Err("This pack needs a different runtime or surface ABI");
         }
         if self
@@ -66,7 +70,7 @@ pub(super) enum Source {
     Pack(ZipReader, Arc<[u8]>),
 }
 impl Source {
-    fn open(path: &Path) -> io::Result<Self> {
+    pub(super) fn open(path: &Path) -> io::Result<Self> {
         if path.is_dir() {
             return Ok(Self::Folder(path.to_owned()));
         }
@@ -78,7 +82,16 @@ impl Source {
         let bytes: Arc<[u8]> = bytes.into();
         Ok(Self::Pack(ZipReader::open(bytes.clone())?, bytes))
     }
-    fn member(&self, name: &str, limit: usize) -> io::Result<Vec<u8>> {
+    pub(super) fn identity(&self) -> mlua::Result<(String, String)> {
+        let m: Manifest = serde_json::from_slice(&self.member("surface.json", 8192)?)
+            .map_err(mlua::Error::external)?;
+        if !super::valid_client(&m.id) {
+            return Err(mlua::Error::runtime("invalid pack id"));
+        }
+        m.check(&m.id).map_err(mlua::Error::runtime)?;
+        Ok((m.id, m.runtime))
+    }
+    pub(super) fn member(&self, name: &str, limit: usize) -> io::Result<Vec<u8>> {
         if !is_safe_name(name) {
             return Err(io::Error::other("invalid asset name"));
         }
@@ -151,6 +164,10 @@ fn prepare(lua: &Lua, path: &Path, id: &str, isolated: bool) -> mlua::Result<()>
             let manifest: Manifest = serde_json::from_slice(&source.member("surface.json", 8192)?)
                 .map_err(mlua::Error::external)?;
             manifest.check(id).map_err(mlua::Error::runtime)?;
+            if manifest.runtime == "wasm32" && !isolated {
+                return Err(mlua::Error::runtime("Wasm requires worker"));
+            }
+            globals.set("wasm_guest", manifest.runtime == "wasm32")?;
             globals.set("pack_id", &digest[..12])?;
             if manifest.optional.iter().any(|s| s == "storage.private")
                 && let Some(dir) = std::env::var_os("KUI_DEMO_SAVES")

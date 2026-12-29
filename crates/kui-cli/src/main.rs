@@ -80,6 +80,7 @@ kui — run a Lua or Teal app with Kit and a standard library
 usage:
   kui run [path] [options]   run the app at path (a .lua or .tl file, or a folder; default .)
   kui serve [path]           serve one local app window (kui serve --help)
+  kui surface <pack.kui>     open a trusted local surface without a server
   kui connect [addr]         open the native viewer (kui connect --help)
   kui play [topic] [options] open the gallery or a topic (playground, minColumn, kit.table)
   kui test [path]            test apps; --ui opens the inspector, --debug pauses a visible run
@@ -398,6 +399,13 @@ fn main() -> ExitCode {
         return exit(packed.and_then(run_packed));
     }
     let mut argv: Vec<String> = std::env::args().skip(1).collect();
+    if let [cmd, path] = argv.as_slice()
+        && cmd == "surface"
+    {
+        return exit(remote::document::worker::standalone(std::path::Path::new(
+            path,
+        )));
+    }
     if argv == ["__surface-worker"] {
         return exit(
             remote::document::worker::child()

@@ -117,3 +117,6 @@ fn supported(name: &str) -> bool {
             | "kit/code"
     )
 }
+
+#[cfg(feature = "surface-wasm")]
+mod wasm;

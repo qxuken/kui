@@ -23,7 +23,7 @@ enum Watch {
 }
 
 struct Worker {
-    tx: mpsc::SyncSender<(Instant, Vec<u8>)>,
+    tx: mpsc::SyncSender<(Instant, Vec<u8>, bool)>,
     rx: mpsc::Receiver<(Vec<u8>, f64)>,
     watch: mpsc::Sender<Watch>,
 }
@@ -34,8 +34,8 @@ impl Drop for Worker {
     }
 }
 impl Worker {
-    fn launch(pack: Arc<[u8]>) -> Self {
-        let (tx, inputs) = mpsc::sync_channel::<(Instant, Vec<u8>)>(1);
+    fn launch(pack: Arc<[u8]>, wake: Option<kui_native::Waker>) -> Self {
+        let (tx, inputs) = mpsc::sync_channel::<(Instant, Vec<u8>, bool)>(1);
         let (outputs, rx) = mpsc::sync_channel(1);
         let (watch, events) = mpsc::channel();
         let timer = watch.clone();
@@ -53,7 +53,7 @@ impl Worker {
                 thread::spawn(move || {
                     let pump = || -> io::Result<()> {
                         input.write_all(&packet(&pack, PACK)?)?;
-                        for (start, bytes) in inputs {
+                        for (start, bytes, early) in inputs {
                             timer.send(Watch::Running).map_err(invalid)?;
                             input.write_all(&packet(&bytes, TICK)?)?;
                             let reply = read_packet(&mut output, FRAME)?;
@@ -61,6 +61,9 @@ impl Worker {
                             outputs
                                 .try_send((reply, start.elapsed().as_secs_f64() * 1000.))
                                 .map_err(invalid)?;
+                            if early && let Some(w) = &wake {
+                                w.wake();
+                            }
                         }
                         Ok(())
                     };
@@ -103,12 +106,16 @@ impl Worker {
 
 impl UserData for Worker {
     fn add_methods<M: UserDataMethods<Self>>(methods: &mut M) {
-        methods.add_method("send", |_, s, bytes: LuaString| {
+        methods.add_method("send", |_, s, (bytes, early): (LuaString, Option<bool>)| {
             if bytes.as_bytes().len() > TICK {
                 return Err(mlua::Error::runtime("oversized guest tick"));
             }
-            s.tx.try_send((Instant::now(), bytes.as_bytes().to_vec()))
-                .map_err(mlua::Error::external)
+            s.tx.try_send((
+                Instant::now(),
+                bytes.as_bytes().to_vec(),
+                early.unwrap_or(false),
+            ))
+            .map_err(mlua::Error::external)
         });
         methods.add_method("poll", |lua, s, ()| match s.rx.try_recv() {
             Ok((bytes, ms)) => Ok((Some(lua.create_string(bytes)?), ms)),
@@ -125,7 +132,12 @@ impl UserData for Worker {
 pub(super) fn install(lua: &Lua, pack: Arc<[u8]>) -> mlua::Result<()> {
     lua.globals().set(
         "launch_worker",
-        lua.create_function(move |_, ()| Ok(Worker::launch(pack.clone())))?,
+        lua.create_function(move |lua, ()| {
+            Ok(Worker::launch(
+                pack.clone(),
+                lua.app_data_ref::<kui_native::Waker>().map(|v| v.clone()),
+            ))
+        })?,
     )?;
     lua.load(include_str!("worker-client.lua"))
         .set_name("@surface/client")
@@ -139,6 +151,14 @@ pub(crate) fn child() -> mlua::Result<()> {
     let lua = Lua::new();
     lua.set_memory_limit(24 << 20)?;
     let pack = Source::pack(read_packet(&mut input, PACK)?)?;
+    let (_, runtime) = pack.identity()?;
+    if runtime == "wasm32" {
+        #[cfg(feature = "surface-wasm")]
+        return super::wasm::run(pack, input, output)
+            .map_err(|e| mlua::Error::runtime(e.to_string()));
+        #[cfg(not(feature = "surface-wasm"))]
+        return Err(mlua::Error::runtime("Wasm support disabled"));
+    }
     surface::runtime(&lua, Rc::new(pack))?;
     let tick: Function = lua
         .load(include_str!("worker-guest.lua"))
@@ -152,13 +172,32 @@ pub(crate) fn child() -> mlua::Result<()> {
     Ok(())
 }
 
+pub(super) fn input_hook(lua: &Lua) -> Option<Function> {
+    lua.globals().get::<Function>("new_worker").ok()?;
+    lua.globals().get("surface_input").ok()
+}
+
+pub(super) fn dispatch(hook: Option<&Function>, core: &mut kui_core::Core) {
+    if let Some(f) = hook
+        && let Some(key) = core.key_of("guest-canvas")
+    {
+        let p = core.pointer_in(key).unwrap_or_default();
+        if let Err(e) = f.call::<()>((core.now(), p.x, p.y, p.w, p.h)) {
+            eprintln!("kui surface: {e}");
+        }
+    }
+}
+
 // Pace actual pointer input and record when the matching guest result has
 // been built by the viewer. Drive uses the native layout path without a GPU.
 pub(crate) fn bench(path: &Path) -> Result<i32, String> {
     use kui_native::{App, Core, NodeSpec, Ui, Value, testing::Drive};
     use std::cell::Cell;
-    struct Page;
+    struct Page(Option<Function>);
     impl App for Page {
+        fn after_input(&mut self, core: &mut kui_core::Core) {
+            dispatch(self.0.as_ref(), core);
+        }
         fn view(&mut self, ui: &mut Ui<'_>) {
             ui.configure_root(NodeSpec::column().fill().pad(30.));
             ui.leaf_keyed("header", NodeSpec::row().height(80.));
@@ -175,7 +214,22 @@ pub(crate) fn bench(path: &Path) -> Result<i32, String> {
         }
         format!("{:.3}/{:.3}", x[x.len() / 2], x[(x.len() * 95 - 1) / 100])
     }
-    for (hz, isolated) in [(120, true), (120, false), (60, false), (60, true)] {
+    let (_, runtime) = Source::open(path)
+        .map_err(|e| e.to_string())?
+        .identity()
+        .map_err(|e| e.to_string())?;
+    for (hz, mode) in [
+        (120, "polled"),
+        (120, "early"),
+        (120, "inline"),
+        (60, "inline"),
+        (60, "early"),
+        (60, "polled"),
+    ] {
+        let isolated = mode != "inline";
+        if runtime == "wasm32" && !isolated {
+            continue;
+        }
         let ext =
             surface::configured("Solar-Shift", path, false, isolated).map_err(|e| e.to_string())?;
         let lua = ext.lua().clone();
@@ -192,18 +246,24 @@ pub(crate) fn bench(path: &Path) -> Result<i32, String> {
             .set("surface_sample", report)
             .map_err(|e| e.to_string())?;
         globals.set("surface_seq", 0).map_err(|e| e.to_string())?;
-        let mut d = Drive::new(Core::new(), 1060., 730.).framing();
+        let mut d = Drive::new(Core::new(), 1060., 730.);
         d.extension("guest", ext)?;
-        let mut page = Page;
+        let mut page = Page(if mode == "early" {
+            input_hook(&lua)
+        } else {
+            None
+        });
         d.frame(&mut page);
         let key = d
             .key_named("Play Solar Shift")
             .ok_or("expected shop surface")?;
         d.click_key(&mut page, key);
+        d.frame(&mut page);
         let key = d
             .key_named("Play without saves")
             .ok_or("missing guest prompt")?;
         d.click_key(&mut page, key);
+        d.frame(&mut page);
         let label = if isolated { "guest-canvas" } else { "flight" };
         let until = Instant::now() + Duration::from_secs(2);
         while d.key_of(label).is_none() {
@@ -216,31 +276,49 @@ pub(crate) fn bench(path: &Path) -> Result<i32, String> {
         let key = d.key_of(label).unwrap();
         let rect = d.rect_of(key).ok_or("no play area")?;
         d.click_key(&mut page, key);
+        d.frame(&mut page);
         let mut inputs = vec![Instant::now()];
         let mut age = vec![];
         let mut cost = vec![];
         let mut ipc = vec![];
         let mut bytes = vec![];
         let clock = Instant::now();
+        let mut same = 0;
+        let mut leads = vec![];
+        let lead = std::env::var("KUI_BENCH_LEAD_MS")
+            .ok()
+            .and_then(|v| v.parse::<f64>().ok())
+            .unwrap_or(2.)
+            .clamp(0., 7.)
+            / 1000.;
         let warmup = hz / 2;
         let samples = 3 * hz;
         for i in 1..=warmup + samples {
             let dt = 1. / hz as f64;
+            let deadline = clock + Duration::from_secs_f64(dt * i as f64);
             thread::sleep(
-                (clock + Duration::from_secs_f64(dt * i as f64))
+                (deadline - Duration::from_secs_f64(lead))
                     .saturating_duration_since(Instant::now()),
             );
-            d.advance(dt);
+            d.advance(dt - lead);
             globals.set("surface_seq", i).map_err(|e| e.to_string())?;
             let y = rect.y + rect.h * (0.32 + 0.09 * (i as f32 * dt as f32 * 8.).sin());
             sample.set(None);
             let begin = Instant::now();
             inputs.push(begin);
             d.move_to(&mut page, rect.x + rect.w * 0.5, y);
+            let input = begin.elapsed();
+            // Only the synthetic harness paces its two independent events.
+            thread::sleep(Duration::from_secs_f64(lead).saturating_sub(input));
+            d.advance(lead);
+            let paint = Instant::now();
+            d.frame(&mut page);
             let end = Instant::now();
             if i > warmup {
-                cost.push((end - begin).as_secs_f64() * 1000.);
+                leads.push((paint - begin).as_secs_f64() * 1000.);
+                cost.push((input + (end - paint)).as_secs_f64() * 1000.);
                 if let Some((index, ms, len)) = sample.get() {
+                    same += usize::from(index == i);
                     age.push((end - inputs[index]).as_secs_f64() * 1000.);
                     if isolated {
                         ipc.push(ms);
@@ -260,20 +338,67 @@ pub(crate) fn bench(path: &Path) -> Result<i32, String> {
             ));
         }
         println!(
-            "{} {hz} Hz, results {}/{samples}, median/p95 ms, UI {}, input-to-output {}, round trip {}, response B {}",
-            if isolated { "worker" } else { "inline" },
+            "{} {hz} Hz, same paint {same}/{samples}, results {}/{samples}, median/p95 ms, UI {}, input-to-output {}, round trip {}, response B {}, lead ms {}",
+            mode,
             age.len(),
             summary(cost),
             summary(age),
             summary(ipc),
-            summary(bytes)
+            summary(bytes),
+            summary(leads)
         );
         let key = d.key_named("Stop").ok_or("missing stop")?;
         d.click_key(&mut page, key);
+        d.frame(&mut page);
         let warnings = d.warnings();
         if !warnings.is_empty() {
             return Err(format!("{warnings:?}"));
         }
     }
+    Ok(0)
+}
+
+// A viewer-owned surface with no DOC1 client, server, or reconnect loop.
+pub(crate) fn standalone(path: &Path) -> Result<i32, String> {
+    use kui_native::{App, NodeSpec, Ui, Value};
+    struct Local {
+        id: String,
+        vm: Lua,
+        hook: Option<Function>,
+    }
+    impl App for Local {
+        fn setup(&mut self, w: kui_native::Waker) {
+            self.vm.set_app_data(w);
+        }
+        fn after_input(&mut self, core: &mut kui_core::Core) {
+            dispatch(self.hook.as_ref(), core);
+        }
+        fn view(&mut self, ui: &mut Ui<'_>) {
+            ui.configure_root(
+                NodeSpec::column()
+                    .fill()
+                    .pad(18.)
+                    .bg(kui_core::Color::hex(0x100e24ff)),
+            );
+            ui.component(
+                "guest/surface",
+                &Value::map([("id", Value::str(&self.id)), ("standalone", true.into())]),
+            );
+        }
+    }
+    let (id, _) = Source::open(path)
+        .map_err(|e| e.to_string())?
+        .identity()
+        .map_err(|e| e.to_string())?;
+    let ext = surface::configured(&id, path, true, true).map_err(|e| e.to_string())?;
+    let vm = ext.lua().clone();
+    let hook = input_hook(&vm);
+    let mut extensions = kui_core::Extensions::new();
+    extensions.push_as("guest", Box::new(ext))?;
+    kui_native::app(&format!("Kui  /  {id}  /  Local"))
+        .size(1060., 730.)
+        .with_extensions(extensions)
+        .run(Local { id, vm, hook })
+        .map_err(|e| e.to_string())?;
     Ok(0)
 }

@@ -23,6 +23,7 @@ kui-lua.workspace = true
 kui-runner = { workspace = true, features = ["archive"] }
 kui-trace = { workspace = true, features = ["lua"] }
 mlua = { workspace = true, features = ["serde"] }
+wasmi = { version = "=2.0.6", default-features = false, features = ["stable", "std", "validate"], optional = true }
 toml = "0.9"
 yaml-rust2 = "0.10"
 # Pin the minor: certificate pinning uses ureq's unversioned transport API.
@@ -49,6 +50,7 @@ libmimalloc-sys = { version = "=0.1.44", optional = true, default-features = fal
 
 [features]
 default = ["mimalloc"]
+surface-wasm = ["dep:wasmi"]
 # mimalloc as the runner's global allocator, the Lua heaps' too: mlua
 # allocates through Rust's. Purging at once, it holds the Kit gallery's
 # footprint 17–36% under the system allocator's (backlog C150).

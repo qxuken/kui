@@ -3,7 +3,7 @@
 The [release shop](../addons/kit/samples/shop/README.md#fly-inside-the-shop)
 now runs a packed Solar Shift in a child process. The dominant cost for
 input was waiting for the next viewer frame. Keep the process boundary.
-Try dispatching input before frame construction next.
+The [design draft](remote-design.md) measures early dispatch, split delivery and a standalone Wasm guest. The numbers below describe the earlier polling baseline.
 
 ```sh
 python3 scripts/compare-remote.py --shop --transport --stats
