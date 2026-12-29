@@ -27,6 +27,7 @@ pub(super) struct Options {
     pub offline: Duration,
     pub disconnect_after: Option<Duration>,
     pub stats: bool,
+    pub outbox_dir: Option<std::path::PathBuf>,
 }
 fn parse(args: &[String]) -> Result<Options, String> {
     let mut options = Options {
@@ -37,6 +38,7 @@ fn parse(args: &[String]) -> Result<Options, String> {
         offline: Duration::from_secs(3),
         disconnect_after: None,
         stats: false,
+        outbox_dir: None,
     };
     let mut has_addr = false;
     let mut iter = args.iter();
@@ -72,6 +74,7 @@ fn parse(args: &[String]) -> Result<Options, String> {
                 options.disconnect_after = Some(Duration::from_millis(number(86_400_000)?))
             }
             "--stats" => options.stats = true,
+            "--outbox-dir" => options.outbox_dir = Some(value()?.into()),
             s if !s.starts_with('-') && !has_addr => {
                 options.addr = address(s)?;
                 if options.addr.port() == 0 {

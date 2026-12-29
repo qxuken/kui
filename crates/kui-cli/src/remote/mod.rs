@@ -46,6 +46,7 @@ Viewer options:
   --disconnect-after MS  cut the first live connection once after MS
   --offline MS           simulated outage duration (default 3000)
   --stats                log frames, bytes and input feedback time
+  --outbox-dir DIR       keep unsent timeline operations for this host session
 
 F1/F2 lower/raise one-way latency by 25 ms, F3 cycles link profiles,
 F4 cuts the socket and reconnects. Ctrl+1 through Ctrl+4 also work.

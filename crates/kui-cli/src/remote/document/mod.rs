@@ -72,7 +72,8 @@ impl<T: Serialize + serde::de::DeserializeOwned> Snapshot<T> {
 fn supported(name: &str) -> bool {
     matches!(
         name,
-        "kit/settings"
+        "kui/timeline"
+            | "kit/settings"
             | "kit/toolbar"
             | "kit/statusbar"
             | "kit/split"

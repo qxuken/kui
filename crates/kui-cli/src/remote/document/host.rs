@@ -23,6 +23,27 @@ struct Handler {
     enabled: bool,
 }
 
+// An installed collection provider has one request slot. Only these fields
+// can be supplied by the viewer. Actor, page size and authority stay here.
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(tag = "kind", rename_all = "lowercase", deny_unknown_fields)]
+enum TimelineRequest {
+    Page {
+        op: String,
+        start: u32,
+    },
+    Send {
+        op: String,
+        text: String,
+    },
+    React {
+        op: String,
+        id: u32,
+        icon: String,
+        active: bool,
+    },
+}
+
 #[derive(Default)]
 struct Registry {
     next: ActionId,
@@ -116,6 +137,11 @@ impl Builder<'_> {
             }
             let v: Value = self.lua.from_value(value)?;
             if let Some(event) = name.strip_prefix("on_") {
+                if event == "timeline"
+                    && !matches!(&node.kind, Kind::Component(s) if s == "kui/timeline")
+                {
+                    return Err(mlua::Error::runtime("timeline request outside timeline"));
+                }
                 if !v.is_object() {
                     return Err(mlua::Error::runtime(
                         "document handlers need a message table",
@@ -227,6 +253,9 @@ impl State {
                 return None;
             }
             message[&h.event] = serde_json::json!({(&b.field):v});
+        } else if h.event == "timeline" {
+            let req = serde_json::from_value::<TimelineRequest>(data).ok()?;
+            message["timeline"] = serde_json::to_value(req).ok()?;
         } else if h.event == "menu" {
             message["menu"] = serde_json::json!({"item":data.get("item")?.as_str()?});
         }

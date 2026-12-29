@@ -130,19 +130,25 @@ struct Intent {
 }
 fn bridge() -> mlua::Result<(LuaExtension, Receiver<Intent>)> {
     let (tx, rx) = mpsc::channel();
-    let ext = LuaExtension::from_source("document", "")?;
+    // The timeline renderer ships with this binary. Only its props and
+    // operation results arrive from the server.
+    let ext = LuaExtension::from_source("document", include_str!("timeline.lua"))?;
     let lua = ext.lua();
     let g = lua.globals();
     g.set(
-        "view",
-        lua.create_function(|lua, (): ()| lua.globals().get::<Table>("document"))?,
+        "viewer_id",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos()
+            .to_string(),
     )?;
     g.set(
         "document",
         g.get::<mlua::Function>("column")?.call::<Table>(())?,
     )?;
     g.set(
-        "on_event",
+        "forward",
         lua.create_function(move |lua, msg: Table| {
             let Some(id) = msg.get::<Option<ActionId>>("action_id")? else {
                 return Ok(());
@@ -156,9 +162,53 @@ fn bridge() -> mlua::Result<(LuaExtension, Receiver<Intent>)> {
     Ok((ext, rx))
 }
 
+// Only an explicit local option enables persistence. The peer supplies
+// neither a path nor a filename. A new server session cannot inherit work.
+fn install_outbox(lua: &Lua, dir: std::path::PathBuf, port: u16) -> mlua::Result<()> {
+    use mlua::Error;
+    use std::fs;
+    fs::create_dir_all(&dir).map_err(Error::external)?;
+    let path = move |session: u64| dir.join(format!("timeline-{port}-{session}.json"));
+    let read = path.clone();
+    lua.globals().set(
+        "load_outbox",
+        lua.create_function(move |lua, session: u64| match fs::read(read(session)) {
+            Ok(bytes) => {
+                lua.to_value(&serde_json::from_slice::<Value>(&bytes).map_err(Error::external)?)
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(mlua::Value::Nil),
+            Err(e) => Err(Error::external(e)),
+        })?,
+    )?;
+    lua.globals().set(
+        "save_outbox",
+        lua.create_function(move |lua, (session, value): (u64, Option<Table>)| {
+            let file = path(session);
+            if let Some(value) = value {
+                let mut tmp = tempfile::NamedTempFile::new_in(file.parent().unwrap())
+                    .map_err(Error::external)?;
+                serde_json::to_writer(
+                    &mut tmp,
+                    &lua.from_value::<Value>(mlua::Value::Table(value))?,
+                )
+                .map_err(Error::external)?;
+                tmp.persist(file).map_err(Error::external)?;
+            } else if let Err(e) = fs::remove_file(file)
+                && e.kind() != io::ErrorKind::NotFound
+            {
+                return Err(Error::external(e));
+            }
+            Ok(())
+        })?,
+    )
+}
+
 pub(in crate::remote) fn connect(options: Options) -> Result<i32, String> {
     let (ext, intents) = bridge().map_err(|e| e.to_string())?;
     let lua = ext.lua().clone();
+    if let Some(dir) = &options.outbox_dir {
+        install_outbox(&lua, dir.clone(), options.addr.port()).map_err(|e| e.to_string())?;
+    }
     let mut extensions = Extensions::new();
     extensions.push_as("app", Box::new(ext))?;
     let kit = extensions.add(
@@ -233,6 +283,12 @@ struct Viewer {
 }
 
 impl Viewer {
+    fn timeline(&self) -> bool {
+        self.snapshot.as_ref().is_some_and(
+            |s| matches!(&s.root.kind, Kind::Component(name) if name == "kui/timeline"),
+        )
+    }
+
     fn detach(&mut self, delay: Duration) {
         self.generation += 1;
         self.net = None;
@@ -243,6 +299,7 @@ impl Viewer {
         self.inflight = 0;
         self.feedback = None;
         self.state.disconnect();
+        let _ = self.lua.globals().set("connected", false);
         if let Some(snapshot) = &self.snapshot {
             let mut mount = Mount::default();
             if let Ok(root) = mount.node(&self.lua, &snapshot.root, false) {
@@ -308,6 +365,12 @@ impl Viewer {
             .overlay(&self.lua, &self.state, self.optimistic)
             .map_err(invalid)?;
         self.lua.globals().set("document", root).map_err(invalid)?;
+        let globals = self.lua.globals();
+        globals.set("connected", true).map_err(invalid)?;
+        globals.set("stream_id", self.generation).map_err(invalid)?;
+        globals
+            .set("host_session", snapshot.session.to_string())
+            .map_err(invalid)?;
         self.mount = mount;
         if snapshot.ack >= self.inflight {
             self.inflight = 0
@@ -407,7 +470,9 @@ impl Viewer {
         self.flush(false)
     }
     fn control(&mut self, n: u8) {
-        if n == 5 {
+        if n == 5 && self.timeline() {
+            return;
+        } else if n == 5 {
             self.optimistic = !self.optimistic;
             if let Err(e) =
                 self.mount
@@ -444,8 +509,6 @@ fn connection_notice(ui: &mut Ui<'_>, online: bool, pending: usize, rejected: bo
         }
     } else if rejected {
         "Reconnected · Couldn’t restore all drafts".into()
-    } else if pending > 0 {
-        format!("Awaiting server · {pending} pending")
     } else {
         return;
     };
@@ -513,6 +576,8 @@ impl App for Viewer {
         };
         let pending = if self.state.pending() > 0 {
             format!(" · {} pending", self.state.pending())
+        } else if self.inflight != 0 {
+            " · pending".into()
         } else {
             String::new()
         };
@@ -525,15 +590,20 @@ impl App for Viewer {
         } else {
             "Confirmed"
         };
-        ui.window_title(&format!("Kui document  /  {status}{pending}  ·  F5 {mode}  ·  {} ± {} ms each way  ·  {rate}{feedback}  ·  F3 profile  F4 cut",p.latency,p.jitter));
+        let title = if self.timeline() {
+            "Kui timeline".to_owned()
+        } else {
+            format!("Kui document  /  F5 {mode}")
+        };
+        ui.window_title(&format!("{title}  /  {status}{pending}  ·  {} ± {} ms each way  ·  {rate}{feedback}  ·  F3 profile  F4 cut",p.latency,p.jitter));
         if self.draft_warning.is_some_and(|t| t <= Instant::now()) {
             self.draft_warning = None;
         }
-        if self.snapshot.is_some() {
+        if self.snapshot.is_some() && !self.timeline() {
             connection_notice(
                 ui,
                 self.online,
-                self.state.pending().max(usize::from(self.inflight != 0)),
+                self.state.pending(),
                 self.draft_warning.is_some(),
             );
         }
@@ -570,7 +640,8 @@ mod tests {
             }
         }
         let mut d = Drive::new(Core::new(), 420.0, 200.0);
-        d.frame(&mut Screen(true, 0, false));
+        d.frame(&mut Screen(true, 1, false));
+        assert!(d.key_of("kui:connection").is_none());
         let app = d.key_of("app").unwrap();
         let before = d.rect_of(app).unwrap();
         d.frame(&mut Screen(false, 1, false));

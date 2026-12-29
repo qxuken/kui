@@ -50,12 +50,21 @@ between these settings and online-only commands.
 The session number distinguishes app restarts and conveys no authority.
 
 The native viewer sends `Follow` to receive [incremental updates](../kui-cli/src/remote/document/patch.rs).
-It receives a full root at connection start. Later changes can replace a
-subtree, edit children by index, or prepend one row and optionally expire
+It receives a full root at connection start. Later changes can update
+existing properties, replace a subtree, edit children by index, or prepend one row and optionally expire
 the last. Each delta depends on the preceding published snapshot and
 session. The network worker reconstructs the tree before the viewer overlays
 pending edits. A missing base causes a reconnect. A client requesting
 `Attach` still gets full snapshots, including the Node benchmark.
+
+## Timeline experiment
+
+The [chat sample](../../addons/kit/samples/chat) sends a `kui/timeline` root
+with a card template, room metadata and one page. The
+[installed viewer component](../kui-cli/src/remote/document/timeline.lua)
+binds literal fields, wraps text, tracks the viewport and reconciles
+queued messages and reactions by operation ID. Both ends must support
+this component. The document carries no script or bytecode.
 
 ## Node addon
 

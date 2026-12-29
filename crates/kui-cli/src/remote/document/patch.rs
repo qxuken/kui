@@ -16,6 +16,7 @@ pub(super) enum Body {
 #[derive(Serialize, Deserialize)]
 pub(super) enum Edit {
     Replace(Node),
+    Properties(std::collections::BTreeMap<String, serde_json::Value>),
     Children(Vec<(usize, Edit)>),
     // A rolling log adds one row at the front and may expire its oldest.
     Prepend { row: Node, trim: bool },
@@ -23,6 +24,22 @@ pub(super) enum Edit {
 
 impl Edit {
     fn between(old: &Node, new: &Node) -> Self {
+        // A collection reply usually changes only one property. Keep its
+        // card template, immutable descriptors and action IDs on the peer.
+        if old.kind == new.kind
+            && old.events == new.events
+            && old.props != new.props
+            && old.props.keys().eq(new.props.keys())
+            && old.groups == new.groups
+        {
+            return Self::Properties(
+                new.props
+                    .iter()
+                    .filter(|(key, value)| old.props.get(*key) != Some(*value))
+                    .map(|(key, value)| (key.clone(), value.clone()))
+                    .collect(),
+            );
+        }
         if old.kind == new.kind
             && old.props == new.props
             && old.events == new.events
@@ -57,6 +74,14 @@ impl Edit {
     fn apply(self, target: &mut Node) -> io::Result<()> {
         match self {
             Self::Replace(n) => *target = n,
+            Self::Properties(changes) => {
+                for (key, value) in changes {
+                    *target
+                        .props
+                        .get_mut(&key)
+                        .ok_or_else(|| invalid("missing property"))? = value;
+                }
+            }
             Self::Children(changes) => {
                 let rows = target
                     .groups
@@ -137,6 +162,25 @@ pub(super) fn decoder() -> impl FnMut(&[u8]) -> io::Result<Snapshot> {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn changing_a_reply_keeps_the_card_template() {
+        let mut before: Node = serde_json::from_value(json!({
+            "kind":{"Component":"kui/timeline"},
+            "props":{"channel":"studio","reply":{"count":5}},
+            "groups":{"card":[{"kind":"Text","props":{"bind":"text"}}]}
+        }))
+        .unwrap();
+        let mut after = before.clone();
+        after.props.insert("reply".into(), json!({"count":6}));
+        let edit = Edit::between(&before, &after);
+        assert_eq!(
+            serde_json::to_value(&edit).unwrap(),
+            json!({"Properties":{"reply":{"count":6}}})
+        );
+        edit.apply(&mut before).unwrap();
+        assert_eq!(before, after);
+    }
 
     #[test]
     fn rolling_log_survives_wire_round_trip_and_requires_its_base() {

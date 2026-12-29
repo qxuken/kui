@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Compare remote Preferences sessions or run the Harbor console with --console."""
+"""Compare remote Preferences, run Harbor with --console or open the chat with --chat."""
 
 import os
 from pathlib import Path
@@ -24,14 +24,18 @@ def main():
     flags = sys.argv[1:]
     if "--help" in flags or "-h" in flags:
         print(__doc__)
-        print("Pass kui connect options to both viewers. Defaults:", *DEFAULTS)
+        print("Pass kui connect options to the viewer(s). Preferences defaults:", *DEFAULTS)
+        print("--chat and --console use 350 ms latency and a 12000 ms outage.")
         return
     if "--mode" in flags:
-        raise SystemExit("The launcher chooses the mode. Use --console for Harbor.")
+        raise SystemExit("The launcher chooses the mode. Use --console or --chat.")
     console = "--console" in flags
-    if console:
-        flags.remove("--console")
-        flags = ["--size", "1060x790", "--latency", "350", "--offline", "12000", *flags]
+    chat = "--chat" in flags
+    if console and chat:
+        raise SystemExit("Choose --chat or --console.")
+    if console or chat:
+        flags.remove("--chat" if chat else "--console")
+        flags = ["--size", "1100x780" if chat else "1060x790", "--latency", "350", "--offline", "12000", *flags]
     subprocess.run(["cargo", "build", "--locked", "--release", "-p", "kui-cli"],
                    cwd=ROOT, check=True)
     target = ROOT / os.environ.get("CARGO_TARGET_DIR", "target")
@@ -46,8 +50,10 @@ def main():
     with tempfile.TemporaryDirectory(prefix="kui-compare-") as directory:
         try:
             servers, viewers = [], []
-            for mode in (("document",) if console else ("quads", "document")):
-                if console:
+            for mode in (("document",) if console or chat else ("quads", "document")):
+                if chat:
+                    app, args = SAMPLES / "chat", []
+                elif console:
                     app, args = SAMPLES / "server-console", [directory]
                 else:
                     config = Path(directory) / mode / "tidewater.toml"
@@ -67,8 +73,10 @@ def main():
                 viewers.append(viewer)
                 for child in (server, viewer):
                     threading.Thread(target=log, args=(mode, child.stderr), daemon=True).start()
-            print("F3 cycles profiles. F4 cuts the socket. F5 toggles prediction in document mode. "
-                  "Close all viewers or press Ctrl+C to stop.", flush=True)
+            controls = "F3 cycles profiles. F4 cuts the socket."
+            if not chat:
+                controls += " F5 toggles prediction in document mode."
+            print(controls, "Close all viewers or press Ctrl+C to stop.", flush=True)
             while any(v.poll() is None for v in viewers):
                 if any(s.poll() is not None for s in servers) or any(v.poll() for v in viewers):
                     raise SystemExit("A comparison process exited unexpectedly.")

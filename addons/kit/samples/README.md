@@ -1,7 +1,9 @@
 # Kit samples
 
-For a remote session, try the [Harbor server console prototype](server-console/).
-Run `python3 scripts/compare-remote.py --console` from the repository root.
+For remote sessions, run these prototypes from the repository root.
+
+* [Nightshift chat](chat/) with a million messages and an offline outbox — `python3 scripts/compare-remote.py --chat`
+* [Harbor server console](server-console/) with optimistic settings — `python3 scripts/compare-remote.py --console`
 
 Try Kit in four sample apps and a presentation. Each directory has a
 manifest and a README. The four apps also have headless tests and

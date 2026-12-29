@@ -133,3 +133,88 @@ fn preferences_keeps_edits_across_connections_and_routes_only_current_actions() 
     assert!(find(&saved.root, "save").is_none());
     assert!(config.is_file());
 }
+
+#[test]
+fn timeline_pages_and_retries_are_idempotent() {
+    let app = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../addons/kit/samples/chat");
+    let mut sv = Server(
+        Command::new(env!("CARGO_BIN_EXE_kui"))
+            .args(["serve", "--mode", "document", "--listen", "127.0.0.1:0"])
+            .arg(app)
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
+    let addr: SocketAddr = BufReader::new(sv.0.stderr.as_mut().unwrap())
+        .lines()
+        .map(Result::unwrap)
+        .find_map(|line| {
+            line.split_once("kui connect ")?
+                .1
+                .split_whitespace()
+                .next()?
+                .parse()
+                .ok()
+        })
+        .unwrap();
+    let connect = || {
+        let mut sock = TcpStream::connect(addr).unwrap();
+        sock.set_read_timeout(Some(Duration::from_secs(8))).unwrap();
+        sock.write_all(b"KUI-DOC1").unwrap();
+        send(&mut sock, json!("Attach"));
+        let first = receive(&mut sock);
+        (sock, first)
+    };
+    let (mut sock, initial) = connect();
+    assert_eq!(initial.root.kind, Kind::Component("kui/timeline".into()));
+    assert_eq!(initial.root.props["count"], 1_000_000);
+    let tail = initial.root.props["reply"]["rows"].as_array().unwrap();
+    assert_eq!(tail.len(), 64);
+    assert_eq!(tail[63]["id"], 1_000_000);
+    let id = initial.root.events["timeline"].id;
+    let invoke = |sock: &mut TcpStream, seq: u64, data: serde_json::Value| {
+        send(
+            sock,
+            json!({"Invoke":{"seq":seq,"id":id,"stamp":seq,"data":data}}),
+        );
+        let s = receive(sock);
+        assert_eq!(s.ack, seq);
+        s.root.props
+    };
+    let middle = invoke(
+        &mut sock,
+        1,
+        json!({"kind":"page","start":499969,"op":"fetch"}),
+    );
+    assert_eq!(middle["reply"]["rows"][31]["id"], 500_000);
+    let post = json!({"kind":"send","op":"post-1","text":"return os.exit()"});
+    // Drop the socket *before* acknowledging this publication. A new
+    // connection gets the committed row. Retrying the same operation
+    // must not append it again, even when the response has changed.
+    send(
+        &mut sock,
+        json!({"Invoke":{"seq":2,"id":id,"stamp":2,"data":post}}),
+    );
+    let mut length = [0; 4];
+    sock.read_exact(&mut length).unwrap();
+    drop(sock);
+    let (mut sock, again) = connect();
+    assert_eq!(initial.session, again.session);
+    assert_eq!(again.root.props["count"], 1_000_001);
+    let react = json!({"kind":"react","op":"r-1","id":1_000_001,"icon":"♥","active":true});
+    for seq in 1..=2 {
+        let updated = invoke(&mut sock, seq, react.clone());
+        assert_eq!(updated["reply"]["row"]["counts"][0], 1);
+        assert_eq!(updated["reply"]["row"]["mine"][0], true);
+    }
+    let retry = invoke(&mut sock, 3, post);
+    assert_eq!(retry["count"], 1_000_001);
+    assert_eq!(retry["reply"]["row"]["text"], "return os.exit()");
+    let rejected = invoke(
+        &mut sock,
+        4,
+        json!({"kind":"send","op":"post-2","text":"/reject"}),
+    );
+    assert_eq!(rejected["count"], 1_000_001);
+    assert!(rejected["reply"]["error"].is_string());
+}

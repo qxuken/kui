@@ -102,6 +102,14 @@ This prototype uses a single viewer and unencrypted, unauthenticated TCP on
 loopback. Use matching builds on a trusted machine with an app you trust.
 Anyone who can reach the port can operate the app.
 
+### Try a virtual chat timeline
+
+Run `python3 scripts/compare-remote.py --chat` for [Nightshift](../../addons/kit/samples/chat).
+Jump to a message by ID, press F4, send two messages and react to a third.
+The installed timeline component queues the operations and retries them
+when the same server reconnects. The sample README covers the optional
+`--outbox-dir DIR` setting for recovering after a viewer restart.
+
 ### Try optimistic settings
 
 Run `python3 scripts/compare-remote.py --console` to open the
