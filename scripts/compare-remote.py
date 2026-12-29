@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Compare remote Preferences or run --console, --chat, --chat --pair or --checklist."""
+"""Compare remote Preferences or run --console, --chat, --chat --pair, --shop or --checklist."""
 
 import os
 from pathlib import Path
@@ -32,10 +32,10 @@ def main():
         flags.remove("--pair")
         if "--chat" not in flags or "--client" in flags:
             raise SystemExit("--pair uses --chat and assigns the two client names.")
-    sizes = {"--chat": "1100x780", "--checklist": "780x580", "--console": "1060x790"}
+    sizes = {"--shop": "1060x730", "--chat": "1100x780", "--checklist": "780x580", "--console": "1060x790"}
     selected = [flag for flag in flags if flag in sizes]
     if len(selected) > 1 or "--mode" in flags:
-        raise SystemExit("The launcher chooses the mode. Pick one of --console, --chat or --checklist.")
+        raise SystemExit("The launcher chooses the mode. Pick one of --console, --chat, --shop or --checklist.")
     sample = selected[0] if selected else None
     if sample:
         flags.remove(sample)
@@ -56,7 +56,7 @@ def main():
         try:
             servers, viewers = [], []
             for mode in (("document",) if sample else ("quads", "document")):
-                if sample in ("--chat", "--checklist"):
+                if sample in ("--chat", "--checklist", "--shop"):
                     app, args = SAMPLES / sample[2:], []
                 elif sample == "--console":
                     app, args = SAMPLES / "server-console", [directory]
@@ -84,7 +84,7 @@ def main():
             controls = "F3 cycles profiles. F4 cuts the socket."
             if sample == "--chat":
                 controls += " F6 drops the next committed receipt and disconnects."
-            if sample in (None, "--console"):
+            if sample in (None, "--console", "--shop"):
                 controls += " F5 toggles prediction in document mode."
             print(controls, "Close all viewers or press Ctrl+C to stop.", flush=True)
             while any(v.poll() is None for v in viewers):

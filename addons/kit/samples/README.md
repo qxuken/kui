@@ -2,6 +2,7 @@
 
 For remote sessions, run these prototypes from the repository root.
 
+* [Port Roast](shop/) with three storefront layouts, offline quantity drafts and simulated checkout — `python3 scripts/compare-remote.py --shop`
 * [Nightshift chat](chat/) with a million messages and an offline outbox — `python3 scripts/compare-remote.py --chat`
 * [Preflight checklist](checklist/main.lua) with a two-field form in the same collection viewer — `python3 scripts/compare-remote.py --checklist`
 * [Harbor server console](server-console/) with optimistic settings — `python3 scripts/compare-remote.py --console`
