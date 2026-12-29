@@ -27,6 +27,9 @@ pub(super) struct Options {
     pub offline: Duration,
     pub disconnect_after: Option<Duration>,
     pub stats: bool,
+    pub resource_lock: Option<std::path::PathBuf>,
+    pub resource_cache: Option<std::path::PathBuf>,
+    pub layout_major: u32,
     pub client: Option<String>,
     pub outbox_dir: Option<std::path::PathBuf>,
 }
@@ -39,6 +42,9 @@ fn parse(args: &[String]) -> Result<Options, String> {
         offline: Duration::from_secs(3),
         disconnect_after: None,
         stats: false,
+        resource_lock: None,
+        resource_cache: None,
+        layout_major: 2,
         client: None,
         outbox_dir: None,
     };
@@ -85,6 +91,9 @@ fn parse(args: &[String]) -> Result<Options, String> {
                 }
                 options.client = Some(name.clone());
             }
+            "--resource-lock" => options.resource_lock = Some(value()?.into()),
+            "--resource-cache" => options.resource_cache = Some(value()?.into()),
+            "--layout-major" => options.layout_major = number(2)? as u32,
             "--stats" => options.stats = true,
             "--outbox-dir" => options.outbox_dir = Some(value()?.into()),
             s if !s.starts_with('-') && !has_addr => {

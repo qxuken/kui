@@ -7,7 +7,9 @@ keep local typing, selection, scrolling and layout on a poor link. Both
 sides must already understand the behavior of the controls involved.
 
 This is a summary of the prototypes through `prototype/shared-collections`.
-The earlier research notes contain proposals that go beyond the running code.
+See the [later shop experiment](remote-priorities.md) for local presentation
+changes, signed resource delivery and priorities. The earlier research notes
+contain proposals that go beyond the running code.
 
 ## How the boundary moved
 

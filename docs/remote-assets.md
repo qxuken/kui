@@ -1,9 +1,11 @@
 # Fonts, missing components and publisher identity
 
-[Port Roast](../addons/kit/samples/shop/README.md) runs in the existing
-native viewer. The [signature probe](../scripts/remote-package-probe.py)
-is a separate experiment. The rest of this note proposes protocol decisions.
-The viewer still accepts only its installed component vocabulary.
+[Port Roast](../addons/kit/samples/shop/README.md) now loads the two
+pinned resources in the [native experiment](remote-priorities.md).
+Its signed manifest and in-process verification are separate from the
+[earlier OpenSSH probe](../scripts/remote-package-probe.py) below.
+The broader deployment design, including executable providers, remains
+a proposal.
 
 ## Start with local font roles
 

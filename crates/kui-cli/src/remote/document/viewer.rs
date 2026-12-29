@@ -4,7 +4,11 @@ use super::super::{
     invalid,
     link::{self, Event, Lane, Link},
 };
-use super::{Request, Snapshot, VERSION, supported};
+use super::{
+    Request, Snapshot, VERSION,
+    resources::{self, Frame},
+    supported,
+};
 use kui_core::{Align, Color, Extensions, Fill, FloatConfig, Live, NodeSpec, OriginId, TextStyle};
 use kui_document::{Action, ActionId, Kind, LocalState, Node};
 use kui_lua::LuaExtension;
@@ -22,6 +26,7 @@ use std::{
 /// native apps. No received bytes are loaded as a Lua chunk.
 #[derive(Default)]
 struct Mount {
+    selector: Option<ActionId>,
     actions: BTreeMap<ActionId, Action>,
     values: BTreeMap<ActionId, Value>,
     targets: BTreeMap<ActionId, Table>,
@@ -77,7 +82,12 @@ impl Mount {
                 );
                 self.targets.insert(action.id, props.clone());
             }
-            if online || action.binding.as_ref().is_some_and(|b| b.draft) {
+            let local =
+                event == "change" && n.props.get("local_selector") == Some(&Value::Bool(true));
+            if local {
+                self.selector = Some(action.id);
+            }
+            if local || online || action.binding.as_ref().is_some_and(|b| b.draft) {
                 let msg = lua.create_table()?;
                 msg.set("action_id", action.id)?;
                 msg.set("event_slot", event.as_str())?;
@@ -226,7 +236,14 @@ pub(in crate::remote) fn connect(options: Options) -> Result<i32, String> {
     let (tx, rx) = mpsc::sync_channel(WINDOW as usize + 2);
     let now = Instant::now();
     let (w, h) = options.size;
+    let assets = resources::Client::new(
+        options.resource_lock.as_deref(),
+        options.resource_cache.clone(),
+        options.layout_major,
+    );
     let app = Viewer {
+        assets,
+        choice: None,
         options,
         kit,
         lua,
@@ -265,12 +282,14 @@ pub(in crate::remote) fn connect(options: Options) -> Result<i32, String> {
 }
 
 struct Viewer {
+    assets: resources::Client,
+    choice: Option<String>,
     options: Options,
     kit: OriginId,
     lua: Lua,
     intents: Receiver<Intent>,
-    tx: SyncSender<Event<Snapshot>>,
-    rx: Receiver<Event<Snapshot>>,
+    tx: SyncSender<Event<Frame>>,
+    rx: Receiver<Event<Frame>>,
     wake: Option<Waker>,
     net: Option<Link>,
     started: Instant,
@@ -282,7 +301,7 @@ struct Viewer {
     optimistic: bool,
     drop_receipt: bool,
     down: Lane,
-    pending: VecDeque<(Instant, usize, Box<Snapshot>)>,
+    pending: VecDeque<(Instant, usize, Box<Frame>)>,
     mount: Mount,
     state: LocalState,
     snapshot: Option<Box<Snapshot>>,
@@ -310,14 +329,39 @@ impl Viewer {
         self.feedback = None;
         self.state.disconnect();
         let _ = self.lua.globals().set("connected", false);
-        if let Some(snapshot) = &self.snapshot {
-            let mut mount = Mount::default();
-            if let Ok(root) = mount.node(&self.lua, &snapshot.root, false) {
-                self.mount = mount;
-                let _ = self.mount.overlay(&self.lua, &self.state, true);
-                let _ = self.lua.globals().set("document", root);
-            }
+        if let Err(e) = self.remount() {
+            eprintln!("kui: {e}")
         }
+    }
+    fn materialize(&self, base: &Node, online: bool) -> io::Result<(Mount, Table)> {
+        let mut mount = Mount::default();
+        let mut copy;
+        let display = if base.props.get("local_presentation") == Some(&Value::Bool(true)) {
+            copy = base.clone();
+            super::presentation::project(&mut copy, self.choice.as_deref(), &self.assets);
+            &copy
+        } else {
+            base
+        };
+        let table = mount.node(&self.lua, display, online).map_err(invalid)?;
+        Ok((mount, table))
+    }
+    fn remount(&mut self) -> io::Result<()> {
+        if let Some(snapshot) = &self.snapshot {
+            let (mount, root) = self.materialize(&snapshot.root, self.online)?;
+            mount
+                .overlay(&self.lua, &self.state, self.optimistic || !self.online)
+                .map_err(invalid)?;
+            self.lua.globals().set("document", root).map_err(invalid)?;
+            self.mount = mount;
+        }
+        Ok(())
+    }
+    fn fetch(&mut self) -> io::Result<()> {
+        if let Some(req) = self.assets.request() {
+            self.send(req)?
+        }
+        Ok(())
     }
     fn send(&mut self, r: Request) -> io::Result<()> {
         let net = self.net.as_mut().ok_or_else(|| invalid("offline"))?;
@@ -344,7 +388,12 @@ impl Viewer {
         }
         Ok(())
     }
-    fn apply(&mut self, snapshot: Box<Snapshot>, bytes: usize) -> io::Result<()> {
+    fn apply(
+        &mut self,
+        snapshot: Box<Snapshot>,
+        bytes: usize,
+        core: &mut kui_core::Core,
+    ) -> io::Result<()> {
         let first = !self.online;
         let expected = if first {
             1
@@ -354,14 +403,20 @@ impl Viewer {
         if snapshot.id != expected || snapshot.ack > self.seq {
             return Err(invalid("bad document sequence"));
         }
-        let mut mount = Mount::default();
-        let root = mount
-            .node(&self.lua, &snapshot.root, true)
-            .map_err(invalid)?;
         let restarted = self
             .snapshot
             .as_ref()
             .is_some_and(|s| s.session != snapshot.session);
+        if restarted {
+            self.choice = None;
+        }
+        if first {
+            self.assets.begin(snapshot.offer.as_ref(), core);
+            if snapshot.offer.is_some() {
+                eprintln!("kui resources: {}", self.assets.summary());
+            }
+        }
+        let (mount, root) = self.materialize(&snapshot.root, true)?;
         if restarted && self.state.pending() > 0 {
             self.state = LocalState::default();
             self.draft_warning = Some(Instant::now() + Duration::from_secs(8));
@@ -412,14 +467,32 @@ impl Viewer {
         }
         let id = snapshot.id;
         self.snapshot = Some(snapshot);
-        self.send(Request::Applied(id))
+        self.send(Request::Applied(id))?;
+        if first {
+            self.fetch()?;
+        }
+        Ok(())
     }
 
-    fn advance(&mut self) -> io::Result<()> {
+    fn advance(&mut self, core: &mut kui_core::Core) -> io::Result<()> {
         while let Ok(Intent { id, data }) = self.intents.try_recv() {
             let Some(action) = self.mount.actions.get(&id) else {
                 continue;
             };
+            if self.mount.selector == Some(id) {
+                if let Some(key) = data.get("value").and_then(Value::as_str) {
+                    let begin = Instant::now();
+                    self.choice = Some(key.to_owned());
+                    self.remount()?;
+                    if self.options.stats {
+                        eprintln!(
+                            "kui: local layout {key}, {} us, no request",
+                            begin.elapsed().as_micros()
+                        );
+                    }
+                }
+                continue;
+            }
             self.seq += 1;
             if action.binding.is_some() {
                 if self.state.write(
@@ -451,7 +524,7 @@ impl Viewer {
                 self.options.addr,
                 self.generation,
                 VERSION,
-                super::patch::decoder(),
+                resources::decoder(),
                 move |e| {
                     if tx.send(e).is_err() {
                         return false;
@@ -475,7 +548,7 @@ impl Viewer {
                 }
                 Event::Closed(g, e) if g == self.generation => return Err(invalid(e)),
                 Event::Frame(g, time, len, snap) if g == self.generation => {
-                    if self.pending.len() >= WINDOW as usize {
+                    if self.pending.len() > WINDOW as usize {
                         return Err(invalid("document backlog"));
                     }
                     let due = self.down.due(time, len, self.options.profile);
@@ -485,7 +558,23 @@ impl Viewer {
             }
         }
         while self.pending.front().is_some_and(|(due, ..)| *due <= now) {
-            let (_, bytes, snap) = self.pending.pop_front().unwrap();
+            let (_, bytes, frame) = self.pending.pop_front().unwrap();
+            let snap = match *frame {
+                Frame::View(s) => Box::new(s),
+                Frame::Chunk(chunk) => {
+                    self.assets.accept(chunk, core)?;
+                    if self.options.stats {
+                        eprintln!(
+                            "kui resources: {} B payload, {}",
+                            self.assets.received,
+                            self.assets.summary()
+                        );
+                    }
+                    self.remount()?;
+                    self.fetch()?;
+                    continue;
+                }
+            };
             if self.drop_receipt
                 && snap
                     .root
@@ -498,7 +587,7 @@ impl Viewer {
                 self.detach(self.options.offline);
                 break;
             }
-            self.apply(snap, bytes)?;
+            self.apply(snap, bytes, core)?;
         }
         self.flush(false)
     }
@@ -597,8 +686,8 @@ impl App for Viewer {
         }
         false
     }
-    fn before_frame(&mut self, _: &mut kui_core::Core) {
-        if let Err(e) = self.advance() {
+    fn before_frame(&mut self, core: &mut kui_core::Core) {
+        if let Err(e) = self.advance(core) {
             eprintln!("kui connect: {e}, retrying");
             self.detach(Duration::from_secs(1))
         }

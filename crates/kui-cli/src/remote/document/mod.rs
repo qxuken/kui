@@ -2,6 +2,8 @@
 //! action arguments cross the socket. All Lua handlers live on the host.
 mod host;
 mod patch;
+mod presentation;
+mod resources;
 mod viewer;
 
 pub(crate) use host::Publisher;
@@ -25,6 +27,7 @@ enum Request {
         client: String,
     },
     Applied(u64),
+    Fetch(resources::Fetch),
     Invoke {
         id: ActionId,
         data: Value,
@@ -39,6 +42,8 @@ struct Snapshot<T = Node> {
     id: u64,
     ack: u64,
     stamp: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    offer: Option<Value>,
     root: T,
 }
 

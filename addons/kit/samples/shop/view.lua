@@ -15,7 +15,8 @@ local choices = {}
 for i = 0, 4 do choices[i+1] = { label = tostring(i), value = tostring(i) } end
 
 local function quantity(m, lot)
-  return kit.segmented({ key = "qty-" .. lot.sku, label = lot.name .. " bags",
+  if m.slot then return row { local_slot = "qty-" .. lot.sku } end
+  return kit.segmented({ resource_component = remote_document and "print/rail", key = "qty-" .. lot.sku, label = lot.name .. " bags",
     options = choices, value = tostring(m.cart[lot.sku]),
     on_change = { kind = "quantity", sku = lot.sku, remote_draft = true } })
 end
@@ -136,21 +137,35 @@ return function(m, lots, q)
   local dark, bulk_mode = m.style == "Shell", m.style == "Bulk"
   local pages = { Shelf = shelf, Shell = shell, Bulk = bulk }
   local faces = dark and { "Menlo", "mono" } or bulk_mode and { "sans" } or { "Georgia", "serif" }
+  local page = m.phase == "cart" and pages[m.style](m, lots) or checkout(m, lots, q)
+  -- The primary tree carries the actual Kit controls and remains usable by
+  -- old viewers. Local alternatives reuse them without duplicating actions.
+  if remote_document and m.phase == "cart" then
+    page.local_views = {}
+    for name, build in pairs(pages) do
+      if name ~= m.style then page.local_views[name] = build({ slot = true }, lots) end
+    end
+  end
   return column { width = "grow", height = "grow", bg = cream, window_title = "Port Roast",
+    local_presentation = remote_document,
     kit.settings({ skin = "neutral", appearance = "light", radius = 5, font_title = faces,
+      resource_font = remote_document and "print/mono",
+      local_titles = remote_document and { Shelf = { "Georgia", "serif" }, Shell = { "mono" }, Bulk = { "sans" } },
       font_data = { "SF Mono", "Menlo", "mono" }, font_content = { "Georgia", "serif" },
       roles = { accent = "#b83e1b" } }),
     column { width = "grow", height = "grow", scroll_y = true, gap = 20, pad = { x = 30, y = 18 },
       row { width = "grow", cross_align = "center", gap = 12, when = { { width = { below = 640, band = 8 }, dir = "column" } },
         row { gap = 11, cross_align = "center",
           row { width = 37, height = 37, radius = 7, main_align = "center", cross_align = "center",
-            bg = accent, code(">_", cream, 19) }, t("Port Roast", 23, ink, true) },
-        gap(), kit.segmented({ key = "style", label = "Storefront", value = m.style,
+            resource_component = remote_document and "print/seal", bg = accent, code(">_", cream, 19) }, t("Port Roast", 23, ink, true) },
+        gap(), kit.segmented({ key = "style", local_selector = remote_document, label = "Storefront", value = m.style,
           options = { { label = "Shelf", value = "Shelf" }, { label = "Shell", value = "Shell" },
             { label = "Bulk", value = "Bulk" } }, on_change = { kind = "style" } }) },
       rule(),
-      m.phase == "cart" and pages[m.style](m, lots) or checkout(m, lots, q),
+      page,
       m.phase == "cart" and summary(m, q) or row {},
       row { width = "grow", gap = 10, when = collapse, code("KUI   /   DEMO STORE", dim, 11),
+        text(remote_document and "Built-in resources" or "", { family = "$kitData", size = 11,
+          color = dim, resource_status = remote_document }),
         gap(), code("F3  Link    F4  Offline    F5  Prediction", dim, 11) } } }
 end

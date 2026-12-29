@@ -139,6 +139,7 @@ impl Snapshot<Body> {
         };
         Ok(Snapshot {
             session: self.session,
+            offer: self.offer,
             id: self.id,
             ack: self.ack,
             stamp: self.stamp,
@@ -213,6 +214,7 @@ mod tests {
             }
             let packet = Snapshot {
                 session: 7,
+                offer: None,
                 id: base + 1,
                 ack: base,
                 stamp: 0,

@@ -1,5 +1,5 @@
 use super::super::{WINDOW, invalid, server::Transport};
-use super::{Request, Snapshot, VERSION, patch::Body, supported};
+use super::{Request, Snapshot, VERSION, patch::Body, resources, supported};
 use kui_document::{Action, ActionId, Binding, Kind, Node};
 use kui_native::{App, HeadlessRunner};
 use mlua::{Function, Lua, LuaSerdeExt, Table};
@@ -160,6 +160,34 @@ impl Builder<'_> {
             if matches!(name.as_ref(), "type" | "window_title" | "browse") {
                 continue;
             }
+            if name == "local_views" {
+                // Alternate layouts contain inert placements. Stateful controls
+                // come from the primary tree by key, so only one action exists.
+                let mut views = serde_json::Map::new();
+                for pair in value
+                    .as_table()
+                    .ok_or_else(|| mlua::Error::runtime("expected layouts"))?
+                    .clone()
+                    .pairs::<String, Table>()
+                {
+                    let (view, tree) = pair?;
+                    let mut layout = Builder {
+                        lua: self.lua,
+                        old: self.old,
+                        new: Registry::default(),
+                    };
+                    let child = layout.node(tree, path, depth + 1)?;
+                    if !layout.new.handlers.is_empty() {
+                        return Err(mlua::Error::runtime("use local_slot for controls"));
+                    }
+                    views.insert(
+                        view,
+                        serde_json::to_value(child).map_err(mlua::Error::external)?,
+                    );
+                }
+                node.props.insert(name.to_string(), Value::Object(views));
+                continue;
+            }
             let v: Value = self.lua.from_value(value)?;
             if let Some(event) = name.strip_prefix("on_") {
                 if event == "collection"
@@ -305,6 +333,7 @@ impl Publisher {
     pub(crate) fn install(lua: &Lua) -> mlua::Result<Self> {
         let state = Rc::new(RefCell::new(State::default()));
         let capture = state.clone();
+        lua.globals().set("remote_document", true)?;
         let view = lua.globals().get::<Function>("view")?;
         // Keep the runner's ordinary tasks, environment and lifecycle, but
         // stop before the Kit fills. Only the viewer expands the components.
@@ -341,6 +370,11 @@ impl Publisher {
             "kui serve: trusted local demo. Open with kui connect {} --mode document",
             listener.local_addr().unwrap()
         );
+        let assets = std::env::var_os("KUI_RESOURCE_DIR").and_then(|dir| {
+            resources::Server::load(std::path::Path::new(&dir))
+                .map_err(|e| eprintln!("kui serve: resources unavailable: {e}"))
+                .ok()
+        });
         let mut peers: Vec<Peer> = Vec::new();
         loop {
             if peers.is_empty() || (peers.len() < 8 && self.state.borrow().shared()) {
@@ -350,11 +384,12 @@ impl Publisher {
                             s,
                             VERSION,
                             |b| serde_json::from_slice(b).map_err(invalid),
-                            Snapshot::encode,
+                            resources::Frame::encode,
                         )
                         .map_err(|e| e.to_string())?;
                         peers.push(Peer {
                             client: "Local".into(),
+                            assets: assets.as_ref(),
                             replies: Default::default(),
                             watch: None,
                             checked: 0,
@@ -406,12 +441,13 @@ impl Publisher {
     }
 }
 
-struct Peer {
+struct Peer<'a> {
+    assets: Option<&'a resources::Server>,
     client: String,
     replies: std::collections::VecDeque<(u64, u64, Value)>,
     watch: Option<Value>,
     checked: u64,
-    io: Transport<Request, Snapshot<Body>>,
+    io: Transport<Request, resources::Frame<Body>>,
     follow: bool,
     previous: Option<Node>,
     session: u64,
@@ -424,7 +460,7 @@ struct Peer {
     last: Instant,
 }
 
-impl Peer {
+impl Peer<'_> {
     fn drain(&mut self, host: &Publisher) -> io::Result<bool> {
         if (!self.attached || self.sent > self.applied)
             && self.last.elapsed() > Duration::from_secs(30)
@@ -441,6 +477,13 @@ impl Peer {
                     self.attached = true;
                     self.follow = true;
                     self.client = client;
+                }
+                Ok(Request::Fetch(fetch)) if self.attached && self.sent > 0 => {
+                    let bytes = self.assets.map(|a| a.chunk(fetch)).unwrap_or_default();
+                    self.io
+                        .frames
+                        .try_send(resources::Frame::Chunk(bytes))
+                        .map_err(invalid)?;
                 }
                 Ok(Request::Applied(id)) if id > self.applied && id <= self.sent => {
                     self.applied = id;
@@ -568,13 +611,17 @@ impl Peer {
         Ok(self
             .io
             .frames
-            .try_send(Snapshot {
+            .try_send(resources::Frame::View(Snapshot {
+                offer: self
+                    .assets
+                    .filter(|_| self.sent == 1)
+                    .map(|a| a.offer.clone()),
                 session: self.session,
                 id: self.sent,
                 ack,
                 stamp,
                 root: body,
-            })
+            }))
             .is_ok())
     }
 }
@@ -595,6 +642,7 @@ mod tests {
         let id = capture(&mut state, "query");
         assert_eq!(capture(&mut state, "query"), id);
         let snap = Snapshot {
+            offer: None,
             session: 1,
             id: 1,
             ack: 0,

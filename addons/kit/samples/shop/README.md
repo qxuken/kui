@@ -26,8 +26,8 @@ Ctrl+5 also work.
    20 seconds.
 2. On reconnect the host receives the quantities. One bag of each totals
    $60. The cheapest bag is free, so the total becomes **$42 USD**.
-3. Switch to [Shell](shots/shell.png) or [Bulk](shots/bulk.png). The same
-   cart survives. Shell is a visual treatment. It accepts no commands.
+3. While offline or online, switch to [Shell](shots/shell.png) or [Bulk](shots/bulk.png). The same
+   cart survives. This selection stays local in the new viewer. Shell is a visual treatment. It accepts no commands.
 4. **Review order** asks the host for the itemized quote. **Edit basket**
    cancels that quote. **Place demo order** confirms only that quote.
    **Order again** restores the quantities for another review. **New basket**
@@ -42,14 +42,41 @@ Every layout keeps its key and event payload. The checkout buttons are
 online actions. Only the current review accepts confirmation. A different
 promotion needs no viewer logic.
 
-A release run transferred a 2,384-byte compressed initial document with
-five actions. The pouch illustrations use layout nodes. The viewer resolves
-font lists locally. No font files, app Lua or shop plugin were transmitted.
-This observation excludes the installed viewer and any future media.
+## Try the resource negotiation
 
-This is a single-viewer app. The host stores one cart and its current
-phase in memory. The receipt is an application screen. It has no durable
-ledger or external payment service. The viewer can show an older amount
-while quantities synchronize. Changes to the layout require a round trip.
-See [font and package experiments](../../../../docs/remote-assets.md) and
-[the twenty critiques](../../../../docs/remote-challenges.md).
+Each command runs the same simulator. By default the viewer retains verified
+content in `target/shop-cache`. The footer indicates which resources arrived
+or were cached. The default shop works immediately with an orange prompt
+icon, plain quantity controls and local fonts. A green mark and two small
+green bars beside each control come from the signed package. Port Mono
+replaces the data font independently.
+
+```sh
+# Cold cache. Cut during the font transfer, then resume
+python3 scripts/compare-remote.py --shop --cold --disconnect-after 2100 --offline 4000 --stats
+
+# Simulate a viewer supporting layout v1. Only the compatible font is used
+python3 scripts/compare-remote.py --shop --layout-major 1 --stats
+
+# No local approval for downloads
+python3 scripts/compare-remote.py --shop --basic --stats
+```
+
+`--cold` uses a temporary empty cache for this run. Run the normal command
+twice for reuse across processes. Legacy viewers ignore the signed offer
+and keep the original server-side layout selector.
+
+To launch separately from the repo root, start the host and viewer in
+different terminals. The viewer lock comes from this checkout independently
+of the network connection.
+
+```sh
+KUI_RESOURCE_DIR=addons/kit/samples/shop/resources target/release/kui serve addons/kit/samples/shop --mode document
+target/release/kui connect --mode document --resource-lock addons/kit/samples/shop/viewer-lock.json --resource-cache target/shop-cache --latency 350 --jitter 35 --kbps 256 --stats
+```
+
+This is a trusted single-viewer loopback app. The host stores one cart and its
+current phase in memory. The receipt is an application screen. It has no
+durable ledger or external payment service. The viewer can show an older
+amount while quantities synchronize. The [design assessment](../../../../docs/remote-priorities.md)
+covers transfer sizes, compatibility tests and current limits.

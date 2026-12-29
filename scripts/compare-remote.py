@@ -25,6 +25,7 @@ def main():
     if "--help" in flags or "-h" in flags:
         print(__doc__)
         print("Pass kui connect options to the viewer(s). Preferences defaults:", *DEFAULTS)
+        print("Shop: --cold uses a private empty cache, --basic skips resources, --layout-major 1 simulates a mismatch.")
         print("Individual samples use 350 ms latency and a 12000 ms outage.")
         return
     pair = "--pair" in flags
@@ -37,6 +38,12 @@ def main():
     if len(selected) > 1 or "--mode" in flags:
         raise SystemExit("The launcher chooses the mode. Pick one of --console, --chat, --shop or --checklist.")
     sample = selected[0] if selected else None
+    cold = sample == "--shop" and "--cold" in flags
+    basic = sample == "--shop" and "--basic" in flags
+    if cold:
+        flags.remove("--cold")
+    if basic:
+        flags.remove("--basic")
     if sample:
         flags.remove(sample)
         flags = ["--size", "680x670" if pair else sizes[sample], "--latency", "350", "--offline", "12000", *flags]
@@ -47,13 +54,23 @@ def main():
     children = []
 
     def start(*args, position=None):
-        env = {**os.environ, "KUI_WINDOW_AT": position} if position else None
+        env = os.environ.copy()
+        if position:
+            env["KUI_WINDOW_AT"] = position
+        if sample == "--shop" and args[0] == "serve":
+            env["KUI_RESOURCE_DIR"] = str(SAMPLES / "shop/resources")
         child = subprocess.Popen([kui, *args], cwd=ROOT, text=True, stderr=subprocess.PIPE, env=env)
         children.append(child)
         return child
 
     with tempfile.TemporaryDirectory(prefix="kui-compare-") as directory:
         try:
+            if sample == "--shop" and not basic:
+                if "--resource-lock" not in flags:
+                    flags += ["--resource-lock", str(SAMPLES / "shop/viewer-lock.json")]
+                if "--resource-cache" not in flags:
+                    cache = Path(directory) / "resources" if cold else ROOT / "target/shop-cache"
+                    flags += ["--resource-cache", str(cache)]
             servers, viewers = [], []
             for mode in (("document",) if sample else ("quads", "document")):
                 if sample in ("--chat", "--checklist", "--shop"):
