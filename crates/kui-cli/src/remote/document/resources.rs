@@ -87,11 +87,13 @@ pub(super) struct Fetch {
 pub(super) enum Frame<T = Node> {
     View(Snapshot<T>),
     Chunk(Vec<u8>),
+    Echo(u64),
 }
 impl Frame<Body> {
     pub fn encode(&self) -> io::Result<Vec<u8>> {
         match self {
             Self::View(s) => s.encode(),
+            Self::Echo(seq) => packet(&[b"KPE1".as_slice(), &seq.to_le_bytes()].concat(), 12),
             Self::Chunk(b) => packet(&[TAG, b].concat(), BLOCK + TAG.len()),
         }
     }
@@ -102,6 +104,9 @@ pub(super) fn decoder() -> impl FnMut(&[u8]) -> io::Result<Frame> {
     move |bytes| match bytes.strip_prefix(TAG) {
         Some(b) if b.len() <= BLOCK => Ok(Frame::Chunk(b.to_vec())),
         Some(_) => Err(invalid("oversize resource chunk")),
+        None if bytes.len() == 12 && bytes.starts_with(b"KPE1") => Ok(Frame::Echo(
+            u64::from_le_bytes(bytes[4..].try_into().unwrap()),
+        )),
         None => decode(bytes).map(Frame::View),
     }
 }

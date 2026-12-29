@@ -4,6 +4,10 @@
 The game runs on the viewer. Killing the server during flight replaces the
 store document while the same guest continues to draw into its slot.
 
+The [next experiment](remote-capabilities.md) uses an installed `.kui`
+pack with a permission prompt by default. The observations below describe
+the original directory version, still available via an explicit mapping.
+
 The [protocol follow-up](remote-protocols.md) measures the cost of fetching
 assets and explains what the launcher provisions locally.
 

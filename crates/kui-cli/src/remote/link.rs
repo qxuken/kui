@@ -2,7 +2,7 @@
 //! serialization at the bottleneck does not. A cut closes the real socket.
 use super::{MAX_FRAME, MAX_INPUT, Request, VERSION, invalid, packet, read_packet, scene::Frame};
 use std::{
-    io::{self, Write},
+    io::{self, Read, Write},
     net::{Shutdown, SocketAddr, TcpStream},
     sync::mpsc::{self, SyncSender},
     time::{Duration, Instant},
@@ -67,6 +67,7 @@ pub(super) enum Event<T = Frame> {
 }
 
 pub(super) struct Link {
+    pub path: Option<&'static str>,
     socket: TcpStream,
     out: SyncSender<(Instant, Vec<u8>)>,
     upload: Lane,
@@ -110,9 +111,24 @@ pub(super) fn open_with<T: Send + 'static>(
             let mut socket = TcpStream::connect_timeout(&addr, Duration::from_secs(2))?;
             socket.set_nodelay(true)?;
             socket.write_all(version)?;
+            // A private, local adapter reports the selected path outside DOC1.
+            let path = if std::env::var_os("KUI_DEMO_UDP").is_some() {
+                let mut tag = [0];
+                socket.set_read_timeout(Some(Duration::from_secs(5)))?;
+                socket.read_exact(&mut tag)?;
+                socket.set_read_timeout(None)?;
+                Some(match tag[0] {
+                    b'Q' => "QUIC",
+                    b'T' => "TCP + TLS",
+                    _ => return Err(invalid("unknown demo path")),
+                })
+            } else {
+                None
+            };
             let mut writer = socket.try_clone()?;
             let (out, rx) = mpsc::sync_channel::<(Instant, Vec<u8>)>(256);
             let link = Link {
+                path,
                 socket: socket.try_clone()?,
                 out,
                 upload: Lane::default(),

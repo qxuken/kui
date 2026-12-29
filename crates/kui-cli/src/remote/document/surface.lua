@@ -1,20 +1,29 @@
 -- Prototype. Does an installed guest keep its state and its own next frame
 -- when the entire remote document is replaced? This VM lives in the viewer.
 local guest, failure, width
-local opened, large = false, false
+local opened, large, reviewing, saving = false, false, false, false
+local handles = {}
 local frames, last, previous, elapsed = 0, 0, nil, 0
 local requested, longest = false, 0
 
-local function start()
+local revoke
+local function end_save()
+  if revoke then revoke() end
+  revoke, saving = nil, false
+end
+
+local function start(allow_save)
   -- Small portable subset for trusted canvas apps. Guest callbacks live in
   -- their own environment so a guest cannot replace the surface handlers.
   local app = {
     assert=assert, error=error, ipairs=ipairs, pairs=pairs, next=next,
     tostring=tostring, tonumber=tonumber, type=type, select=select,
-    math=math, table=table, string=string, utf8=utf8, print=print,
+    math=math, table=table, string=string, utf8=utf8,
     kui={args=kui.args, images=kui.images}, column=column, row=row, text=text,
-    drawing=drawing, canvas=canvas, sprite_buffer=sprite_buffer, vertex_shader=vertex_shader,
+    drawing=drawing, canvas=canvas,
   }
+  if allow_save and new_save then app.kui.storage, revoke = new_save() end
+  saving = app.kui.storage ~= nil
   start_guest(app)
   assert(type(app.view) == "function", "guest needs view(env)")
   if app.init then app.model = app.init() end
@@ -22,6 +31,7 @@ local function start()
 end
 
 local function fail(err)
+  end_save()
   failure = true
   print("kui surface: " .. tostring(err))
 end
@@ -29,16 +39,25 @@ end
 function on_event(msg)
   if msg.surface == "layout" then
     width = msg.layout.w
-  elseif msg.surface == "toggle" then
-    opened = not opened
-    previous, requested = nil, false
-    if opened and not guest and not failure then
-      local ok, err = pcall(start)
-      if not ok then fail(err) end
-    end
+  elseif msg.surface == "review" and not guest and not unavailable then
+    reviewing = true
+  elseif msg.surface == "decline" then
+    reviewing = false
+  elseif reviewing and (msg.surface == "once" or msg.surface == "save") then
+    reviewing, opened = false, true
+    local ok, err = pcall(start, msg.surface == "save")
+    if not ok then fail(err) end
+  elseif msg.surface == "stop" then
+    end_save()
+    guest, failure, previous = nil, nil, nil
+    requested, opened, saving, large = false, false, false, false
+    frames, elapsed, last, longest = 0, 0, 0, 0
+  elseif msg.surface == "toggle" and guest then
+    opened, previous, requested = not opened, nil, false
   elseif msg.surface == "resize" then
     large = not large
-  elseif guest and opened and not failure and guest.update then
+  elseif guest and opened and not failure and needs_pointer and msg.event == "click" then
+    if not guest.update then return end
     local ok, err = pcall(guest.update, msg)
     if not ok then fail(err) end
   end
@@ -52,11 +71,37 @@ local function action(label, name, primary)
     text(label, {size=13, bold=true, color=primary and "#122924" or "#fcf9f1"}) }
 end
 
+local function consent(title)
+  local access = {"Draw and animate inside this area"}
+  if needs_pointer then access[#access+1] = "Read pointer and clicks here" end
+  if needs_images then access[#access+1] = "Load bundled PNGs" end
+  return column { width="grow", gap=12, pad=20, radius=8, bg="#202038",
+    text("LOCAL APP   /   SURFACE 1.0   /   " .. (pack_id or "LOCAL FOLDER"),
+      {family="mono", color="#a0f5dd", size=12, bold=true}),
+    text("Allow " .. title .. " to run?", {color="#fcf9f1", size=23, bold=true}),
+    text(table.concat(access, "   ·   "), {color="#fcf9f1", size=14}),
+    new_save and text("Optional   ·   Read and write one private 1 KiB save on this device. It stays after Stop.",
+      {color="#cdcde1", size=14}) or row {},
+    text("Only run local apps you trust. Stop ends access for this session.", {color="#cdcde1", size=13}),
+    row { width="grow", gap=10, when={{width={below=460}, dir="column"}},
+      action("Play without saves", "once", true),
+      new_save and action("Allow saves & play", "save") or row {},
+      action("Decline", "decline") } }
+end
+
 local function stage(env, p)
   local h = math.floor(math.max(270,math.min(large and 880 or 470,
     large and env.viewport_h - 174 or env.viewport_h * .51)))
   local w = math.max(1, math.floor(width or env.viewport_w))
   local title = p.id:gsub("-", " ")
+  if not guest then
+    for id in pairs(handles) do env.remove_image(id) end
+    handles = {}
+  end
+  if unavailable then
+    return text(unavailable, {size=14, color="#9e2610"})
+  end
+  if reviewing then return consent(title) end
   local content
   if opened and guest and not failure then
     -- Pause the local clock while collapsed. The guest uses its own canvas
@@ -66,13 +111,22 @@ local function stage(env, p)
     elapsed, previous, requested = elapsed + dt, env.now, false
     local frame = {
       viewport_w = w, viewport_h = h, now = elapsed,
-      scale = env.scale, add_image = env.add_image, update_image = env.update_image,
-      remove_image = env.remove_image,
+      scale = env.scale,
+      add_image = needs_images and function(...)
+        local id = env.add_image(...)
+        handles[id] = true
+        return id
+      end or nil,
+      update_image = needs_images and env.update_image or nil,
+      remove_image = needs_images and function(id)
+        env.remove_image(id)
+        handles[id] = nil
+      end or nil,
       request_frame_for = function(reason)
         requested = true
         env.request_frame_for(reason)
       end,
-      pointer_in = function(key)
+      pointer_in = needs_pointer and function(key)
         local pt = env.pointer_in(key)
         if pt and pt.x >= 0 and pt.x < pt.w and pt.y >= 0 and pt.y < pt.h then return pt end
       end,
@@ -89,18 +143,23 @@ local function stage(env, p)
       end
     else fail(tree) end
   end
+  local link = p.online and (p.route or "Host live") or "No host reply"
+  local hint = p.route and "Ctrl+8 UDP   Ctrl+4 cut   Ctrl+7 restart" or
+    (can_restart and "Ctrl+4 cut   Ctrl+7 restart" or "Ctrl+4 cut")
   local detail = opened and ("%d × %d"):format(w,h) or "Works offline"
-  local link = p.online and "Host live" or "Host offline"
-  local hint = can_restart and "Ctrl+4 cut   Ctrl+7 restart host" or "Ctrl+4 cut"
-  return column { width="grow", gap=0, radius=8, clip=true, bg="#202038",
-    row { width="grow", height=46, gap=12, pad={x=14}, cross_align="center",
-      text("LOCAL", {size=12, family="mono", bold=true, color="#a0f5dd"}),
+  local active = guest or failure
+  return column { width="grow", radius=8, clip=true, bg="#202038",
+    row { width="grow", height=46, gap=10, pad={x=12}, cross_align="center",
+      env.viewport_w >= 600 and text(saving and "SAVE ON" or "LOCAL",
+        {size=12, family="mono", bold=true, color="#a0f5dd"}) or row {},
       env.viewport_w >= 470 and text(link, {size=13, color=p.online and "#e1e1f2" or "#ffcf69"}) or row {},
-      env.viewport_w >= 800 and text(hint, {size=12, family="mono", color="#b8b8cf"}) or row {},
+      env.viewport_w >= 875 and text(hint, {size=12, family="mono", color="#b8b8cf"}) or row {},
       row { width="grow" },
-      env.viewport_w > 620 and text(detail, {size=12, family="mono", color="#cbcbe0"}) or row {},
+      env.viewport_w > 690 and text(detail, {size=12, family="mono", color="#cbcbe0"}) or row {},
       opened and not failure and action(large and "Compact" or "Expand", "resize") or row {},
-      action(opened and "Hide" or (guest and "Show " or "Play ") .. title, "toggle", not opened) },
+      active and action("Stop", "stop") or row {},
+      not active and action("Play " .. title, "review", true) or
+        (not failure and action(opened and "Hide" or "Show", "toggle") or row {}) },
     opened and failure and text("This installed app could not run inside the page.",{color="#ffffff"}) or content }
 end
 

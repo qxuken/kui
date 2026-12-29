@@ -103,8 +103,13 @@ fn parse(args: &[String]) -> Result<Options, String> {
                     return Err("invalid local app ID or directory".into());
                 }
                 let path = std::fs::canonicalize(dir).map_err(|e| format!("local app: {e}"))?;
-                if !path.is_dir() {
-                    return Err("expected a trusted local app directory".into());
+                let pack = flag == "--surface"
+                    && path.is_file()
+                    && path.extension().is_some_and(|x| x == "kui");
+                if !path.is_dir() && !pack {
+                    return Err(
+                        "expected a local app directory or a .kui pack for --surface".into(),
+                    );
                 }
                 let app = Some((id.to_owned(), path));
                 if flag == "--surface" {

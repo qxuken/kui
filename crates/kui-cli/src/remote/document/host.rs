@@ -396,6 +396,7 @@ impl Publisher {
                             io,
                             session,
                             last: Instant::now(),
+                            lease: None,
                             attached: false,
                             sent: 0,
                             applied: 0,
@@ -451,6 +452,7 @@ struct Peer<'a> {
     follow: bool,
     previous: Option<Node>,
     session: u64,
+    lease: Option<Instant>,
     attached: bool,
     sent: u64,
     applied: u64,
@@ -462,6 +464,12 @@ struct Peer<'a> {
 
 impl Peer<'_> {
     fn drain(&mut self, host: &Publisher) -> io::Result<bool> {
+        if self
+            .lease
+            .is_some_and(|last| last.elapsed() > Duration::from_secs(8))
+        {
+            return Err(invalid("viewer lease expired"));
+        }
         if (!self.attached || self.sent > self.applied)
             && self.last.elapsed() > Duration::from_secs(30)
         {
@@ -469,6 +477,18 @@ impl Peer<'_> {
         }
         for _ in 0..128 {
             match self.io.requests.try_recv() {
+                Ok(Request::FollowLeased) if !self.attached => {
+                    self.attached = true;
+                    self.follow = true;
+                    self.lease = Some(Instant::now());
+                }
+                Ok(Request::Probe(seq)) if self.lease.is_some() => {
+                    self.lease = Some(Instant::now());
+                    self.io
+                        .frames
+                        .try_send(resources::Frame::Echo(seq))
+                        .map_err(invalid)?;
+                }
                 Ok(req @ (Request::Attach | Request::Follow)) if !self.attached => {
                     self.attached = true;
                     self.follow = matches!(req, Request::Follow);

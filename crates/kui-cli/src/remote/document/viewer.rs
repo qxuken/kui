@@ -27,6 +27,7 @@ use std::{
 #[derive(Default)]
 struct Mount {
     surface: Option<String>,
+    route: Option<&'static str>,
     selector: Option<ActionId>,
     actions: BTreeMap<ActionId, Action>,
     values: BTreeMap<ActionId, Value>,
@@ -47,6 +48,7 @@ impl Mount {
             props.set("fresh", true)?;
             props.set("id", id)?;
             props.set("online", online)?;
+            props.set("route", self.route)?;
             self.surface = None;
             return lua
                 .globals()
@@ -259,8 +261,8 @@ pub(in crate::remote) fn connect(options: Options) -> Result<i32, String> {
         crate::kit::NAMESPACE,
         Box::new(crate::kit::extension().map_err(|e| e.to_string())?),
     )?;
-    if let Some((_, dir)) = &options.surface {
-        let guest = super::surface::extension(dir, options.stats).map_err(|e| e.to_string())?;
+    if let Some((id, dir)) = &options.surface {
+        let guest = super::surface::extension(id, dir, options.stats).map_err(|e| e.to_string())?;
         extensions.add("guest", Box::new(guest))?;
     }
     let (tx, rx) = mpsc::sync_channel(WINDOW as usize + 2);
@@ -272,6 +274,8 @@ pub(in crate::remote) fn connect(options: Options) -> Result<i32, String> {
         options.layout_major,
     );
     let app = Viewer {
+        gate: std::env::var_os("KUI_DEMO_UDP"),
+        pulse: None,
         restart: std::env::var_os("KUI_DEMO_RESTART"),
         assets,
         child: None,
@@ -313,7 +317,17 @@ pub(in crate::remote) fn connect(options: Options) -> Result<i32, String> {
     Ok(0)
 }
 
+struct Pulse {
+    next: Instant,
+    progress: Instant,
+    sent: u64,
+    echoed: u64,
+    waiting: bool,
+}
+
 struct Viewer {
+    gate: Option<std::ffi::OsString>,
+    pulse: Option<Pulse>,
     restart: Option<std::ffi::OsString>,
     child: Option<std::process::Child>,
     assets: resources::Client,
@@ -369,6 +383,7 @@ impl Viewer {
     fn detach(&mut self, delay: Duration) {
         self.generation += 1;
         self.net = None;
+        self.pulse = None;
         self.online = false;
         self.pending.clear();
         self.down = Lane::default();
@@ -383,6 +398,7 @@ impl Viewer {
     }
     fn materialize(&self, base: &Node, online: bool) -> io::Result<(Mount, Table)> {
         let mut mount = Mount {
+            route: self.net.as_ref().and_then(|n| n.path),
             surface: self.options.surface.as_ref().map(|(id, _)| id.clone()),
             ..Mount::default()
         };
@@ -394,7 +410,8 @@ impl Viewer {
         } else {
             base
         };
-        let table = mount.node(&self.lua, display, online).map_err(invalid)?;
+        let usable = online && !self.pulse.as_ref().is_some_and(|p| p.waiting);
+        let table = mount.node(&self.lua, display, usable).map_err(invalid)?;
         Ok((mount, table))
     }
     fn remount(&mut self) -> io::Result<()> {
@@ -593,13 +610,25 @@ impl Viewer {
                         Some(name) => Request::Join {
                             client: name.clone(),
                         },
+                        None if self.gate.is_some() => {
+                            self.pulse = Some(Pulse {
+                                next: now,
+                                progress: now,
+                                sent: 0,
+                                echoed: 0,
+                                waiting: false,
+                            });
+                            Request::FollowLeased
+                        }
                         None => Request::Follow,
                     };
                     self.send(join)?;
                 }
                 Event::Closed(g, e) if g == self.generation => return Err(invalid(e)),
                 Event::Frame(g, time, len, snap) if g == self.generation => {
-                    if self.pending.len() > WINDOW as usize {
+                    if self.pending.len()
+                        > WINDOW as usize + if self.pulse.is_some() { 10 } else { 0 }
+                    {
                         return Err(invalid("document backlog"));
                     }
                     let due = self.down.due(time, len, self.options.profile);
@@ -612,6 +641,21 @@ impl Viewer {
             let (_, bytes, frame) = self.pending.pop_front().unwrap();
             let snap = match *frame {
                 Frame::View(s) => Box::new(s),
+                Frame::Echo(seq) => {
+                    let p = self
+                        .pulse
+                        .as_mut()
+                        .ok_or_else(|| invalid("unexpected probe"))?;
+                    if seq <= p.echoed || seq > p.sent {
+                        return Err(invalid("invalid probe echo"));
+                    }
+                    p.echoed = seq;
+                    p.progress = now;
+                    if std::mem::take(&mut p.waiting) {
+                        self.remount()?;
+                    }
+                    continue;
+                }
                 Frame::Chunk(chunk) => {
                     self.assets.accept(chunk, core)?;
                     if self.options.stats {
@@ -640,10 +684,41 @@ impl Viewer {
             }
             self.apply(snap, bytes, core)?;
         }
+        if let Some(p) = self.pulse.as_mut().filter(|p| p.next <= now) {
+            let profile = self.options.profile;
+            let margin = Duration::from_millis(2 * (profile.latency + profile.jitter));
+            let silent = now.duration_since(p.progress);
+            if silent > margin + Duration::from_secs(6) {
+                return Err(invalid("no host echo"));
+            }
+            let warn = !p.waiting && silent > margin + Duration::from_secs(2);
+            p.waiting |= warn;
+            p.sent += 1;
+            p.next = now + Duration::from_secs(1);
+            let seq = p.sent;
+            self.send(Request::Probe(seq))?;
+            if warn {
+                self.remount()?;
+            }
+        }
         self.flush(false)
     }
     fn control(&mut self, n: u8) {
-        if n == 7 {
+        if n == 8 {
+            if let Some(path) = self.gate.clone() {
+                std::thread::spawn(move || {
+                    let path = std::path::PathBuf::from(path);
+                    let result = if path.exists() {
+                        std::fs::remove_file(path)
+                    } else {
+                        std::fs::write(path, "blocked")
+                    };
+                    if let Err(e) = result {
+                        eprintln!("kui: UDP simulation: {e}");
+                    }
+                });
+            }
+        } else if n == 7 {
             if let Some(marker) = self.restart.clone() {
                 std::thread::spawn(move || {
                     if let Err(e) = std::fs::write(marker, "manual") {
@@ -732,6 +807,8 @@ impl App for Viewer {
     fn on_input(&mut self, event: &InputEvent) -> bool {
         if let InputEvent::KeyDown(k) | InputEvent::KeyUp(k) = event {
             let n = match k.code {
+                KeyCode::F(8) if self.gate.is_some() => 8,
+                KeyCode::Char('8') if k.mods.ctrl && self.gate.is_some() => 8,
                 KeyCode::F(7) if self.restart.is_some() => 7,
                 KeyCode::Char('7') if k.mods.ctrl && self.restart.is_some() => 7,
                 KeyCode::F(n @ 1..=6) => n,
@@ -815,6 +892,8 @@ impl App for Viewer {
         let p = self.options.profile;
         let status = if self.drop_receipt {
             "F6 · Drop next receipt"
+        } else if self.pulse.as_ref().is_some_and(|p| p.waiting) {
+            "Waiting for host"
         } else if self.online {
             "Live"
         } else if self.snapshot.is_some() {
@@ -851,7 +930,12 @@ impl App for Viewer {
         } else {
             format!("Kui document  /  F5 {mode}")
         };
-        ui.window_title(&format!("{title}  /  {status}{pending}  ·  {} ± {} ms each way  ·  {rate}{feedback}  ·  F3 profile  F4 cut",p.latency,p.jitter));
+        let path = self
+            .net
+            .as_ref()
+            .and_then(|net| net.path)
+            .map_or(String::new(), |label| format!(" · {label}"));
+        ui.window_title(&format!("{title}  /  {status}{path}{pending}  ·  {} ± {} ms each way  ·  {rate}{feedback}  ·  F3 profile  F4 cut",p.latency,p.jitter));
         if self.draft_warning.is_some_and(|t| t <= Instant::now()) {
             self.draft_warning = None;
         }
@@ -864,6 +948,7 @@ impl App for Viewer {
             );
         }
         if let Some(t) = [
+            self.pulse.as_ref().map(|p| p.next),
             self.retry,
             self.cut,
             self.pending.front().map(|p| p.0),

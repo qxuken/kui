@@ -40,6 +40,7 @@ def main():
         print("Shop: --cold uses a private empty cache, --basic skips resources and local play, --layout-major 1 simulates a mismatch.")
         print("Shop: --ledger PATH keeps orders across runs. Review offers two host crash points.")
         print("Shop: Solar Shift runs inline. F7 restarts the server independently of the socket.")
+        print("Shop: --transport tries QUIC then TCP + TLS (requires uv). F8 toggles simulated UDP loss.")
         print("Individual samples use 350 ms latency and a 12000 ms outage.")
         return
     pair = "--pair" in flags
@@ -54,6 +55,9 @@ def main():
     sample = selected[0] if selected else None
     cold = sample == "--shop" and "--cold" in flags
     basic = sample == "--shop" and "--basic" in flags
+    transport = sample == "--shop" and "--transport" in flags
+    if transport:
+        flags.remove("--transport")
     ledger = None
     if sample == "--shop" and "--ledger" in flags:
         i = flags.index("--ledger")
@@ -82,6 +86,9 @@ def main():
             env["KUI_RESOURCE_DIR"] = str(SAMPLES / "shop/resources")
         if sample == "--shop" and args[0] == "connect":
             env["KUI_DEMO_RESTART"] = str(restart)
+            env["KUI_DEMO_SAVES"] = str(target / "shop-saves")
+            if transport:
+                env["KUI_DEMO_UDP"] = str(udp_gate)
         child = subprocess.Popen([kui, *args], cwd=ROOT, text=True, stderr=subprocess.PIPE, env=env)
         children.append(child)
         return child
@@ -90,7 +97,11 @@ def main():
         try:
             if sample == "--shop" and not basic:
                 if "--local-app" not in flags and "--surface" not in flags:
-                    flags += ["--surface", f"Solar-Shift={ROOT / 'examples/lua/apps/solar-shift'}"]
+                    packs = Path(directory) / "packs"
+                    subprocess.run([kui, "pack", ROOT / "examples/lua/apps/solar-shift",
+                                    "--format", "kui", "--out", packs], cwd=ROOT, check=True)
+                    pack, = packs.glob("*.kui")
+                    flags += ["--surface", f"Solar-Shift={pack}"]
                 if "--resource-lock" not in flags:
                     flags += ["--resource-lock", str(SAMPLES / "shop/viewer-lock.json")]
                 if "--resource-cache" not in flags:
@@ -114,9 +125,22 @@ def main():
                     print(f"Shop ledger {ledger}", flush=True)
                 server, addr = listen(start, app, mode, args)
                 servers.append(server)
+                viewer_addr = addr
+                if transport:
+                    udp_gate = Path(directory) / "block-udp"
+                    bridge = subprocess.Popen(
+                        ["uv", "run", "--script", ROOT / "scripts/shop-path.py",
+                         addr.split(":")[1], udp_gate], cwd=ROOT, stdout=subprocess.PIPE, text=True)
+                    children.append(bridge)
+                    line = bridge.stdout.readline()
+                    if not line.startswith("Bridge "):
+                        raise SystemExit("Transport simulator failed to start")
+                    viewer_addr = line.split()[1]
+                    threading.Thread(target=log, args=("path", bridge.stdout), daemon=True).start()
+                    servers.append(bridge)
                 for name, position in ([("Alice", "10,65"), ("Bob", "705,65")] if pair else [(None, None)]):
                     identity = ["--client", name] if name else []
-                    viewer = start("connect", addr, "--mode", mode, *DEFAULTS, *flags, *identity,
+                    viewer = start("connect", viewer_addr, "--mode", mode, *DEFAULTS, *flags, *identity,
                                    position=position)
                     viewers.append(viewer)
                     threading.Thread(target=log, args=(name or mode, viewer.stderr), daemon=True).start()
@@ -127,6 +151,8 @@ def main():
                 controls += " F5 toggles prediction in document mode."
             if sample == "--shop":
                 controls += " F7 or Ctrl+7 kills and restarts the shop host."
+            if transport:
+                controls += " F8 or Ctrl+8 blocks or restores UDP."
             print(controls, "Close all viewers or press Ctrl+C to stop.", flush=True)
             while any(v.poll() is None for v in viewers):
                 if any(s.poll() is not None for s in servers) or any(v.poll() for v in viewers):

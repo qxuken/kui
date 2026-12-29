@@ -24,6 +24,8 @@ const MAX_DOCUMENT: usize = 4 << 20;
 enum Request {
     Attach,
     Follow,
+    FollowLeased,
+    Probe(u64),
     Join {
         client: String,
     },

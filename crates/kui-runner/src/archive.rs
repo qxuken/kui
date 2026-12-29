@@ -616,6 +616,14 @@ impl<'a> Entry<'a> {
         !matches!(self.meta.unix_kind, 0 | S_IFREG | S_IFDIR)
     }
 
+    /// Bound the declared output before allocating or inflating a member.
+    pub fn read_bounded(&self, limit: usize) -> io::Result<Vec<u8>> {
+        if self.meta.size > limit as u64 {
+            return Err(invalid("archive member exceeds budget"));
+        }
+        self.read()
+    }
+
     /// The member's bytes, inflated and checked against its CRC.
     pub fn read(&self) -> io::Result<Vec<u8>> {
         let m = self.meta;

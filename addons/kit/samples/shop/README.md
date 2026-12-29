@@ -61,13 +61,18 @@ sqlite3 -readonly target/port-roast-prototype.sqlite 'SELECT receipt, operation,
 
 ## Fly inside the shop
 
-The default launcher gives the viewer one trusted local app. The page
-supplies an empty slot. **Play Solar Shift** loads the installed game
-inside that slot. Click the sky to launch, move vertically to catch crystals
+The launcher packs Solar Shift locally into a temporary `.kui`. The shop
+supplies only a slot ID. **Play Solar Shift** shows the required permissions.
+Decline leaves the game unloaded. Play without saves keeps it in memory.
+Allow saves & play enables one 1 KiB high score file per pack digest in
+`target/shop-saves`. Stop ends that grant. The next launch asks again.
+Only try this with trusted local code.
+
+Click the sky to launch, move vertically to catch crystals
 and avoid red mines. Click again to pause, resume or retry.
 
 1. Resize the window, or use **Expand** and **Compact** above the playfield.
-   **Hide** suspends the guest and **Show Solar Shift** brings it back.
+   **Hide** suspends the guest and **Show** brings it back.
 2. Try Ctrl+4 while flying. The shop goes offline. You can also open and
    start the game during the outage if the shop has already loaded.
 3. Press Ctrl+7 or F7. The launcher kills its own shop server, waits two
@@ -77,12 +82,21 @@ and avoid red mines. Click again to pause, resume or retry.
    volatile. The ledger survives the restart.
 
 ```sh
+# Optional real QUIC and TLS adapters, requires uv
+python3 scripts/compare-remote.py --shop --transport --stats --offline 12000
+
 # Slow connection used for the timing check
 python3 scripts/compare-remote.py --shop --latency 1100 --jitter 150 --kbps 64 --offline 8500 --stats
 
 # Compare the original separate-window launch
 python3 scripts/compare-remote.py --shop --local-app Solar-Shift=examples/lua/apps/solar-shift
 ```
+
+With `--transport`, use **Ctrl+8** to silently drop UDP. Watch the title
+change from QUIC through Waiting for host to TCP + TLS. Give it about ten
+seconds. Ctrl+7 restarts the shop on that route. Ctrl+8 again restores UDP
+and forces a new attach. Only the local test adapter drops packets.
+See the [transport and permission notes](../../../../docs/remote-capabilities.md).
 
 The [inline experiment](../../../../docs/remote-surface.md) shares a UI thread
 with the page and runs trusted local source only. With no approved mapping

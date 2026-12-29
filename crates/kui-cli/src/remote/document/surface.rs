@@ -1,47 +1,218 @@
-//! Inline surface experiment. One explicitly installed, trusted Lua guest
-//! per viewer, with a separate VM and the same local frame driver and GPU.
-//! No guest loader is exposed through the document's component vocabulary.
+//! One viewer-provisioned guest. A local .kui file is a container here.
+//! The ordinary runner's executable manifests are never evaluated on this path.
+use crate::archive::{ZipReader, is_safe_name, sha256_hex};
 use kui_lua::LuaExtension;
 use mlua::{Lua, Table};
-use std::path::Path;
+use serde::Deserialize;
+use std::{
+    cell::Cell,
+    fs,
+    io::{self, Read, Write},
+    path::{Path, PathBuf},
+    rc::Rc,
+};
 
-pub(super) fn extension(dir: &Path, stats: bool) -> mlua::Result<LuaExtension> {
-    LuaExtension::from_source_with("surface", include_str!("surface.lua"), |lua| {
-        let globals = lua.globals();
-        let kui = lua.create_table()?;
-        kui.set("args", lua.create_table()?)?;
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Manifest {
+    format: u32,
+    id: String,
+    runtime: String,
+    abi: Version,
+    required: Vec<String>,
+    optional: Vec<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Version {
+    major: u32,
+    minor: u32,
+}
+
+impl Manifest {
+    fn check(&self, id: &str) -> Result<(), &'static str> {
+        if self.format != 1 || self.id != id {
+            return Err("Pack identity or format mismatch");
+        }
+        if self.runtime != "lua-source" || self.abi.major != 1 || self.abi.minor > 0 {
+            return Err("This pack needs a different runtime or surface ABI");
+        }
+        if self
+            .required
+            .iter()
+            .any(|s| !matches!(s.as_str(), "input.pointer" | "assets.images"))
+        {
+            return Err("A required capability is unavailable");
+        }
+        Ok(())
+    }
+}
+
+fn read(path: &Path, limit: usize) -> io::Result<Vec<u8>> {
+    let mut b = Vec::new();
+    fs::File::open(path)?
+        .take(limit as u64 + 1)
+        .read_to_end(&mut b)?;
+    if b.len() > limit {
+        return Err(io::Error::other("surface budget exceeded"));
+    }
+    Ok(b)
+}
+
+enum Source {
+    Folder(PathBuf),
+    Pack(ZipReader, String),
+}
+impl Source {
+    fn open(path: &Path) -> io::Result<Self> {
+        if path.is_dir() {
+            return Ok(Self::Folder(path.to_owned()));
+        }
+        // Pin the exact bytes across inspection, approval and launch.
+        let bytes = read(path, 8 << 20)?;
+        let digest = sha256_hex(&bytes);
+        Ok(Self::Pack(ZipReader::open(bytes.into())?, digest))
+    }
+    fn member(&self, name: &str, limit: usize) -> io::Result<Vec<u8>> {
+        if !is_safe_name(name) {
+            return Err(io::Error::other("invalid asset name"));
+        }
+        match self {
+            Self::Folder(dir) => {
+                let file = dir.join(name).canonicalize()?;
+                if !file.starts_with(dir) || !file.is_file() {
+                    return Err(io::Error::other("invalid app asset"));
+                }
+                read(&file, limit)
+            }
+            Self::Pack(zip, _) => zip
+                .get(&format!("app/{name}"))
+                .filter(|e| !e.is_special() && !e.is_dir())
+                .ok_or_else(|| io::Error::other("missing pack asset"))?
+                .read_bounded(limit),
+        }
+    }
+}
+
+// Invalidate outstanding handles even if a guest retains a reference.
+type Grant = Rc<Cell<bool>>;
+fn check_grant(grant: &Grant) -> mlua::Result<()> {
+    if grant.get() {
+        Ok(())
+    } else {
+        Err(mlua::Error::runtime("save access ended"))
+    }
+}
+fn storage(lua: &Lua, path: PathBuf, grant: Grant) -> mlua::Result<Table> {
+    let slot = lua.create_table()?;
+    let src = path.clone();
+    let read_grant = grant.clone();
+    slot.set(
+        "read",
+        lua.create_function(move |lua, ()| {
+            check_grant(&read_grant)?;
+            match read(&src, 1024) {
+                Ok(data) => lua.create_string(data).map(Some),
+                Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+                Err(e) => Err(mlua::Error::external(e)),
+            }
+        })?,
+    )?;
+    slot.set(
+        "write",
+        lua.create_function(move |_, data: mlua::LuaString| {
+            check_grant(&grant)?;
+            if data.as_bytes().len() > 1024 {
+                return Err(mlua::Error::runtime("save slot full"));
+            }
+            let dir = path.parent().unwrap();
+            fs::create_dir_all(dir)?;
+            let mut tmp = tempfile::NamedTempFile::new_in(dir)?;
+            tmp.write_all(&data.as_bytes())?;
+            tmp.persist(&path).map_err(mlua::Error::external)?;
+            Ok(())
+        })?,
+    )?;
+    Ok(slot)
+}
+
+fn prepare(lua: &Lua, path: &Path, id: &str) -> mlua::Result<()> {
+    let source = Rc::new(Source::open(path)?);
+    let globals = lua.globals();
+    let (pointer, images) = match &*source {
+        Source::Folder(_) => (true, true), // Legacy, explicitly mapped local tree.
+        Source::Pack(_, digest) => {
+            let manifest: Manifest = serde_json::from_slice(&source.member("surface.json", 8192)?)
+                .map_err(mlua::Error::external)?;
+            manifest.check(id).map_err(mlua::Error::runtime)?;
+            globals.set("pack_id", &digest[..12])?;
+            if manifest.optional.iter().any(|s| s == "storage.private")
+                && let Some(dir) = std::env::var_os("KUI_DEMO_SAVES")
+            {
+                let file = PathBuf::from(dir).join(digest);
+                globals.set(
+                    "new_save",
+                    lua.create_function(move |lua, ()| {
+                        let grant = Rc::new(Cell::new(true));
+                        let slot = storage(lua, file.clone(), grant.clone())?;
+                        let revoke = lua.create_function(move |_, ()| {
+                            grant.set(false);
+                            Ok(())
+                        })?;
+                        Ok((slot, revoke))
+                    })?,
+                )?;
+            }
+            let needs = |name: &str| manifest.required.iter().any(|s| s == name);
+            (needs("input.pointer"), needs("assets.images"))
+        }
+    };
+    globals.set("needs_pointer", pointer)?;
+    globals.set("needs_images", images)?;
+    let kui = lua.create_table()?;
+    kui.set("args", lua.create_table()?)?;
+    globals.set("kui", kui.clone())?;
+    if images {
+        let assets = source.clone();
         let fs = lua.create_table()?;
-        let root = dir.to_owned();
         fs.set(
             "try_read",
             lua.create_function(move |lua, name: String| {
-                let path = root
-                    .join(name)
-                    .canonicalize()
-                    .map_err(mlua::Error::external)?;
-                if !path.starts_with(&root) {
-                    return Err(mlua::Error::runtime("asset outside installed app"));
+                if !name.ends_with(".png") {
+                    return Err(mlua::Error::runtime("expected a bundled PNG"));
                 }
-                let bytes = std::fs::read(path).map_err(mlua::Error::external)?;
+                let bytes = assets.member(&name, 2 << 20)?;
                 Ok((true, lua.create_string(bytes)?))
             })?,
         )?;
         kui.set("fs", fs)?;
-        globals.set("kui", kui)?;
         kui_runner::image::install(lua)?;
-        globals.set("surface_stats", stats)?;
-        globals.set(
+    }
+    globals.set(
+        "start_guest",
+        lua.create_function(move |lua: &Lua, env: Table| {
+            lua.load(source.member("main.lua", 256 << 10)?)
+                .set_mode(mlua::chunk::ChunkMode::Text)
+                .set_environment(env)
+                .set_name("@surface/main.lua")
+                .exec()
+        })?,
+    )
+}
+
+pub(super) fn extension(id: &str, path: &Path, stats: bool) -> mlua::Result<LuaExtension> {
+    LuaExtension::from_source_with("surface", include_str!("surface.lua"), |lua| {
+        lua.globals().set("surface_stats", stats)?;
+        lua.globals().set(
             "can_restart",
             std::env::var_os("KUI_DEMO_RESTART").is_some(),
         )?;
-        let main = dir.join("main.lua");
-        globals.set(
-            "start_guest",
-            lua.create_function(move |lua: &Lua, env: Table| {
-                let (f, err) = kui_runner::loader::load_file(lua, &main, Some(env), false);
-                f.ok_or_else(|| mlua::Error::runtime(err.unwrap_or_default()))?
-                    .call::<()>(())
-            })?,
-        )
+        if let Err(err) = prepare(lua, path, id) {
+            eprintln!("kui surface: {err}");
+            lua.globals()
+                .set("unavailable", "Installed pack unavailable or incompatible")?;
+        }
+        Ok(())
     })
 }
