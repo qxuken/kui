@@ -14,11 +14,15 @@ path = "src/main.rs"
 
 [dependencies]
 kui-core.workspace = true
+kui-document = { path = "../kui-document" }
+winit.workspace = true
+pollster.workspace = true
+postcard = { version = "1", default-features = false }
 kui-native = { workspace = true, features = ["default"] }
 kui-lua.workspace = true
 kui-runner = { workspace = true, features = ["archive"] }
 kui-trace = { workspace = true, features = ["lua"] }
-mlua.workspace = true
+mlua = { workspace = true, features = ["serde"] }
 toml = "0.9"
 yaml-rust2 = "0.10"
 # Pin the minor: certificate pinning uses ureq's unversioned transport API.

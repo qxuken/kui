@@ -1,0 +1,135 @@
+//! The unchanged sample's actual producer, with a data-only viewer. No Lua
+//! runtime, graphics adapter or native event loop in this test process.
+use kui_document::{Kind, Node};
+use serde::Deserialize;
+use serde_json::json;
+use std::{
+    io::{BufRead, BufReader, Read, Write},
+    net::{SocketAddr, TcpStream},
+    path::Path,
+    process::{Child, Command, Stdio},
+    time::Duration,
+};
+
+struct Server(Child);
+impl Drop for Server {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+#[derive(Deserialize)]
+struct Snapshot {
+    session: u64,
+    id: u64,
+    ack: u64,
+    root: Node,
+}
+
+fn send(sock: &mut TcpStream, req: serde_json::Value) {
+    let msg = serde_json::to_vec(&req).unwrap();
+    sock.write_all(&(msg.len() as u32).to_le_bytes()).unwrap();
+    sock.write_all(&msg).unwrap();
+}
+fn receive(sock: &mut TcpStream) -> Snapshot {
+    let mut len = [0; 4];
+    sock.read_exact(&mut len).unwrap();
+    let mut frame = vec![0; u32::from_le_bytes(len) as usize];
+    sock.read_exact(&mut frame).unwrap();
+    let s: Snapshot =
+        serde_json::from_reader(flate2::read::ZlibDecoder::new(frame.as_slice())).unwrap();
+    send(sock, json!({"Applied":s.id}));
+    s
+}
+fn find<'a>(root: &'a Node, key: &str) -> Option<&'a Node> {
+    if root.props.get("key").and_then(|v| v.as_str()) == Some(key) {
+        return Some(root);
+    }
+    root.groups
+        .values()
+        .flatten()
+        .find_map(|child| find(child, key))
+}
+#[test]
+fn preferences_keeps_edits_across_connections_and_routes_only_current_actions() {
+    let tmp = tempfile::tempdir().unwrap();
+    let app = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../addons/kit/samples/preferences");
+    for file in ["main.lua", "view.lua", "settings.lua"] {
+        std::fs::copy(app.join(file), tmp.path().join(file)).unwrap();
+    }
+    let config = tmp.path().join("test.toml");
+    let mut sv = Server(
+        Command::new(env!("CARGO_BIN_EXE_kui"))
+            .args(["serve", "--mode", "document", "--listen", "127.0.0.1:0"])
+            .arg(tmp.path())
+            .args(["--", "--config"])
+            .arg(&config)
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
+    let lines = BufReader::new(sv.0.stderr.as_mut().unwrap()).lines();
+    let addr: SocketAddr = lines
+        .map(Result::unwrap)
+        .find_map(|line| {
+            line.split_once("kui connect ")
+                .and_then(|(_, arg)| arg.split_whitespace().next()?.parse().ok())
+        })
+        .unwrap();
+    let connect = || {
+        let mut sock = TcpStream::connect(addr).unwrap();
+        sock.set_read_timeout(Some(Duration::from_secs(8))).unwrap();
+        sock.write_all(b"KUI-DOC1").unwrap();
+        send(&mut sock, json!("Attach"));
+        let s = receive(&mut sock);
+        assert_eq!(s.id, 1);
+        (sock, s)
+    };
+    let (mut sock, first) = connect();
+    let toggle = find(&first.root, "open_at_login").unwrap();
+    let changed = !toggle.props["on"].as_bool().unwrap();
+    let act = toggle.events["toggle"].id;
+    send(
+        &mut sock,
+        json!({"Invoke":{"seq":1,"id":act,"stamp":1,"data":{"on":changed,"kind":"save"}}}),
+    );
+    let edited = receive(&mut sock);
+    assert_eq!(edited.ack, 1);
+    assert_eq!(
+        find(&edited.root, "open_at_login").unwrap().props["on"],
+        changed
+    );
+    assert!(find(&edited.root, "save").is_some());
+    assert!(!config.exists());
+    drop(sock);
+    let (mut sock, next) = connect();
+    assert_eq!(next.session, first.session);
+    assert_eq!(next.root, edited.root);
+    let q = find(&next.root, "query").unwrap();
+    assert_eq!(q.kind, Kind::Component("kit/search".into()));
+    let action = &q.events["change"];
+    assert!(action.binding.as_ref().unwrap().draft);
+    send(
+        &mut sock,
+        json!({"Invoke":{"seq":2,"id":action.id,"stamp":2,"data":{"text":"sync"}}}),
+    );
+    let results = receive(&mut sock);
+    assert_eq!(find(&results.root, "query").unwrap().props["value"], "sync");
+    assert!(find(&results.root, "content.search").is_some());
+    assert!(
+        !find(&results.root, "folder")
+            .unwrap()
+            .props
+            .contains_key("browse")
+    );
+    assert!(find(&results.root, "save").is_some());
+    let save = find(&results.root, "save").unwrap().events["press"].id;
+    send(
+        &mut sock,
+        json!({"Invoke":{"seq":3,"id":save,"stamp":3,"data":null}}),
+    );
+    let saved = receive(&mut sock);
+    assert!(find(&saved.root, "save").is_none());
+    assert!(config.is_file());
+}

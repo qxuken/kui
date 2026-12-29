@@ -1,0 +1,92 @@
+#!/usr/bin/env python3
+"""Compare remote Preferences sessions or run the Harbor console with --console."""
+
+import os
+from pathlib import Path
+import signal
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+
+ROOT = Path(__file__).resolve().parents[1]
+SAMPLES = ROOT / "addons/kit/samples"
+DEFAULTS = ["--latency", "100", "--jitter", "35", "--kbps", "256", "--offline", "8000"]
+
+
+def log(mode, stream):
+    for line in stream:
+        print(f"[{mode}] {line}", end="", flush=True)
+
+
+def main():
+    flags = sys.argv[1:]
+    if "--help" in flags or "-h" in flags:
+        print(__doc__)
+        print("Pass kui connect options to both viewers. Defaults:", *DEFAULTS)
+        return
+    if "--mode" in flags:
+        raise SystemExit("The launcher chooses the mode. Use --console for Harbor.")
+    console = "--console" in flags
+    if console:
+        flags.remove("--console")
+        flags = ["--size", "1060x790", "--latency", "350", "--offline", "12000", *flags]
+    subprocess.run(["cargo", "build", "--locked", "--release", "-p", "kui-cli"],
+                   cwd=ROOT, check=True)
+    target = ROOT / os.environ.get("CARGO_TARGET_DIR", "target")
+    kui = target / "release" / ("kui.exe" if os.name == "nt" else "kui")
+    children = []
+
+    def start(*args):
+        child = subprocess.Popen([kui, *args], cwd=ROOT, text=True, stderr=subprocess.PIPE)
+        children.append(child)
+        return child
+
+    with tempfile.TemporaryDirectory(prefix="kui-compare-") as directory:
+        try:
+            servers, viewers = [], []
+            for mode in (("document",) if console else ("quads", "document")):
+                if console:
+                    app, args = SAMPLES / "server-console", [directory]
+                else:
+                    config = Path(directory) / mode / "tidewater.toml"
+                    config.parent.mkdir()
+                    app, args = SAMPLES / "preferences", ["--config", config]
+                server = start("serve", app, "--mode", mode, "--listen",
+                               "127.0.0.1:0", "--", *args)
+                servers.append(server)
+                for line in server.stderr:
+                    print(f"[{mode}] {line}", end="", flush=True)
+                    if "Open with kui connect " in line:
+                        addr = line.split("Open with kui connect ")[1].split()[0]
+                        break
+                else:
+                    raise SystemExit(f"{mode} server exited before listening")
+                viewer = start("connect", addr, "--mode", mode, *DEFAULTS, *flags)
+                viewers.append(viewer)
+                for child in (server, viewer):
+                    threading.Thread(target=log, args=(mode, child.stderr), daemon=True).start()
+            print("F3 cycles profiles. F4 cuts the socket. F5 toggles prediction in document mode. "
+                  "Close all viewers or press Ctrl+C to stop.", flush=True)
+            while any(v.poll() is None for v in viewers):
+                if any(s.poll() is not None for s in servers) or any(v.poll() for v in viewers):
+                    raise SystemExit("A comparison process exited unexpectedly.")
+                time.sleep(0.25)
+        finally:
+            for child in reversed(children):
+                if child.poll() is None:
+                    child.terminate()
+                try:
+                    child.wait(timeout=3)
+                except subprocess.TimeoutExpired:
+                    child.kill()
+                    child.wait()
+
+
+if __name__ == "__main__":
+    signal.signal(signal.SIGTERM, signal.default_int_handler)
+    try:
+        main()
+    except KeyboardInterrupt:
+        pass

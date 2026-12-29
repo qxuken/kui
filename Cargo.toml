@@ -4,6 +4,7 @@ exclude = ["third_party/winit", "third_party/accesskit"]
 members = [
     "xtask",
     "crates/kui-value",
+    "crates/kui-document",
     "crates/kui-channel",
     "crates/kui-core",
     "crates/kui-derive",

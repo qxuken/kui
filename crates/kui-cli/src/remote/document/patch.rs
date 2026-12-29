@@ -1,0 +1,188 @@
+//! Opt-in deltas for ordered document streams. Always start with a full
+//! snapshot. Patches refer to the preceding published revision, never to
+//! client-side drafts or a frame skipped by the host's credit limit.
+use super::{MAX_DOCUMENT, Snapshot, invalid};
+use kui_document::Node;
+use serde::{Deserialize, Serialize};
+use std::io;
+
+#[derive(Serialize, Deserialize)]
+#[serde(untagged)]
+pub(super) enum Body {
+    Full(Node),
+    Delta { base: u64, edit: Edit },
+}
+
+#[derive(Serialize, Deserialize)]
+pub(super) enum Edit {
+    Replace(Node),
+    Children(Vec<(usize, Edit)>),
+    // A rolling log adds one row at the front and may expire its oldest.
+    Prepend { row: Node, trim: bool },
+}
+
+impl Edit {
+    fn between(old: &Node, new: &Node) -> Self {
+        if old.kind == new.kind
+            && old.props == new.props
+            && old.events == new.events
+            && old.groups.len() == 1
+            && new.groups.len() == 1
+            && let (Some(a), Some(b)) = (old.groups.get(""), new.groups.get(""))
+        {
+            if let Some((row, rest)) = b.split_first()
+                && (b.len() == a.len() || rest.len() == a.len())
+                && a.starts_with(rest)
+                && !rest.is_empty()
+            {
+                return Self::Prepend {
+                    row: row.clone(),
+                    trim: a.len() == b.len(),
+                };
+            }
+            if a.len() == b.len() {
+                return Self::Children(
+                    a.iter()
+                        .zip(b)
+                        .enumerate()
+                        .filter(|(_, (before, after))| before != after)
+                        .map(|(i, (before, after))| (i, Self::between(before, after)))
+                        .collect(),
+                );
+            }
+        }
+        Self::Replace(new.clone())
+    }
+
+    fn apply(self, target: &mut Node) -> io::Result<()> {
+        match self {
+            Self::Replace(n) => *target = n,
+            Self::Children(changes) => {
+                let rows = target
+                    .groups
+                    .get_mut("")
+                    .ok_or_else(|| invalid("missing children"))?;
+                for (index, edit) in changes {
+                    edit.apply(
+                        rows.get_mut(index)
+                            .ok_or_else(|| invalid("missing child"))?,
+                    )?;
+                }
+            }
+            Self::Prepend { row, trim } => {
+                let rows = target
+                    .groups
+                    .get_mut("")
+                    .ok_or_else(|| invalid("missing list"))?;
+                if trim {
+                    rows.pop().ok_or_else(|| invalid("empty list"))?;
+                }
+                rows.insert(0, row);
+            }
+        }
+        Ok(())
+    }
+}
+
+impl Body {
+    pub(super) fn next(previous: Option<&Node>, root: &Node, base: u64) -> Self {
+        match previous {
+            None => Self::Full(root.clone()),
+            Some(old) => Self::Delta {
+                base,
+                edit: Edit::between(old, root),
+            },
+        }
+    }
+}
+
+impl Snapshot<Body> {
+    fn expand(self, previous: Option<Snapshot>) -> io::Result<Snapshot> {
+        let root = match self.root {
+            Body::Full(root) => root,
+            Body::Delta { base, edit } => {
+                let old = previous
+                    .filter(|p| p.id == base && p.session == self.session)
+                    .ok_or_else(|| invalid("wrong patch base"))?;
+                let mut root = old.root;
+                edit.apply(&mut root)?;
+                if serde_json::to_vec(&root).map_err(invalid)?.len() > MAX_DOCUMENT {
+                    return Err(invalid("expanded document too large"));
+                }
+                root
+            }
+        };
+        Ok(Snapshot {
+            session: self.session,
+            id: self.id,
+            ack: self.ack,
+            stamp: self.stamp,
+            root,
+        })
+    }
+}
+
+// One base per socket, owned by its decoder thread. The UI only sees
+// complete authoritative documents after the simulated network delay.
+pub(super) fn decoder() -> impl FnMut(&[u8]) -> io::Result<Snapshot> {
+    let mut previous = None;
+    move |bytes| {
+        let frame = Snapshot::<Body>::decode(bytes)?.expand(previous.take())?;
+        previous = Some(frame.clone());
+        Ok(frame)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn rolling_log_survives_wire_round_trip_and_requires_its_base() {
+        let log = |values: &[u32]| -> Node {
+            let rows: Vec<_> = values
+                .iter()
+                .map(|v| json!({"kind":"Text","props":{"value":v}}))
+                .collect();
+            serde_json::from_value(json!({"kind":"Column","groups":{"":rows}})).unwrap()
+        };
+        let mut read = decoder();
+        let mut previous = None;
+        for (base, rows) in [
+            (0, vec![1]),
+            (1, vec![2, 1]),
+            (2, vec![3, 2]),
+            (3, vec![3, 4]),
+            (4, vec![]),
+        ] {
+            let root = log(&rows);
+            let body = Body::next(previous.as_ref(), &root, base);
+            if base == 1 || base == 2 {
+                assert!(matches!(
+                    body,
+                    Body::Delta {
+                        edit: Edit::Prepend { .. },
+                        ..
+                    }
+                ));
+            }
+            let packet = Snapshot {
+                session: 7,
+                id: base + 1,
+                ack: base,
+                stamp: 0,
+                root: body,
+            }
+            .encode()
+            .unwrap();
+            let rebuilt = read(&packet[4..]).unwrap();
+            assert_eq!(rebuilt.root, root);
+            assert_eq!(rebuilt.ack, base);
+            if base > 0 {
+                assert!(decoder()(&packet[4..]).is_err());
+            }
+            previous = Some(root);
+        }
+    }
+}

@@ -1,0 +1,580 @@
+use super::{
+    DEFAULT_ADDR, HELP, Input, Request, Viewport, WINDOW, address,
+    link::{self, Event, Lane, Link, Profile},
+    scene::{Frame, Scene},
+};
+use kui_native::{KeyCode, KeyMods, RenderError, Renderer, wgpu};
+use std::{
+    collections::VecDeque,
+    net::SocketAddr,
+    sync::Arc,
+    time::{Duration, Instant},
+};
+use winit::{
+    application::ApplicationHandler,
+    dpi::{LogicalPosition, LogicalSize},
+    event::{ElementState, Ime, MouseButton, MouseScrollDelta, TouchPhase, WindowEvent},
+    event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy},
+    keyboard::{Key, NamedKey},
+    window::{CursorIcon, Window, WindowId},
+};
+
+pub(super) struct Options {
+    pub mode: super::Mode,
+    pub addr: SocketAddr,
+    pub size: (u32, u32),
+    pub profile: Profile,
+    pub offline: Duration,
+    pub disconnect_after: Option<Duration>,
+    pub stats: bool,
+}
+fn parse(args: &[String]) -> Result<Options, String> {
+    let mut options = Options {
+        mode: super::Mode::Quads,
+        addr: DEFAULT_ADDR,
+        size: (1040, 760),
+        profile: Profile::default(),
+        offline: Duration::from_secs(3),
+        disconnect_after: None,
+        stats: false,
+    };
+    let mut has_addr = false;
+    let mut iter = args.iter();
+    while let Some(flag) = iter.next() {
+        let mut value = || {
+            iter.next()
+                .ok_or_else(|| format!("{flag} requires a value"))
+        };
+        let mut number = |max| {
+            value()?
+                .parse::<u64>()
+                .ok()
+                .filter(|n| *n <= max)
+                .ok_or_else(|| format!("{flag} expects 0..={max}"))
+        };
+        match flag.as_str() {
+            "--mode" => options.mode = value()?.parse()?,
+            "--size" => {
+                let (w, h) = value()?.split_once('x').ok_or("--size expects WxH")?;
+                let dim = |s: &str| {
+                    s.parse::<u32>()
+                        .ok()
+                        .filter(|n| (1..=8192).contains(n))
+                        .ok_or("invalid size")
+                };
+                options.size = (dim(w)?, dim(h)?);
+            }
+            "--latency" => options.profile.latency = number(2000)?,
+            "--jitter" => options.profile.jitter = number(1000)?,
+            "--kbps" => options.profile.kbps = number(10_000_000)?,
+            "--offline" => options.offline = Duration::from_millis(number(600_000)?),
+            "--disconnect-after" => {
+                options.disconnect_after = Some(Duration::from_millis(number(86_400_000)?))
+            }
+            "--stats" => options.stats = true,
+            s if !s.starts_with('-') && !has_addr => {
+                options.addr = address(s)?;
+                if options.addr.port() == 0 {
+                    return Err("connect needs a nonzero port".into());
+                }
+                has_addr = true;
+            }
+            _ => return Err(format!("unexpected argument {flag}\n{HELP}")),
+        }
+    }
+    Ok(options)
+}
+
+pub fn connect(args: &[String]) -> Result<i32, String> {
+    let options = parse(args)?;
+    if options.mode == super::Mode::Document {
+        return super::document::connect(options);
+    }
+    let event_loop = EventLoop::<Event>::with_user_event()
+        .build()
+        .map_err(|e| e.to_string())?;
+    let now = Instant::now();
+    let mut client = Client {
+        options,
+        proxy: event_loop.create_proxy(),
+        window: None,
+        renderer: None,
+        net: None,
+        generation: 1,
+        retry: Some(now),
+        cut: None,
+        redraw_at: None,
+        covered: false,
+        down: Lane::default(),
+        pending: VecDeque::new(),
+        scene: Scene::default(),
+        current: None,
+        presented_layout: 0,
+        ready: false,
+        started: now,
+        stamp: 0,
+        feedback: 0,
+        last_click: None,
+        last_scroll: None,
+        cursor: (0., 0.),
+        mods: KeyMods::NONE,
+        fail: None,
+        bytes: 0,
+    };
+    eprintln!("kui connect: F1/F2 latency, F3 link profile, F4 disconnect (or Ctrl+1..4)");
+    event_loop.run_app(&mut client).map_err(|e| e.to_string())?;
+    client.fail.map_or(Ok(0), Err)
+}
+
+struct Client {
+    options: Options,
+    proxy: EventLoopProxy<Event>,
+    window: Option<Arc<Window>>,
+    renderer: Option<Renderer>,
+    net: Option<Link>,
+    generation: u64,
+    retry: Option<Instant>,
+    cut: Option<Instant>,
+    redraw_at: Option<Instant>,
+    covered: bool,
+    down: Lane,
+    pending: VecDeque<(Instant, usize, Box<Frame>)>,
+    scene: Scene,
+    current: Option<Viewport>,
+    presented_layout: u64,
+    ready: bool,
+    started: Instant,
+    stamp: u64,
+    feedback: u64,
+    last_click: Option<(Instant, (f32, f32), u8)>,
+    last_scroll: Option<Instant>,
+    cursor: (f32, f32),
+    mods: KeyMods,
+    fail: Option<String>,
+    bytes: usize,
+}
+
+impl Client {
+    fn view(&self) -> Viewport {
+        let window = self.window.as_ref().unwrap();
+        let size = window.inner_size();
+        Viewport {
+            width: size.width.max(1),
+            height: size.height.max(1),
+            scale: window.scale_factor() as f32,
+        }
+    }
+
+    fn status(&self) {
+        let Some(window) = &self.window else { return };
+        let p = self.options.profile;
+        let state = if self.ready {
+            "Live"
+        } else if self.retry.is_some() {
+            "Offline · retrying"
+        } else {
+            "Connecting"
+        };
+        let rate = if p.kbps == 0 {
+            "uncapped".to_string()
+        } else {
+            format!("{} kbps", p.kbps)
+        };
+        let feedback = if self.feedback > 0 {
+            format!(" · input {} ms", self.feedback)
+        } else {
+            String::new()
+        };
+        window.set_title(&format!("Kui quads   /   {state}   ·   {} ± {} ms each way   ·   {rate}{feedback}   ·   F3 profile   F4 cut",p.latency,p.jitter));
+    }
+
+    fn detach(&mut self, delay: Duration) {
+        self.generation += 1;
+        self.net = None;
+        self.pending.clear();
+        self.down = Lane::default();
+        self.current = None;
+        self.ready = false;
+        self.last_click = None;
+        self.last_scroll = None;
+        self.mods = KeyMods::NONE;
+        self.stamp = 0;
+        self.feedback = 0;
+        self.retry = Some(Instant::now() + delay);
+        self.status();
+    }
+
+    fn send(&mut self, input: Input) {
+        if !self.ready && !matches!(input, Input::Resize(_) | Input::Applied(_)) {
+            return;
+        }
+        let stamp = self.started.elapsed().as_micros() as u64;
+        if let Some(net) = &mut self.net
+            && let Err(e) = net.send(Request { stamp, input }, self.options.profile)
+        {
+            eprintln!("kui connect: {e}");
+            self.detach(Duration::from_millis(500));
+        }
+    }
+
+    fn control(&mut self, n: u8) {
+        let p = &mut self.options.profile;
+        match n {
+            1..=3 => p.adjust(n),
+            4 => {
+                eprintln!(
+                    "kui connect: cutting connection for {:?}",
+                    self.options.offline
+                );
+                self.detach(self.options.offline);
+                return;
+            }
+            _ => return,
+        }
+        eprintln!("kui connect: {p:?}");
+        self.status();
+    }
+
+    fn apply(&mut self, frame: Frame, bytes: usize) -> Result<(), String> {
+        let id = frame.id;
+        let view = frame.view;
+        let cursor = match frame.cursor.as_str() {
+            "text" => CursorIcon::Text,
+            "pointer" => CursorIcon::Pointer,
+            "grab" => CursorIcon::Grab,
+            "grabbing" => CursorIcon::Grabbing,
+            "notAllowed" => CursorIcon::NotAllowed,
+            "ewResize" => CursorIcon::EwResize,
+            "nsResize" => CursorIcon::NsResize,
+            "nwseResize" => CursorIcon::NwseResize,
+            "neswResize" => CursorIcon::NeswResize,
+            _ => CursorIcon::Default,
+        };
+        let ime = frame.ime;
+        let [r, g, b, a] = frame.background;
+        let stamp = frame.stamp;
+        if id == 1 {
+            // Forget all per-device identities across server restarts.
+            self.renderer
+                .as_mut()
+                .unwrap()
+                .trim_capture_cache(&Default::default());
+            self.scene = Scene::default();
+        }
+        self.scene.apply(frame).map_err(|e| e.to_string())?;
+        self.renderer.as_mut().unwrap().clear_color = wgpu::Color {
+            r: r.into(),
+            g: g.into(),
+            b: b.into(),
+            a: a.into(),
+        };
+        self.current = Some(view);
+        let w = self.window.as_ref().unwrap();
+        w.set_cursor(cursor);
+        w.set_ime_allowed(ime.is_some());
+        if let Some([x, y, width, height]) = ime {
+            w.set_ime_cursor_area(LogicalPosition::new(x, y), LogicalSize::new(width, height));
+        }
+        if stamp > self.stamp {
+            self.feedback =
+                (self.started.elapsed().as_micros() as u64).saturating_sub(stamp) / 1000;
+            self.stamp = stamp;
+        }
+        self.bytes += bytes;
+        if id == 1 || self.options.stats {
+            eprintln!(
+                "kui connect: stream {} frame {id}, {} quads, {bytes} B, {} B total, input→frame {} ms",
+                self.generation,
+                self.scene.list.quads.len(),
+                self.bytes,
+                self.feedback
+            );
+        }
+        w.request_redraw();
+        self.send(Input::Applied(id));
+        Ok(())
+    }
+
+    fn draw(&mut self) -> Result<(), String> {
+        self.redraw_at = None;
+        if self.scene.id == 0 || self.covered {
+            return Ok(());
+        }
+        let view = self.view();
+        let r = self.renderer.as_mut().unwrap();
+        let scene = &mut self.scene;
+        r.trim_capture_cache(&scene.list);
+        match r.render(&scene.list, &mut scene.atlas) {
+            Ok(_) => {
+                self.presented_layout = scene.layout;
+                if self.current == Some(view) && self.net.is_some() && !self.ready {
+                    self.ready = true;
+                    if let Some(delay) = self.options.disconnect_after.take() {
+                        self.cut = Some(Instant::now() + delay)
+                    }
+                    self.send(Input::Move(self.cursor.0, self.cursor.1));
+                }
+                self.status();
+            }
+            Err(RenderError::Skip) => {
+                // A hidden surface or a timeout can skip presentation.
+                // Resizing and immediately requesting another frame spins.
+                self.redraw_at = Some(Instant::now() + Duration::from_millis(100));
+            }
+            Err(RenderError::Reconfigure) => {
+                r.resize(view.width, view.height);
+                self.window.as_ref().unwrap().request_redraw();
+            }
+            Err(e) => return Err(e.to_string()),
+        }
+        Ok(())
+    }
+
+    fn key(&mut self, event: winit::event::KeyEvent) {
+        let down = event.state == ElementState::Pressed;
+        let shortcut = match &event.logical_key {
+            Key::Named(NamedKey::F1) => Some(1),
+            Key::Named(NamedKey::F2) => Some(2),
+            Key::Named(NamedKey::F3) => Some(3),
+            Key::Named(NamedKey::F4) => Some(4),
+            Key::Character(c) if self.mods.ctrl => {
+                c.parse::<u8>().ok().filter(|n| (1..=4).contains(n))
+            }
+            _ => None,
+        };
+        if let Some(n) = shortcut {
+            if down && !event.repeat {
+                self.control(n)
+            }
+            return;
+        }
+        let code = match event.logical_key {
+            Key::Character(c) => match c.chars().next() {
+                Some(c) => KeyCode::Char(c),
+                None => return,
+            },
+            Key::Named(n) => match n {
+                NamedKey::Space => KeyCode::Space,
+                NamedKey::ArrowLeft => KeyCode::Left,
+                NamedKey::ArrowRight => KeyCode::Right,
+                NamedKey::ArrowUp => KeyCode::Up,
+                NamedKey::ArrowDown => KeyCode::Down,
+                NamedKey::Home => KeyCode::Home,
+                NamedKey::End => KeyCode::End,
+                NamedKey::PageUp => KeyCode::PageUp,
+                NamedKey::PageDown => KeyCode::PageDown,
+                NamedKey::Backspace => KeyCode::Backspace,
+                NamedKey::Delete => KeyCode::Delete,
+                NamedKey::Enter => KeyCode::Enter,
+                NamedKey::Tab => KeyCode::Tab,
+                NamedKey::Escape => KeyCode::Escape,
+                _ => return,
+            },
+            _ => return,
+        };
+        let text = if down
+            && matches!(code, KeyCode::Char(_) | KeyCode::Space)
+            && !self.mods.ctrl
+            && !self.mods.super_key
+        {
+            event.text.map(|s| s.to_string()).unwrap_or_default()
+        } else {
+            String::new()
+        };
+        self.send(Input::Key {
+            name: code.name(),
+            text,
+            down,
+            repeat: event.repeat,
+            mods: self.mods.bits(),
+        });
+    }
+}
+
+impl ApplicationHandler<Event> for Client {
+    fn resumed(&mut self, el: &ActiveEventLoop) {
+        if self.window.is_some() {
+            return;
+        }
+        let (width, height) = self.options.size;
+        let attrs = Window::default_attributes()
+            .with_title("Kui · Connecting")
+            .with_inner_size(LogicalSize::new(width, height));
+        let window = match el.create_window(attrs) {
+            Ok(w) => Arc::new(w),
+            Err(e) => {
+                self.fail = Some(e.to_string());
+                el.exit();
+                return;
+            }
+        };
+        let size = window.inner_size();
+        match pollster::block_on(Renderer::new(window.clone(), size.width, size.height)) {
+            Ok(r) => self.renderer = Some(r),
+            Err(e) => {
+                self.fail = Some(e.to_string());
+                el.exit();
+                return;
+            }
+        }
+        self.window = Some(window);
+    }
+
+    fn user_event(&mut self, _el: &ActiveEventLoop, event: Event) {
+        match event {
+            Event::Connected(g, net) if g == self.generation => {
+                self.net = Some(net);
+                self.send(Input::Resize(self.view()));
+            }
+            Event::Closed(g, reason) if g == self.generation => {
+                eprintln!("kui connect: {reason}, retrying");
+                self.detach(Duration::from_secs(1));
+            }
+            Event::Frame(g, at, bytes, frame) if g == self.generation => {
+                if self.pending.len() >= WINDOW as usize {
+                    self.detach(Duration::from_secs(1));
+                    return;
+                }
+                let due = self.down.due(at, bytes, self.options.profile);
+                self.pending.push_back((due, bytes, frame));
+            }
+            _ => {}
+        }
+    }
+
+    fn about_to_wait(&mut self, el: &ActiveEventLoop) {
+        if self.window.is_none() {
+            return;
+        }
+        let now = Instant::now();
+        if self.cut.is_some_and(|t| t <= now) {
+            self.cut = None;
+            self.control(4);
+        }
+        if self.retry.is_some_and(|t| t <= now) {
+            self.retry = None;
+            self.status();
+            link::open(self.options.addr, self.generation, self.proxy.clone());
+        }
+        while self.pending.front().is_some_and(|(due, ..)| *due <= now) {
+            let (_, bytes, frame) = self.pending.pop_front().unwrap();
+            if let Err(e) = self.apply(*frame, bytes) {
+                eprintln!("kui connect: {e}, resetting drawing");
+                self.detach(Duration::from_secs(1));
+            }
+        }
+        if self.redraw_at.is_some_and(|at| at <= now) {
+            self.redraw_at = None;
+            self.window.as_ref().unwrap().request_redraw();
+        }
+        let due = [
+            self.retry,
+            self.cut,
+            self.redraw_at,
+            self.pending.front().map(|p| p.0),
+        ]
+        .into_iter()
+        .flatten()
+        .min();
+        el.set_control_flow(due.map_or(ControlFlow::Wait, ControlFlow::WaitUntil));
+    }
+
+    fn window_event(&mut self, el: &ActiveEventLoop, _id: WindowId, event: WindowEvent) {
+        let scale = self.view().scale;
+        match event {
+            WindowEvent::CloseRequested => el.exit(),
+            WindowEvent::Occluded(covered) => {
+                self.covered = covered;
+                if !covered {
+                    self.window.as_ref().unwrap().request_redraw();
+                }
+            }
+            WindowEvent::RedrawRequested => {
+                if let Err(e) = self.draw() {
+                    self.fail = Some(e);
+                    el.exit()
+                }
+            }
+            WindowEvent::Resized(_) | WindowEvent::ScaleFactorChanged { .. } => {
+                let view = self.view();
+                self.renderer
+                    .as_mut()
+                    .unwrap()
+                    .resize(view.width, view.height);
+                self.ready = false;
+                self.send(Input::Resize(view));
+            }
+            WindowEvent::Focused(f) => self.send(Input::Focus(f)),
+            WindowEvent::CursorMoved { position, .. } => {
+                let (x, y) = (position.x as f32 / scale, position.y as f32 / scale);
+                self.cursor = (x, y);
+                self.send(Input::Move(x, y));
+            }
+            WindowEvent::CursorLeft { .. } => self.send(Input::Leave),
+            WindowEvent::MouseInput { state, button, .. } => {
+                let button = match button {
+                    MouseButton::Left => 0,
+                    MouseButton::Right => 1,
+                    MouseButton::Middle => 2,
+                    _ => return,
+                };
+                let down = state == ElementState::Pressed;
+                let now = Instant::now();
+                let (x, y) = self.cursor;
+                let clicks = match self.last_click {
+                    Some((at, (a, b), n))
+                        if now - at < Duration::from_millis(400)
+                            && (x - a).abs() < 4.
+                            && (y - b).abs() < 4. =>
+                    {
+                        n % 3 + 1
+                    }
+                    _ => 1,
+                };
+                if down {
+                    self.last_click = Some((now, self.cursor, clicks))
+                }
+                self.send(Input::Button {
+                    layout: self.presented_layout,
+                    button,
+                    down,
+                    clicks,
+                });
+            }
+            WindowEvent::MouseWheel { delta, phase, .. } => {
+                let (x, y, lines) = match delta {
+                    MouseScrollDelta::LineDelta(x, y) => (x, y, true),
+                    MouseScrollDelta::PixelDelta(p) => {
+                        (p.x as f32 / scale, p.y as f32 / scale, false)
+                    }
+                };
+                let now = Instant::now();
+                let begins = phase == TouchPhase::Started
+                    || self
+                        .last_scroll
+                        .is_none_or(|at| now - at > Duration::from_millis(200));
+                self.last_scroll = Some(now);
+                self.send(Input::Scroll {
+                    x,
+                    y,
+                    lines,
+                    begins,
+                });
+            }
+            WindowEvent::ModifiersChanged(m) => {
+                let s = m.state();
+                self.mods = KeyMods {
+                    shift: s.shift_key(),
+                    alt: s.alt_key(),
+                    ctrl: s.control_key(),
+                    super_key: s.super_key(),
+                };
+                self.send(Input::Modifiers(self.mods.bits()));
+            }
+            WindowEvent::KeyboardInput { event, .. } => self.key(event),
+            WindowEvent::Ime(Ime::Preedit(s, c)) => self.send(Input::Preedit(s, c)),
+            WindowEvent::Ime(Ime::Commit(s)) => self.send(Input::Commit(s)),
+            _ => {}
+        }
+    }
+}

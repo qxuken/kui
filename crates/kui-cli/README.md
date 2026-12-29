@@ -61,6 +61,8 @@ end
 | Command | What |
 | --- | --- |
 | `kui run [path]` | Runs the app at `path`: a `.lua` or `.tl` file, or a folder (its `kui.config.lua` names the entry, else `main.lua`, `main.tl`, `app.lua`). `kui <path>` is the same. |
+| `kui serve [path]` | Runs one headless app for a [native remote window](#native-remote-window). |
+| `kui connect [IP:PORT]` | Opens a native viewer with optional network simulation. |
 | `kui play [topic]` | Opens the built-in Kit gallery, with live components, source, guides, themes and an editable layout playground. Try `kui play minColumn` or `kui play kit.table`. Run options apply. |
 | `--watch` | Reloads when the app's files change, keeping `model`; a load that fails keeps the old code and shows the error over the window. |
 | `--headless` | No window: a server, a script, a test. |
@@ -93,6 +95,114 @@ When saving or replaying a frame in `kui test`, the runner allows 64 MiB
 of uncompressed drawing metadata and a separate 64 MiB of uncompressed
 sprite geometry. Draws that use identical sprite data count only once
 toward the geometry limit.
+
+## Native remote window
+
+This prototype uses a single viewer and unencrypted, unauthenticated TCP on
+loopback. Use matching builds on a trusted machine with an app you trust.
+Anyone who can reach the port can operate the app.
+
+### Try optimistic settings
+
+Run `python3 scripts/compare-remote.py --console` to open the
+[Harbor prototype](../../addons/kit/samples/server-console) with a
+temporary server workspace, live log and read-only file browser.
+Open `config/monitor.toml` and change a setting. F5 switches between
+immediate local feedback and waiting for confirmation. Try a batch
+size of 8 for a rejection or press F4 to edit offline for 12 seconds.
+
+### Compare document and quads
+
+From the repository root, run the [comparison launcher](../../scripts/compare-remote.py).
+
+```sh
+python3 scripts/compare-remote.py --stats
+```
+
+It builds the release CLI and opens two independent copies of Preferences
+on separate loopback ports. Both start at 100 ± 35 ms each way and 256 kbps.
+F4 disconnects the active window for eight seconds. Close both windows or
+press Ctrl+C in the launcher's terminal to stop the pair and remove their
+temporary settings files. Pass viewer flags to change both profiles.
+
+Try typing `sync`, resizing and scrolling in each window. Press F4, select
+the search text and type `proxy`. The document viewer shows an amber offline
+notice with a count of local drafts. Check the title bar for pending edits
+and the active profile. F3 changes only the focused viewer.
+
+| Mode | Runs in the viewer | During an outage |
+| --- | --- | --- |
+| `--mode quads` (default) | Draw the server's display list, glyphs, images and shaders | Keep the last frame and gate input |
+| `--mode document` | Run local Core and bundled Kit on data-only declarations, lay out the window, route input and apply bindings | Resize, scroll cached content, hover, select and edit text. Server actions wait for connectivity and must be triggered again. |
+
+In document mode, the server owns search results, validation, navigation
+and saves. The viewer shows the latest local draft while waiting. Reconnect
+resends the latest pending text for fields still mounted in the same session
+if the server value still matches the base or last sent edit. Conflicts use
+the server value. Drafts live only in the viewer process. A new app session
+or a removed field drops its draft. If a draft cannot be restored, the
+viewer shows a warning for eight seconds and logs the reason.
+
+The [document prototype](../kui-document) supports the Preferences subset of
+Kit and ordinary rows, columns, text and menu bars. The Sync folder field
+allows typing a host path. Its Choose button is omitted until a picker can
+specify which machine owns the directory. The viewer loads no Lua source or
+bytecode from the server. Both sides use their installed runtimes.
+
+### Run one mode
+
+From the repository root, start the existing Kit Preferences sample with a
+temporary settings file so you can try saving changes safely.
+
+```sh
+cargo build --locked -p kui-cli
+target/debug/kui serve addons/kit/samples/preferences -- --config "$(mktemp -d)/tidewater.toml"
+```
+
+In a second terminal at the same root, open the viewer.
+
+```sh
+target/debug/kui connect --stats
+```
+
+For document mode, add `--mode document` to both commands, before the
+server's `--` separator. Match the ports and modes on both sides.
+
+Change a toggle, leave it unsaved, type `sync` in search, then scroll.
+Try the same actions on each profile. Cut the connection while dragging a
+slider. In quads mode the window keeps the last frame and ignores app input until a fresh
+frame arrives. The server cancels pointer capture and keeps changes it has
+already processed. Check that your pending change and search are still there.
+
+| Viewer key | Effect |
+| --- | --- |
+| F1 / F2 | Decrease / increase one-way latency by 25 ms. |
+| F3 | Cycle through local, 40 ± 10 ms at 5,000 kbps, and 100 ± 35 ms at 256 kbps. |
+| F4 | Close the socket, wait three seconds by default, then reconnect. |
+| F5 / Ctrl+5 | In document mode, toggle prediction for switches and value controls. Text editing and split drags stay local. |
+
+Ctrl+1 through Ctrl+4 do the same. For a repeatable test, close the viewer,
+leave `serve` running and launch this viewer instead.
+
+```sh
+target/debug/kui connect --stats --latency 100 --jitter 35 --kbps 256 \
+  --disconnect-after 5000 --offline 2000
+```
+
+The timer starts when the first frame is shown or document installed and cuts the connection once.
+The simulator schedules ordered messages in both directions. Latency and
+jitter are in milliseconds each way. Bandwidth is in kilobits per second per
+direction, with zero for unlimited. It models queueing and outages, without
+packet-level loss or retransmission. Quads mode reports the age of the latest
+echoed input when a frame is applied. Document mode reports the time from
+sending a semantic action to applying the server response. Neither measures
+local input-to-screen latency.
+
+When started separately, closing the viewer leaves the session running. Stop `serve` with Ctrl+C to
+end it. Restarting the server loses unsaved state. Quads mode supports
+one window, a headless clipboard and no sprite batches. For another port,
+pass `--listen 127.0.0.1:7879` to `serve` and `127.0.0.1:7879` to `connect`.
+Run `kui connect --help` for the remaining options.
 
 ## App subcommands
 

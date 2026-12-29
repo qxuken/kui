@@ -1,0 +1,589 @@
+use super::super::{
+    WINDOW,
+    client::Options,
+    invalid,
+    link::{self, Event, Lane, Link},
+};
+use super::{Request, Snapshot, VERSION, supported};
+use kui_core::{Align, Color, Extensions, Fill, FloatConfig, Live, NodeSpec, OriginId, TextStyle};
+use kui_document::{Action, ActionId, Kind, LocalState, Node};
+use kui_lua::LuaExtension;
+use kui_native::{App, InputEvent, KeyCode, Ui, Waker};
+use mlua::{Lua, LuaSerdeExt, Table};
+use serde_json::{Value, json};
+use std::{
+    collections::{BTreeMap, VecDeque},
+    io,
+    sync::mpsc::{self, Receiver, SyncSender},
+    time::{Duration, Instant},
+};
+
+/// Materialize an allow-listed document using the same local builders as
+/// native apps. No received bytes are loaded as a Lua chunk.
+#[derive(Default)]
+struct Mount {
+    actions: BTreeMap<ActionId, Action>,
+    values: BTreeMap<ActionId, Value>,
+    targets: BTreeMap<ActionId, Table>,
+}
+impl Mount {
+    fn node(&mut self, lua: &Lua, n: &Node, online: bool) -> mlua::Result<Table> {
+        let t = lua.create_table()?;
+        let name = match &n.kind {
+            Kind::Column => "column",
+            Kind::Row => "row",
+            Kind::Text => "text",
+            Kind::MenuBar => "menu_bar",
+            Kind::Component(s) if supported(s) => {
+                t.set("name", s.as_str())?;
+                "component"
+            }
+            _ => return Err(mlua::Error::runtime("unsupported document component")),
+        };
+        t.set("type", name)?;
+        let (props, children) = if name == "component" {
+            let p = lua.create_table()?;
+            t.set("props", p.clone())?;
+            let c = lua.create_table()?;
+            if !n.groups.is_empty() {
+                t.set("children", c.clone())?;
+            }
+            (p, c)
+        } else {
+            (t.clone(), t.clone())
+        };
+        for (key, v) in &n.props {
+            if key.starts_with("on_")
+                || matches!(
+                    key.as_str(),
+                    "browse" | "type" | "children" | "props" | "name" | "window_title"
+                )
+            {
+                return Err(mlua::Error::runtime("reserved document property"));
+            }
+            props.set(key.as_str(), lua.to_value(v)?)?;
+        }
+        for (event, action) in &n.events {
+            if self.actions.insert(action.id, action.clone()).is_some() {
+                return Err(mlua::Error::runtime("duplicate action"));
+            }
+            if let Some(b) = &action.binding {
+                if !matches!(b.property.as_str(), "value" | "fraction" | "on" | "checked") {
+                    return Err(mlua::Error::runtime("invalid binding"));
+                }
+                self.values.insert(
+                    action.id,
+                    n.props.get(&b.property).cloned().unwrap_or_default(),
+                );
+                self.targets.insert(action.id, props.clone());
+            }
+            if online || action.binding.as_ref().is_some_and(|b| b.draft) {
+                let msg = lua.create_table()?;
+                msg.set("action_id", action.id)?;
+                msg.set("event_slot", event.as_str())?;
+                props.set(format!("on_{event}"), msg)?;
+            } else if name == "component" {
+                props.set("disabled", true)?;
+            } else if event == "click" {
+                props.set("disabled", true)?;
+                props.set("opacity", 0.55)?;
+                props.set("cursor", mlua::Value::Nil)?;
+                props.set("hover_bg", mlua::Value::Nil)?;
+            }
+        }
+        for (group, list) in &n.groups {
+            let dest = if group.is_empty() {
+                children.clone()
+            } else {
+                let dest = lua.create_table()?;
+                children.set(group.as_str(), dest.clone())?;
+                dest
+            };
+            for child in list {
+                dest.raw_push(self.node(lua, child, online)?)?
+            }
+        }
+        Ok(t)
+    }
+    fn overlay(&self, lua: &Lua, state: &LocalState, optimistic: bool) -> mlua::Result<()> {
+        for (&id, t) in &self.targets {
+            if let Some(v) = state.get(id)
+                && let Some(b) = &self.actions[&id].binding
+            {
+                // Compare the same event stream with host-confirmed rendering.
+                // Text and split drags always keep their local feedback.
+                let value = if optimistic || matches!(b.field.as_str(), "text" | "fraction") {
+                    v
+                } else {
+                    &self.values[&id]
+                };
+                t.set(b.property.as_str(), lua.to_value(value)?)?;
+            }
+        }
+        Ok(())
+    }
+}
+
+struct Intent {
+    id: ActionId,
+    data: Value,
+}
+fn bridge() -> mlua::Result<(LuaExtension, Receiver<Intent>)> {
+    let (tx, rx) = mpsc::channel();
+    let ext = LuaExtension::from_source("document", "")?;
+    let lua = ext.lua();
+    let g = lua.globals();
+    g.set(
+        "view",
+        lua.create_function(|lua, (): ()| lua.globals().get::<Table>("document"))?,
+    )?;
+    g.set(
+        "document",
+        g.get::<mlua::Function>("column")?.call::<Table>(())?,
+    )?;
+    g.set(
+        "on_event",
+        lua.create_function(move |lua, msg: Table| {
+            let Some(id) = msg.get::<Option<ActionId>>("action_id")? else {
+                return Ok(());
+            };
+            let field = msg.get::<String>("event_slot")?;
+            let data = lua.from_value(msg.get(&*field)?)?;
+            let _ = tx.send(Intent { id, data });
+            Ok(())
+        })?,
+    )?;
+    Ok((ext, rx))
+}
+
+pub(in crate::remote) fn connect(options: Options) -> Result<i32, String> {
+    let (ext, intents) = bridge().map_err(|e| e.to_string())?;
+    let lua = ext.lua().clone();
+    let mut extensions = Extensions::new();
+    extensions.push_as("app", Box::new(ext))?;
+    let kit = extensions.add(
+        crate::kit::NAMESPACE,
+        Box::new(crate::kit::extension().map_err(|e| e.to_string())?),
+    )?;
+    let (tx, rx) = mpsc::sync_channel(WINDOW as usize + 2);
+    let now = Instant::now();
+    let (w, h) = options.size;
+    let app = Viewer {
+        options,
+        kit,
+        lua,
+        intents,
+        tx,
+        rx,
+        wake: None,
+        net: None,
+        started: now,
+        cut: None,
+        retry: Some(now),
+        draft_warning: None,
+        generation: 1,
+        online: false,
+        optimistic: true,
+        down: Lane::default(),
+        pending: VecDeque::new(),
+        mount: Mount::default(),
+        state: LocalState::default(),
+        snapshot: None,
+        seq: 0,
+        inflight: 0,
+        feedback: None,
+        bytes: 0,
+    };
+    eprintln!(
+        "kui connect: document mode, F1/F2 latency, F3 link profile, F4 disconnect, F5 optimistic controls (or Ctrl+1..5)"
+    );
+    kui_native::app("Kui document")
+        .size(w as f64, h as f64)
+        .with_extensions(extensions)
+        .run(app)
+        .map_err(|e| e.to_string())?;
+    Ok(0)
+}
+
+struct Viewer {
+    options: Options,
+    kit: OriginId,
+    lua: Lua,
+    intents: Receiver<Intent>,
+    tx: SyncSender<Event<Snapshot>>,
+    rx: Receiver<Event<Snapshot>>,
+    wake: Option<Waker>,
+    net: Option<Link>,
+    started: Instant,
+    cut: Option<Instant>,
+    retry: Option<Instant>,
+    draft_warning: Option<Instant>,
+    generation: u64,
+    online: bool,
+    optimistic: bool,
+    down: Lane,
+    pending: VecDeque<(Instant, usize, Box<Snapshot>)>,
+    mount: Mount,
+    state: LocalState,
+    snapshot: Option<Box<Snapshot>>,
+    seq: u64,
+    inflight: u64,
+    feedback: Option<u64>,
+    bytes: usize,
+}
+
+impl Viewer {
+    fn detach(&mut self, delay: Duration) {
+        self.generation += 1;
+        self.net = None;
+        self.online = false;
+        self.pending.clear();
+        self.down = Lane::default();
+        self.retry = Some(Instant::now() + delay);
+        self.inflight = 0;
+        self.feedback = None;
+        self.state.disconnect();
+        if let Some(snapshot) = &self.snapshot {
+            let mut mount = Mount::default();
+            if let Ok(root) = mount.node(&self.lua, &snapshot.root, false) {
+                self.mount = mount;
+                let _ = self.mount.overlay(&self.lua, &self.state, true);
+                let _ = self.lua.globals().set("document", root);
+            }
+        }
+    }
+    fn send(&mut self, r: Request) -> io::Result<()> {
+        let net = self.net.as_mut().ok_or_else(|| invalid("offline"))?;
+        net.send_packet(r.encode()?, self.options.profile)
+    }
+    fn invoke(&mut self, id: ActionId, seq: u64, data: Value) -> io::Result<()> {
+        let stamp = self.started.elapsed().as_micros() as u64;
+        self.send(Request::Invoke {
+            id,
+            seq,
+            data,
+            stamp,
+        })?;
+        self.inflight = seq;
+        Ok(())
+    }
+    fn flush(&mut self, force: bool) -> io::Result<()> {
+        if !self.online || (!force && self.inflight != 0) {
+            return Ok(());
+        }
+        for (id, seq, value) in self.state.outgoing(force) {
+            let field = &self.mount.actions[&id].binding.as_ref().unwrap().field;
+            self.invoke(id, seq, json!({(field):value}))?;
+        }
+        Ok(())
+    }
+    fn apply(&mut self, snapshot: Box<Snapshot>, bytes: usize) -> io::Result<()> {
+        let first = !self.online;
+        let expected = if first {
+            1
+        } else {
+            self.snapshot.as_ref().unwrap().id + 1
+        };
+        if snapshot.id != expected || snapshot.ack > self.seq {
+            return Err(invalid("bad document sequence"));
+        }
+        let mut mount = Mount::default();
+        let root = mount
+            .node(&self.lua, &snapshot.root, true)
+            .map_err(invalid)?;
+        let restarted = self
+            .snapshot
+            .as_ref()
+            .is_some_and(|s| s.session != snapshot.session);
+        if restarted && self.state.pending() > 0 {
+            self.state = LocalState::default();
+            self.draft_warning = Some(Instant::now() + Duration::from_secs(8));
+            eprintln!("kui connect: new app session, cleared local drafts");
+        }
+        for id in self.state.reconcile(&mount.values, snapshot.ack, first) {
+            self.draft_warning = Some(Instant::now() + Duration::from_secs(8));
+            eprintln!("kui connect: field {id} changed or disappeared while offline");
+        }
+        mount
+            .overlay(&self.lua, &self.state, self.optimistic)
+            .map_err(invalid)?;
+        self.lua.globals().set("document", root).map_err(invalid)?;
+        self.mount = mount;
+        if snapshot.ack >= self.inflight {
+            self.inflight = 0
+        }
+        self.online = true;
+        if first && let Some(ms) = self.options.disconnect_after.take() {
+            self.cut = Some(Instant::now() + ms)
+        }
+        if snapshot.stamp > 0 {
+            self.feedback = Some(
+                (self.started.elapsed().as_micros() as u64).saturating_sub(snapshot.stamp) / 1000,
+            );
+        }
+        self.bytes += bytes;
+        if first || self.options.stats {
+            eprintln!(
+                "kui connect: stream {} document {}, {} actions, {bytes} B, {} B total, server response {} ms",
+                self.generation,
+                snapshot.id,
+                self.mount.actions.len(),
+                self.bytes,
+                self.feedback.unwrap_or(0)
+            )
+        }
+        let id = snapshot.id;
+        self.snapshot = Some(snapshot);
+        self.send(Request::Applied(id))
+    }
+
+    fn advance(&mut self) -> io::Result<()> {
+        while let Ok(Intent { id, data }) = self.intents.try_recv() {
+            let Some(action) = self.mount.actions.get(&id) else {
+                continue;
+            };
+            self.seq += 1;
+            if action.binding.is_some() {
+                if self.state.write(
+                    action,
+                    &self.mount.values[&id],
+                    &data,
+                    self.seq,
+                    self.online,
+                ) {
+                    self.mount
+                        .overlay(&self.lua, &self.state, self.optimistic || !self.online)
+                        .map_err(invalid)?;
+                }
+            } else if self.online {
+                self.flush(true)?;
+                self.invoke(id, self.seq, data)?;
+            }
+        }
+        let now = Instant::now();
+        if self.cut.is_some_and(|t| t <= now) {
+            self.cut = None;
+            self.control(4)
+        }
+        if self.retry.is_some_and(|t| t <= now) {
+            self.retry = None;
+            let wake = self.wake.clone().unwrap();
+            let tx = self.tx.clone();
+            link::open_with(
+                self.options.addr,
+                self.generation,
+                VERSION,
+                super::patch::decoder(),
+                move |e| {
+                    if tx.send(e).is_err() {
+                        return false;
+                    }
+                    wake.wake();
+                    true
+                },
+            );
+        }
+        while let Ok(event) = self.rx.try_recv() {
+            match event {
+                Event::Connected(g, net) if g == self.generation => {
+                    self.net = Some(net);
+                    self.send(Request::Follow)?;
+                }
+                Event::Closed(g, e) if g == self.generation => return Err(invalid(e)),
+                Event::Frame(g, time, len, snap) if g == self.generation => {
+                    if self.pending.len() >= WINDOW as usize {
+                        return Err(invalid("document backlog"));
+                    }
+                    let due = self.down.due(time, len, self.options.profile);
+                    self.pending.push_back((due, len, snap));
+                }
+                _ => (),
+            }
+        }
+        while self.pending.front().is_some_and(|(due, ..)| *due <= now) {
+            let (_, bytes, snap) = self.pending.pop_front().unwrap();
+            self.apply(snap, bytes)?;
+        }
+        self.flush(false)
+    }
+    fn control(&mut self, n: u8) {
+        if n == 5 {
+            self.optimistic = !self.optimistic;
+            if let Err(e) =
+                self.mount
+                    .overlay(&self.lua, &self.state, self.optimistic || !self.online)
+            {
+                eprintln!("kui connect: {e}");
+            }
+        } else if n == 4 {
+            eprintln!(
+                "kui connect: cutting connection for {:?}",
+                self.options.offline
+            );
+            self.detach(self.options.offline)
+        } else {
+            self.options.profile.adjust(n);
+            eprintln!("kui connect: {:?}", self.options.profile)
+        }
+        if let Some(w) = &self.wake {
+            w.wake()
+        }
+    }
+}
+
+// Kept outside the document so status also works when the host is unreachable.
+// A viewport float leaves the app's layout and scroll offsets alone.
+fn connection_notice(ui: &mut Ui<'_>, online: bool, pending: usize, rejected: bool) {
+    let narrow = ui.viewport().w < 360.0;
+    let message = if !online {
+        match pending {
+            0 if narrow => "Offline · Reconnecting…".into(),
+            0 => "Offline · Edits stay here · Reconnecting…".into(),
+            1 => "Offline · 1 local draft · Reconnecting…".into(),
+            n => format!("Offline · {n} local drafts · Reconnecting…"),
+        }
+    } else if rejected {
+        "Reconnected · Couldn’t restore all drafts".into()
+    } else if pending > 0 {
+        format!("Awaiting server · {pending} pending")
+    } else {
+        return;
+    };
+    ui.with_keyed(
+        "kui:connection",
+        NodeSpec::row()
+            .float(
+                FloatConfig::viewport()
+                    .inside(Align::Center, Align::End)
+                    .offset(0.0, -8.0)
+                    .fit(),
+            )
+            .pad_xy(12.0, 7.0)
+            .radius(7.0)
+            .bg(Color::hex(0xffcf69ff))
+            .live(Live::Polite),
+        |ui| {
+            ui.text(
+                &message,
+                TextStyle::new(13.0).bold().color(Color::hex(0x32220aff)),
+            );
+        },
+    );
+}
+
+impl App for Viewer {
+    fn setup(&mut self, waker: Waker) {
+        self.wake = Some(waker)
+    }
+    fn on_input(&mut self, event: &InputEvent) -> bool {
+        if let InputEvent::KeyDown(k) | InputEvent::KeyUp(k) = event {
+            let n = match k.code {
+                KeyCode::F(n @ 1..=5) => n,
+                KeyCode::Char(c @ '1'..='5') if k.mods.ctrl => c as u8 - b'0',
+                _ => return false,
+            };
+            if matches!(event, InputEvent::KeyDown(_)) && !k.repeat {
+                self.control(n)
+            }
+            return true;
+        }
+        false
+    }
+    fn before_frame(&mut self, _: &mut kui_core::Core) {
+        if let Err(e) = self.advance() {
+            eprintln!("kui connect: {e}, retrying");
+            self.detach(Duration::from_secs(1))
+        }
+    }
+    fn view(&mut self, ui: &mut Ui<'_>) {
+        ui.configure_root(NodeSpec::column().fill());
+        crate::kit::seed(ui, self.kit);
+        let p = self.options.profile;
+        let status = if self.online {
+            "Live"
+        } else if self.snapshot.is_some() {
+            "Offline · local drafts"
+        } else {
+            "Connecting"
+        };
+        let rate = if p.kbps == 0 {
+            "uncapped".into()
+        } else {
+            format!("{} kbps", p.kbps)
+        };
+        let pending = if self.state.pending() > 0 {
+            format!(" · {} pending", self.state.pending())
+        } else {
+            String::new()
+        };
+        let feedback = self
+            .feedback
+            .map(|ms| format!(" · server {ms} ms"))
+            .unwrap_or_default();
+        let mode = if self.optimistic {
+            "Optimistic"
+        } else {
+            "Confirmed"
+        };
+        ui.window_title(&format!("Kui document  /  {status}{pending}  ·  F5 {mode}  ·  {} ± {} ms each way  ·  {rate}{feedback}  ·  F3 profile  F4 cut",p.latency,p.jitter));
+        if self.draft_warning.is_some_and(|t| t <= Instant::now()) {
+            self.draft_warning = None;
+        }
+        if self.snapshot.is_some() {
+            connection_notice(
+                ui,
+                self.online,
+                self.state.pending().max(usize::from(self.inflight != 0)),
+                self.draft_warning.is_some(),
+            );
+        }
+        if let Some(t) = [
+            self.retry,
+            self.cut,
+            self.pending.front().map(|p| p.0),
+            self.draft_warning,
+        ]
+        .into_iter()
+        .flatten()
+        .min()
+        {
+            ui.request_frame_at(
+                ui.now() + t.saturating_duration_since(Instant::now()).as_secs_f64(),
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use kui_native::{Core, testing::Drive};
+
+    #[test]
+    fn offline_notice_keeps_the_viewport_and_clears_on_restore() {
+        struct Screen(bool, usize, bool);
+        impl App for Screen {
+            fn view(&mut self, ui: &mut Ui<'_>) {
+                ui.configure_root(NodeSpec::column().fill());
+                ui.leaf_keyed("app", NodeSpec::column().fill());
+                connection_notice(ui, self.0, self.1, self.2);
+            }
+        }
+        let mut d = Drive::new(Core::new(), 420.0, 200.0);
+        d.frame(&mut Screen(true, 0, false));
+        let app = d.key_of("app").unwrap();
+        let before = d.rect_of(app).unwrap();
+        d.frame(&mut Screen(false, 1, false));
+        assert_eq!(d.rect_of(app).unwrap(), before);
+        let key = "kui:connection";
+        let notice = d.key_of(key).unwrap();
+        let rect = d.rect_of(notice).unwrap();
+        assert!(rect.w > 100.0 && rect.x >= 0.0 && rect.x + rect.w <= 420.0);
+        assert!(d.texts_under(key)[0].contains("1 local draft"));
+        d.frame(&mut Screen(true, 0, true));
+        assert!(d.texts_under(key)[0].contains("restore"));
+        d.frame(&mut Screen(true, 0, false));
+        assert!(d.key_of(key).is_none());
+        assert!(d.warnings().is_empty());
+    }
+}

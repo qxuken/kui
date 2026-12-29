@@ -33,6 +33,27 @@ fn phases(evs: &[UiEvent]) -> Vec<String> {
 }
 
 #[test]
+fn interrupted_input_stream_cancels_drag_without_committing() {
+    let mut core = Core::new();
+    drag_frame(&mut core);
+    core.handle_input(InputEvent::CursorMoved(Vec2::new(105.0, 50.0)));
+    core.handle_input(InputEvent::mouse_down(1));
+    let moved = core.handle_input(InputEvent::CursorMoved(Vec2::new(150.0, 55.0)));
+    assert_eq!(phases(&moved), ["move"]);
+    core.cancel_input();
+    drag_frame(&mut core);
+    let mut events = core.take_pending_events();
+    events.extend(core.handle_input(InputEvent::CursorMoved(Vec2::new(105.0, 50.0))));
+    events.extend(core.handle_input(InputEvent::mouse_up()));
+    assert!(phases(&events).is_empty());
+    assert!(
+        events
+            .iter()
+            .all(|e| e.payload.get_str("tag") != Some("clicked"))
+    );
+}
+
+#[test]
 fn drag_emits_start_move_end_with_geometry() {
     let mut core = Core::new();
     drag_frame(&mut core);

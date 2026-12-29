@@ -1,5 +1,8 @@
 # Kit samples
 
+For a remote session, try the [Harbor server console prototype](server-console/).
+Run `python3 scripts/compare-remote.py --console` from the repository root.
+
 Try Kit in four sample apps and a presentation. Each directory has a
 manifest and a README. The four apps also have headless tests and
 screenshot scripts. The presentation has a [guide to presenting and
