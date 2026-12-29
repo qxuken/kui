@@ -1,5 +1,6 @@
 //! Document mode has its own handshake. Only declarative data and typed
 //! action arguments cross the socket. All Lua handlers live on the host.
+mod components;
 mod host;
 mod patch;
 mod presentation;

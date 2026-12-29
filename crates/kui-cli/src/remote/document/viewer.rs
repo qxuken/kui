@@ -265,8 +265,8 @@ pub(in crate::remote) fn connect(options: Options) -> Result<i32, String> {
     let mut surface_vm = None;
     if let Some((id, dir)) = &options.surface {
         let guest = super::surface::extension(id, dir, options.stats).map_err(|e| e.to_string())?;
+        surface_vm = Some(guest.lua().clone());
         if std::env::var_os("KUI_DEMO_POLLED").is_none() {
-            surface_vm = Some(guest.lua().clone());
             early_input = super::worker::input_hook(guest.lua());
         }
         extensions.add("guest", Box::new(guest))?;

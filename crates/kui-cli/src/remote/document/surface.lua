@@ -1,5 +1,6 @@
 -- Prototype. Does an installed guest keep its state and its own next frame
 -- when the entire remote document is replaced? This VM lives in the viewer.
+if component_guest then return end
 local guest, failure, width
 local opened, large, reviewing, saving = false, false, false, false
 local handles = {}
@@ -94,18 +95,15 @@ local function action(label, name, primary)
 end
 
 local function consent(title)
-  local access = {"Draw and animate inside this area"}
-  if needs_pointer then access[#access+1] = "Read pointer and clicks here" end
   return column { width="grow", gap=12, pad=20, radius=8, bg="#202038",
     text((wasm_guest and "WASM" or "LUA") .. "   /   SURFACE 1.0   /   " .. (pack_id or "LOCAL FOLDER"),
       {family="mono", color="#a0f5dd", size=12, bold=true}),
-    text("Allow " .. title .. " to run?", {color="#fcf9f1", size=23, bold=true}),
-    text(table.concat(access, "   ·   "), {color="#fcf9f1", size=14}),
+    text("Open " .. title .. "?", {color="#fcf9f1", size=23, bold=true}),
     new_save and text("Optional   ·   Read and write one private 1 KiB save on this device. It stays after Stop.",
       {color="#cdcde1", size=14}) or row {},
     text("Only run apps you trust. Stop ends this session and its access.", {color="#cdcde1", size=13}),
     row { width="grow", gap=10, when={{width={below=460}, dir="column"}},
-      action("Play without saves", "once", true),
+      action(new_save and "Play without saves" or "Start game", "once", true),
       new_save and action("Allow saves & play", "save") or row {},
       action("Decline", "decline") } }
 end

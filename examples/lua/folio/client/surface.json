@@ -1,0 +1,8 @@
+{
+  "format": 1,
+  "id": "Folio",
+  "runtime": "lua-components",
+  "abi": {"major": 1, "minor": 0},
+  "required": [],
+  "optional": ["network.sync"]
+}

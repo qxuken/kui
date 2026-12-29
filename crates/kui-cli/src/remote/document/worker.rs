@@ -148,8 +148,6 @@ pub(super) fn install(lua: &Lua, pack: Arc<[u8]>) -> mlua::Result<()> {
 pub(crate) fn child() -> mlua::Result<()> {
     let mut input = io::stdin().lock();
     let mut output = io::stdout().lock();
-    let lua = Lua::new();
-    lua.set_memory_limit(24 << 20)?;
     let pack = Source::pack(read_packet(&mut input, PACK)?)?;
     let (_, runtime) = pack.identity()?;
     if runtime == "wasm32" {
@@ -159,6 +157,11 @@ pub(crate) fn child() -> mlua::Result<()> {
         #[cfg(not(feature = "surface-wasm"))]
         return Err(mlua::Error::runtime("Wasm support disabled"));
     }
+    if runtime != "lua-source" {
+        return Err(mlua::Error::runtime("expected a canvas pack"));
+    }
+    let lua = Lua::new();
+    lua.set_memory_limit(24 << 20)?;
     surface::runtime(&lua, Rc::new(pack))?;
     let tick: Function = lua
         .load(include_str!("worker-guest.lua"))
@@ -227,6 +230,9 @@ pub(crate) fn bench(path: &Path) -> Result<i32, String> {
         (60, "polled"),
     ] {
         let isolated = mode != "inline";
+        if std::env::var_os("KUI_BENCH_EARLY_ONLY").is_some() && mode != "early" {
+            continue;
+        }
         if runtime == "wasm32" && !isolated {
             continue;
         }
@@ -261,6 +267,7 @@ pub(crate) fn bench(path: &Path) -> Result<i32, String> {
         d.frame(&mut page);
         let key = d
             .key_named("Play without saves")
+            .or_else(|| d.key_named("Start game"))
             .ok_or("missing guest prompt")?;
         d.click_key(&mut page, key);
         d.frame(&mut page);
@@ -382,7 +389,11 @@ pub(crate) fn standalone(path: &Path) -> Result<i32, String> {
             );
             ui.component(
                 "guest/surface",
-                &Value::map([("id", Value::str(&self.id)), ("standalone", true.into())]),
+                &Value::map([
+                    ("id", Value::str(&self.id)),
+                    ("standalone", true.into()),
+                    ("fresh", true.into()),
+                ]),
             );
         }
     }
@@ -391,12 +402,17 @@ pub(crate) fn standalone(path: &Path) -> Result<i32, String> {
         .identity()
         .map_err(|e| e.to_string())?;
     let ext = surface::configured(&id, path, true, true).map_err(|e| e.to_string())?;
+    let semantic = ext
+        .lua()
+        .globals()
+        .get::<bool>("component_guest")
+        .unwrap_or(false);
     let vm = ext.lua().clone();
     let hook = input_hook(&vm);
     let mut extensions = kui_core::Extensions::new();
     extensions.push_as("guest", Box::new(ext))?;
     kui_native::app(&format!("Kui  /  {id}  /  Local"))
-        .size(1060., 730.)
+        .size(if semantic { 660. } else { 1060. }, 730.)
         .with_extensions(extensions)
         .run(Local { id, vm, hook })
         .map_err(|e| e.to_string())?;

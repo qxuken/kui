@@ -37,6 +37,7 @@ impl Manifest {
             return Err("Pack identity or format mismatch");
         }
         if !(self.runtime == "lua-source"
+            || self.runtime == "lua-components"
             || cfg!(feature = "surface-wasm") && self.runtime == "wasm32")
             || self.abi.major != 1
             || self.abi.minor > 0
@@ -164,6 +165,14 @@ fn prepare(lua: &Lua, path: &Path, id: &str, isolated: bool) -> mlua::Result<()>
             let manifest: Manifest = serde_json::from_slice(&source.member("surface.json", 8192)?)
                 .map_err(mlua::Error::external)?;
             manifest.check(id).map_err(mlua::Error::runtime)?;
+            if manifest.runtime == "lua-components" {
+                return super::components::install(
+                    lua,
+                    &source,
+                    &digest,
+                    manifest.optional.iter().any(|s| s == "network.sync"),
+                );
+            }
             if manifest.runtime == "wasm32" && !isolated {
                 return Err(mlua::Error::runtime("Wasm requires worker"));
             }

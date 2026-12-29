@@ -1,5 +1,7 @@
 # Where should a Kui app run?
 
+[Folio](remote-folio.md) now runs a native editor in both placements with a separate revocable sync service. The same report compares Lua and Rust Wasm on matching work.
+
 **Draft for review.** Choose who owns each part of the UI, then separately choose which services it can talk to. A remote screen needs no executable from the host. A local program needs no Kui connection. An embedded program can outlive a connection that delivered its surrounding screen.
 
 | Placement | Who decides what the user sees? | What survives loss of the shop? |
@@ -14,7 +16,7 @@ This is a useful part of the client/server component analogy. There is no automa
 
 1. **Document protocol.** Negotiate supported operations, components and resource versions. Address view state by stable keys and keep focus, selection, scroll, IME and resize local. Keep expressions bounded to named fields, selection, templates and a small set of edits. A need for a simulation loop is a good reason to use a surface. Repeatedly adding special operations for individual apps defeats the purpose of the document.
 2. **Local surface ABI.** A viewer provides a viewport, clock and scoped input. A worker returns bounded drawing data. The same viewer can host a surface in a page or at the root. Internal IPC, guest runtime and document versions can evolve independently. Page-to-guest messages, if needed, should be explicit typed ports with size limits and revocation. Never expose the parent session implicitly.
-3. **Optional application service.** A pack can have zero services. A future pack could implement its own framing, synchronization and retry rules over a viewer-provided connection to an approved endpoint. A pack that wants document subscriptions could ask for those specifically. An unrelated multiplayer or sync service should have no dependency on DOC1. No general network capability is implemented here.
+3. **Optional application service.** A pack can have zero services. A future pack could implement its own framing, synchronization and retry rules over a viewer-provided connection to an approved endpoint. A pack that wants document subscriptions could ask for those specifically. An unrelated multiplayer or sync service should have no dependency on DOC1. Folio now tests this with bounded records to one local service.
 
 For the third contract, start with a named outbound service and a bounded asynchronous stream. Show the user who published the pack, what endpoint it wants and why. The viewer authenticates the endpoint and issues an opaque handle. The app owns the bytes above that channel. Closing the grant closes the channel. Datagram access, listening, device files and delegated credentials would each need independent decisions. The page cannot grant its own privileges to a guest. A local picker selects a device object, a host picker selects a server object, and transferring between them needs a separate action.
 
@@ -71,7 +73,7 @@ From the repository root, use the Go toolchain specified by [shop-link](../scrip
 python3 scripts/compare-remote.py --shop --split --drop-font --wasm --stats
 ```
 
-Choose Play Solar Shift, Play without saves, then click the flight area. Ctrl+4 cuts the connection, Ctrl+7 restarts the shop, and Ctrl+8 toggles simulated UDP loss. The interactive shop adds the normal viewer profile to the private IP link. Replace `--split` with `--single-stream` for shared delivery, add `--tcp` to force TCP, or use `--polled` to compare input scheduling. Omit `--wasm` for the original Lua game. The loss switch forces a fresh resource cache.
+Choose Play Solar Shift, Start game, then click the flight area. Ctrl+4 cuts the connection, Ctrl+7 restarts the shop, and Ctrl+8 toggles simulated UDP loss. The interactive shop adds the normal viewer profile to the private IP link. Replace `--split` with `--single-stream` for shared delivery, add `--tcp` to force TCP, or use `--polled` to compare input scheduling. Omit `--wasm` for the original Lua game. The loss switch forces a fresh resource cache.
 
 ```sh
 cargo build --locked --release -p kui-cli --features surface-wasm

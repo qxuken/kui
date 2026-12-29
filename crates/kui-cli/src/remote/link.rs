@@ -102,7 +102,7 @@ pub(super) fn open(addr: SocketAddr, generation: u64, proxy: EventLoopProxy<Even
 pub(super) fn open_with<T: Send + 'static>(
     addr: SocketAddr,
     generation: u64,
-    version: &'static [u8; 8],
+    version: &'static [u8],
     mut decode: impl FnMut(&[u8]) -> io::Result<T> + Send + 'static,
     notify: impl Fn(Event<T>) -> bool + Send + 'static,
 ) {
@@ -112,7 +112,7 @@ pub(super) fn open_with<T: Send + 'static>(
             socket.set_nodelay(true)?;
             socket.write_all(version)?;
             // A private, local adapter reports the selected path outside DOC1.
-            let path = if std::env::var_os("KUI_DEMO_UDP").is_some() {
+            let path = if !version.is_empty() && std::env::var_os("KUI_DEMO_UDP").is_some() {
                 let mut tag = [0];
                 socket.set_read_timeout(Some(Duration::from_secs(5)))?;
                 socket.read_exact(&mut tag)?;
