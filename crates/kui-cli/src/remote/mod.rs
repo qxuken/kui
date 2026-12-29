@@ -47,6 +47,7 @@ Viewer options:
   --offline MS           simulated outage duration (default 3000)
   --client NAME          document demo identity (letters, digits, dash, underscore)
   --stats                log frames, bytes and input feedback time
+  --local-app ID=DIR     offer a trusted installed app in a separate window (document)
   --resource-lock FILE   trusted local publisher and digest pins (document)
   --resource-cache DIR   cache verified resource bytes by digest
   --layout-major N       supported layout package major (2 default, 1 legacy, 0 off)

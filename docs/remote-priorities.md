@@ -5,6 +5,9 @@ ordinary state of a usable screen.** The most valuable change in the shop was
 local layout selection. Downloading brand assets was secondary. The most
 important open problem remains knowing the outcome of a write after a crash.
 
+The [checkout follow-up](remote-checkout.md) now exercises both crash
+points with a single shopper. The weights below record the earlier assessment.
+
 ## Where I would invest
 
 The weights allocate the next 100 engineering hours by judgment. They are

@@ -109,45 +109,70 @@ local function summary(m, q)
       gap(), code(amount(q.total) .. " USD", ink, 20), button("Review order", "review") } }
 end
 
-local function checkout(m, lots, q)
+local function checkout(m, q)
   local done = m.phase == "receipt"
   local function line(name, value, bold)
     return row { width = "grow", cross_align = "center",
       t(name, bold and 18 or 16, ink, bold), gap(), code(value, ink, bold and 20 or 16) }
   end
   local rows = {}
-  for _, lot in ipairs(lots) do
-    local n = m.cart[lot.sku]
-    if n > 0 then rows[#rows+1] = line(n .. " × " .. lot.name .. "   /   " .. lot.roast, amount(n*lot.price)) end
+  for i, item in ipairs(q.lines) do
+    rows[i] = line(item.n .. " × " .. item.name .. "   /   " .. item.roast, amount(item.n*item.price))
   end
   if q.saving > 0 then rows[#rows+1] = line("Three-bag offer", "−" .. amount(q.saving)) end
-  return column { width = "grow", gap = 19, bg = "#f1f0e6", pad = 26, radius = 7,
-    code(done and string.format("DEMO RECEIPT   /   PR-%04d", m.serial) or "SERVER QUOTE   /   " .. q.id, dim),
+  local note = "Demo only. Nothing will be charged or shipped."
+  if done then
+    note = (m.duplicate and "Retry matched the original receipt." or
+      m.recovered and "Receipt recovered after restart." or "Order saved.") ..
+      "   ·   " .. m.saved .. " saved in total   ·   " .. m.placed .. " UTC"
+  elseif m.recovered then
+    note = "Recovered quote. No order was saved for this quote. You can confirm it again."
+  end
+  local status = t(m.busy or note, 15, m.busy and ink or dim, m.busy ~= nil)
+  if remote_document and not done then
+    status.offline_text = "Offline. If you confirmed, wait for the saved order status on reconnect."
+  end
+  return column { width = "grow", gap = 16, bg = "#f1f0e6", pad = 22, radius = 7,
+    code(done and string.format("DEMO RECEIPT   /   PR-%04d     ·     QUOTE %d", m.receipt, q.id) or "SERVER QUOTE   /   " .. q.id, dim),
     title(done and "Demo order placed." or "Review your order", 34),
     t(count(q.bags) .. " of whole bean coffee   ·   250 g each", 15, dim),
     rule(), column { width = "grow", gap = 12, table.unpack(rows) }, rule(),
     line("Total", amount(q.total) .. " USD", true),
-    t(done and "Nothing was charged or shipped." or "Simulation only. This order will stay in memory.", 15, dim),
-    row { gap = 16, when = compact,
+    status,
+    not m.busy and row { gap = 16, when = collapse,
       button(done and "Order again" or "Place demo order", done and "again" or "confirm", q),
-      button(done and "New basket" or "Edit basket", done and "reset" or "back", q, true) } }
+      button(done and "New basket" or "Edit basket", done and "reset" or "back", q, true),
+      done and button("Retry same operation", "retry", q, true) or row {} } or row {},
+    (not m.busy and not done and m.faults) and row { gap = 12, cross_align = "center", when = collapse,
+      code("KILL HOST", dim, 12), button("Before commit", "before", q, true),
+      button("After commit, before receipt", "after", q, true) } or row {} }
 end
 
 return function(m, lots, q)
   local dark, bulk_mode = m.style == "Shell", m.style == "Bulk"
   local pages = { Shelf = shelf, Shell = shell, Bulk = bulk }
   local faces = dark and { "Menlo", "mono" } or bulk_mode and { "sans" } or { "Georgia", "serif" }
-  local page = m.phase == "cart" and pages[m.style](m, lots) or checkout(m, lots, q)
+  local page
+  if m.phase == "receipt" or m.phase == "review" then
+    page = checkout(m, q)
+  elseif m.busy then
+    page = title(m.busy, 26)
+  elseif m.phase == "unavailable" then
+    page = column { gap = 14, title("Order status unknown", 30),
+      t("Could not read the ledger. Check again before placing an order.", 16), button("Check again", "check") }
+  else
+    page = pages[m.style](m, lots)
+  end
   -- The primary tree carries the actual Kit controls and remains usable by
   -- old viewers. Local alternatives reuse them without duplicating actions.
-  if remote_document and m.phase == "cart" then
+  if remote_document and not m.busy and m.phase == "cart" then
     page.local_views = {}
     for name, build in pairs(pages) do
       if name ~= m.style then page.local_views[name] = build({ slot = true }, lots) end
     end
   end
   return column { width = "grow", height = "grow", bg = cream, window_title = "Port Roast",
-    local_presentation = remote_document,
+    local_presentation = remote_document, local_app = remote_document and "Solar-Shift",
     kit.settings({ skin = "neutral", appearance = "light", radius = 5, font_title = faces,
       resource_font = remote_document and "print/mono",
       local_titles = remote_document and { Shelf = { "Georgia", "serif" }, Shell = { "mono" }, Bulk = { "sans" } },
@@ -163,7 +188,7 @@ return function(m, lots, q)
             { label = "Bulk", value = "Bulk" } }, on_change = { kind = "style" } }) },
       rule(),
       page,
-      m.phase == "cart" and summary(m, q) or row {},
+      not m.busy and m.phase == "cart" and summary(m, q) or row {},
       row { width = "grow", gap = 10, when = collapse, code("KUI   /   DEMO STORE", dim, 11),
         text(remote_document and "Built-in resources" or "", { family = "$kitData", size = 11,
           color = dim, resource_status = remote_document }),

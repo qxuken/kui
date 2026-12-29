@@ -10,27 +10,82 @@ local lots = {
     notes = "Cocoa, hazelnut, fig", ink = "#272452", bag = "#b5afff", paper = "#e3def5" },
 }
 
+local ledger = require("ledger")
+local opts = kui.parse_args({
+  name = "shop",
+  options = {
+    db = { default = kui.data_dir .. "/shop-prototype.sqlite", value = "path", help = "Demo order ledger" },
+    fault = { value = "path", help = "Private crash marker for the demo supervisor" },
+  },
+})
+
 function init()
-  return { style = "Shelf", cart = { wake = 0, relay = 0, idle = 0 }, phase = "cart",
-    serial = 0, quotes = 0 }
+  return { style = "Shelf", cart = { wake = 0, relay = 0, idle = 0 }, phase = "loading",
+    busy = "Checking saved orders…", faults = opts.fault ~= nil }
 end
 
+-- Stay pending until the supervisor kills this process. In particular no
+-- result can reach the viewer in the interval between COMMIT and SIGKILL.
+local function stop_at(point)
+  kui.fs.write(opts.fault, point)
+  kui.sleep(30000)
+  error("shop supervisor unavailable")
+end
+
+local function run(label, fn)
+  kui.spawn(function()
+    local ok, state = pcall(fn)
+    if not ok then
+      print("Shop ledger error", tostring(state))
+      kui.dispatch({ kind = "unavailable" })
+    else
+      kui.dispatch({ kind = "loaded", state = state, source = label })
+    end
+  end)
+end
+
+local function restore()
+  run("restore", function() return ledger.open(opts.db) end)
+end
+restore()
+
 local function price(cart)
+  local lines = {}
   local sum, bags, cheapest = 0, 0, math.huge
   for _, lot in ipairs(lots) do
     local n = cart[lot.sku]
     if n > 0 then
+      lines[#lines+1] = { name = lot.name, roast = lot.roast, n = n, price = lot.price }
       bags, sum = bags + n, sum + lot.price * n
       cheapest = math.min(cheapest, lot.price)
     end
   end
   local saving = bags >= 3 and cheapest or 0
-  return { bags = bags, subtotal = sum, saving = saving, total = sum - saving }
+  return { cart = cart, lines = lines, bags = bags, subtotal = sum, saving = saving, total = sum - saving }
 end
 
 function update(msg)
   local m = model
-  if msg.kind == "style" then
+  if msg.kind == "unavailable" then
+    m.busy, m.phase = nil, "unavailable"
+  elseif msg.kind == "loaded" then
+    local s = msg.state
+    m.busy, m.error, m.quote, m.receipt = nil, nil, s.quote, s.receipt
+    m.saved, m.placed, m.duplicate = s.saved, s.placed, s.duplicate
+    m.recovered = msg.source == "restore"
+    m.phase = s.receipt and "receipt" or s.quote and "review" or "cart"
+    if s.quote then m.cart = s.quote.cart end
+    if msg.source == "reset" then
+      for _, lot in ipairs(lots) do m.cart[lot.sku] = 0 end
+    end
+  elseif m.busy then
+    return
+  elseif m.phase == "unavailable" then
+    if msg.kind == "check" then
+      m.busy = "Checking saved orders…"
+      restore()
+    end
+  elseif msg.kind == "style" then
     local choice = msg.change.value
     if choice == "Shelf" or choice == "Shell" or choice == "Bulk" then m.style = choice end
   elseif m.phase == "cart" then
@@ -45,23 +100,25 @@ function update(msg)
         m.error = "Choose a quantity above zero to start."
         return
       end
-      m.quotes = m.quotes + 1
-      q.id, m.quote, m.phase = m.quotes, q, "review"
+      m.busy = "Saving quote…"
+      run("review", function() return ledger.review(q) end)
     end
-  elseif m.phase == "review" and msg.quote == m.quote.id then
-    -- This phase freezes quantities. A late confirm for a previous quote
-    -- cannot submit a newer basket, even when the total happens to match.
-    if msg.kind == "back" then
-      m.phase, m.quote = "cart", nil
-    elseif msg.kind == "confirm" then
-      m.serial, m.phase = m.serial + 1, "receipt"
-    end
-  elseif m.phase == "receipt" and msg.quote == m.quote.id then
-    if msg.kind == "again" or msg.kind == "reset" then
-      if msg.kind == "reset" then
-        for _, lot in ipairs(lots) do m.cart[lot.sku] = 0 end
-      end
-      m.phase, m.quote = "cart", nil
+  elseif m.quote and msg.quote == m.quote.id then
+    local id, kind = m.quote.id, msg.kind
+    local review = m.phase == "review"
+    if (review and kind == "back") or (not review and (kind == "again" or kind == "reset")) then
+      m.busy = "Updating basket…"
+      run(kind, function() return ledger.dismiss(id) end)
+    elseif (review and (kind == "confirm" or (opts.fault and (kind == "before" or kind == "after"))))
+        or (not review and kind == "retry") then
+      m.busy = "Checking order " .. id .. "…"
+      run(kind, function()
+        local duplicate = ledger.confirm(id, kind == "before" and function() stop_at("before") end)
+        if kind == "after" then stop_at("after") end
+        local state = ledger.current()
+        state.duplicate = duplicate
+        return state
+      end)
     end
   end
 end

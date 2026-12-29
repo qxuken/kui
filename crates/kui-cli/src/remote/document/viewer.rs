@@ -68,6 +68,12 @@ impl Mount {
             }
             props.set(key.as_str(), lua.to_value(v)?)?;
         }
+        if !online
+            && matches!(n.kind, Kind::Text)
+            && let Some(text) = n.props.get("offline_text").and_then(Value::as_str)
+        {
+            props.set("value", text)?;
+        }
         for (event, action) in &n.events {
             if self.actions.insert(action.id, action.clone()).is_some() {
                 return Err(mlua::Error::runtime("duplicate action"));
@@ -243,6 +249,7 @@ pub(in crate::remote) fn connect(options: Options) -> Result<i32, String> {
     );
     let app = Viewer {
         assets,
+        child: None,
         choice: None,
         options,
         kit,
@@ -282,6 +289,7 @@ pub(in crate::remote) fn connect(options: Options) -> Result<i32, String> {
 }
 
 struct Viewer {
+    child: Option<std::process::Child>,
     assets: resources::Client,
     choice: Option<String>,
     options: Options,
@@ -312,6 +320,20 @@ struct Viewer {
 }
 
 impl Viewer {
+    // Only the viewer supplies the path. The host can advertise an ID, never
+    // executable bytes, arguments or a launch event. Trusted local demo only.
+    fn offered_app(&self) -> Option<(&str, &std::path::Path)> {
+        let (id, dir) = self.options.local_app.as_ref()?;
+        let offer = self
+            .snapshot
+            .as_ref()?
+            .root
+            .props
+            .get("local_app")?
+            .as_str()?;
+        (offer == id).then_some((id, dir))
+    }
+
     fn collection(&self) -> bool {
         self.snapshot.as_ref().is_some_and(
             |s| matches!(&s.root.kind, Kind::Component(name) if name == "kui/collection"),
@@ -633,11 +655,9 @@ impl Viewer {
 // Kept outside the document so status also works when the host is unreachable.
 // A viewport float leaves the app's layout and scroll offsets alone.
 fn connection_notice(ui: &mut Ui<'_>, online: bool, pending: usize, rejected: bool) {
-    let narrow = ui.viewport().w < 360.0;
     let message = if !online {
         match pending {
-            0 if narrow => "Offline · Reconnecting…".into(),
-            0 => "Offline · Edits stay here · Reconnecting…".into(),
+            0 => "Offline · Reconnecting…".into(),
             1 => "Offline · 1 local draft · Reconnecting…".into(),
             n => format!("Offline · {n} local drafts · Reconnecting…"),
         }
@@ -686,7 +706,28 @@ impl App for Viewer {
         }
         false
     }
+    fn on_event(&mut self, ev: kui_core::UiEvent) {
+        if ev.origin == OriginId::HOST
+            && ev.message::<String>().as_deref() == Some("play-installed")
+            && self.child.is_none()
+            && let Some((_, dir)) = self.offered_app()
+        {
+            match std::env::current_exe()
+                .and_then(|exe| std::process::Command::new(exe).arg("run").arg(dir).spawn())
+            {
+                Ok(child) => self.child = Some(child),
+                Err(e) => eprintln!("kui connect: local app launch failed: {e}"),
+            }
+        }
+    }
     fn before_frame(&mut self, core: &mut kui_core::Core) {
+        if let Some(child) = &mut self.child {
+            match child.try_wait() {
+                Ok(None) => (),
+                Ok(Some(_)) => self.child = None,
+                Err(e) => eprintln!("kui connect: local app: {e}"),
+            }
+        }
         if let Err(e) = self.advance(core) {
             eprintln!("kui connect: {e}, retrying");
             self.detach(Duration::from_secs(1))
@@ -695,13 +736,50 @@ impl App for Viewer {
     fn view(&mut self, ui: &mut Ui<'_>) {
         ui.configure_root(NodeSpec::column().fill());
         crate::kit::seed(ui, self.kit);
+        if self.child.is_some() {
+            ui.request_frame_at(ui.now() + 0.5);
+        }
+        if let Some((id, _)) = self.offered_app() {
+            let running = self.child.is_some();
+            let label = id.replace('-', " ");
+            ui.with_keyed(
+                "kui:installed",
+                NodeSpec::row()
+                    .grow_width()
+                    .bg(Color::hex(0x20243aff))
+                    .pad_xy(18., 6.)
+                    .gap(14.)
+                    .cross_align(Align::Center),
+                |ui| {
+                    kui_native::widgets::button_with(
+                        ui,
+                        "kui:play",
+                        &if running {
+                            format!("{label} is open")
+                        } else {
+                            format!("Play {label}")
+                        },
+                        kui_native::widgets::button_spec(&ui.theme(), &ui.metrics())
+                            .on_click("play-installed")
+                            .disabled(running),
+                        None,
+                    );
+                    if ui.viewport().w >= 510.0 {
+                        ui.text(
+                            "Installed locally  ·  Opens in a new window",
+                            TextStyle::new(13.).color(Color::hex(0xf7f4ebff)),
+                        );
+                    }
+                },
+            );
+        }
         let p = self.options.profile;
         let status = if self.drop_receipt {
             "F6 · Drop next receipt"
         } else if self.online {
             "Live"
         } else if self.snapshot.is_some() {
-            "Offline · local drafts"
+            "Offline"
         } else {
             "Connecting"
         };

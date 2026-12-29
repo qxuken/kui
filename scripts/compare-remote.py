@@ -4,6 +4,7 @@
 import os
 from pathlib import Path
 import signal
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -20,12 +21,24 @@ def log(mode, stream):
         print(f"[{mode}] {line}", end="", flush=True)
 
 
+def listen(start, app, mode, args, address="127.0.0.1:0"):
+    server = start("serve", app, "--mode", mode, "--listen", address, "--", *args)
+    for line in server.stderr:
+        print(f"[{mode}] {line}", end="", flush=True)
+        if "Open with kui connect " in line:
+            addr = line.split("Open with kui connect ")[1].split()[0]
+            threading.Thread(target=log, args=(mode, server.stderr), daemon=True).start()
+            return server, addr
+    raise SystemExit(f"{mode} server exited before listening")
+
+
 def main():
     flags = sys.argv[1:]
     if "--help" in flags or "-h" in flags:
         print(__doc__)
         print("Pass kui connect options to the viewer(s). Preferences defaults:", *DEFAULTS)
-        print("Shop: --cold uses a private empty cache, --basic skips resources, --layout-major 1 simulates a mismatch.")
+        print("Shop: --cold uses a private empty cache, --basic skips resources and local play, --layout-major 1 simulates a mismatch.")
+        print("Shop: --ledger PATH keeps orders across runs. Review offers two host crash points.")
         print("Individual samples use 350 ms latency and a 12000 ms outage.")
         return
     pair = "--pair" in flags
@@ -40,6 +53,13 @@ def main():
     sample = selected[0] if selected else None
     cold = sample == "--shop" and "--cold" in flags
     basic = sample == "--shop" and "--basic" in flags
+    ledger = None
+    if sample == "--shop" and "--ledger" in flags:
+        i = flags.index("--ledger")
+        if i + 1 == len(flags) or flags[i + 1].startswith("-"):
+            raise SystemExit("--ledger requires a database path")
+        ledger = Path(flags[i + 1]).resolve()
+        del flags[i:i + 2]
     if cold:
         flags.remove("--cold")
     if basic:
@@ -66,6 +86,8 @@ def main():
     with tempfile.TemporaryDirectory(prefix="kui-compare-") as directory:
         try:
             if sample == "--shop" and not basic:
+                if "--local-app" not in flags:
+                    flags += ["--local-app", f"Solar-Shift={ROOT / 'examples/lua/apps/solar-shift'}"]
                 if "--resource-lock" not in flags:
                     flags += ["--resource-lock", str(SAMPLES / "shop/viewer-lock.json")]
                 if "--resource-cache" not in flags:
@@ -81,17 +103,13 @@ def main():
                     config = Path(directory) / mode / "tidewater.toml"
                     config.parent.mkdir()
                     app, args = SAMPLES / "preferences", ["--config", config]
-                server = start("serve", app, "--mode", mode, "--listen",
-                               "127.0.0.1:0", "--", *args)
+                if sample == "--shop":
+                    ledger = ledger or Path(directory) / "shop-prototype.sqlite"
+                    fault = Path(directory) / "kill-host"
+                    args = ["--db", ledger, "--fault", fault]
+                    print(f"Shop ledger {ledger}", flush=True)
+                server, addr = listen(start, app, mode, args)
                 servers.append(server)
-                for line in server.stderr:
-                    print(f"[{mode}] {line}", end="", flush=True)
-                    if "Open with kui connect " in line:
-                        addr = line.split("Open with kui connect ")[1].split()[0]
-                        break
-                else:
-                    raise SystemExit(f"{mode} server exited before listening")
-                threading.Thread(target=log, args=(mode, server.stderr), daemon=True).start()
                 for name, position in ([("Alice", "10,65"), ("Bob", "705,65")] if pair else [(None, None)]):
                     identity = ["--client", name] if name else []
                     viewer = start("connect", addr, "--mode", mode, *DEFAULTS, *flags, *identity,
@@ -107,7 +125,26 @@ def main():
             while any(v.poll() is None for v in viewers):
                 if any(s.poll() is not None for s in servers) or any(v.poll() for v in viewers):
                     raise SystemExit("A comparison process exited unexpectedly.")
-                time.sleep(0.25)
+                if sample == "--shop" and fault.exists():
+                    # The host is suspended inside or just past the SQLite transaction.
+                    # Only kill the child we launched. Leave the real viewer connected.
+                    server.kill()
+                    server.wait()
+                    point = fault.read_text()
+                    fault.unlink()
+                    db = sqlite3.connect(ledger)
+                    try:
+                        count, last = db.execute("SELECT count(*), max(receipt) FROM orders").fetchone()
+                    finally:
+                        db.close()
+                    print(f"[shop] killed pid {server.pid} {point} commit, {count} orders, "
+                          f"last receipt {last}. Restarting on {addr}…", flush=True)
+                    time.sleep(2)
+                    children.remove(server)
+                    server, _ = listen(start, app, mode, args, addr)
+                    servers[0] = server
+                    print(f"[shop] new pid {server.pid}", flush=True)
+                time.sleep(0.1)
         finally:
             for child in reversed(children):
                 if child.poll() is None:
