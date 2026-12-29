@@ -135,7 +135,7 @@ fn preferences_keeps_edits_across_connections_and_routes_only_current_actions() 
 }
 
 #[test]
-fn timeline_pages_and_retries_are_idempotent() {
+fn collection_pages_and_retries_are_idempotent() {
     let app = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../addons/kit/samples/chat");
     let mut sv = Server(
         Command::new(env!("CARGO_BIN_EXE_kui"))
@@ -166,12 +166,12 @@ fn timeline_pages_and_retries_are_idempotent() {
         (sock, first)
     };
     let (mut sock, initial) = connect();
-    assert_eq!(initial.root.kind, Kind::Component("kui/timeline".into()));
+    assert_eq!(initial.root.kind, Kind::Component("kui/collection".into()));
     assert_eq!(initial.root.props["count"], 1_000_000);
     let tail = initial.root.props["reply"]["rows"].as_array().unwrap();
     assert_eq!(tail.len(), 64);
     assert_eq!(tail[63]["id"], 1_000_000);
-    let id = initial.root.events["timeline"].id;
+    let id = initial.root.events["collection"].id;
     let invoke = |sock: &mut TcpStream, seq: u64, data: serde_json::Value| {
         send(
             sock,
@@ -187,7 +187,7 @@ fn timeline_pages_and_retries_are_idempotent() {
         json!({"kind":"page","start":499969,"op":"fetch"}),
     );
     assert_eq!(middle["reply"]["rows"][31]["id"], 500_000);
-    let post = json!({"kind":"send","op":"post-1","text":"return os.exit()"});
+    let post = json!({"kind":"append","op":"post-1","values":{"body":"return os.exit()"}});
     // Drop the socket *before* acknowledging this publication. A new
     // connection gets the committed row. Retrying the same operation
     // must not append it again, even when the response has changed.
@@ -201,19 +201,19 @@ fn timeline_pages_and_retries_are_idempotent() {
     let (mut sock, again) = connect();
     assert_eq!(initial.session, again.session);
     assert_eq!(again.root.props["count"], 1_000_001);
-    let react = json!({"kind":"react","op":"r-1","id":1_000_001,"icon":"♥","active":true});
+    let react = json!({"kind":"set","op":"r-1","id":1_000_001,"field":"heart","value":true});
     for seq in 1..=2 {
         let updated = invoke(&mut sock, seq, react.clone());
-        assert_eq!(updated["reply"]["row"]["counts"][0], 1);
-        assert_eq!(updated["reply"]["row"]["mine"][0], true);
+        assert_eq!(updated["reply"]["row"]["fields"]["hearts"], 1);
+        assert_eq!(updated["reply"]["row"]["fields"]["heart"], true);
     }
     let retry = invoke(&mut sock, 3, post);
     assert_eq!(retry["count"], 1_000_001);
-    assert_eq!(retry["reply"]["row"]["text"], "return os.exit()");
+    assert_eq!(retry["reply"]["row"]["fields"]["body"], "return os.exit()");
     let rejected = invoke(
         &mut sock,
         4,
-        json!({"kind":"send","op":"post-2","text":"/reject"}),
+        json!({"kind":"append","op":"post-2","values":{"body":"/reject"}}),
     );
     assert_eq!(rejected["count"], 1_000_001);
     assert!(rejected["reply"]["error"].is_string());

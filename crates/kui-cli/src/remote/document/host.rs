@@ -27,20 +27,20 @@ struct Handler {
 // can be supplied by the viewer. Actor, page size and authority stay here.
 #[derive(serde::Serialize, serde::Deserialize)]
 #[serde(tag = "kind", rename_all = "lowercase", deny_unknown_fields)]
-enum TimelineRequest {
+enum CollectionRequest {
     Page {
         op: String,
         start: u32,
     },
-    Send {
+    Append {
         op: String,
-        text: String,
+        values: std::collections::BTreeMap<String, String>,
     },
-    React {
+    Set {
         op: String,
         id: u32,
-        icon: String,
-        active: bool,
+        field: String,
+        value: bool,
     },
 }
 
@@ -137,10 +137,12 @@ impl Builder<'_> {
             }
             let v: Value = self.lua.from_value(value)?;
             if let Some(event) = name.strip_prefix("on_") {
-                if event == "timeline"
-                    && !matches!(&node.kind, Kind::Component(s) if s == "kui/timeline")
+                if event == "collection"
+                    && !matches!(&node.kind, Kind::Component(s) if s == "kui/collection")
                 {
-                    return Err(mlua::Error::runtime("timeline request outside timeline"));
+                    return Err(mlua::Error::runtime(
+                        "collection request outside collection",
+                    ));
                 }
                 if !v.is_object() {
                     return Err(mlua::Error::runtime(
@@ -253,9 +255,9 @@ impl State {
                 return None;
             }
             message[&h.event] = serde_json::json!({(&b.field):v});
-        } else if h.event == "timeline" {
-            let req = serde_json::from_value::<TimelineRequest>(data).ok()?;
-            message["timeline"] = serde_json::to_value(req).ok()?;
+        } else if h.event == "collection" {
+            let req = serde_json::from_value::<CollectionRequest>(data).ok()?;
+            message["collection"] = serde_json::to_value(req).ok()?;
         } else if h.event == "menu" {
             message["menu"] = serde_json::json!({"item":data.get("item")?.as_str()?});
         }

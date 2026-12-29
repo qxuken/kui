@@ -164,11 +164,11 @@ mod tests {
     use serde_json::json;
 
     #[test]
-    fn changing_a_reply_keeps_the_card_template() {
+    fn changing_a_reply_keeps_the_item_template() {
         let mut before: Node = serde_json::from_value(json!({
-            "kind":{"Component":"kui/timeline"},
-            "props":{"channel":"studio","reply":{"count":5}},
-            "groups":{"card":[{"kind":"Text","props":{"bind":"text"}}]}
+            "kind":{"Component":"kui/collection"},
+            "props":{"key":"records","reply":{"count":5}},
+            "groups":{"item":[{"kind":"Text","props":{"bind":"text"}}]}
         }))
         .unwrap();
         let mut after = before.clone();

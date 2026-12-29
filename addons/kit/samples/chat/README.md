@@ -50,25 +50,33 @@ Unsubmitted composer text stays in memory.
 ## What crosses the socket
 
 * The [server](main.lua) generates the original million messages by ID
-  and holds new posts, reactions and send receipts in memory. It supplies
-  the card header and body as a document with four field bindings.
-* The [installed viewer](../../../../crates/kui-cli/src/remote/document/timeline.lua)
+  and holds new posts, reactions and send receipts in memory. The
+  [view](view.lua) describes the whole window and the item template.
+* The [installed collection viewer](../../../../crates/kui-cli/src/remote/document/collection.lua)
   measures wrapped text locally. It retains up to six pages of 64 messages
-  plus local posts and builds cards within 220 px of the visible area.
-  Queued and confirmed messages share a template and stable operation ID.
-* The viewer requests pages, sends text and assigns reaction state.
-  Replaying an accepted send returns its original message. Repeating a
-  reaction assignment leaves the same count. No Lua source or bytecode
-  travels over the wire.
+  plus local inserts and builds cards within 220 px of the visible area.
+  Queued and confirmed rows share a template and stable operation ID.
+* The server maps a message to flat fields. The viewer appends form values,
+  assigns flags, and requests pages. Replaying an accepted append returns
+  the same row. Assigning the same flag twice leaves the count unchanged.
+  The wire carries neither Lua source nor bytecode.
 
-In a release run the initial document took 2,762 bytes, a page around
-#500,000 took 2,019 bytes and reacting to a newly posted paragraph took
-286 bytes. These are individual compressed server replies including their
-length prefixes. The example text is repetitive and compresses well.
+Run `python3 scripts/compare-remote.py --checklist` to try a different
+[server app](../checklist/main.lua) with the same viewer binary. Both use
+the same [document and operations](../../../../crates/kui-document/README.md#collection-experiment).
+
+| Compressed reply | Original installed chat UI | Generic collection |
+| --- | ---: | ---: |
+| Layout and last 64 rows | 2,762 B | 5,405 B |
+| Page around #500,000 | 2,019 B | 2,662 B |
+| Append a paragraph | 286 B | 338 B |
+| Heart on that paragraph | 286 B | 337 B |
+
+These are individual release runs with length prefixes. The example text
+is repetitive and compresses well. The generic document includes the
+layout and more fields per row. Later replies reuse the layout.
 
 The experiment uses one viewer, one room and a trusted loopback connection
 without authentication or encryption. Restarting the server resets the room.
 The viewer handles one operation at a time, prioritizing queued changes over
-page fetches. A large outbox can delay an uncached jump. The component knows
-about messages and reactions, so a new interaction still requires installed
-viewer support.
+page fetches. A large outbox can delay an uncached jump.

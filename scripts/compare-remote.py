@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Compare remote Preferences, run Harbor with --console or open the chat with --chat."""
+"""Compare remote Preferences or run one sample with --console, --chat or --checklist."""
 
 import os
 from pathlib import Path
@@ -25,17 +25,16 @@ def main():
     if "--help" in flags or "-h" in flags:
         print(__doc__)
         print("Pass kui connect options to the viewer(s). Preferences defaults:", *DEFAULTS)
-        print("--chat and --console use 350 ms latency and a 12000 ms outage.")
+        print("Individual samples use 350 ms latency and a 12000 ms outage.")
         return
-    if "--mode" in flags:
-        raise SystemExit("The launcher chooses the mode. Use --console or --chat.")
-    console = "--console" in flags
-    chat = "--chat" in flags
-    if console and chat:
-        raise SystemExit("Choose --chat or --console.")
-    if console or chat:
-        flags.remove("--chat" if chat else "--console")
-        flags = ["--size", "1100x780" if chat else "1060x790", "--latency", "350", "--offline", "12000", *flags]
+    sizes = {"--chat": "1100x780", "--checklist": "780x580", "--console": "1060x790"}
+    selected = [flag for flag in flags if flag in sizes]
+    if len(selected) > 1 or "--mode" in flags:
+        raise SystemExit("The launcher chooses the mode. Pick one of --console, --chat or --checklist.")
+    sample = selected[0] if selected else None
+    if sample:
+        flags.remove(sample)
+        flags = ["--size", sizes[sample], "--latency", "350", "--offline", "12000", *flags]
     subprocess.run(["cargo", "build", "--locked", "--release", "-p", "kui-cli"],
                    cwd=ROOT, check=True)
     target = ROOT / os.environ.get("CARGO_TARGET_DIR", "target")
@@ -50,10 +49,10 @@ def main():
     with tempfile.TemporaryDirectory(prefix="kui-compare-") as directory:
         try:
             servers, viewers = [], []
-            for mode in (("document",) if console or chat else ("quads", "document")):
-                if chat:
-                    app, args = SAMPLES / "chat", []
-                elif console:
+            for mode in (("document",) if sample else ("quads", "document")):
+                if sample in ("--chat", "--checklist"):
+                    app, args = SAMPLES / sample[2:], []
+                elif sample == "--console":
                     app, args = SAMPLES / "server-console", [directory]
                 else:
                     config = Path(directory) / mode / "tidewater.toml"
@@ -74,7 +73,7 @@ def main():
                 for child in (server, viewer):
                     threading.Thread(target=log, args=(mode, child.stderr), daemon=True).start()
             controls = "F3 cycles profiles. F4 cuts the socket."
-            if not chat:
+            if sample in (None, "--console"):
                 controls += " F5 toggles prediction in document mode."
             print(controls, "Close all viewers or press Ctrl+C to stop.", flush=True)
             while any(v.poll() is None for v in viewers):

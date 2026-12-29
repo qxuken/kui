@@ -106,9 +106,14 @@ Anyone who can reach the port can operate the app.
 
 Run `python3 scripts/compare-remote.py --chat` for [Nightshift](../../addons/kit/samples/chat).
 Jump to a message by ID, press F4, send two messages and react to a third.
-The installed timeline component queues the operations and retries them
+The installed collection component queues the operations and retries them
 when the same server reconnects. The sample README covers the optional
 `--outbox-dir DIR` setting for recovering after a viewer restart.
+
+Run `python3 scripts/compare-remote.py --checklist` to try the same
+[collection operations](../kui-document/README.md#collection-experiment)
+with fixed-height tasks and a two-field form. Press F4, add a task
+and toggle an existing task.
 
 ### Try optimistic settings
 

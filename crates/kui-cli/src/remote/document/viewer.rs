@@ -130,9 +130,9 @@ struct Intent {
 }
 fn bridge() -> mlua::Result<(LuaExtension, Receiver<Intent>)> {
     let (tx, rx) = mpsc::channel();
-    // The timeline renderer ships with this binary. Only its props and
+    // The collection renderer ships with this binary. Only its props and
     // operation results arrive from the server.
-    let ext = LuaExtension::from_source("document", include_str!("timeline.lua"))?;
+    let ext = LuaExtension::from_source("document", include_str!("collection.lua"))?;
     let lua = ext.lua();
     let g = lua.globals();
     g.set(
@@ -168,7 +168,7 @@ fn install_outbox(lua: &Lua, dir: std::path::PathBuf, port: u16) -> mlua::Result
     use mlua::Error;
     use std::fs;
     fs::create_dir_all(&dir).map_err(Error::external)?;
-    let path = move |session: u64| dir.join(format!("timeline-{port}-{session}.json"));
+    let path = move |session: u64| dir.join(format!("collection-{port}-{session}.json"));
     let read = path.clone();
     lua.globals().set(
         "load_outbox",
@@ -283,9 +283,9 @@ struct Viewer {
 }
 
 impl Viewer {
-    fn timeline(&self) -> bool {
+    fn collection(&self) -> bool {
         self.snapshot.as_ref().is_some_and(
-            |s| matches!(&s.root.kind, Kind::Component(name) if name == "kui/timeline"),
+            |s| matches!(&s.root.kind, Kind::Component(name) if name == "kui/collection"),
         )
     }
 
@@ -470,7 +470,7 @@ impl Viewer {
         self.flush(false)
     }
     fn control(&mut self, n: u8) {
-        if n == 5 && self.timeline() {
+        if n == 5 && self.collection() {
             return;
         } else if n == 5 {
             self.optimistic = !self.optimistic;
@@ -590,8 +590,8 @@ impl App for Viewer {
         } else {
             "Confirmed"
         };
-        let title = if self.timeline() {
-            "Kui timeline".to_owned()
+        let title = if self.collection() {
+            "Kui collection".to_owned()
         } else {
             format!("Kui document  /  F5 {mode}")
         };
@@ -599,7 +599,7 @@ impl App for Viewer {
         if self.draft_warning.is_some_and(|t| t <= Instant::now()) {
             self.draft_warning = None;
         }
-        if self.snapshot.is_some() && !self.timeline() {
+        if self.snapshot.is_some() && !self.collection() {
             connection_notice(
                 ui,
                 self.online,
@@ -656,5 +656,89 @@ mod tests {
         d.frame(&mut Screen(true, 0, false));
         assert!(d.key_of(key).is_none());
         assert!(d.warnings().is_empty());
+    }
+    #[test]
+    fn collection_binds_literals_and_reconciles_assignments() {
+        let (ext, intents) = bridge().unwrap();
+        let lua = ext.lua();
+        lua.load(r#"
+            connected, stream_id, host_session = true, 1, "1"
+            local function noop() end
+            env = { viewport_w = 500, viewport_h = 500, scroll_geometry = noop,
+                request_frame_for = noop, set_scroll = noop, shift_scroll = noop }
+            function publish(reply)
+                document = { name = "kui/collection", props = {
+                    key = "catalog", count = 1, page_size = 16, reply = reply,
+                    on_collection = { action_id = 17 },
+                    flags = { picked = { tally = "total" } },
+                    append = { inputs = { title = { required = true } } }
+                }, children = {
+                    layout = { column {
+                        row { editor = "title", activate = {kind = "append"} },
+                        column { slot = "items" }, text("", { metric = "queued" })
+                    } },
+                    item = { row { height = 36, activate = {kind = "toggle", field = "picked"},
+                        text("", { bind = "title" }), text("", { bind = "total" }) } }
+                } }
+            end
+            base = {start = 1, rows = {{ id = 1, fields = {title = "A", picked = false, total = 7} }}}
+            publish(base)
+            local layout = view(env)
+            connected = false
+            local click = layout[2][1][1].on_click
+            on_event(click)
+            assert(view(env)[2][1][1][2].value == "8")
+            on_event(click)
+            assert(view(env)[3].value == "0")
+            on_event(click)
+            local change = layout[1].on_change
+            change.change = {text = "return 1 + 2"}
+            on_event(change)
+            on_event(layout[1].on_submit)
+            layout = view(env)
+            assert(layout[1].value == "" and layout[3].value == "2")
+            assert(layout[2][2][1][1].value == "return 1 + 2")
+            connected, stream_id = true, 2
+            publish(base)
+            view(env)
+            -- Inverting an in-flight assignment must enqueue a correction.
+            on_event(click)
+            assert(view(env)[2][1][1][2].value == "7")
+        "#).exec().unwrap();
+        let first = intents.try_recv().unwrap();
+        assert_eq!(first.id, 17);
+        assert_eq!(first.data["kind"], "set");
+        assert_eq!(first.data["value"], true);
+        lua.globals()
+            .set("ack", first.data["op"].as_str().unwrap())
+            .unwrap();
+        lua.load(
+            r#"
+            publish({op = ack, row = {id = 1, fields = {title = "A", picked = true, total = 8}}})
+            local layout = view(env)
+            assert(layout[2][1][1][2].value == "7" and layout[3].value == "2")
+        "#,
+        )
+        .exec()
+        .unwrap();
+        let second = intents.try_recv().unwrap();
+        assert_eq!(second.data["kind"], "append");
+        assert_eq!(second.data["values"]["title"], "return 1 + 2");
+        lua.globals()
+            .set("ack", second.data["op"].as_str().unwrap())
+            .unwrap();
+        lua.load(
+            r#"
+            publish({op = ack, error = "Rejected"})
+            view(env)
+            on_event({intent = {kind = "edit"}, origin = ack})
+            assert(view(env)[1].value == "return 1 + 2")
+        "#,
+        )
+        .exec()
+        .unwrap();
+        let correction = intents.try_recv().unwrap();
+        assert_eq!(correction.data["value"], false);
+        assert!(intents.try_recv().is_err());
     }
 }

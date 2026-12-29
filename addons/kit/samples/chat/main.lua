@@ -1,4 +1,4 @@
--- Server half of the timeline experiment. Never materialize the archive.
+-- Server half of the collection experiment. Never materialize the archive.
 -- Message numbers are stable, one-based and contiguous in this room.
 local archive, page_size = 1000000, 64
 local people = {
@@ -9,7 +9,8 @@ local people = {
   { name = "Theo Chen", avatar = "TC", color = "#93caff" },
   { name = "You", avatar = "YO", color = "#cbf48c" },
 }
-local icons = { "♥", "★", "+" }
+local flags = { "heart", "star", "upvote" }
+local render = require("view")
 local subjects = { "launch poster", "wordmark", "mobile layout", "cover image", "color palette",
   "type scale", "icon set", "home page", "photo grid", "navigation", "station map", "event page" }
 local phrases = {
@@ -42,9 +43,14 @@ local function message(m, id)
   local counts = saved and { 0, 0, 0 } or { seed % 8, (seed // 17) % 5, (seed // 127) % 3 }
   local mine = m.reactions[id] or { false, false, false }
   for i, active in ipairs(mine) do if active then counts[i] = counts[i] + 1 end end
-  return { id = id, text = body, author = saved and #people or (seed // 19) % 5 + 1,
-    time = os.date("%d %b  %H:%M", saved and saved.at or m.epoch - (archive - id) * 90),
-    counts = counts, mine = mine, origin = saved and saved.op }
+  local person = people[saved and #people or (seed // 19) % 5 + 1]
+  local fields = { body = body, author = person.name, initials = person.avatar, tint = person.color,
+    surface = saved and "#2a2841" or "#222531",
+    time = os.date("%d %b  %H:%M", saved and saved.at or m.epoch - (archive - id) * 90) }
+  for i, field in ipairs(flags) do
+    fields[field], fields[field .. "s"] = mine[i], counts[i]
+  end
+  return { id = id, origin = saved and saved.op, fields = fields }
 end
 
 local function page(m, start)
@@ -62,33 +68,34 @@ function init()
 end
 
 function update(msg)
-  local m, req = model, msg.timeline
+  local m, req = model, msg.collection
   if not req or #req.op > 80 then return end
   local reply
   if req.kind == "page" and req.start > 0 and req.start <= m.count
       and (req.start - 1) % page_size == 0 then
     reply = page(m, req.start)
-  elseif req.kind == "send" then
+  elseif req.kind == "append" then
+    local body = req.values.body or ""
     -- A cut may lose the receipt after the append has committed.
     local id = m.accepted[req.op]
     if not id then
-      if req.text == "/reject" then
+      if body == "/reject" then
         reply = { error = "Rejected by the demo server" }
-      elseif #req.text > 2000 or not req.text:find("%S") then
+      elseif #body > 2000 or not body:find("%S") then
         reply = { error = "Use 1–2,000 bytes of text" }
       else
         id = m.count + 1
         m.count = id
         m.accepted[req.op] = id
-        m.posts[id] = { op = req.op, text = req.text, at = os.time() }
+        m.posts[id] = { op = req.op, text = body, at = os.time() }
       end
     end
     if id then reply = { row = message(m, id) } end
-  elseif req.kind == "react" and req.id >= 1 and req.id <= m.count then
-    for i, icon in ipairs(icons) do
-      if req.icon == icon then
+  elseif req.kind == "set" and req.id >= 1 and req.id <= m.count then
+    for i, field in ipairs(flags) do
+      if req.field == field then
         local mine = m.reactions[req.id] or { false, false, false }
-        mine[i] = req.active -- assignment makes retries idempotent
+        mine[i] = req.value -- assignment makes retries idempotent
         m.reactions[req.id] = mine
         reply = { row = message(m, req.id) }
       end
@@ -99,23 +106,5 @@ function update(msg)
 end
 
 function view()
-  return component("kui/timeline", {
-    key = "studio", workspace = "Nightshift", channel = "studio", topic = "Design, print and works in progress",
-    count = model.count, page_size = page_size, people = people, me = #people, icons = icons,
-    bookmarks = { { title = "First message", id = 1 }, { title = "Halfway", id = 500000 },
-      { title = "One million", id = archive } },
-    reply = model.reply, on_timeline = { kind = "timeline" },
-  }, {
-    -- One declarative card for both local inserts and confirmed rows.
-    -- Field names are data lookups, never expressions or code.
-    card = {
-      row { width = "grow", height = 18, cross_align = "center", gap = 10,
-        text("", { bind = "author", author_color = true, size = 14, bold = true }),
-        text("", { bind = "time", size = 12, color = "#a3a8bf" }),
-        row { width = "grow" },
-        text("", { bind = "number", size = 12, color = "#8288a5" }),
-      },
-      text("", { bind = "text", size = 15, color = "#dde0eb", wrap = "word" }),
-    }
-  })
+  return render(model, people[#people], flags, archive, page_size)
 end
