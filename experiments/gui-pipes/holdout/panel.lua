@@ -68,8 +68,8 @@ function C.update(s, event, cut)
 end
 
 local ink, quiet, teal = "#162F3B", "#526776", "#006A63"
-local function line(value, size, color, bold)
-  return text(value, {size=size, color=color, bold=bold, max_lines=1, ellipsis=true})
+local function line(value, size, color, bold, lines)
+  return text(value, {width="grow", size=size, color=color, bold=bold, max_lines=lines or 1, ellipsis=true})
 end
 
 function C.view(s, cut, send)
@@ -89,9 +89,9 @@ function C.view(s, cut, send)
   if r then
     card = column {width="grow", gap=7, pad=16, bg="#E3F5EF",
       line(("PICK  %d / %d"):format(s.rank,#s.picks), 13, teal, true),
-      line(r.label ~= "" and r.label or "(unlabeled)", 21, ink, true),
-      line("Category  "..r.category, 14, ink),
-      line(("Cost  %d B    ·    ID  %s"):format(r.bytes,r.id), 14, ink)}
+      line(r.label ~= "" and r.label or "(unlabeled)", 18, ink, true, 4),
+      line("Category  "..r.category, 14, ink, false, 3),
+      line(("Cost  %d B    ·    ID  %s"):format(r.bytes,r.id), 14, ink, false, 3)}
   else
     local message = #cut.rows == 0 and "Select occurrences to plan a sample."
       or s.unknown == #cut.rows and "No known byte costs in this selection."
