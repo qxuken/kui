@@ -46,7 +46,8 @@ for seq=1,180 do
       assert(r.bytes == 0)
       zero = true
     else
-      assert(r.bytes > 0)
+      local expected=prefix=="M" and 24000000+71213*(n%83) or 410000+10007*(n%37)
+      assert(r.bytes==expected)
       measured = true
     end
     local key = pipe.key(c,r)

@@ -21,3 +21,9 @@ From experiments/gui-pipes run `python3 -B run.py --input source --producer PATH
 ## Trial rule
 
 Freeze this interface, implementation and fixtures before either builder starts. Each builder records its own goal and falsifier first, without seeing the other task. Require zero upstream edits between freeze and integration. Test independent source → independent consumer directly, through selection and through the existing intermediate. Compare exact ordered rows, coverage, identities and replacement behavior. Check user changes to membership, empty and lost input. If the new consumer implements select, also feed its result to the reference inspector. Failure to combine meaningfully is evidence against the proposal even if all values validate.
+
+## Interruption behavior clarified after review
+
+Pause stops publishing this panel's output. It leaves live input running. Resume sends the current selection to the configured readers. Existing copies stay with recipients. A saved root stays fixed while the chain is open. Output revisions carry no cursor, filter settings or explanation of an empty result.
+
+An observed outage, pause/resume, or recalled input starts a new downstream stream, even when the next IDs match. Readers reset local interaction state on reopening (including Hold and budget). A removed row on a continuing stream is a different event. Panels choose how to handle that case. Unobserved failures that never interrupt publication cannot be inferred. The launcher checks ancestry space before chaining saved inputs and conservatively reserves 20 digits for subsequent revisions.

@@ -18,7 +18,9 @@ local function publish(m)
   m.seq=m.seq+1
   local ok,cut=pcall(sample,m)
   if not ok then print("Provider refused",cut) end
-  B.write(path,ok and cut or nil,epoch,"unavailable")
+  if ok and not m.publishing then m.session=(m.session or 0)+1 end
+  m.publishing=ok
+  B.write(path,ok and cut or nil,epoch.."."..(m.session or 0),"unavailable")
 end
 function init()
   local m={seq=0}

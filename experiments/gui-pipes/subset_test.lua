@@ -14,6 +14,12 @@ end
 local function nested(keys) return P.subset(out,keys,"stage2","2") end
 assert(not pcall(nested,{P.key(c,c.rows[3])}))
 assert(nested({a}).path==out.path.."/stage2:1")
+local masked=setmetatable({a,a},{
+  __len=function() return 1 end,
+  __pairs=function(t) return next,{t[1]},nil end
+})
+local ok,reason=pcall(select,masked)
+assert(not ok and reason:find("plain keys required",1,true))
 c.epoch="b"
 assert(not pcall(select,{a}))
 print("PASS  scoped subset, source order, empty, ancestry, no widening or cross-epoch reuse")

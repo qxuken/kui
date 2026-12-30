@@ -67,7 +67,7 @@ end
 local function control(send,label,event,enabled,active)
   return row {height=36,width="grow",cross_align="center",pad=8,
     bg=active and "#155b54" or enabled and "#deebe9" or "#f1f4f6",
-    role="button",label=label,cursor=enabled and "pointer" or nil,
+    role="button",disabled=not enabled,label=active and label.." selected" or label,cursor=enabled and "pointer" or nil,
     on_click=enabled and send(event) or nil,
     line(label,14,active and "#ffffff" or enabled and "#155b54" or "#657281",true)}
 end

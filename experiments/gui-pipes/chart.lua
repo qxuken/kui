@@ -2,7 +2,9 @@ local P,B,M=require("pipe"),require("bridge"),require("brush")
 local kit=require("kit.ui")
 local input,output,file,stream=table.unpack(kui.args)
 local function publish(m)
-  B.write(output,m.output,stream,m.mode=="recent" and m.stream or "stopped")
+  if m.output and not m.publishing then m.session=(m.session or 0)+1 end
+  m.publishing=m.output~=nil
+  B.write(output,m.output,stream.."."..(m.session or 0),m.mode=="recent" and m.stream or "stopped")
   m.at=os.time()
 end
 local function poll(m)
@@ -11,6 +13,7 @@ local function poll(m)
   local changed=status~=m.lastStream or revision~=m.lastRevision
   local emit=false
   if changed then
+    if m.mode=="recent" and status~=m.lastStream then m.publishing=false end
     m.lastStream,m.lastRevision=status,revision
     m.stream=status
     if m.failed then m.note=nil end
@@ -25,7 +28,7 @@ function init()
   poll(m)
   return m
 end
-local timer=B.watch(120)
+local timer=B.follow(input)
 function update(e)
   local m=model
   if e.kind=="pipe_poll" then return poll(m) end
@@ -40,7 +43,10 @@ function update(e)
     e.cut=B.read(file,true)
     if not e.cut then m.note="No saved copy" return end
   end
-  if M.step(m,e) then publish(m) end
+  if M.step(m,e) then
+    if e.kind=="recall" or e.kind=="recent" then m.publishing=false end
+    publish(m)
+  end
 end
 
 local ink, green, muted, navy="#152f3b","#08755f","#516b77","#162e39"
@@ -61,8 +67,8 @@ function view(env)
   local visible=c and c.rows or {}
   for _,r in ipairs(visible) do if r.bytes then peak=math.max(peak or 0,r.bytes) end end
   for i,r in ipairs(visible) do
-    local selected=m.ids[r.id]
     local key=P.key(c,r)
+    local selected=m.ids[key]
     local msg=m.mode~="stopped" and {kind="toggle",key=key,id=r.id,serial=m.serial} or nil
     local measure=r.bytes and (r.bytes.." B") or "bytes unknown"
     local desc=r.id.." "..r.category.." "..r.label.." "..measure..(selected and " selected" or " unselected")
@@ -101,7 +107,7 @@ function view(env)
       (narrow and column or row) {width="grow",gap=8,cross_align="center",
         row{gap=8,button("recent","Follow 8"),button("pin","Pin",not m.output),button("clear","Clear",not m.output)},
         row{gap=8,button("save","Save copy",not m.output),button("recall","Recall",not m.saved)}},
-      row {width="grow",gap=10,label("Events",17,ink,true),label(narrow and "Observed UTC" or "Observed UTC   /   newest first",13,muted),fill(),
+      row {width="grow",gap=10,label("Events",17,ink,true),label(narrow and "Time (UTC)" or "Time (UTC)   /   newest first",13,muted),fill(),
         label(#visible.." visible   •   Partial tail",13,muted)},
       column {width="grow",height=short and "fit" or "grow",scroll_y=not short,gap=2,table.unpack(rows)},
       label((kui.args[5]=="session" and "Session only" or "Workspace copy").."   /   Stop affects this selection only. Copies remain readable.",12,muted)}}}

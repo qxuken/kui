@@ -42,4 +42,22 @@ end
 function B.watch(interval)
   return kui.timer.every(interval,function() kui.dispatch({kind="pipe_poll"}) end)
 end
+-- The spool is bounded and single-writer. Compare encoded bytes before
+-- dispatch so unchanged files do not rebuild native views or parse JSON.
+function B.follow(path)
+  local previous,second
+  local function encoded()
+    local stat=fs.stat(path)
+    if stat and stat.file and stat.size<=131072 then return fs.read(path) end
+  end
+  return kui.timer.every(25,function()
+    local ok,bytes=pcall(encoded)
+    local now=os.time()
+    if not ok then bytes=nil end
+    if bytes~=previous or now~=second then
+      previous,second=bytes,now
+      kui.dispatch({kind="pipe_poll"})
+    end
+  end)
+end
 return B

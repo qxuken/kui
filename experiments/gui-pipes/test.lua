@@ -70,7 +70,7 @@ local deep=cut("x")
 deep.path=string.rep("x",384)
 assert(M.step(m,{kind="recall",cut=deep}))
 before=m.output
-assert(not toggle(deep,1) and m.output==before and m.note and m.ids["01"])
+assert(not toggle(deep,1) and m.output==before and m.note and m.ids[P.key(deep,deep.rows[1])])
 print("PASS  locale order, stale action, 100 recalls, depth refusal")
 
 local live=M.new()

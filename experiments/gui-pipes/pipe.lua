@@ -77,6 +77,7 @@ end
 -- Accept a dense array of scoped keys. The panel never supplies row contents.
 function P.subset(c,keys,name,revision)
   P.validate(c)
+  assert(type(keys)=="table" and getmetatable(keys)==nil,"plain keys required")
   local available,ids={},{}
   for _,r in ipairs(c.rows) do available[P.key(c,r)]=r.id end
   for i=1,count(keys) do

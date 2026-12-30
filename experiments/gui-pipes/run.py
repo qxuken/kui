@@ -85,6 +85,7 @@ def main():
             raise SystemExit("No publication from " + str(path))
 
         windows = []
+        a = None
         if args.producer:
             src = stage(folder,"Provider",HERE/"producer.lua",{"provider":args.producer})
             a = start(src,"640x480",[source,uid],True)
@@ -100,19 +101,40 @@ def main():
             windows.append(b)
         path = {"selection":selection,"source":source,"saved":saved}[args.input]
         route = args.input
+        if args.input=="saved" and args.via:
+            import json
+            try:
+                with saved.open('rb') as archive:
+                    data = archive.read(131073)
+                if len(data)>131072:
+                    parser.error("Saved file too large")
+                cut = json.loads(data)["cut"]
+                length = len(cut["path"])
+                for i in range(1,len(args.via)+1):
+                    # Reserve enough room for a full decimal revision after stage 1.
+                    length += len(f"/stage{i}:") + (len(cut["revision"]) if i==1 else 20)
+                    if length>384:
+                        parser.error(f"Saved ancestry too long for stage {i}")
+            except (KeyError,ValueError,TypeError):
+                parser.error("Cannot open saved input")
+        destinations = [args.consumer, *args.also]
         for i, module in enumerate(args.via,1):
             name = f"stage{i}"
             host = stage(folder,"Via"+str(i),HERE/"host.lua",{"consumer":module})
             out = folder/name
-            panel = start(host,"620x700",[path,route,out,uid+"."+name,name])
+            if i<len(args.via):
+                audience = f"Stage {i+1}"
+            else:
+                audience = "Reader 1" if len(destinations)==1 else f"Readers 1–{len(destinations)}"
+            panel = start(host,"620x746",[path,route,out,uid+"."+name,name,args.input,f"Stage {i}",audience])
             windows.append(panel)
             ready(panel, out)
             path, route = out, name
-        for i, module in enumerate([args.consumer, *args.also]):
+        for i, module in enumerate(destinations):
             host = stage(folder,"Destination"+(str(i) if i else ""),HERE/"host.lua",{"consumer":module})
-            windows.append(start(host,"620x700",[path,route]))
+            windows.append(start(host,"620x700",[path,route,"","","",args.input,f"Reader {i+1}"]))
         if args.shot_dir:
-            if any(p.wait(15) for p in windows):
+            if any(p.wait(15) for p in windows) or (a is not None and a.poll() is not None):
                 raise SystemExit("Screenshot failed")
         else:
             while any(p.poll() is None for p in windows):

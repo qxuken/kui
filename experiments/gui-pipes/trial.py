@@ -67,6 +67,7 @@ def native_trial(d,provider):
         # Confirm verbatim reception, including optional fields and ordering.
         args=[path,route]
         if out:
+            out.unlink(missing_ok=True)
             args.extend([out,"test."+name,name])
         want=json.dumps(read(path),separators=(",",":"),ensure_ascii=False)
         exercise(app,args,'assert(t.eval("kui.json.encode(model.cut)")=='+json.dumps(want,ensure_ascii=False)+')\n'+events)
@@ -84,6 +85,14 @@ def native_trial(d,provider):
     run(inspector,scrub)
     print("MATRIX",provider,*[len(c["rows"]) for c in [origin,brush,plan50,picks]],flush=True)
 
+    if provider=="Museum":
+        # Equal port types do not imply interchangeable order.
+        first=run(scrubber,chosen,out=scrub,name="stage1")
+        check_projection(brush,first,moment(brush["rows"]),"stage1")
+        reverse=run(planner,scrub,out=plan,name="stage2")
+        check_projection(first,reverse,optimal(first["rows"],50),"stage2")
+        assert reverse["rows"]!=picks["rows"]
+        print("ORDER", [r["id"] for r in picks["rows"]], [r["id"] for r in reverse["rows"]],flush=True)
     changed=run(planner,chosen,"""
       local serial=t.model().serial
       t.press("Next pick")
@@ -94,6 +103,7 @@ def native_trial(d,provider):
       assert(not t.model().result)
       t.press("Resume output")
       assert(t.model().result and t.model().serial>serial)
+      assert(tonumber(t.model().result.revision)>serial)
     """,out=plan,name="stage1")
     check_projection(brush,changed,optimal(brush["rows"],100),"stage1")
     assert changed["rows"]!=plan50["rows"]
