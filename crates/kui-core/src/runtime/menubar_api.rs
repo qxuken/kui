@@ -15,7 +15,7 @@
 //! rows. What reaches the app is one `{kind:"menu", role, item}`, the same
 //! event both menus have always posted.
 
-use crate::input::UiEvent;
+use crate::input::{DeferredInput, UiEvent};
 use crate::key::Key;
 use crate::menu::{MenuBar, MenuItem};
 use crate::runtime::Core;
@@ -48,7 +48,62 @@ fn recycle_bar(mut bar: MenuBar) {
     }
 }
 
+/// Both owners and title indices can change in a discarded branch.
+/// Preserve the open path and the input that opened it. The declaration
+/// itself is moved aside only if a build actually replaces it.
+pub(super) struct BarBeforeLayout {
+    revision: u64,
+    context_revision: u64,
+    origin: OriginId,
+    instance: Option<super::Placement>,
+    open: Option<usize>,
+    root: Option<Key>,
+    frame: Option<u64>,
+    sub: super::menu_api::Submenus,
+    editor: Option<super::select_api::ControlTarget>,
+    focus: Option<super::select_api::ControlTarget>,
+}
+
 impl Core {
+    pub(super) fn bar_before_layout(&self) -> BarBeforeLayout {
+        BarBeforeLayout {
+            revision: self.menu_bar_rev,
+            context_revision: self.menu_revision,
+            origin: self.menu_bar_origin,
+            instance: self.menu_bar_instance,
+            open: self.menu_bar_open,
+            root: self.menu_bar_open_root,
+            frame: self.menu_bar_frame,
+            sub: self.menu_bar_sub.clone(),
+            editor: self.menu_editor,
+            focus: self.menu_focus,
+        }
+    }
+
+    pub(super) fn finish_bar_layout(&mut self, old: BarBeforeLayout) {
+        if self.provisional() {
+            if let Some(prior) = &mut self.prior_menu_bar {
+                std::mem::swap(&mut self.menu_bar, prior);
+            }
+            self.menu_bar_rev = old.revision;
+            self.menu_bar_origin = old.origin;
+            self.menu_bar_instance = old.instance;
+            self.menu_bar_open = old.open;
+            self.menu_bar_open_root = old.root;
+            self.menu_bar_frame = old.frame;
+            self.menu_bar_sub = old.sub;
+            // The context menu shares these targets with the bar. A
+            // newly opened menu survives the retry with its own editor.
+            if self.menu_revision == old.context_revision {
+                self.menu_editor = old.editor;
+                self.menu_focus = old.focus;
+            }
+        }
+        if let Some(Some(bar)) = self.prior_menu_bar.take() {
+            recycle_bar(bar);
+        }
+    }
+
     /// Declares the application menu for this frame.
     ///
     /// Sticky, and diffed: declaring the same bar again costs one
@@ -65,8 +120,21 @@ impl Core {
     /// can bind the key. A spelling kui cannot parse is left exactly as
     /// written and drawn as written — an app's own shortcut is the app's.
     pub fn declare_menu_bar(&mut self, bar: MenuBar) {
+        // Replaying nodes cannot reinstall the bar or its on_menu
+        // handler after a provisional declaration was discarded.
+        self.taint_kept("it declared an application menu");
         let bar = normalize(bar, self.platform);
+        // Even with identical rows, a queued native pick must not be
+        // delivered to a replacement component.
+        self.menu_bar_origin = self.origin();
+        let instance = self.current_placement();
+        let changed_owner = instance != self.menu_bar_instance;
+        if changed_owner {
+            self.set_menu_bar_open(None);
+        }
+        self.menu_bar_instance = instance;
         if self.menu_bar.as_ref() == Some(&bar) {
+            self.menu_bar_rev += u64::from(changed_owner);
             recycle_bar(bar);
             return;
         }
@@ -85,12 +153,15 @@ impl Core {
         });
         if open_moved {
             self.menu_bar_open = None;
+            self.menu_bar_frame = None;
             self.menu_bar_sub = super::menu_api::Submenus::default();
         }
-        if let Some(old) = self.menu_bar.replace(bar) {
+        let prior = self.menu_bar.replace(bar);
+        if self.build_pass == super::BuildPass::First && self.prior_menu_bar.is_none() {
+            self.prior_menu_bar = Some(prior);
+        } else if let Some(old) = prior {
             recycle_bar(old);
         }
-        self.menu_bar_origin = self.origin();
         self.menu_bar_rev += 1;
     }
 
@@ -99,7 +170,7 @@ impl Core {
         self.menu_bar.as_ref()
     }
 
-    /// Bumped whenever the declaration changes. A driver keeps the number
+    /// Bumped whenever the declaration or its owner changes. A driver keeps the number
     /// it last applied and touches the platform only when they differ —
     /// the menu-bar analogue of the title diff, and the reason re-declaring
     /// an unchanged bar every frame costs nothing.
@@ -160,15 +231,17 @@ impl Core {
         //
         // Only when there *is* one, and never `None` over an answer already
         // recorded: a press on a title has moved focus to the title before
-        // this runs (`Core::note_menu_bar_editor` is where the field was
+        // this runs (`Core::remember_menu_focus` is where the field was
         // caught), and hovering across to another title runs it again with
         // focus inside the open menu. Either would otherwise erase the
         // field the menu is about and leave Cut with nothing to cut.
         if menu.is_some()
             && let Some(editor) = self.edit.focused()
         {
-            self.menu_editor = Some(editor);
+            self.menu_editor = Some(self.control_target(editor));
         }
+        self.menu_bar_frame = menu.map(|_| self.menu_bar_frame.unwrap_or(self.frame_no));
+        self.menu_bar_open_root = menu.and(self.menu_bar_root);
         self.menu_bar_open = menu;
     }
 
@@ -208,8 +281,7 @@ impl Core {
         // Nothing displaced focus — the platform's menu bar is not in this
         // window and takes none — so the editor is simply whichever one has
         // it now.
-        self.menu_editor = self.edit.focused();
-        self.menu_focus = self.focus;
+        self.remember_menu_focus();
         let (target, origin) = (self.menu_bar_target(), self.menu_bar_origin);
         self.perform_menu_item(&item, target, origin, true, &mut out);
         // The way out an input's events take, as `activate_menu_path`'s
@@ -225,10 +297,20 @@ impl Core {
         self.menu_bar_root.unwrap_or(Key::ROOT)
     }
 
+    pub(crate) fn set_native_bar_site(&mut self, root: Key) {
+        self.native_bar_site = self.menu_bar_instance.map(|_| root);
+    }
+
     /// The drawn bar reports its root this frame (`widgets::menu_bar`):
     /// where a menu-bar event lands (`menu_bar_target`). Its titles and
     /// rows are known by their origin, not by key.
     pub(crate) fn set_menu_bar_root(&mut self, root: Key) {
+        // A same-titled menu in a different subtree is a new control.
+        // Close the old dropdown before drawing the replacement.
+        if self.menu_bar_open_root.is_some_and(|old| old != root) {
+            self.set_menu_bar_open(None);
+        }
+        self.menu_bar_open_root = self.menu_bar_open.map(|_| root);
         self.menu_bar_root = Some(root);
     }
 
@@ -247,13 +329,18 @@ impl Core {
         // A `dismiss` is the bar's own: Escape, or a press outside it while
         // a menu is open (the bar is the modal scope then, so its titles
         // stay live and the app below does not).
-        let taken = Self::take_surface_events(out, OriginId::MENU_BAR);
+        let taken = self.take_surface_events(out, OriginId::MENU_BAR);
         let (title, row, dismissed) = (taken.title, taken.row_path(), taken.dismissed);
         if let Some(i) = title {
             // A press on the open menu's own title closes it, which is
             // what every menu bar does and what makes the title a toggle.
             let next = (self.menu_bar_open != Some(i)).then_some(i);
             self.set_menu_bar_open(next);
+            if self.menu_bar_open.is_some()
+                && let Some(press) = taken.title_press
+            {
+                self.menu_bar_frame = Some(press);
+            }
         } else if let Some(path) = row {
             let Some(menu) = self.menu_bar_open else {
                 return;
@@ -269,11 +356,22 @@ impl Core {
                 self.open_submenu(super::MenuSurface::Bar, path, keyboard);
                 return;
             }
-            self.set_menu_bar_open(None);
-            if let Some(item) = item {
-                let (target, origin) = (self.menu_bar_target(), self.menu_bar_origin);
-                self.perform_menu_item(&item, target, origin, true, out);
-            }
+            self.with_menu_gesture(
+                self.menu_bar_frame.map(DeferredInput::at),
+                out,
+                |core, out| {
+                    core.set_menu_bar_open(None);
+                    if let Some(item) = item {
+                        core.perform_menu_item(
+                            &item,
+                            core.menu_bar_target(),
+                            core.menu_bar_origin,
+                            true,
+                            out,
+                        );
+                    }
+                },
+            );
         } else if dismissed {
             self.set_menu_bar_open(None);
         }
@@ -286,9 +384,9 @@ impl Core {
     /// The truth at press time, `None` included — a menu opened with no
     /// field focused is about no field, and must not inherit the one an
     /// earlier menu was about.
-    pub(crate) fn note_menu_bar_editor(&mut self) {
-        self.menu_editor = self.edit.focused();
-        self.menu_focus = self.focus;
+    pub(crate) fn remember_menu_focus(&mut self) {
+        self.menu_editor = self.edit.focused().map(|key| self.control_target(key));
+        self.menu_focus = self.key_focus().map(|key| self.control_target(key));
     }
 }
 

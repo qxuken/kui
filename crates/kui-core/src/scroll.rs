@@ -475,6 +475,10 @@ impl ScrollStore {
             .is_some_and(|e| e.laid_frame == frame_no && e.geom.is_some())
     }
 
+    pub(crate) fn gliding(&self, key: Key) -> bool {
+        self.entries.get(&key).is_some_and(|e| e.glide.is_some())
+    }
+
     pub(crate) fn laid_offset(&self, key: Key) -> Option<Vec2> {
         let e = self.entries.get(&key)?;
         e.geom?;

@@ -7,6 +7,30 @@
 
 use super::*;
 
+#[derive(Clone)]
+pub(super) enum Command {
+    Set(Option<Key>),
+    Region(RegionTarget),
+    Step(bool),
+    Item(Key, u64),
+}
+
+pub(super) struct RetryFocus {
+    pub(super) site: when::RetrySite,
+    command: Command,
+    input: DeferredInput,
+    earlier: Vec<Key>,
+}
+
+#[derive(Clone)]
+pub(super) struct ModalFocus {
+    pub key: Key,
+    pub displaced: Option<Key>,
+    owner: Option<Placement>,
+    opened: DeferredInput,
+    nodes: std::ops::Range<usize>,
+}
+
 impl Core {
     /// Moves keyboard focus to the next / previous focusable node in tree
     /// order (from the last laid-out frame; see `access::focusable`),
@@ -51,7 +75,7 @@ impl Core {
         let wanted = self.entry_wanted(i);
         self.land_focus(i);
         if let Some((c, index, column)) = wanted {
-            self.reach_index(c, i, index, Some(column));
+            self.reach_index(c, i, index, Some(column), self.active_input);
         }
     }
 
@@ -116,10 +140,14 @@ impl Core {
     /// Puts keyboard focus on node `i` of the last frame the way a Tab
     /// step does: shown, and scrolled into view.
     pub(crate) fn land_focus(&mut self, i: usize) {
+        self.land_focus_from(i, self.active_input);
+    }
+
+    pub(super) fn land_focus_from(&mut self, i: usize, input: InputStamp) {
         self.move_focus(Some(self.tree.keys[i]));
         self.focus_visible = true;
         let rect = Rect::from_pos_size(self.tree.pos[i], self.tree.size[i]);
-        self.scroll_rect_into_view(i, rect, false);
+        self.scroll_rect_into_view_from(i, rect, false, false, input);
     }
 
     /// Where a ring is entered with nothing remembered: its
@@ -340,10 +368,9 @@ impl Core {
     /// region raises `focus-region-without-node` and moves nothing.
     #[track_caller]
     pub fn focus_region(&mut self, key: Option<Key>) {
-        self.pending_region = Some(match key {
-            Some(k) => RegionTarget::Key(k),
-            None => RegionTarget::Main,
-        });
+        self.focus_command(Command::Region(
+            key.map_or(RegionTarget::Main, RegionTarget::Key),
+        ));
         self.owe_frame("focus_region");
     }
 
@@ -351,7 +378,7 @@ impl Core {
     /// spelling a caller has for a node that does not exist yet.
     #[track_caller]
     pub fn focus_region_by_label(&mut self, label: &str) {
-        self.pending_region = Some(RegionTarget::Label(label.to_string()));
+        self.focus_command(Command::Region(RegionTarget::Label(label.to_string())));
         self.owe_frame("focus_region_by_label");
     }
 
@@ -421,12 +448,16 @@ impl Core {
     ///   `set_focus` learns the region only when the key is in the tree,
     ///   which during a build it may not be yet.
     pub(crate) fn resolve_regions(&mut self) {
-        let Some(target) = self.pending_region.take() else {
+        let Some((target, input)) = self.pending_region.take() else {
             if self.tree.any_region || self.region.is_some() {
                 self.follow_region();
             }
             return;
         };
+        self.with_focus_input(input, |core| core.enter_region(target));
+    }
+
+    fn enter_region(&mut self, target: RegionTarget) {
         let region = match target {
             RegionTarget::Main => Some(None),
             RegionTarget::Key(k) => self
@@ -583,6 +614,14 @@ impl Core {
         self.tree.keys[start..end].contains(&key)
     }
 
+    fn owner_input(&self, owner: Option<Placement>) -> Option<&DeferredInput> {
+        let owner = owner?;
+        self.fill_inputs
+            .iter()
+            .find(|(p, _)| *p == owner)
+            .map(|(_, input)| input)
+    }
+
     /// Focus follows the modal: a modal that appears remembers the focus
     /// it displaces and takes focus into itself; one that stops being
     /// declared gives that focus back. Run once per frame, after the
@@ -590,19 +629,33 @@ impl Core {
     pub(crate) fn resolve_modal_focus(&mut self) {
         // This frame's modals in tree order, each carrying the focus it
         // displaced when it first appeared.
-        let mut now: Vec<(Key, Option<Key>)> = Vec::new();
+        let mut now = Vec::new();
         if self.tree.any_modal {
             for i in 0..self.tree.len() {
                 if self.tree.specs[i].events().modal().is_none() {
                     continue;
                 }
                 let key = self.tree.keys[i];
+                let owner = self.placement_at(i);
                 let saved = self
                     .modal_focus
                     .iter()
-                    .find(|(k, _)| *k == key)
-                    .map_or(self.focus, |(_, f)| *f);
-                now.push((key, saved));
+                    .find(|entry| entry.key == key && entry.owner == owner);
+                now.push(ModalFocus {
+                    key,
+                    owner,
+                    nodes: i..self.tree.subtree_end(i),
+                    displaced: saved.map_or(self.focus, |s| s.displaced),
+                    opened: saved
+                        .map(|s| s.opened.clone())
+                        .or_else(|| self.owner_input(owner).cloned())
+                        .unwrap_or_else(|| {
+                            DeferredInput::at(
+                                self.menu_gesture(self.tree.origins[i])
+                                    .unwrap_or(self.frame_no),
+                            )
+                        }),
+                });
             }
         }
         // The outermost modal that went away hands its focus back, so a
@@ -611,8 +664,11 @@ impl Core {
         let closed = self
             .modal_focus
             .iter()
-            .find(|(k, _)| !now.iter().any(|(n, _)| n == k))
-            .map(|(_, saved)| saved.filter(|key| self.tree.keys.contains(key)));
+            .find(|old| {
+                !now.iter()
+                    .any(|new| new.key == old.key && new.owner == old.owner)
+            })
+            .cloned();
         // A `keyFocus` *edge* on this same frame — a node declared focused
         // now and not last frame — is the app saying where focus lands on
         // the way out, and it wins over the restore (ADR 0003, decision
@@ -629,13 +685,41 @@ impl Core {
             .iter()
             .any(|k| !self.declared_focus_last.contains(k))
             || self.focus_asked;
-        if let Some(saved) = closed
+        if let Some(closed) = closed
             && !edge
         {
+            let saved = closed.displaced.filter(|key| self.tree.keys.contains(key));
             // Exactly what it displaced, nothing included: leaving focus
             // on the dismissed modal's own button would be a focus on a
             // node that is not there any more.
             self.move_focus(saved);
+            // A repeated dismissal cannot borrow the opening
+            // gesture's allowance for a newly mounted interaction.
+            self.focus_input = if self.fill_inputs.iter().any(|(p, input)| {
+                input.source.key_repeat
+                    && (Some(*p) == closed.owner
+                        || self.previous_placements.overlaps(*p, &closed.nodes))
+            }) {
+                InputStamp {
+                    frame: closed.opened.source.frame,
+                    key_repeat: true,
+                }
+                .into()
+            } else {
+                closed.opened
+            };
+            // A launcher can be hidden while any dialog is open. Carry
+            // its key across replacements and check presence only when
+            // actually restoring focus.
+            for new in &mut now {
+                if !self
+                    .modal_focus
+                    .iter()
+                    .any(|old| old.key == new.key && old.owner == new.owner)
+                {
+                    new.displaced = closed.displaced;
+                }
+            }
         }
         self.modal_focus = now;
         // Containment: focus outside the scope enters it, or is dropped
@@ -646,10 +730,16 @@ impl Core {
         // *entry* reads it: focus already inside the scope never reaches
         // here, so a Tab press stands and a nested confirm closing leaves
         // focus where it handed it back.
-        if self.modal.is_some() && !self.focus.is_some_and(|k| self.within_modal(k)) {
+        if let Some((index, _, _)) = self.modal
+            && !self.focus.is_some_and(|k| self.within_modal(k))
+        {
             let ring = self.focus_ring();
             let entry = self.ring_entry(&ring);
-            self.move_focus(entry);
+            let input = self
+                .owner_input(self.placement_at(index))
+                .cloned()
+                .unwrap_or_default();
+            self.with_focus_input(input, |core| core.move_focus(entry));
         }
         // Read: the stamp covers the moves since the last frame's end —
         // a handler's between frames and the view's during the build —
@@ -912,23 +1002,24 @@ impl Core {
 
     /// Whether `key` holds keyboard focus — any node (see `focus`).
     pub fn is_focused(&self, key: Key) -> bool {
-        let v = self.focus == Some(key);
-        self.note_read(|| replay::Read::Focused(key, v));
+        let v = self.key_focus() == Some(key);
+        self.note_condition(|| replay::Read::Focused(key, v, self.focus_output()));
         v
     }
 
     /// The node holding keyboard focus: an editor, an `on_key` sink, or
     /// a control Tab (or assistive technology, or `set_focus`) put it on.
     pub fn focus(&self) -> Option<Key> {
-        self.note_read(|| replay::Read::Focus(self.focus));
-        self.focus
+        let focus = self.key_focus();
+        self.note_condition(|| replay::Read::Focus(focus, self.focus_output()));
+        focus
     }
 
     /// Whether focus got where it is by keyboard or assistive technology
     /// rather than a click — when it shows (the default ring, or the
     /// node's `focus_bg`).
     pub fn focus_visible(&self) -> bool {
-        self.note_read(|| replay::Read::FocusVisible(self.focus_visible));
+        self.note_condition(|| replay::Read::FocusVisible(self.focus_visible));
         self.focus_visible
     }
 
@@ -942,10 +1033,116 @@ impl Core {
     /// press, a Tab, an autofocus, the restore itself — go through
     /// `move_focus` and say nothing.
     pub fn set_focus(&mut self, key: Option<Key>) {
-        if self.focus != key {
-            self.focus_asked = true;
+        self.focus_command(Command::Set(key));
+    }
+
+    fn focus_output(&self) -> Option<u64> {
+        if self.build_pass != BuildPass::First {
+            return None;
         }
-        self.move_focus(key);
+        self.retry_focus
+            .iter()
+            .rev()
+            .find_map(|r| match r.command {
+                Command::Set(target) => Some(
+                    (r.site
+                        .memo
+                        .is_some_and(|key| self.retry_memos.contains(key, self.ns_key))
+                        && target == self.key_focus())
+                    .then_some(self.frame_no),
+                ),
+                _ => None,
+            })
+            .flatten()
+    }
+
+    pub(super) fn focus_command(&mut self, command: Command) {
+        let input = self.focus_request_input();
+        if self.build_pass == BuildPass::First {
+            // An imperative move after a declaration wins, even
+            // when a one-shot command is consumed before the retry.
+            let earlier = if matches!(command, Command::Set(_)) {
+                self.declared_focus
+                    .iter()
+                    .chain(&self.autofocus)
+                    .copied()
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            self.retry_focus.push(RetryFocus {
+                site: self.retry_site(),
+                command: command.clone(),
+                input: input.clone(),
+                earlier,
+            });
+        }
+        self.apply_focus_command(command, input);
+    }
+
+    // Wait for the same mount and key namespace. A memo or forwarded
+    // group can run after a sibling that reads focus while building.
+    // Parent and child fills can resume in a different order from
+    // their commands. A later surviving command supersedes earlier
+    // commands of its kind, even before their owners are visited.
+    pub(super) fn restore_focus_commands(&mut self, site: when::RetrySite) {
+        while let Some(i) = self.retry_focus.iter().position(|r| site.resumes(r.site)) {
+            let request = self.retry_focus.remove(i);
+            let kind = std::mem::discriminant(&request.command);
+            self.retry_focus
+                .extract_if(..i, |prior| std::mem::discriminant(&prior.command) == kind)
+                .for_each(drop);
+            if matches!(request.command, Command::Set(_)) {
+                self.overridden_focus = request.earlier;
+            }
+            self.apply_focus_command(request.command, request.input);
+        }
+    }
+
+    fn apply_focus_command(&mut self, command: Command, input: DeferredInput) {
+        match command {
+            Command::Set(key) => {
+                self.focus_asked |= self.key_focus() != key;
+                self.request_view_focus(key, input);
+            }
+            Command::Region(target) => self.pending_region = Some((target, input)),
+            Command::Step(forward) => self.pending_focus_step = Some((forward, input)),
+            Command::Item(key, index) => self.pending_item_focus = Some((key, index, input)),
+        }
+    }
+
+    fn focus_request_input(&self) -> DeferredInput {
+        if self.current_placement().is_some() {
+            self.fill_input()
+        } else {
+            self.active_input.into()
+        }
+    }
+
+    // A focus move can also reveal a row or scroll the editor's caret.
+    // Carry the requesting fill's input through all three effects.
+    pub(super) fn with_focus_input(&mut self, input: DeferredInput, apply: impl FnOnce(&mut Self)) {
+        let before = self.focus;
+        let previous = std::mem::replace(&mut self.active_input, input.source);
+        apply(self);
+        self.active_input = previous;
+        if self.focus != before && input.source.frame != 0 {
+            if self.edit.caret_moved.is_some() && self.edit.caret_moved == self.focus {
+                self.caret_input = input.source;
+            }
+            self.focus_input = input;
+        }
+    }
+
+    fn request_view_focus(&mut self, key: Option<Key>, input: DeferredInput) {
+        // Both passes expose focus reads right away and commit just
+        // the final move. An intermediate move replayed before the
+        // paste was requested must not cancel that paste on retry.
+        if self.building && self.build_pass != BuildPass::Single {
+            self.edit.pending_key_focus = Some((key, input));
+        } else {
+            self.with_focus_input(input, |core| core.move_focus(key));
+        }
     }
 
     /// Emits `focus` events for the `on_focus` nodes the focus left and
@@ -954,9 +1151,9 @@ impl Core {
     /// hears focus anywhere in its subtree; leaving is reported innermost
     /// first, entering outermost first, as the focus crosses them.
     pub(crate) fn report_focus(&mut self, by: &'static str, out: &mut Vec<UiEvent>) {
+        let input = &self.focus_input;
         // The `on_focus` nodes on the focused node's path, outermost first,
-        // by index: the tags are cloned only when the set changed, so a
-        // frame where the focus stayed put costs the walk and nothing else.
+        // by index. A handler can change even when focus stays put.
         let mut path = Vec::new();
         if let Some(mut i) = self.focus.and_then(|k| self.tree.index_of(k)) {
             loop {
@@ -977,6 +1174,14 @@ impl Core {
                 .zip(&self.focus_reported)
                 .all(|(&i, r)| self.tree.keys[i] == r.0)
         {
+            for (&i, (_, origin, old)) in path.iter().zip(&mut self.focus_reported) {
+                *origin = self.tree.origins[i];
+                if let Some(tag) = self.tree.specs[i].events().on_focus()
+                    && old != tag
+                {
+                    old.clone_from(tag);
+                }
+            }
             return;
         }
         let now: Vec<_> = path
@@ -1001,7 +1206,19 @@ impl Core {
                 fields.push(("mods", mods.to_fields()));
             }
             let data = Value::map(fields);
-            UiEvent::declared(EventKind::Focus, *origin, *key, Some(tag), data)
+            // A programmatic blur and a new handler can land in the
+            // same build. Fall back to the cache only for a removed target.
+            let tag = if phase == "out" {
+                self.tree
+                    .index_of(*key)
+                    .and_then(|i| self.tree.specs[i].events().on_focus())
+                    .unwrap_or(tag)
+            } else {
+                tag
+            };
+            let mut event = UiEvent::declared(EventKind::Focus, *origin, *key, Some(tag), data);
+            input.stamp(&mut event);
+            event
         };
         for r in self.focus_reported.iter().rev() {
             if !now.iter().any(|n| n.0 == r.0) {
@@ -1020,8 +1237,18 @@ impl Core {
     /// keys, a landing editor scrolls its caret into view, the region
     /// follows.
     pub(crate) fn move_focus(&mut self, key: Option<Key>) {
+        self.edit.pending_key_focus = None;
+        // A paste requested after a declaration already targets that
+        // key. Any other move cancels it, even if focus later returns.
+        if let Some(paste) = &mut self.pending_paste {
+            paste.cancelled |= paste.target.map(|target| target.key) != key;
+        }
         let edit_key = key.filter(|k| self.edit.contains(*k));
         if self.focus != key {
+            self.focus_input = self.active_input.into();
+            if self.focus_input.source.frame == 0 {
+                self.focus_input.source.frame = self.frame_no;
+            }
             // The keys the leaving sink is holding come up first, while it
             // is still the focus that routing resolves against.
             self.release_held_keys();
@@ -1114,7 +1341,7 @@ impl Core {
     /// lands on the frame it is declaring.
     #[track_caller]
     pub fn request_focus_step(&mut self, forward: bool) {
-        self.pending_focus_step = Some(forward);
+        self.focus_command(Command::Step(forward));
         self.owe_frame("request_focus_step");
     }
 
@@ -1128,7 +1355,7 @@ impl Core {
     /// click). To move focus at any time, `set_focus`.
     pub fn set_key_focus(&mut self, key: Option<Key>) {
         let Some(k) = key else {
-            self.move_focus(None);
+            self.set_focus(None);
             return;
         };
         if self.keeping() {
@@ -1138,14 +1365,26 @@ impl Core {
             self.declared_focus.push(k);
         }
         if !self.declared_focus_last.contains(&k) {
-            self.move_focus(Some(k));
+            self.focus_on_declaration(k);
         }
+    }
+
+    pub(super) fn focus_on_declaration(&mut self, k: Key) {
+        if self.overridden_focus.contains(&k) {
+            return;
+        }
+        self.request_view_focus(Some(k), self.focus_request_input());
     }
 
     /// The node holding keyboard focus (the same as `focus`; kept from
     /// when only key sinks and editors could).
     pub fn key_focus(&self) -> Option<Key> {
-        self.focus
+        // Reads in the view see a declaration immediately. Only its
+        // side effects wait for the layout to settle.
+        self.edit
+            .pending_key_focus
+            .as_ref()
+            .map_or(self.focus, |(key, _)| *key)
     }
 
     /// The keys that declared key focus while the current frame was built

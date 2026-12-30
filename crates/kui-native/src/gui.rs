@@ -50,6 +50,10 @@ mod macos_open;
 mod macos_text_input;
 /// A context menu that does not fit its window, in a popup of its own.
 mod menu_popup;
+#[cfg(target_os = "macos")]
+mod menu_stamp;
+#[cfg(target_os = "macos")]
+use menu_stamp::AppliedBar;
 mod menus;
 mod pacer;
 mod pane;
@@ -943,7 +947,7 @@ impl Launcher {
             #[cfg(target_os = "macos")]
             native_menu: macos_menu::MacMenu::new(),
             #[cfg(target_os = "macos")]
-            menu_shown: false,
+            menu_shown: None,
             #[cfg(target_os = "macos")]
             native_menu_bar: macos_menu::MacMenuBar::new(),
             #[cfg(target_os = "macos")]
@@ -2169,11 +2173,11 @@ struct Shell<A: App + ?Sized> {
     /// could not reach the main thread, and then the core draws its own.
     #[cfg(target_os = "macos")]
     native_menu: Option<macos_menu::MacMenu>,
-    /// Whether a menu the core opened has been handed to the platform and
-    /// is waiting for an answer. One per app: only one menu can be up.
+    /// Which window and context menu were handed to the platform and
+    /// are waiting for an answer. One per app: only one menu can be up.
     /// Beside `native_menu` because it means nothing without one.
     #[cfg(target_os = "macos")]
-    menu_shown: bool,
+    menu_shown: Option<(WinitWindowId, u64)>,
     /// The platform's application menu bar, where the platform has one
     ///. One per process,
     /// because that is what macOS has: it carries the declaration of the
@@ -2425,6 +2429,9 @@ impl DynShell<'_> {
         self.hide_windows();
         if !self.torn_down {
             self.torn_down = true;
+            for pane in &self.panes {
+                self.extensions.forget_window(pane.id);
+            }
             self.app.teardown();
             // A recording to a file is written out: a process that ends
             // from `exiting` never drops the core.
@@ -3532,17 +3539,6 @@ impl DynShell<'_> {
         }
         self.gpu = gpu;
     }
-}
-
-/// Which bar `pump_menu_bar` last handed the platform.
-#[cfg(target_os = "macos")]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum AppliedBar {
-    /// The standard bar: no window declared one, or the front
-    /// window draws its own declaration and the platform's is the standard.
-    Standard,
-    /// A window's declaration, at that revision.
-    Declared(WindowId, u64),
 }
 
 impl ApplicationHandler<access_bridge::UserEvent> for DynShell<'_> {

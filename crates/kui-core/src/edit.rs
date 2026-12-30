@@ -270,9 +270,6 @@ pub(crate) struct EditState {
     /// next declaration is that edit's correction, and joins its undo
     /// step (`EditOptions::value`).
     fresh_edit: bool,
-    /// Whether the last declaration carried `autofocus`: with
-    /// `last_declared`, what makes the next one an edge or a repeat.
-    autofocus: bool,
     /// The frame this key was last declared in. Only the budget reads it
     /// (see [`MAX_UNDECLARED_EDITS`]); a state declared every frame never
     /// looks at it again.
@@ -968,6 +965,10 @@ pub struct EditStore {
     /// `Core::key_of` cannot resolve while it goes undeclared.
     pending_labels: FxHashMap<String, String>,
     pub(crate) focused: Option<Key>,
+    /// Focus declared in the view, pending layout. It can name a
+    /// non-editor. A missing target is an explicit blur. Keep the old
+    /// editor's composition until the layout is committed.
+    pub(crate) pending_key_focus: Option<(Option<Key>, crate::input::DeferredInput)>,
     /// Edit node being drag-selected (with its content origin, logical).
     pub(crate) dragging: Option<(Key, Vec2)>,
     /// Edit whose caret moved since the last frame; `finish_frame` scrolls
@@ -996,6 +997,7 @@ impl Default for EditStore {
             pending: FxHashMap::default(),
             pending_labels: FxHashMap::default(),
             focused: None,
+            pending_key_focus: None,
             dragging: None,
             caret_moved: None,
             caret_stamp: 0,
@@ -1169,7 +1171,10 @@ impl EditStore {
     }
 
     pub fn focused(&self) -> Option<Key> {
-        self.focused
+        match &self.pending_key_focus {
+            Some((key, _)) => key.filter(|k| self.contains(*k)),
+            None => self.focused,
+        }
     }
 
     pub fn set_focus(&mut self, key: Option<Key>) {
@@ -1295,11 +1300,7 @@ impl EditStore {
 
     /// Ensures state exists for `key`, seeding `initial` on first creation
     /// — or, if a `set_text` for this key arrived before anything declared
-    /// it, that text instead (see [`EditStore::pending`]). Returns whether
-    /// this declaration is an *autofocus edge*: the key was not declared
-    /// with `autofocus` on the frame before this one — a new editor, one
-    /// back after a gap, or one whose `autofocus` just turned on — which
-    /// is the one frame the flag may act on.
+    /// it, that text instead (see [`EditStore::pending`]).
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn declare(
         &mut self,
@@ -1310,12 +1311,8 @@ impl EditStore {
         scale: f32,
         fs: &mut FontSystem,
         res: &Resources,
-    ) -> bool {
+    ) {
         let frame_no = self.frame_no;
-        let edge = self
-            .states
-            .get(&key)
-            .is_none_or(|s| s.last_declared + 1 != frame_no || !s.autofocus);
         // Only a creation consumes the seed: a key already declared has
         // no pending text (a `set_text` with state behind it is applied
         // where it is called), and taking one here would drop it. A
@@ -1395,13 +1392,11 @@ impl EditStore {
                 redo: VecDeque::new(),
                 coalesce: None,
                 fresh_edit: false,
-                autofocus: false,
                 last_declared: frame_no,
             }
         });
         state.last_declared = frame_no;
         self.any_secure |= opts.secure || state.was_secure;
-        state.autofocus = opts.autofocus;
         state.origin = origin;
         state.multiline = multiline;
         state.spellcheck = opts.spellcheck && !opts.secure;
@@ -1487,8 +1482,6 @@ impl EditStore {
         if opts.value && !held && state.take_value(declared, fresh, fs) {
             self.touch_caret(key);
         }
-        // `autofocus` is the core's decision (it owns the one focus).
-        edge
     }
 
     /// The inputs to the accessible value and shaped runs. Both committed
@@ -2394,7 +2387,7 @@ impl EditStore {
     /// is about to hold. Recomputed where the box is known,
     /// so a field that grows or shrinks between frames re-anchors with it.
     pub(crate) fn line_offset(&mut self, key: Key, inner_w: f32, fs: &mut FontSystem) -> f32 {
-        let focused = self.focused == Some(key);
+        let focused = self.focused() == Some(key);
         let Some(s) = self.states.get_mut(&key) else {
             return 0.0;
         };

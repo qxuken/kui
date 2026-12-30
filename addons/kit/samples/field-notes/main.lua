@@ -22,16 +22,18 @@ if not boot then
     name = "field-notes",
     about = "notes and checklists in notebooks, kept in sqlite",
     options = {
+      workflows = { default = false, help = "try the coroutine dialogs from the samples checkout" },
       db = { default = kui.data_dir .. "/field-notes.db", value = "path",
         help = "the notes file (:memory: for a fresh, seeded one each run)" },
     },
   })
-  boot = { db = opts.db }
+  boot = { workflows = opts.workflows, db = opts.db }
 end
 
 function init()
   return {
     skin = "ledger",
+    notes_revision = 0,
     loading = true,
     error = nil,
     notes = {},
@@ -124,10 +126,20 @@ local function select_first(m)
   m.selected = v[1] and v[1].id or nil
 end
 
+-- A pending copy belongs to the selection and contents the user saw.
+local changes_notes = {
+  loaded = true, nav = true, query = true, sort = true, pick = true, new = true, created = true,
+  title = true, body = true, move = true, pin = true, item = true, item_remove = true,
+  add_item = true, confirm_delete = true,
+}
+
 function update(msg)
   local m = model
   local k = msg.kind
-  if k == "loaded" then
+  if boot.workflows and changes_notes[k] then m.notes_revision = m.notes_revision + 1 end
+  if k == "copy_notes" and boot.workflows then
+    require("copy").apply(m, msg.done)
+  elseif k == "loaded" then
     m.loading, m.notes = false, msg.notes
     if not m.selected then select_first(m) end
   elseif k == "load_failed" then
@@ -217,7 +229,8 @@ function update(msg)
   end
 end
 
-function view()
+function view(env)
+  if boot.workflows then assert(env.add_extension("workflows", kui.dir .. "/../workflows")) end
   return view_of(model)
 end
 

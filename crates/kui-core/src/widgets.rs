@@ -691,6 +691,13 @@ pub fn titlebar_with(ui: &mut Ui<'_>, content: impl FnOnce(&mut Ui<'_>)) {
     );
 }
 
+/// Whether [`window_buttons`] contributes an auto-keyed child to the layout.
+#[doc(hidden)]
+pub fn draws_window_buttons(ui: &Ui<'_>) -> bool {
+    let win = ui.env().window;
+    win.custom_chrome && !win.fullscreen && win.native_controls.is_none()
+}
+
 /// The minimize/maximize/close cluster. Renders nothing when the OS already
 /// provides controls (native decorations, or macOS traffic lights), or in
 /// fullscreen, so it is always safe to call. It grows to the height it is given — the
@@ -699,7 +706,7 @@ pub fn titlebar_with(ui: &mut Ui<'_>, content: impl FnOnce(&mut Ui<'_>)) {
 /// height.
 pub fn window_buttons(ui: &mut Ui<'_>) {
     let win = ui.env().window;
-    if !win.custom_chrome || win.fullscreen || win.native_controls.is_some() {
+    if !draws_window_buttons(ui) {
         return;
     }
     let h = titlebar_height(ui);
@@ -2045,6 +2052,8 @@ pub fn menu_bar(ui: &mut Ui<'_>, bar: MenuBar) {
     // frame has still said what the app's menu is.
     ui.core().declare_menu_bar(bar);
     if ui.core().native_menu_bar() {
+        let root = ui.child_key(MENU_BAR_KEY);
+        ui.core().set_native_bar_site(root);
         return;
     }
     let Some(bar) = ui.core().menu_bar().cloned() else {
@@ -2056,6 +2065,8 @@ pub fn menu_bar(ui: &mut Ui<'_>, bar: MenuBar) {
     let t = ui.theme();
     let m = ui.metrics();
     let accent = t.accent_soft;
+    let root = ui.child_key(MENU_BAR_KEY);
+    ui.core().set_menu_bar_root(root);
     let mut open = ui.core().menu_bar_open();
     // The bar's nodes are the core's, opened under their own origin (see
     // `OriginId::MENU_BAR`), so the core takes their events back by it.
@@ -2089,7 +2100,7 @@ pub fn menu_bar(ui: &mut Ui<'_>, bar: MenuBar) {
         // open, where a press there is the dismissal the modal makes it.
         spec = spec.window_drag();
     }
-    let root = ui.with_keyed(MENU_BAR_KEY, spec, |ui| {
+    ui.with_keyed(MENU_BAR_KEY, spec, |ui| {
         // Hovering another title while a menu is open moves the open menu
         // to it, which is what a menu bar does everywhere. Resolved before
         // anything is built, so the frame that notices the hover is the
@@ -2162,7 +2173,6 @@ pub fn menu_bar(ui: &mut Ui<'_>, bar: MenuBar) {
         }
     });
     ui.set_origin(saved);
-    ui.core().set_menu_bar_root(root);
 }
 
 /// The checkmark gutter's width, logical px.

@@ -15,6 +15,11 @@ typed wrappers generated from [`schema.lua`](schema.lua) (ADR 0066).
 | Charts | `sparkline`, `line_chart`, `bar_chart`, `histogram`, `waterfall` — each reads out the value under the pointer (a line chart from the keyboard too, with `focusable`) |
 | Look | `settings`: the skin (Ledger, Phosphor, Neutral), light or dark held or the OS's, the density, the shadows, the radius, hairline and rule widths, the faces, brand roles; content themes Paper, Signal, Stage, Minimal and per-project sizes |
 
+For branching dialogs in a Lua extension, `require("kit.ask")` provides a
+repeatable action, validated text and number fields, choices, confirmation
+and timed prompts. The [guided setup sample](samples/workflows/README.md)
+shows the same interaction using reusable subflows and explicit steps.
+
 Native presentations can be authored in Lua/Teal or TSX with navigation,
 reveals, notes, presenter windows and PNG export. Start with the
 [authoring guide](PRESENTATIONS.md) or the

@@ -49,10 +49,12 @@
 //! (`Core::audio_truncated`); [`AudioSpec::finish`] is the usual answer.
 
 use rustc_hash::FxHashMap;
+use std::sync::{Arc, Weak};
 
-use crate::input::UiEvent;
+use crate::input::{DeferredInput, UiEvent};
 use crate::key::Key;
 use crate::resources::SoundId;
+use crate::runtime::Placement;
 use crate::tree::OriginId;
 use crate::value::Value;
 use crate::window::WindowId;
@@ -287,9 +289,30 @@ impl AudioCommand {
     }
 }
 
+/// Audio emits no tree node. Keep the declaring placement and the
+/// initiating gesture with the playback through redraws and tag changes.
+#[derive(Clone)]
+pub(crate) struct PlaybackTarget {
+    pub origin: OriginId,
+    pub owner: Option<Placement>,
+    pub input: DeferredInput,
+    pub tag_lifetime: Option<Arc<()>>,
+}
+
+impl From<OriginId> for PlaybackTarget {
+    fn from(origin: OriginId) -> Self {
+        Self {
+            origin,
+            owner: None,
+            input: DeferredInput::default(),
+            tag_lifetime: None,
+        }
+    }
+}
+
 /// A playback that asked for an `ended` event.
 struct Tagged {
-    origin: OriginId,
+    target: PlaybackTarget,
     /// The window whose frame declared the node (or whose core called
     /// `play`), so the event lands there and not on whichever window's
     /// driver drained the device.
@@ -300,8 +323,10 @@ struct Tagged {
 
 /// An `audio` node's retained playback.
 struct Mounted {
+    target: PlaybackTarget,
     playback: PlaybackId,
     spec: AudioSpec,
+    completed: bool,
 }
 
 /// What a mounted `audio` node is keyed by. The store is the session's
@@ -349,10 +374,11 @@ pub struct AudioStore {
     next: u64,
     commands: Vec<AudioCommand>,
     tagged: FxHashMap<PlaybackId, Tagged>,
+    queued: crate::runtime::Deliveries,
     mounted: FxHashMap<Mount, Mounted>,
     /// `audio` nodes declared this frame, in tree order, each with the
     /// window whose frame declared it.
-    declared: Vec<(Mount, OriginId, AudioSpec)>,
+    declared: Vec<(Mount, PlaybackTarget, AudioSpec)>,
     /// One-shots `reconcile` stopped, awaiting the driver's word on
     /// whether they were still playing (`Core::audio_truncated`). The
     /// core cannot know that itself: `ended` is the driver's too, an
@@ -372,7 +398,7 @@ impl AudioStore {
     /// lands.
     pub(crate) fn play(
         &mut self,
-        origin: OriginId,
+        target: impl Into<PlaybackTarget>,
         window: WindowId,
         key: Key,
         sound: SoundId,
@@ -390,7 +416,7 @@ impl AudioStore {
             self.tagged.insert(
                 playback,
                 Tagged {
-                    origin,
+                    target: target.into(),
                     window,
                     key,
                     tag,
@@ -402,7 +428,7 @@ impl AudioStore {
 
     /// Stops a playback; it will not report `ended`.
     pub(crate) fn stop(&mut self, playback: PlaybackId, fade_ms: f32) {
-        self.tagged.remove(&playback);
+        self.complete(playback);
         self.commands.push(AudioCommand::Stop { playback, fade_ms });
     }
 
@@ -478,16 +504,41 @@ impl AudioStore {
         self.mounted.keys().any(|(w, _)| *w == window)
     }
 
+    /// A provisional pass has no playback effects. Leave other windows'
+    /// declarations and mounts from the last presented frame intact.
+    pub(crate) fn discard_declarations(&mut self, window: WindowId) {
+        self.declared.retain(|((owner, _), _, _)| *owner != window);
+    }
+
     /// An `audio` node declared this frame by `window`; reconciled when
     /// that window's frame finishes.
     pub(crate) fn declare(
         &mut self,
         window: WindowId,
         key: Key,
-        origin: OriginId,
+        target: impl Into<PlaybackTarget>,
         spec: AudioSpec,
     ) {
-        self.declared.push(((window, key), origin, spec));
+        self.declared.push(((window, key), target.into(), spec));
+    }
+
+    pub(crate) fn tag_lifetime(&mut self, window: WindowId, key: Key) -> Option<Weak<()>> {
+        let (mount, target, spec) = self.declared.last_mut()?;
+        if *mount != (window, key) || spec.tag.is_none() {
+            return None;
+        }
+        Some(Arc::downgrade(
+            target.tag_lifetime.get_or_insert_with(Default::default),
+        ))
+    }
+
+    // A silent mount prevents replay on redraw. Even if it had no tag
+    // when it finished, a later draw must never bind another callback.
+    fn complete(&mut self, playback: PlaybackId) -> Option<Tagged> {
+        if let Some(m) = self.mounted.values_mut().find(|m| m.playback == playback) {
+            m.completed = true;
+        }
+        self.tagged.remove(&playback)
     }
 
     /// The driver reported a playback finished on its own. Returns the
@@ -496,25 +547,30 @@ impl AudioStore {
         // It reached its end, so a stop queued for it in the same breath
         // cut nothing off.
         self.stopped.remove(&playback);
-        let t = self.tagged.remove(&playback)?;
-        Some(Self::sound_event(t, playback, "ended"))
+        let t = self.complete(playback)?;
+        Some(self.sound_event(t, playback, "ended"))
     }
 
     /// `{sound: {phase, playback}}` in the playback's message, from the
     /// window that declared it.
-    fn sound_event(t: Tagged, playback: PlaybackId, phase: &str) -> UiEvent {
+    fn sound_event(&mut self, t: Tagged, playback: PlaybackId, phase: &str) -> UiEvent {
         let data = Value::map([
             ("phase", Value::str(phase)),
             ("playback", Value::Int(playback.0 as i64)),
         ]);
         let mut ev = UiEvent::declared(
             crate::input::EventKind::Sound,
-            t.origin,
+            t.target.origin,
             t.key,
             Some(&t.tag),
             data,
         );
         ev.window = t.window;
+        if let Some(owner) = t.target.owner {
+            ev.instance = Some(owner.key);
+            t.target.input.stamp(&mut ev);
+            self.queued.bind(&mut ev, owner, t.target.tag_lifetime);
+        }
         ev
     }
 
@@ -535,9 +591,8 @@ impl AudioStore {
     ) -> (Option<UiEvent>, crate::diag::Warning) {
         let warning = crate::diag::playback_refused(self.key_of(playback), playback);
         let event = self
-            .tagged
-            .remove(&playback)
-            .map(|t| Self::sound_event(t, playback, "refused"));
+            .complete(playback)
+            .map(|t| self.sound_event(t, playback, "refused"));
         (event, warning)
     }
 
@@ -566,7 +621,13 @@ impl AudioStore {
     /// [`finish`](AudioSpec::finish) is released rather than stopped.
     /// Every other stop of a one-shot is remembered (see `truncated`) in
     /// case the driver says the sound was still running.
-    pub(crate) fn reconcile(&mut self, window: WindowId) {
+    pub(crate) fn reconcile(&mut self, window: WindowId, placements: &[Placement]) {
+        // A released one-shot may continue playing after its owner leaves.
+        // A later component at that key must not receive its completion.
+        self.queued.reconcile(window, placements);
+        self.tagged.retain(|_, t| {
+            t.window != window || t.target.owner.is_none_or(|p| placements.contains(&p))
+        });
         // Declarations are pushed while a frame is built and taken when it
         // finishes, so what is here is normally one window's; another
         // window's are left for its own finish.
@@ -575,7 +636,7 @@ impl AudioStore {
             .partition(|(mount, _, _)| mount.0 == window);
         self.declared = others;
         let mut seen: Vec<Key> = Vec::with_capacity(declared.len());
-        for (mount, origin, spec) in declared {
+        for (mount, mut target, spec) in declared {
             let key = mount.1;
             if seen.contains(&key) {
                 continue;
@@ -583,7 +644,12 @@ impl AudioStore {
             seen.push(key);
             let restart = match self.mounted.get(&mount) {
                 None => true,
-                Some(m) => m.spec.src != spec.src || m.spec.looped != spec.looped,
+                Some(m) => {
+                    m.spec.src != spec.src
+                        || m.spec.looped != spec.looped
+                        || m.target.owner != target.owner
+                        || m.target.origin != target.origin
+                }
             };
             if restart {
                 if let Some(old) = self.mounted.remove(&mount) {
@@ -601,14 +667,26 @@ impl AudioStore {
                     fade_in_ms: 0.0,
                     tag: spec.tag.clone(),
                 };
-                let playback = self.play(origin, window, key, spec.src, opts);
+                let playback = self.play(target.clone(), window, key, spec.src, opts);
+                target.tag_lifetime = None;
                 if spec.paused {
                     self.pause(playback, 0.0);
                 }
-                self.mounted.insert(mount, Mounted { playback, spec });
+                self.mounted.insert(
+                    mount,
+                    Mounted {
+                        target,
+                        playback,
+                        spec,
+                        completed: false,
+                    },
+                );
                 continue;
             }
             let m = self.mounted.get_mut(&mount).expect("mounted");
+            if m.completed {
+                continue;
+            }
             let playback = m.playback;
             if m.spec.volume != spec.volume {
                 self.commands.push(AudioCommand::SetVolume {
@@ -637,7 +715,7 @@ impl AudioStore {
                         self.tagged.insert(
                             playback,
                             Tagged {
-                                origin,
+                                target: m.target.clone(),
                                 window,
                                 key,
                                 tag: tag.clone(),
@@ -648,6 +726,11 @@ impl AudioStore {
                         self.tagged.remove(&playback);
                     }
                 }
+            }
+            // Keep only the current declaration's callback. A finished
+            // playback can still be mounted without a pending callback.
+            if let Some(tagged) = self.tagged.get_mut(&playback) {
+                tagged.target.tag_lifetime = target.tag_lifetime;
             }
             m.spec = spec;
         }
@@ -747,7 +830,7 @@ mod tests {
             OriginId::HOST,
             AudioSpec::new(s).finish(),
         );
-        a.reconcile(WindowId::MAIN);
+        a.reconcile(WindowId::MAIN, &[]);
         assert!(matches!(
             a.take_commands().as_slice(),
             [AudioCommand::Play { .. }]
@@ -755,7 +838,7 @@ mod tests {
 
         // Gone: released, not stopped — and the store forgets it, so a
         // later re-declare of the same key starts a new playback.
-        a.reconcile(WindowId::MAIN);
+        a.reconcile(WindowId::MAIN, &[]);
         assert_eq!(a.take_commands(), vec![]);
         assert!(a.playback_of(WindowId::MAIN, k).is_none());
     }
@@ -773,11 +856,11 @@ mod tests {
             OriginId::HOST,
             AudioSpec::new(s).looped().finish(),
         );
-        a.reconcile(WindowId::MAIN);
+        a.reconcile(WindowId::MAIN, &[]);
         let p = a.playback_of(WindowId::MAIN, k).unwrap();
         a.take_commands();
 
-        a.reconcile(WindowId::MAIN);
+        a.reconcile(WindowId::MAIN, &[]);
         assert_eq!(
             a.take_commands(),
             vec![AudioCommand::Stop {
@@ -801,11 +884,11 @@ mod tests {
             spec
         };
         a.declare(WindowId::MAIN, k, OriginId::HOST, spec);
-        a.reconcile(WindowId::MAIN);
+        a.reconcile(WindowId::MAIN, &[]);
         let p = a.playback_of(WindowId::MAIN, k).unwrap();
         a.take_commands();
 
-        a.reconcile(WindowId::MAIN);
+        a.reconcile(WindowId::MAIN, &[]);
         assert_eq!(a.take_commands(), vec![]);
         let ev = a.ended(p).expect("a released playback still reports ended");
         assert_eq!(ev.key, k);
@@ -883,12 +966,12 @@ mod tests {
             spec
         };
         a.declare(WindowId::MAIN, k, OriginId::HOST, spec);
-        a.reconcile(WindowId::MAIN);
+        a.reconcile(WindowId::MAIN, &[]);
         let p = a.playback_of(WindowId::MAIN, k).unwrap();
         a.take_commands();
 
         // Gone: released, and the store forgets the mount.
-        a.reconcile(WindowId::MAIN);
+        a.reconcile(WindowId::MAIN, &[]);
         assert!(a.playback_of(WindowId::MAIN, k).is_none());
 
         let (event, warning) = a.refused(p);
@@ -911,7 +994,7 @@ mod tests {
             OriginId::HOST,
             AudioSpec::new(s).looped(),
         );
-        a.reconcile(WindowId::MAIN);
+        a.reconcile(WindowId::MAIN, &[]);
         let p = a.playback_of(WindowId::MAIN, k).unwrap();
 
         let (event, warning) = a.refused(p);
@@ -930,7 +1013,7 @@ mod tests {
             OriginId::HOST,
             AudioSpec::new(s).looped(),
         );
-        a.reconcile(WindowId::MAIN);
+        a.reconcile(WindowId::MAIN, &[]);
         let cmds = a.take_commands();
         assert!(matches!(
             cmds.as_slice(),
@@ -945,7 +1028,7 @@ mod tests {
             OriginId::HOST,
             AudioSpec::new(s).looped(),
         );
-        a.reconcile(WindowId::MAIN);
+        a.reconcile(WindowId::MAIN, &[]);
         assert!(a.take_commands().is_empty());
 
         // Volume + pause apply live.
@@ -955,7 +1038,7 @@ mod tests {
             OriginId::HOST,
             AudioSpec::new(s).looped().volume(0.5).paused(true),
         );
-        a.reconcile(WindowId::MAIN);
+        a.reconcile(WindowId::MAIN, &[]);
         let cmds = a.take_commands();
         assert_eq!(
             cmds,
@@ -973,7 +1056,7 @@ mod tests {
         );
 
         // Gone: stopped.
-        a.reconcile(WindowId::MAIN);
+        a.reconcile(WindowId::MAIN, &[]);
         assert_eq!(
             a.take_commands(),
             vec![AudioCommand::Stop {
@@ -991,11 +1074,11 @@ mod tests {
         let (s1, s2) = (r.add_sound(vec![0; 4]), r.add_sound(vec![1; 4]));
         let k = Key::ROOT.str("fx");
         a.declare(WindowId::MAIN, k, OriginId::HOST, AudioSpec::new(s1));
-        a.reconcile(WindowId::MAIN);
+        a.reconcile(WindowId::MAIN, &[]);
         let p1 = a.playback_of(WindowId::MAIN, k).unwrap();
         a.take_commands();
         a.declare(WindowId::MAIN, k, OriginId::HOST, AudioSpec::new(s2));
-        a.reconcile(WindowId::MAIN);
+        a.reconcile(WindowId::MAIN, &[]);
         let cmds = a.take_commands();
         assert!(matches!(
             cmds.as_slice(),

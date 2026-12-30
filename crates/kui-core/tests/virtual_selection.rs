@@ -176,14 +176,25 @@ fn a_copy_over_unbuilt_rows_asks_the_app_and_takes_its_answer() {
         CopyRequest::Ready("row 0\nrow 1\nrow 2".into())
     );
 
-    // Scroll so the anchor's row is gone.
+    // Scroll so the anchor's row is gone. The shortcut still copies
+    // on repeat, with the repeat flag intact for the app.
     frame(&mut core, 2..8);
+    let mut copy = kui_core::KeyPress::new(
+        kui_core::KeyCode::Char('c'),
+        kui_core::KeyMods {
+            ctrl: true,
+            ..Default::default()
+        },
+    );
+    copy.repeat = true;
+    core.handle_input(InputEvent::KeyDown(copy));
     assert_eq!(core.request_copy(), CopyRequest::Asked);
     let asked = core.take_pending_events();
     let ev = asked
         .iter()
         .find(|e| e.event.name() == "selectionrange")
         .expect("the app is asked, on the scope");
+    assert!(ev.is_key_repeat());
     let end = |name: &str| {
         let e = ev.data().and_then(|d| d.get(name)).expect("an end");
         (e.get_int("index"), e.get_int("byte"))

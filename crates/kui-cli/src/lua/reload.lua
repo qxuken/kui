@@ -52,6 +52,9 @@ return function(chunk, baseline, initialize)
       if not keep[key] then package.loaded[key] = nil end
     end
     view, update, init, on_exit, on_event = nil, nil, nil, nil, default_event
+    -- Declarations belong to the incoming script. The snapshot restores
+    -- them on rollback, just as it restores view and on_event.
+    components, contributes, on_unmount = nil, nil, nil
     chunk()
     initialize()
   end)

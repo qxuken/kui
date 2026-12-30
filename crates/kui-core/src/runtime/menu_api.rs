@@ -21,7 +21,7 @@ use crate::geom::{Size, Vec2};
 pub const LOOKUP_MAX: usize = 100;
 
 use crate::edit::Misspelling;
-use crate::input::{EventKind, UiEvent};
+use crate::input::{DeferredInput, EventKind, UiEvent};
 use crate::key::Key;
 use crate::menu::{Menu, MenuAction, MenuItem, MenuRole};
 use crate::runtime::Core;
@@ -32,6 +32,7 @@ use crate::ui::Ui;
 /// A single right-click. Hold the normal menu until native suggestions
 /// arrive, since an OS menu takes a snapshot of its rows when shown.
 pub(super) struct SpellingMenu {
+    press_frame: u64,
     target: Misspelling,
     pending: Option<Menu>,
     choices: SpellingChoices,
@@ -42,6 +43,13 @@ impl Core {
     /// The menu this window has open, if any.
     pub fn menu(&self) -> Option<&Menu> {
         self.menu.as_ref()
+    }
+
+    /// Changes on every context menu opening, even with identical rows.
+    /// A native host must discard a late pick or dismissal when the open
+    /// menu no longer has the revision it presented.
+    pub fn menu_revision(&self) -> u64 {
+        self.menu_revision
     }
 
     /// Tells the core that this host shows menus itself — an `NSMenu`, a
@@ -189,14 +197,26 @@ impl Core {
         // (a press under `OriginId::MENU` is spared), but an editor's
         // lives with its focus.
         self.spelling_menu = None;
-        self.menu_editor = self.edit.focused();
-        self.menu_focus = self.focus;
+        self.remember_menu_focus();
         // The accelerators in the platform's spelling, as the bar's are
         // (`declare_menu_bar`): a portable `"mod+shift+n"` is drawn `⇧⌘N`
         // or `Ctrl+Shift+N`, and a host that shows the menu itself reads
         // the same string back (backlog F127).
         MenuItem::normalize_accels(&mut menu.items, self.platform);
+        let target = self.placement_of(menu.target);
+        let previous = self
+            .building
+            .then(|| self.previous_placements.owner(menu.target))
+            .flatten();
+        self.menu_opener = self.current_placement();
+        // A key supplied by the last frame's input belongs to that
+        // placement, even if a later sibling opens the menu after the
+        // replacement has already rendered.
+        self.menu_target = previous.or(target);
+        self.menu_requires_target = target.is_some();
+        self.menu_revision += 1;
         self.menu = Some(menu);
+        self.menu_input = Some(self.fill_input());
         // A new menu opens with none of its submenus open, drawn here —
         // or, where the host places menus, nowhere until it has said where
         // (`set_menu_popups`).
@@ -226,16 +246,16 @@ impl Core {
         if self.selects.is_empty() {
             return;
         }
-        let mut clicked: Option<Key> = None;
+        let mut clicked = None;
         out.retain(|ev| {
             let is = ev.payload.get_bool("select") == Some(true)
                 && self.selects.iter().any(|(k, _)| *k == ev.key);
-            if is {
-                clicked = Some(ev.key);
+            if is && !ev.is_key_repeat() {
+                clicked = Some((ev.key, ev.input_frame()));
             }
             !is
         });
-        let Some(key) = clicked else {
+        let Some((key, press_frame)) = clicked else {
             return;
         };
         let Some((_, items)) = self.selects.iter().find(|(k, _)| *k == key) else {
@@ -254,7 +274,18 @@ impl Core {
                 Vec2::new(p.x, p.y + s.h)
             })
             .unwrap_or_default();
-        self.open_menu_raw(Menu::new(key, at, items));
+        self.open_widget_menu(
+            Menu::new(key, at, items),
+            press_frame.unwrap_or(self.frame_no),
+        );
+    }
+
+    // Core-created menus have a live widget as their target. Host menus
+    // and popup windows may instead name a target outside this tree.
+    fn open_widget_menu(&mut self, menu: Menu, frame: u64) {
+        self.open_menu_raw(menu);
+        self.menu_input = Some(DeferredInput::at(frame));
+        self.menu_requires_target = true;
     }
 
     /// Closes it, and every submenu open in it. Returns whether one was
@@ -263,6 +294,10 @@ impl Core {
         self.spelling_menu = None;
         self.menu_sub = Submenus::default();
         self.menu_where = MenuWhere::Window;
+        self.menu_input = None;
+        self.menu_requires_target = false;
+        self.menu_opener = None;
+        self.menu_target = None;
         self.menu.take().is_some()
     }
 
@@ -292,12 +327,79 @@ impl Core {
             .collect()
     }
 
+    fn menu_target_key(&self) -> Option<Key> {
+        self.menu
+            .as_ref()
+            .map(|m| m.target)
+            .or_else(|| self.spelling_menu.as_ref().map(|s| s.target.key))
+    }
+
+    fn menu_owner_gone(&self) -> bool {
+        if self
+            .menu_opener
+            .is_some_and(|p| !self.placements.contains(&p))
+        {
+            return true;
+        }
+        let Some(key) = self.menu_target_key() else {
+            return false;
+        };
+        match self.menu_target {
+            Some(owner) => match self.placement_of(key) {
+                Some(current) => current != owner,
+                None => self.menu_requires_target || !self.placements.contains(&owner),
+            },
+            None => self.menu_requires_target && self.tree.index_of(key).is_none(),
+        }
+    }
+
+    // A timed dialog and its field menu must retire together before
+    // modal focus is resolved. A provisional omission closes neither.
+    pub(super) fn settle_menu_owners(&mut self) {
+        // AppKit can consume a shortcut even when the old handler has
+        // retired. Remove the component's native rows when its widget
+        // disappears, including a new question at the same placement.
+        let native_removed = self.last_native_bar_site.is_some()
+            && self.native_bar_site.is_none()
+            && self.menu_bar_root.is_none();
+        if self
+            .menu_bar_instance
+            .is_some_and(|p| native_removed || !self.placements.contains(&p))
+        {
+            self.declare_menu_bar(Default::default());
+        }
+        // Queued picks, including standard edit roles, belong to the old subtree.
+        if self.last_native_bar_site != self.native_bar_site {
+            self.menu_bar_rev += 1;
+            self.last_native_bar_site = self.native_bar_site;
+        }
+        // A component can advance to another question without
+        // unmounting. A hidden dropdown from the previous question
+        // must not intercept its shortcuts. Host bars remain sticky.
+        if self.menu_bar_instance.is_some()
+            && self.menu_bar_open_root.is_some()
+            && self.menu_bar_root.is_none()
+        {
+            self.set_menu_bar_open(None);
+        }
+        if self.menu_owner_gone() {
+            self.close_menu();
+        } else if let Some(owner) = self.menu_target_key().and_then(|k| self.placement_of(k)) {
+            self.menu_target = Some(owner);
+            self.menu_requires_target = true;
+        }
+    }
+
     /// Draws the open menu into the frame being built, if there is one.
     /// Called by `Ui::finish` after the extensions have filled their
     /// slots, so the menu is the last thing declared and therefore the
     /// frame's modal scope and its topmost float.
     pub(crate) fn build_menu(ui: &mut Ui<'_>) {
-        if ui.core().native_menus || ui.core().menu_where != MenuWhere::Window {
+        let core = ui.core();
+        if core.menu_owner_gone() {
+            return;
+        }
+        if core.native_menus || core.menu_where != MenuWhere::Window {
             // The host is showing it, in the platform's menu or in a
             // window of its own, or has yet to say where. Nothing is
             // drawn, so there are no rows to click and
@@ -404,7 +506,12 @@ impl Core {
                 .misspelling_at(key, Vec2::new(pos.x - content.x, pos.y - content.y))
             {
                 self.close_menu();
+                // A spelling lookup has the same target lifetime as the
+                // menu that will open once its suggestions arrive.
+                self.menu_target = self.placement_of(target.key);
+                self.menu_requires_target = true;
                 self.spelling_menu = Some(SpellingMenu {
+                    press_frame: self.frame_no,
                     target,
                     pending: Some(menu),
                     choices: Default::default(),
@@ -413,12 +520,12 @@ impl Core {
                 return;
             }
         }
-        self.open_menu_raw(menu);
+        self.open_widget_menu(menu, self.frame_no);
         // The press told us which editor this is about, which is better
         // than what held focus: a right-click moves no focus (it must
         // leave a selection alone), so the field under the pointer is not
         // necessarily the focused one.
-        self.menu_editor = editor;
+        self.menu_editor = editor.map(|key| self.control_target(key));
     }
 
     pub(super) fn finish_spelling_menu(&mut self) {
@@ -447,8 +554,8 @@ impl Core {
             rows.append(&mut menu.items);
             menu.items = rows;
         }
-        self.open_menu_raw(menu);
-        self.menu_editor = Some(spelling.target.key);
+        self.open_widget_menu(menu, spelling.press_frame);
+        self.menu_editor = Some(self.control_target(spelling.target.key));
         spelling.choices = choices;
         self.spelling_menu = Some(spelling);
     }
@@ -463,7 +570,7 @@ impl Core {
         if self.menu.is_none() {
             return;
         }
-        let taken = Self::take_surface_events(out, OriginId::MENU);
+        let taken = self.take_surface_events(out, OriginId::MENU);
         if let Some(path) = taken.row_path() {
             // A row that opens a submenu opens it — the click, Enter, a
             // reader's press — and stays open; any other row is chosen.
@@ -500,12 +607,24 @@ impl Core {
     /// The one filter both menus consume through, so what a surface's
     /// nodes post is read in one place. Hover, focus and the rest of a
     /// surface's own events are taken with them: none of it is the app's.
-    pub(crate) fn take_surface_events(out: &mut Vec<UiEvent>, origin: OriginId) -> Taken {
+    pub(crate) fn take_surface_events(&self, out: &mut Vec<UiEvent>, origin: OriginId) -> Taken {
         let mut taken = Taken::default();
         let index = |v: &Value, name: &str| v.get(name).and_then(Value::as_int).map(|i| i as usize);
         out.retain(|ev| {
             if ev.origin != origin {
                 return true;
+            }
+            // A held pointer may predate a menu opened by the keyboard.
+            // Compare frames on this window only. A popup has its own clock.
+            if let (Some(press), Some(opened)) = (ev.input_frame(), self.menu_gesture(origin))
+                && press < opened
+            {
+                return false;
+            }
+            // Navigation may repeat, but activating a row or title must
+            // take a fresh press, including in a separate menu popup.
+            if ev.is_key_repeat() && ev.is(EventKind::Click) {
+                return false;
             }
             if ev.is(EventKind::Dismiss) {
                 taken.dismissed = true;
@@ -514,6 +633,7 @@ impl Core {
                 taken.path = row_path_of(&ev.payload);
             } else if let Some(i) = index(&ev.payload, "title") {
                 taken.title = Some(i);
+                taken.title_press = ev.input_frame();
             }
             false
         });
@@ -525,6 +645,49 @@ impl Core {
     /// the host; everything else is the app's, and reaches it as an event
     /// on the node the menu was opened over.
     fn choose_menu_path(&mut self, path: &[usize], out: &mut Vec<UiEvent>) {
+        self.with_menu_gesture(self.menu_input.clone(), out, |core, out| {
+            core.apply_menu_choice(path, out)
+        });
+    }
+
+    pub(super) fn menu_gesture(&self, origin: OriginId) -> Option<u64> {
+        match origin {
+            OriginId::MENU => self.menu_input.as_ref().map(DeferredInput::surface_frame),
+            OriginId::MENU_BAR => self.menu_bar_frame,
+            _ => None,
+        }
+    }
+
+    // A menu can outlive its target's current handler. All results,
+    // including spelling corrections, belong to the opening gesture.
+    pub(super) fn with_menu_gesture(
+        &mut self,
+        input: Option<DeferredInput>,
+        out: &mut Vec<UiEvent>,
+        choose: impl FnOnce(&mut Self, &mut Vec<UiEvent>),
+    ) {
+        let paste_pending = self.awaiting_paste();
+        let focus = self.focus;
+        let before = out.len();
+        choose(self, out);
+        if let Some(input) = input {
+            // A menu action can return focus to its editor. Report it
+            // here so it carries the same frame as the choice.
+            if self.focus != focus {
+                self.focus_input = input.clone();
+                self.report_focus("program", out);
+            }
+            // Paste is the one menu command answered in a later input.
+            if !paste_pending && let Some(request) = &mut self.pending_paste {
+                request.input = input.clone();
+            }
+            for event in &mut out[before..] {
+                input.stamp(event);
+            }
+        }
+    }
+
+    fn apply_menu_choice(&mut self, path: &[usize], out: &mut Vec<UiEvent>) {
         let Some(menu) = self.menu.clone() else {
             return;
         };
@@ -596,7 +759,9 @@ impl Core {
             .filter(|_| !self.native_menus && self.menu_where == MenuWhere::Window)
             && let Some(path) = accel_path(&menu.items, kp, self.platform)
         {
-            self.choose_menu_path(&path, out);
+            if !kp.repeat {
+                self.choose_menu_path(&path, out);
+            }
             return true;
         }
         let Some(open) = self.menu_bar_open.filter(|_| !self.native_menu_bar) else {
@@ -609,15 +774,21 @@ impl Core {
         }) else {
             return false;
         };
+        if kp.repeat {
+            return true;
+        }
         // Closed first, as a press on the row closes it before performing:
         // a row that replays its chord plays it to the window under the
         // menu, not back into this.
-        self.set_menu_bar_open(None);
-        let (target, origin) = (
-            self.menu_bar_root.unwrap_or(Key::ROOT),
-            self.menu_bar_origin,
+        self.with_menu_gesture(
+            self.menu_bar_frame.map(DeferredInput::at),
+            out,
+            |core, out| {
+                core.set_menu_bar_open(None);
+                let target = core.menu_bar_root.unwrap_or(Key::ROOT);
+                core.perform_menu_item(&item, target, core.menu_bar_origin, true, out);
+            },
         );
-        self.perform_menu_item(&item, target, origin, true, out);
         true
     }
 
@@ -641,6 +812,23 @@ impl Core {
         bar: bool,
         out: &mut Vec<UiEvent>,
     ) {
+        // A persistent bar can outlive the editor that opened it.
+        // Never apply the original choice to another mount at its key.
+        if (matches!(
+            item.role,
+            MenuRole::SelectAll
+                | MenuRole::Copy
+                | MenuRole::Cut
+                | MenuRole::Paste
+                | MenuRole::LookUp
+        ) || item.replayed().is_some())
+            && self
+                .menu_editor
+                .or(self.menu_focus)
+                .is_some_and(|target| !self.control_is_live(target))
+        {
+            return;
+        }
         // A row that is its chord plays it instead (backlog F151).
         if let Some(kp) = item.replayed() {
             self.replay_chord(kp, out);
@@ -666,13 +854,15 @@ impl Core {
                 .and_then(|i| self.tree.specs[i].events().on_menu())
         };
         if let Some(message) = message {
-            out.push(UiEvent::declared(
-                EventKind::Menu,
-                origin,
-                target,
-                Some(message),
-                data,
-            ));
+            let mut event = UiEvent::declared(EventKind::Menu, origin, target, Some(message), data);
+            if bar
+                && self.menu_bar_root.is_none()
+                && let Some(owner) = self.menu_bar_instance
+            {
+                event.instance = Some(owner.key);
+                event.input_frame = self.frame_no;
+            }
+            out.push(event);
         }
     }
 
@@ -685,7 +875,7 @@ impl Core {
             MenuRole::SelectAll => {
                 // The one standard item that needs nobody: an editor
                 // selects its own text, a scope selects its runs.
-                match self.menu_editor {
+                match self.menu_editor.map(|t| t.key) {
                     Some(key) => {
                         self.move_focus(Some(key));
                         // The editor directly, not back through
@@ -714,7 +904,7 @@ impl Core {
                 // enable the row: a `cells` grid's selection is in cells,
                 // and reading only the text one left Copy lit over a
                 // terminal and then copied nothing when it was chosen.
-                let text = match self.menu_editor {
+                let text = match self.menu_editor.map(|t| t.key) {
                     Some(key) => self.edit.copy_selection(key),
                     None => self.copy_selection().filter(|t| !t.is_empty()),
                 };
@@ -728,7 +918,7 @@ impl Core {
                 // Only an editor can be cut from: nothing owns the text
                 // behind a static selection, so there is nothing to take
                 // it out of. The item is simply not offered there.
-                if let Some(key) = self.menu_editor
+                if let Some(key) = self.menu_editor.map(|t| t.key)
                     && let Some(text) = self.cut_editor(key)
                 {
                     self.move_focus(Some(key));
@@ -749,10 +939,10 @@ impl Core {
                 // handed focus back from the closing menu (the native
                 // runner does). So focus goes back to the field now, as
                 // Cut and Select All take it back.
-                if let Some(key) = self.menu_editor {
+                if let Some(key) = self.menu_editor.map(|t| t.key) {
                     self.move_focus(Some(key));
                 }
-                self.queue_paste();
+                self.queue_paste(DeferredInput::at(self.frame_no));
             }
             MenuRole::LookUp => {
                 if let Some(action) = self.lookup_action() {
@@ -798,10 +988,10 @@ impl Core {
                 })
                 .map(|j| (j, self.tree.subtree_end(j), self.tree.keys[j]));
         }
-        if let Some(k) = self.menu_focus.take()
-            && self.tree.keys.contains(&k)
+        if let Some(target) = self.menu_focus.take()
+            && self.control_is_live(target)
         {
-            self.move_focus(Some(k));
+            self.move_focus(Some(target.key));
         }
         out.extend(self.route_input(InputEvent::KeyDown(kp.clone())));
         let letter = match kp.code {
@@ -825,7 +1015,7 @@ impl Core {
             _ => None,
         };
         if let Some(role) = role {
-            self.menu_editor = editor;
+            self.menu_editor = editor.map(|key| self.control_target(key));
             let target = editor.unwrap_or(Key::ROOT);
             self.perform_role(role, target, out);
         } else if let (Some(ek), Some(_)) = (history, editor) {
@@ -845,6 +1035,7 @@ pub(crate) struct Taken {
     /// The rows opened on the way to `row`, for a row of a submenu.
     pub path: Vec<usize>,
     pub title: Option<usize>,
+    pub title_press: Option<u64>,
 }
 
 impl Taken {
@@ -1138,6 +1329,15 @@ impl Core {
         use crate::input::EditKey;
         if !matches!(ek, EditKey::Left | EditKey::Right | EditKey::Escape) {
             return false;
+        }
+        // Holding Escape must not dismiss a newly opened menu and
+        // activate the control that gets focus back. Check before the
+        // submenu path too, so one press closes just one level.
+        if ek == EditKey::Escape
+            && self.active_input.key_repeat
+            && (self.menu.is_some() || self.menu_bar_open.is_some() || self.menu_popup.is_some())
+        {
+            return true;
         }
         // No menu of the core's open, no submenu to work: an editor's
         // arrows skip the walk below, and an app drawing `context_menu`

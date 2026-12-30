@@ -30,8 +30,8 @@ use crate::edit::{EditOptions, EditStore};
 use crate::env::{Env, SystemEnv};
 use crate::geom::{Rect, Size, Vec2};
 use crate::input::{
-    EditKey, EventKind, HitRegion, InputEvent, Interaction, KeyCode, KeyMods, KeyPhase, KeyPress,
-    MouseButton, ScrollAxis, ScrollRegion, ScrollbarRegion, UiEvent,
+    DeferredInput, EditKey, EventKind, HitRegion, InputEvent, InputStamp, Interaction, KeyCode,
+    KeyMods, KeyPhase, KeyPress, MouseButton, ScrollAxis, ScrollRegion, ScrollbarRegion, UiEvent,
 };
 use crate::key::{Key, LabelIndex};
 use crate::keyframes;
@@ -68,6 +68,7 @@ pub mod devtools;
 mod dispatch;
 mod emit;
 mod fills;
+pub(crate) use fills::{Deliveries, Delivery, Placement};
 mod focus;
 pub mod follow;
 mod gesture;
@@ -89,6 +90,7 @@ mod resources_api;
 mod rooms;
 mod scrolling;
 mod select_api;
+pub use select_api::RetryPriority;
 mod svg_node;
 mod when;
 mod windows;
@@ -312,6 +314,9 @@ pub struct Core {
     /// does not clobber a Tab press.
     declared_focus: Vec<Key>,
     declared_focus_last: Vec<Key>,
+    /// Editor autofocus edges also compare against the last presented tree.
+    autofocus: Vec<Key>,
+    autofocus_last: Vec<Key>,
     /// Whether the app moved focus through `set_focus` since the last
     /// frame began — the edge a closing modal's restore yields to, like a
     /// `keyFocus` edge. Cleared by `begin_frame`.
@@ -351,6 +356,19 @@ pub struct Core {
     /// `children()` asks of, and what the host's children are built
     /// against (ADR 0060).
     fill_frames: Vec<fills::FillFrame>,
+    placements: Vec<fills::Placement>,
+    /// Input behind component-driven changes such as opening a modal.
+    fill_inputs: Vec<(fills::Placement, DeferredInput)>,
+    /// One-shot commands consumed during a provisional build.
+    retry_focus: Vec<focus::RetryFocus>,
+    building_memo: Option<Key>,
+    retry_from: usize,
+    retry_memos: replay::RetryMemos,
+    retry_picker: Option<Box<select_api::RetryPicker>>,
+    retry_paste: Option<Box<select_api::RetryPaste>>,
+    overridden_focus: Vec<Key>,
+    previous_placements: fills::PreviousPlacements,
+    deliveries: Deliveries,
     /// The contribution slot the placement being made is for (ADR 0067):
     /// set by `Ui::slot` around each contribution, taken by the fill that
     /// draws it, which tells its instance.
@@ -363,12 +381,6 @@ pub struct Core {
     /// when no fill is in progress — one compare on the auto-key path.
     ns_depth: usize,
     ns_key: Key,
-    /// The depth `ns_depth` holds while a memo's nodes are built (backlog
-    /// F285), and the fill slot outside it: a memo keys its nodes as a
-    /// fill does but is no fill of its own, so `current_fill_slot` reads
-    /// through it. `usize::MAX` outside a memo.
-    memo_depth: usize,
-    memo_outer_slot: Option<Key>,
     /// The fill whose labels the nodes opened right now are (backlog
     /// C134): `ns_key` inside a fill's own nodes, and the placer's inside
     /// the host's children a component places — an app names its node in
@@ -390,7 +402,7 @@ pub struct Core {
     /// in press order. A `KeyUp` is routed only when its press is in here
     /// (so a sink never sees a release it did not see the press of), and
     /// focus leaving synthesizes the missing releases from it.
-    keys_held: Vec<KeyPress>,
+    keys_held: Vec<dispatch::HeldKey>,
     /// The modifiers of the `KeyDown` the next input event is the second
     /// channel of (`KeyPress::edit_event`), so the `Key` and `Text` arms
     /// ask the same chord question the raw press did. Set by a `KeyDown`, read
@@ -399,6 +411,7 @@ pub struct Core {
     /// driving one channel, a host's editing-key door — has no chord to
     /// agree with and falls back to what its own `Mods` say.
     pressed_mods: Option<KeyMods>,
+    repeated_key: Option<KeyCode>,
     /// The modifiers the input being handled was made under: what a focus
     /// move it makes reports beside `by` (`Core::report_focus`).
     input_mods: KeyMods,
@@ -588,15 +601,26 @@ pub struct Core {
     /// gave its rows (so their clicks can be told from the app's), and
     /// what choosing one left for the host to do.
     menu: Option<crate::menu::Menu>,
+    menu_revision: u64,
+    /// A choice belongs to the gesture that opened the menu, even
+    /// when it comes back from a native menu or popup window.
+    menu_input: Option<DeferredInput>,
+    /// A host can also open a menu for a target outside this tree.
+    menu_requires_target: bool,
+    /// A component may open a menu on a key from the previous frame
+    /// while temporarily replacing the control with a placeholder.
+    menu_opener: Option<fills::Placement>,
+    /// The receiving control can belong to a child of the opener.
+    menu_target: Option<fills::Placement>,
     menu_actions: Vec<crate::menu::MenuAction>,
     /// The editor that held focus when the menu opened, since the menu's
     /// own rows take focus from it — what Cut, Copy and Select All act on.
-    menu_editor: Option<Key>,
+    menu_editor: Option<select_api::ControlTarget>,
     spelling_menu: Option<menu_api::SpellingMenu>,
     /// The node that held focus when the menu opened, whatever it was:
     /// where a `replay` row's chord goes once the menu is gone (backlog
     /// F151), since a key goes where the keyboard was.
-    menu_focus: Option<Key>,
+    menu_focus: Option<select_api::ControlTarget>,
     /// Whether the host draws menus itself (`set_native_menus`).
     native_menus: bool,
     /// The host shows a menu that does not fit the window in a popup of
@@ -620,15 +644,26 @@ pub struct Core {
     /// `None` is a declaration nobody has made; an empty `MenuBar` is one
     /// that took the bar away.
     menu_bar: Option<crate::menu::MenuBar>,
+    /// The first declaration displaced during a bounded build. An
+    /// initially absent bar is a saved value too.
+    prior_menu_bar: Option<Option<crate::menu::MenuBar>>,
     menu_bar_rev: u64,
     /// Who declared it, and so who hears the events its items post — the
     /// host, or the extension whose view declared the bar.
     menu_bar_origin: OriginId,
+    /// A native bar has no node from which to recover its placement.
+    menu_bar_instance: Option<fills::Placement>,
     /// Which of the drawn bar's menus is open, and the bar's root this
     /// frame — where a menu-bar event lands. Its titles and rows are known
     /// by their origin (`OriginId::MENU_BAR`), not by key.
     menu_bar_open: Option<usize>,
+    menu_bar_open_root: Option<Key>,
+    menu_bar_frame: Option<u64>,
     menu_bar_root: Option<Key>,
+    /// Native widgets have no drawn root. Remember the last presented
+    /// declaration site to expire queued picks across scope changes.
+    native_bar_site: Option<Key>,
+    last_native_bar_site: Option<Key>,
     /// The select fields this frame built, each with its menu's rows
     /// (`widgets::select`); a click on one opens that menu.
     selects: Vec<(Key, Vec<crate::menu::MenuItem>)>,
@@ -652,14 +687,16 @@ pub struct Core {
     cell_selection: Option<crate::select::CellSelection>,
     /// Whether a `selectionrange` ask is outstanding.
     awaiting_selection: bool,
-    /// Whether a paste ask is outstanding — queued, or taken by the
+    /// An outstanding paste request, queued or taken by the
     /// driver and not yet answered with a `Commit`. A
     /// second ask while one is out is dropped, so a view that asks every
     /// frame until the answer lands asks once.
-    awaiting_paste: bool,
+    pending_paste: Option<select_api::PendingPaste>,
     /// The one file-dialog ask: queued, taken by the host,
     /// or none.
     file_ask: crate::dialog::FileAsk,
+    /// The answer is drained even if the requesting component has gone.
+    file_input: Option<select_api::PendingPicker>,
     /// The drag a press is running through a selection scope, if any: set
     /// on the press inside a scope, cleared on release. The counterpart of
     /// `EditStore::dragging` for text nobody is editing.
@@ -684,8 +721,16 @@ pub struct Core {
     line_carry: Option<(Key, f32)>,
     /// The targets the scroll gesture under way latched, per axis.
     scroll_latch: gesture::ScrollLatch,
+    scroll_frame: u64,
+    /// Gesture and last drawn offset for scrolls awaiting layout or gliding.
+    scrolling: FxHashMap<Key, (InputStamp, Vec2)>,
+    /// Input being routed, and the input awaiting a caret reveal.
+    active_input: InputStamp,
+    caret_input: InputStamp,
+    file_drag_frame: Option<u64>,
     /// The node the pinch under way latched (backlog F256).
     pinch_latch: gesture::PinchLatch,
+    pinch_frame: u64,
     /// Whether a wheel's notch glides on a scroll container (ADR 0050).
     smooth_wheel: bool,
     wheel_acceleration: bool,
@@ -717,7 +762,11 @@ pub struct Core {
     /// The modals declared by the last finished frame, in tree order, each
     /// with the focus it displaced: a modal that stops being declared gives
     /// that focus back.
-    modal_focus: Vec<(Key, Option<Key>)>,
+    modal_focus: Vec<focus::ModalFocus>,
+    /// Input that established the current focus, including a modal
+    /// return or a virtual row reached on a later frame. Reattaching
+    /// an on_focus handler does not start a new gesture.
+    focus_input: DeferredInput,
     /// Per-node inherited opacity while a departing subtree is replayed
     /// (`depart`), reused across ghosts and frames.
     ghost_opacity: Vec<f32>,
@@ -739,6 +788,7 @@ pub struct Core {
     /// deadline to wake for rather than a frame to draw now.
     frame_due: Option<f64>,
     timers: Vec<timers::Timer>,
+    timer_changes: Vec<timers::Change>,
     /// Exits named for a removal (`set_exit`, backlog F136), by key: read
     /// by the departures of the frame that finishes next, over the exit
     /// the kept frame declared, and cleared when it finishes.
@@ -795,7 +845,7 @@ pub struct Core {
     layouts: FxHashMap<Key, LayoutRecord>,
     /// The data rows each `on_range` node last reported, and in which
     /// frame (ADR 0065).
-    ranges: FxHashMap<Key, ((u64, u64), u64)>,
+    ranges: FxHashMap<Key, RangeRecord>,
     /// What each node with `when` entries matched, and each range's last
     /// answer, by key (ADR 0069): what the band and `query` read.
     rule_memo: FxHashMap<Key, when::RuleMemo>,
@@ -805,6 +855,9 @@ pub struct Core {
     /// runner builds the frame again before it draws it (ADR 0069,
     /// decision 15), and `Core::rerun_owed` says so.
     rerun_owed: bool,
+    /// Inside build_settled, where the driver cannot see the first
+    /// pass if a lazy branch needs an immediate rebuild.
+    build_pass: BuildPass,
     /// This build is that second one, so a second disagreement waits for
     /// the next frame and warns.
     in_rerun: bool,
@@ -874,11 +927,11 @@ pub struct Core {
     ring_from: Option<Key>,
     /// The composite a `typeahead` event asked (ADR 0070): what
     /// `answer_typeahead` accepts an answer for, once.
-    typeahead_asked: Option<Key>,
+    typeahead_asked: Option<(Key, InputStamp)>,
     /// An answer `answer_typeahead` took while a view was building (backlog
     /// C104): the composite and the row, applied when the frame ends, as a
     /// reach is landed, against the tree that frame built.
-    typeahead_answer: Option<(Key, u64)>,
+    typeahead_answer: Option<(Key, u64, InputStamp)>,
     /// Where the focused composite item sat, read off the frame it was
     /// focused in (backlog C125): the composite, the item's place among
     /// its items (a table's row's among its rows), its data index in a
@@ -895,7 +948,7 @@ pub struct Core {
     reframe: reframe::Reframe,
     /// A `focus_item` asked for since the last frame's end (backlog C125):
     /// the composite and the item's index, landed when the frame ends.
-    pending_item_focus: Option<(Key, u64)>,
+    pending_item_focus: Option<(Key, u64, DeferredInput)>,
     /// The hover group of the focused node, read off the last frame's tree
     /// as a frame begins (backlog C106): what `group_focused` and
     /// `group_focus_visible` test a node's own group against.
@@ -930,7 +983,7 @@ pub struct Core {
     /// cleared it), so the step is held until `finish_frame` — after the
     /// modal scope is resolved, which is what scopes the ring. Last writer
     /// wins, and an applied step beats a `set_focus` from the same frame.
-    pending_focus_step: Option<bool>,
+    pending_focus_step: Option<(bool, DeferredInput)>,
     /// The focus region in effect — the key of the node whose subtree Tab
     /// walks — or `None` for the main ring (the tree minus every region).
     /// Follows focus: `set_focus` moves it to the region enclosing the
@@ -951,7 +1004,9 @@ pub struct Core {
     /// `pending_focus_step` waits: the ring it enters is the finished
     /// tree's, and the caller may name a node the last frame did not have.
     /// Last writer wins.
-    pending_region: Option<RegionTarget>,
+    pending_region: Option<(RegionTarget, DeferredInput)>,
+    /// First child error in each active Ui::try_components scope.
+    pub(crate) component_errors: Vec<Option<String>>,
     /// Silent-misconfiguration detection; see `diag`.
     diag: Diagnostics,
     /// The access tree of the last finished frame, built on demand (see
@@ -1029,15 +1084,60 @@ impl Owed {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum BuildPass {
+    Single,
+    First,
+    Retry,
+}
+
+/// Layout can run twice before presentation. A pending first pass
+/// must not become the baseline for its own replacement.
+#[derive(Clone, Copy, Debug, Default)]
+struct Report<T> {
+    prior: Option<T>,
+    current: Option<T>,
+}
+
+impl<T: Copy + PartialEq> Report<T> {
+    fn new(previous: Option<Self>, current: Option<T>) -> Self {
+        Self {
+            prior: previous.and_then(|r| r.current),
+            current,
+        }
+    }
+
+    fn changed(self) -> bool {
+        self.current != self.prior
+    }
+
+    fn retry(&mut self) {
+        self.current = self.prior;
+    }
+}
+
+struct RangeRecord {
+    owner: Option<Placement>,
+    reported: Report<(u64, u64)>,
+    seen: u64,
+}
+
 struct LayoutRecord {
+    owner: Option<Placement>,
     rect: Rect,
     seen: u64,
     /// A new listener must receive its first event even if a query
     /// already kept the same rect for this key.
-    reported: bool,
+    reported: Report<Rect>,
 }
 
 impl Core {
+    /// A lazy retry can restore a node absent from its provisional
+    /// pass. Its last presented report then predates that pass by one.
+    fn report_is_recent(&self, seen: u64) -> bool {
+        self.frame_no - seen <= 1 + u64::from(self.build_pass == BuildPass::Retry)
+    }
+
     /// This window's palette, as of this frame.
     /// Resolved from [`Core::theme_source`] and `env.system` at the start
     /// of every frame, so it is already right by the time a view runs.
@@ -1515,6 +1615,8 @@ impl Core {
             focus_visible: false,
             declared_focus: Vec::new(),
             declared_focus_last: Vec::new(),
+            autofocus: Vec::new(),
+            autofocus_last: Vec::new(),
             focus_asked: false,
             key_labels: LabelIndex::default(),
             key_labels_last: LabelIndex::default(),
@@ -1527,11 +1629,20 @@ impl Core {
             paint_cache_on: false,
             replay_storage_pending: false,
             fill_frames: Vec::new(),
+            placements: Vec::new(),
+            fill_inputs: Vec::new(),
+            retry_focus: Vec::new(),
+            building_memo: None,
+            retry_from: usize::MAX,
+            retry_memos: Default::default(),
+            retry_picker: None,
+            retry_paste: None,
+            overridden_focus: Vec::new(),
+            previous_placements: Default::default(),
+            deliveries: Default::default(),
             placing_slot: None,
             ns_depth: usize::MAX,
             ns_key: Key::ROOT,
-            memo_depth: usize::MAX,
-            memo_outer_slot: None,
             label_ns: Key::ROOT,
             dt_app: None,
             dt_dock: None,
@@ -1547,6 +1658,7 @@ impl Core {
             declared_windows_last: Vec::new(),
             keys_held: Vec::new(),
             pressed_mods: None,
+            repeated_key: None,
             input_mods: KeyMods::NONE,
             access: Default::default(),
             access_built: 0,
@@ -1600,6 +1712,11 @@ impl Core {
             reveal_focus: Vec::new(),
             hover_chain: Vec::new(),
             menu: None,
+            menu_revision: 0,
+            menu_input: None,
+            menu_requires_target: false,
+            menu_opener: None,
+            menu_target: None,
             menu_actions: Vec::new(),
             menu_editor: None,
             spelling_menu: None,
@@ -1611,25 +1728,38 @@ impl Core {
             menu_sub: Default::default(),
             menu_bar_sub: Default::default(),
             menu_bar: None,
+            prior_menu_bar: None,
             menu_bar_rev: 0,
             menu_bar_origin: OriginId::HOST,
+            menu_bar_instance: None,
             menu_bar_open: None,
+            menu_bar_open_root: None,
+            menu_bar_frame: None,
             menu_bar_root: None,
+            native_bar_site: None,
+            last_native_bar_site: None,
             selects: Vec::new(),
             native_menu_bar: false,
             lookup_available: false,
             selection: None,
             cell_selection: None,
             awaiting_selection: false,
-            awaiting_paste: false,
+            pending_paste: None,
             file_ask: Default::default(),
+            file_input: None,
             select_dragging: None,
             press_slop: None,
             drag_follow: None,
             last_frame_time: None,
             line_carry: None,
             scroll_latch: Default::default(),
+            scroll_frame: 0,
+            scrolling: FxHashMap::default(),
+            active_input: InputStamp::default(),
+            caret_input: InputStamp::default(),
+            file_drag_frame: None,
             pinch_latch: Default::default(),
+            pinch_frame: 0,
             smooth_wheel: true,
             wheel_acceleration: false,
             max_wheel_acceleration: 2.0,
@@ -1642,6 +1772,7 @@ impl Core {
             rows: Vec::new(),
             modal: None,
             modal_focus: Vec::new(),
+            focus_input: DeferredInput::default(),
             type_ahead: String::new(),
             type_ahead_at: None,
             tab_moves_focus: false,
@@ -1669,6 +1800,7 @@ impl Core {
             frame_requested: false,
             frame_due: None,
             timers: Vec::new(),
+            timer_changes: Vec::new(),
             exits_named: Default::default(),
             trace: cause::Trace::default(),
             pending_reveal: Vec::new(),
@@ -1697,12 +1829,14 @@ impl Core {
             rule_memo: FxHashMap::default(),
             lazy_memo: FxHashMap::default(),
             rerun_owed: false,
+            build_pass: BuildPass::Single,
             in_rerun: false,
             lazy_hosted: Vec::new(),
             lazy_hosted_choices: Vec::new(),
             announcements: Vec::new(),
             last_announcement: None,
             events_answered: 0,
+            component_errors: Vec::new(),
             diag: Diagnostics::default(),
         };
         core.sync_font_names();
@@ -1823,7 +1957,7 @@ impl Core {
     /// the width it was drawn at.
     pub fn text_hit(&self, key: Key, point: Vec2) -> Option<TextHit> {
         let hit = self.text_hit_raw(key, point);
-        self.note_read(|| replay::Read::TextHit(key, point, hit));
+        self.note_measurement(replay::Read::TextHit(key, point, hit));
         hit
     }
 
@@ -1835,7 +1969,7 @@ impl Core {
     /// as a hint (backlog F184). False for a key that drew no text.
     pub fn text_cut(&self, key: Key) -> bool {
         let cut = self.text.cut(key, self.building);
-        self.note_read(|| replay::Read::TextCut(key, cut));
+        self.note_measurement(replay::Read::TextCut(key, cut));
         cut
     }
 
@@ -1982,6 +2116,18 @@ impl Core {
     /// [`Self::set_diagnostics`] gate and the same once-per-(code, key)
     /// dedup as the checks, so a binding may raise one per node per frame.
     pub fn warn(&mut self, warning: Warning) {
+        // Failed placements matter to a checked subtree even when the
+        // diagnostic is disabled or has already been printed.
+        if matches!(
+            warning.code,
+            crate::diag::UNKNOWN_COMPONENT
+                | crate::diag::RECURSIVE_COMPONENT
+                | crate::diag::EXTENSION_VIEW_ERROR
+        ) {
+            for parent in &mut self.component_errors {
+                parent.get_or_insert_with(|| warning.message.clone());
+            }
+        }
         self.diag.raise(warning);
     }
 
@@ -2365,17 +2511,46 @@ impl Core {
         mut filler: Option<&mut dyn crate::slot::Fill>,
         mut view: impl FnMut(&mut Ui<'_>),
     ) {
-        for _ in 0..2 {
+        // Restore driver requests before a retry. A surviving component
+        // can already have consumed its one-shot command, so reapply
+        // its requests as the component is placed again.
+        let asked = self.focus_asked;
+        let step = self.pending_focus_step.clone();
+        let region = self.pending_region.clone();
+        let item = self.pending_item_focus.clone();
+        for pass in [BuildPass::First, BuildPass::Retry] {
+            self.build_pass = pass;
+            let bar = (pass == BuildPass::First).then(|| self.bar_before_layout());
             let mut ui = match &mut filler {
                 Some(f) => self.frame_with(viewport, scale, *f),
                 None => self.frame(viewport, scale),
             };
+            if pass == BuildPass::Retry {
+                ui.core().resume_commands();
+            }
             view(&mut ui);
             ui.finish();
-            if !self.rerun_owed() {
+            if let Some(bar) = bar {
+                self.finish_bar_layout(bar);
+            }
+            if !self.provisional() {
                 break;
             }
+            self.focus_asked = asked;
+            self.pending_focus_step.clone_from(&step);
+            self.pending_region.clone_from(&region);
+            self.pending_item_focus.clone_from(&item);
         }
+        self.retry_focus.clear();
+        self.retry_from = usize::MAX;
+        self.retry_memos.clear();
+        self.overridden_focus.clear();
+        self.build_pass = BuildPass::Single;
+        self.finish_request_retry();
+    }
+
+    pub(crate) fn provisional(&self) -> bool {
+        self.build_pass == BuildPass::First && self.rerun_owed
     }
 
     /// The session this core draws from. Pass it to [`Core::new_in`] to
@@ -2489,6 +2664,20 @@ impl Core {
         // the text under the pointer, and steps its scroller when the
         // pointer is past the edge (ADR 0029).
         self.follow_drag();
+        // A driver can defer a drain until after another build. Bind
+        // layout, hover and synthetic releases while their tree is
+        // still current, before a replacement can reuse any node keys.
+        self.pending.append(&mut self.interaction.take_pending());
+        if !self.pending.is_empty() {
+            let mut pending = std::mem::take(&mut self.pending);
+            self.stamp(&mut pending);
+            for event in &mut pending {
+                if event.queued_frame == 0 {
+                    event.queued_frame = self.frame_no;
+                }
+            }
+            self.pending = pending;
+        }
         self.age_type_ahead();
         // A window that changed size is a fact the driver reports, so the
         // core turns it into data like any other: `{kind="resize", width,
@@ -2557,7 +2746,7 @@ impl Core {
         let geometry = self.span_begin_as("prepare geometry", kui_trace::Origin::Kui);
         if let Some(cutoff) = crate::retain::sweep_cutoff(self.frame_no) {
             self.layouts.retain(|_, record| record.seen >= cutoff);
-            self.ranges.retain(|_, (_, seen)| *seen >= cutoff);
+            self.ranges.retain(|_, record| record.seen >= cutoff);
         }
         self.span_end(geometry);
         self.viewport = viewport;
@@ -2572,12 +2761,19 @@ impl Core {
         // calling `widgets::menu_bar` leaves nothing behind for the next
         // event to land on. Re-recorded while the widget builds.
         self.menu_bar_root = None;
+        self.native_bar_site = None;
         // And the select fields, re-declared by the ones the view builds.
         self.selects.clear();
         // Last frame's focus declarations are what this frame's are
         // compared against (see `set_key_focus`).
-        std::mem::swap(&mut self.declared_focus, &mut self.declared_focus_last);
+        // A declaration in a provisional branch does not consume the
+        // edge that redirects focus when a modal closes.
+        if self.build_pass != BuildPass::Retry {
+            std::mem::swap(&mut self.declared_focus, &mut self.declared_focus_last);
+            std::mem::swap(&mut self.autofocus, &mut self.autofocus_last);
+        }
         self.declared_focus.clear();
+        self.autofocus.clear();
         // And the labels `key_of` resolves through, the same way.
         std::mem::swap(&mut self.key_labels, &mut self.key_labels_last);
         self.key_labels.clear();
@@ -2611,6 +2807,13 @@ impl Core {
         if self.replay_storage_pending {
             self.replay_storage_pending = false;
             self.recycle_replayed_storage(keep_prev);
+        }
+        self.fill_inputs.clear();
+        if self.build_pass == BuildPass::Retry {
+            // Input still belongs to the last presented tree.
+            self.placements.clear();
+        } else {
+            self.remember_placements(keep_prev);
         }
         if keep_prev {
             std::mem::swap(&mut self.tree, &mut self.prev_tree);

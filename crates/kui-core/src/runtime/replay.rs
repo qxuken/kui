@@ -257,8 +257,12 @@ pub(crate) enum Read {
     Drop(Key, bool),
     GroupHover(u64, bool),
     GroupPressed(u64, bool),
-    Focus(Option<Key>),
-    Focused(Key, bool),
+    // A focus read can observe the memo's own command. Its output
+    // belongs to this build, including the bounded retry.
+    Focus(Option<Key>, Option<u64>),
+    Focused(Key, bool, Option<u64>),
+    AwaitingFiles(bool, Key),
+    AwaitingPaste(bool, Key),
     FocusVisible(bool),
     TabMovesFocus(bool),
     Caret(bool),
@@ -312,7 +316,12 @@ pub(crate) enum Read {
     Accent(bool),
     /// A lazy branch's decision (ADR 0069): the branch kept is the one
     /// built, so a decision that moved runs the fill again.
-    Lazy(Key, Box<crate::rules::LazySpec>, Option<bool>),
+    Lazy(
+        Key,
+        Option<super::Placement>,
+        Box<crate::rules::LazySpec>,
+        Option<bool>,
+    ),
     /// Something the core does not compare (the selection's text): a
     /// fill that read it is run every frame.
     Opaque,
@@ -350,6 +359,7 @@ impl Buffers {
 
 /// The fill being kept, while it runs.
 pub(crate) struct Recording {
+    lifetime: Option<std::sync::Arc<()>>,
     slot_key: Key,
     origin: OriginId,
     params: Value,
@@ -379,6 +389,7 @@ impl Recording {
         Self {
             slot_key,
             origin,
+            lifetime: None,
             params: buffers.params,
             ops: buffers.ops,
             written: 0,
@@ -411,6 +422,7 @@ impl Recording {
         trim(&mut self.ops);
         trim(self.reads.get_mut());
         Kept {
+            _lifetime: self.lifetime,
             slot_key: self.slot_key,
             origin: self.origin,
             params: self.params,
@@ -422,19 +434,76 @@ impl Recording {
     }
 }
 
+struct MemoDeclaration {
+    root: Key,
+    path: Key,
+    key: Key,
+    scope: Key,
+    placer: Key,
+}
+
+struct Condition {
+    scope: Key,
+    read: Read,
+    site: super::when::RetrySite,
+}
+
+// A memo in a child of an already recorded fill cannot keep nodes.
+// Its commands still need dependency validation for the bounded retry.
+#[derive(Default)]
+pub(super) struct RetryMemos {
+    // The root of a materialized view, its declaration path and the
+    // memo's actual runtime key. Generated wrapper nodes need not match
+    // the frontend's list indices.
+    declarations: Vec<MemoDeclaration>,
+    confirmed: Vec<Key>,
+    slot_counts: RefCell<Vec<(Box<str>, usize)>>,
+    // A declaration can derive explicit dependencies from measurements
+    // made by its caller, before the memo starts recording.
+    measurements: RefCell<Vec<(Key, Read)>>,
+    conditions: RefCell<Vec<Condition>>,
+    parents: Vec<(Key, Key)>,
+    uncached: Vec<(Key, Value, RefCell<Vec<Read>>)>,
+}
+
+impl RetryMemos {
+    pub(super) fn clear(&mut self) {
+        self.measurements.get_mut().clear();
+        self.conditions.get_mut().clear();
+        self.declarations.clear();
+        self.confirmed.clear();
+        self.slot_counts.get_mut().clear();
+        self.parents.clear();
+        self.uncached.clear();
+    }
+
+    pub(super) fn contains(&self, ancestor: Key, mut child: Key) -> bool {
+        for &(key, parent) in self.parents.iter().rev() {
+            if ancestor == child {
+                return true;
+            }
+            if child == key {
+                child = parent;
+            }
+        }
+        ancestor == child
+    }
+}
+
 /// What [`Core::memo_enter`] saved for [`Core::memo_leave`].
 pub(crate) struct MemoScope {
+    outer_builder: Option<Key>,
     key: Key,
     depth: usize,
     counter: u64,
     ns: (usize, Key),
-    memo: (usize, Option<Key>),
     nested: bool,
     kept: bool,
 }
 
 /// What a slot kept, between frames.
 pub(crate) struct Kept {
+    _lifetime: Option<std::sync::Arc<()>>,
     slot_key: Key,
     origin: OriginId,
     params: Value,
@@ -621,12 +690,116 @@ impl Core {
         });
     }
 
+    // A fresh component has no memo recorder. Its choice of children can
+    // still depend on focus or the other exclusive request slot.
+    pub(super) fn note_condition(&self, read: impl FnOnce() -> Read) {
+        if self.build_pass == BuildPass::First
+            && self
+                .fill_frames
+                .last()
+                .is_some_and(|f| f.key() == self.ns_key)
+        {
+            let fact = read();
+            self.retry_memos.conditions.borrow_mut().push(Condition {
+                scope: self.ns_key,
+                read: fact.clone(),
+                site: self.retry_site(),
+            });
+            self.note_read(|| fact);
+        } else {
+            self.note_read(read);
+        }
+    }
+
+    pub(crate) fn note_slot_count(&self, name: &str, count: usize) {
+        if self.build_pass == BuildPass::First {
+            let mut counts = self.retry_memos.slot_counts.borrow_mut();
+            if !counts.iter().any(|(slot, _)| slot.as_ref() == name) {
+                counts.push((name.into(), count));
+            }
+        }
+        self.note_condition(|| Read::SlotContributors(name.into(), count));
+    }
+
+    pub(super) fn refresh_slot_counts(&mut self, filler: &dyn crate::slot::Fill) {
+        for (slot, count) in self.retry_memos.slot_counts.get_mut() {
+            *count = filler.slot_contributors(slot);
+        }
+    }
+
+    pub(super) fn condition_count(&self) -> usize {
+        self.retry_memos.conditions.borrow().len()
+    }
+
+    pub(super) fn declaration_confirmed(&self, key: Key) -> bool {
+        self.retry_memos.confirmed.contains(&key)
+    }
+
+    pub(super) fn conditions_hold(
+        &self,
+        ancestors: &[Key],
+        until: usize,
+        checking: super::select_api::Checking,
+    ) -> bool {
+        // Reads after this request (including its owner's busy check)
+        // cannot have determined whether it was placed.
+        self.retry_memos
+            .conditions
+            .borrow()
+            .iter()
+            .take(until)
+            .all(|c| {
+                !ancestors.contains(&c.scope)
+                    || self.declaration_confirmed(c.site.path)
+                    || self.reservation_read_holds(&c.read, checking)
+            })
+    }
+
+    // Only repeat the empty read at the original site. Another lazy
+    // branch under the same placement competes for the slot normally.
+    pub(super) fn saw_empty_before(&self, until: usize, slot: impl Fn(&Read) -> bool) -> bool {
+        let site = self.retry_site();
+        self.retry_memos
+            .conditions
+            .borrow()
+            .iter()
+            .take(until)
+            .any(|c| c.scope == self.ns_key && site.resumes(c.site) && slot(&c.read))
+    }
+
+    pub(super) fn note_measurement(&self, read: Read) {
+        if self.build_pass == BuildPass::First {
+            self.retry_memos
+                .measurements
+                .borrow_mut()
+                .push((self.ns_key, read.clone()));
+        }
+        self.note_condition(|| read);
+    }
+
     /// Notes a fact of the frame the fill being kept read — and, while
     /// the frame may be built again from its tree (backlog C138), a fact
     /// any part of the build read, whoever read it.
     #[inline]
     pub(crate) fn note_read(&self, read: impl FnOnce() -> Read) {
         let kept = self.recording.as_ref().filter(|r| r.paused == 0);
+        if kept.is_none()
+            && self.build_pass == BuildPass::First
+            && self.building_memo.is_some()
+            && let Some((_, _, inputs)) = self
+                .retry_memos
+                .uncached
+                .iter()
+                .rev()
+                .find(|(key, _, _)| *key == self.ns_key)
+        {
+            let fact = read();
+            if self.reframe.logging {
+                self.reframe.reads.borrow_mut().push(fact.clone());
+            }
+            inputs.borrow_mut().push(fact);
+            return;
+        }
         if kept.is_none() && !self.reframe.logging {
             return;
         }
@@ -649,6 +822,9 @@ impl Core {
     /// `bit` says which, one of the `ONCE_*` bits.
     #[inline]
     pub(crate) fn note_read_once(&self, bit: u8, read: impl FnOnce() -> Read) {
+        if self.build_pass == BuildPass::First && self.building_memo.is_some() && !self.keeping() {
+            return self.note_read(read);
+        }
         let frame = self.reframe.logging && self.reframe.once.get() & bit == 0;
         let kept = self
             .recording
@@ -781,8 +957,10 @@ impl Core {
             Read::Drop(k, _) => ("drop target", Some(*k)),
             Read::GroupHover(..) => ("group hover", None),
             Read::GroupPressed(..) => ("group pressed", None),
-            Read::Focus(_) => ("focus", None),
-            Read::Focused(k, _) => ("focused", Some(*k)),
+            Read::Focus(..) => ("focus", None),
+            Read::AwaitingFiles(..) => ("file picker", None),
+            Read::AwaitingPaste(..) => ("paste", None),
+            Read::Focused(k, ..) => ("focused", Some(*k)),
             Read::FocusVisible(_) => ("focus ring", None),
             Read::TabMovesFocus(_) => ("tab moves focus", None),
             Read::Caret(_) => ("caret blink", None),
@@ -814,6 +992,10 @@ impl Core {
         })
     }
 
+    fn retry_output(&self, output: Option<u64>) -> bool {
+        self.build_pass == BuildPass::Retry && output == Some(self.frame_number())
+    }
+
     /// Whether one fact the kept fill read still reads the same.
     fn read_holds(&self, r: &Read, filler: Option<&dyn crate::slot::Fill>) -> bool {
         match r {
@@ -822,8 +1004,12 @@ impl Core {
             Read::Drop(k, v) => self.interaction.is_drop_target(*k) == *v,
             Read::GroupHover(g, v) => self.interaction.is_group_hovered(*g) == *v,
             Read::GroupPressed(g, v) => self.interaction.is_group_pressed(*g) == *v,
-            Read::Focus(k) => self.focus == *k,
-            Read::Focused(k, v) => (self.focus == Some(*k)) == *v,
+            Read::Focus(k, output) => self.retry_output(*output) || self.key_focus() == *k,
+            Read::AwaitingFiles(v, key) => self.picker_read_matches(*key, *v, Default::default()),
+            Read::AwaitingPaste(v, key) => self.paste_read_matches(*key, *v, Default::default()),
+            Read::Focused(k, v, output) => {
+                self.retry_output(*output) || (self.key_focus() == Some(*k)) == *v
+            }
             Read::FocusVisible(v) => self.focus_visible == *v,
             Read::TabMovesFocus(v) => self.tab_moves_focus == *v,
             Read::Caret(v) => self.edit.blink_visible() == *v,
@@ -853,7 +1039,7 @@ impl Core {
             Read::Metrics(g) => *g == self.metrics_gen,
             Read::Tokens(rev) => *rev == self.tokens_rev,
             Read::Accent(a) => self.has_accent_raw() == *a,
-            Read::Lazy(k, spec, built) => self.lazy_decision(*k, spec) == *built,
+            Read::Lazy(k, owner, spec, built) => self.lazy_decision(*k, *owner, spec) == *built,
             Read::Opaque => false,
         }
     }
@@ -864,6 +1050,246 @@ impl Core {
         self.fonts_rev
             .wrapping_mul(0x9E37_79B9)
             .wrapping_add(self.weights_rev)
+    }
+
+    /// Sequence number of this window's frame, for comparison with
+    /// [`UiEvent::input_frame`] when a control is rearmed. Both
+    /// evaluations of a bounded build share its first input boundary.
+    pub fn frame_number(&self) -> u64 {
+        self.frame_no - u64::from(self.build_pass == super::BuildPass::Retry)
+    }
+
+    /// A weak handle for data a binding associates with the current
+    /// recording. Replaying a memo preserves it. Rebuilding or dropping
+    /// that memo invalidates it, even when the same key is reused.
+    pub fn recording_lifetime(&mut self) -> Option<std::sync::Weak<()>> {
+        let recording = self.recording.as_mut().filter(|r| r.paused == 0)?;
+        let owner = recording.lifetime.get_or_insert_with(Default::default);
+        Some(std::sync::Arc::downgrade(owner))
+    }
+
+    /// Drop the recorded component views and memos for this window.
+    /// Call before building the next frame after replacing view code.
+    /// Placement identities and input state survive the redraw.
+    pub fn invalidate_views(&mut self) {
+        self.kept_instances.clear();
+    }
+
+    pub(super) fn measurements_changed(&self, scope: Key) -> bool {
+        self.retry_memos
+            .measurements
+            .borrow()
+            .iter()
+            .any(|(ns, fact)| *ns == scope && !self.read_holds(fact, None))
+    }
+
+    fn discard_memo_commands(&mut self, key: Key, changed_read: bool) {
+        // A focus move is ordered against earlier declarations. In the
+        // unchanged prefix a one-shot may consume its own trigger flag.
+        // Deferred replies, however, must always match the final inputs.
+        if changed_read
+            || self.tree.len() > self.retry_from
+            || self.measurements_changed(self.ns_key)
+            // A forwarded group lays out in a new namespace while its
+            // declarations still come from the placer's view.
+            || (self.ns_key != self.label_ns && self.measurements_changed(self.label_ns))
+        {
+            self.retry_focus.retain(|r| r.site.memo != Some(key));
+        }
+        self.timer_changes.retain(|r| r.site.memo != Some(key));
+        self.retry_picker.take_if(|r| r.discard_memo(key));
+        self.retry_paste.take_if(|r| r.discard_memo(key));
+    }
+
+    /// Associate a materialized memo declaration with its runtime key.
+    /// A renderer that returns a list can validate the whole list before
+    /// calling the first deferred builder on retry.
+    #[doc(hidden)]
+    pub fn note_memo_declaration(&mut self, root: Key, path: Key, child: Key) {
+        if self.build_pass == BuildPass::First
+            && (self.retry_picker.is_some() || self.retry_paste.is_some())
+        {
+            let key = self.memo_key(child);
+            if self.reservation_in(key) {
+                self.retry_memos.declarations.push(MemoDeclaration {
+                    root,
+                    path,
+                    key,
+                    scope: self.ns_key,
+                    placer: self.label_ns,
+                });
+            }
+        }
+    }
+
+    /// Inspect only already-materialized declarations, without invoking
+    /// lazy builders. A missing declaration releases its slot as well.
+    #[doc(hidden)]
+    pub fn preview_memo_inputs<E>(
+        &mut self,
+        root: Key,
+        inspect: impl FnOnce() -> Result<Vec<(Key, Value)>, E>,
+    ) -> Result<(), E> {
+        if self.build_pass != BuildPass::Retry
+            || !(self.has_request_in(root)
+                || self.retry_memos.declarations.iter().any(|d| d.root == root))
+        {
+            return Ok(());
+        }
+        let inputs = inspect()?;
+        self.release_omitted_requests(root, &inputs);
+        // This builder has returned its declarations. Changes made by a
+        // sibling while lowering the table cannot alter the decision it
+        // already made. Still validate nested builders as they return.
+        self.retry_memos.confirmed.push(self.retry_site().path);
+        for i in (0..self.retry_memos.declarations.len()).rev() {
+            if self.retry_memos.declarations[i].root != root {
+                continue;
+            }
+            let MemoDeclaration { path, key, .. } = self.retry_memos.declarations.swap_remove(i);
+            let prior = self.declared_inputs(key);
+            if !inputs
+                .iter()
+                .any(|(address, deps)| *address == path && Some(deps) == prior)
+            {
+                self.release_memo_reservations(key);
+            }
+        }
+        Ok(())
+    }
+
+    fn declared_inputs(&self, key: Key) -> Option<&Value> {
+        self.kept_instances
+            .get(&key)
+            .map(|kept| &kept.params)
+            .or_else(|| {
+                self.retry_memos
+                    .uncached
+                    .iter()
+                    .find(|(id, _, _)| *id == key)
+                    .map(|(_, deps, _)| deps)
+            })
+    }
+
+    fn declaration_may_change(&self, declaration: &MemoDeclaration) -> bool {
+        // A memo with no explicit inputs can depend only on its own
+        // recorded reads. A measurement rendered beside it is irrelevant.
+        let has_inputs = match self.declared_inputs(declaration.key) {
+            None | Some(Value::Null) => false,
+            Some(Value::List(v)) => !v.is_empty(),
+            Some(Value::Map(v)) => !v.is_empty(),
+            _ => true,
+        };
+        has_inputs
+            && (self.measurements_changed(declaration.scope)
+                || (declaration.placer != declaration.scope
+                    && self.measurements_changed(declaration.placer)))
+    }
+
+    fn memo_reads_changed(&self, reads: &[Read], filler: Option<&dyn crate::slot::Fill>) -> bool {
+        reads.iter().any(|read| {
+            !matches!(read, Read::Clock | Read::Opaque) && !self.read_holds(read, filler)
+        })
+    }
+
+    pub(crate) fn check_memo_inputs(
+        &mut self,
+        key: Key,
+        deps: &Value,
+        can_keep: bool,
+        filler: Option<&dyn crate::slot::Fill>,
+    ) {
+        match self.build_pass {
+            BuildPass::First => {
+                if let Some(parent) = self.building_memo {
+                    self.retry_memos.parents.push((key, parent));
+                }
+                if !can_keep {
+                    self.retry_memos
+                        .uncached
+                        .push((key, deps.clone(), RefCell::default()));
+                }
+            }
+            BuildPass::Retry => {
+                if let Some((_, prior, reads)) =
+                    self.retry_memos.uncached.iter().find(|(k, _, _)| *k == key)
+                {
+                    let changed = self.memo_reads_changed(&reads.borrow(), filler);
+                    if changed || prior != deps {
+                        self.discard_memo_commands(key, changed);
+                    }
+                }
+            }
+            BuildPass::Single => {}
+        }
+    }
+
+    fn reservation_read_holds(&self, read: &Read, checking: super::select_api::Checking) -> bool {
+        match read {
+            Read::Clock | Read::Opaque => true,
+            Read::SlotContributors(name, count) => self
+                .retry_memos
+                .slot_counts
+                .borrow()
+                .iter()
+                .find(|(slot, _)| slot == name)
+                .is_none_or(|(_, actual)| actual == count),
+            Read::AwaitingFiles(v, k) => self.picker_read_matches(*k, *v, checking),
+            Read::AwaitingPaste(v, k) => self.paste_read_matches(*k, *v, checking),
+            _ => self.read_holds(read, None),
+        }
+    }
+
+    // An earlier sibling can change focus or queue another request
+    // during the retry. Check the reservation when it would block that
+    // sibling. A parent that no longer draws the requester also frees
+    // the slot, without cancelling a child that does reappear.
+    pub(super) fn reservation_holds(
+        &self,
+        mut key: Key,
+        checking: super::select_api::Checking,
+    ) -> bool {
+        let valid = |reads: &[Read]| {
+            reads
+                .iter()
+                .all(|read| self.reservation_read_holds(read, checking))
+        };
+        let holds = |k| {
+            if self.declaration_confirmed(k) {
+                return true;
+            }
+            // A later component may not have returned its declarations
+            // yet. Its measurements still describe the provisional tree.
+            if self
+                .retry_memos
+                .declarations
+                .iter()
+                .any(|d| d.key == k && self.declaration_may_change(d))
+            {
+                return false;
+            }
+            self.kept_instances
+                .get(&k)
+                .is_none_or(|kept| valid(&kept.reads))
+                && self
+                    .retry_memos
+                    .uncached
+                    .iter()
+                    .filter(|(id, _, _)| *id == k)
+                    .all(|(_, _, reads)| valid(&reads.borrow()))
+        };
+        if !holds(key) {
+            return false;
+        }
+        for &(child, parent) in self.retry_memos.parents.iter().rev() {
+            if child == key {
+                if !holds(parent) {
+                    return false;
+                }
+                key = parent;
+            }
+        }
+        true
     }
 
     /// A replay takes the journal intact. A fresh fill gets only the
@@ -887,6 +1313,12 @@ impl Core {
             };
             return Err((answer, None, buffers));
         };
+        if self.build_pass == BuildPass::Retry {
+            let changed = self.memo_reads_changed(&kept.reads, filler);
+            if changed || kept.params != *props {
+                self.discard_memo_commands(key, changed);
+            }
+        }
         let (answer, why) = if heard {
             (FillAnswer::Heard, None)
         } else if let Some(why) = kept.taint {
@@ -936,8 +1368,6 @@ impl Core {
         self.layout_reuse.refilled = false;
         self.recording = None;
         self.suspended.clear();
-        self.memo_depth = usize::MAX;
-        self.memo_outer_slot = None;
         self.keep_next = None;
     }
 
@@ -994,17 +1424,19 @@ impl Core {
         }
         let depth = self.stack.len();
         let mut scope = MemoScope {
+            outer_builder: self.building_memo,
             key,
             depth,
             counter: self.counters.last().copied().unwrap_or(0),
             ns: (self.ns_depth, self.ns_key),
-            memo: (self.memo_depth, self.memo_outer_slot),
             nested,
             kept: false,
         };
-        self.memo_outer_slot = self.current_fill_slot();
-        self.memo_depth = depth;
+        self.building_memo = buffers.is_some().then_some(key);
         (self.ns_depth, self.ns_key) = (depth, key);
+        if self.build_pass == BuildPass::Retry {
+            self.resume_commands();
+        }
         if let Some(c) = self.counters.last_mut() {
             *c = 0;
         }
@@ -1039,8 +1471,8 @@ impl Core {
         if let Some(c) = self.counters.last_mut() {
             *c = scope.counter;
         }
+        self.building_memo = scope.outer_builder;
         (self.ns_depth, self.ns_key) = scope.ns;
-        (self.memo_depth, self.memo_outer_slot) = scope.memo;
         if scope.nested {
             self.recording = self.suspended.pop();
             self.resume_keeping();

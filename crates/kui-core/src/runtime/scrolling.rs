@@ -16,6 +16,7 @@ impl Core {
             ScrollAxis::X => off.x = value,
             ScrollAxis::Y => off.y = value,
         }
+        self.note_drag_scroll(key);
         self.scroll.set(key, off);
     }
 
@@ -140,7 +141,7 @@ impl Core {
             g.rect.y -= shift.y;
             g
         });
-        self.note_read(|| replay::Read::ScrollGeom(key, g));
+        self.note_measurement(replay::Read::ScrollGeom(key, g));
         g
     }
 
@@ -152,7 +153,7 @@ impl Core {
     /// frame, like [`Self::scroll_geometry`].
     pub fn layout_of(&self, key: Key) -> Option<Rect> {
         let r = self.layout_of_raw(key);
-        self.note_read(|| replay::Read::Layout(key, r));
+        self.note_measurement(replay::Read::Layout(key, r));
         if r.is_none() && self.diag.enabled {
             // Bounded: a view that asks for every row of a long list
             // before its first layout says so in the first few.
@@ -284,7 +285,9 @@ impl Core {
         // stays noted, so the release reveals where the caret landed;
         // a field still scrolls its own text below, at once.
         let held = self.edit.dragging.is_some_and(|(k, _)| k == key);
+        let input = self.caret_input;
         if !held {
+            self.caret_input = InputStamp::default();
             self.edit.caret_moved = None;
         }
         if self.edit.focused() != Some(key) {
@@ -309,7 +312,7 @@ impl Core {
         let Some((_, caret)) = self.stock_caret_viewport_rect(key) else {
             return;
         };
-        self.scroll_rect_into_view(i, caret, true);
+        self.scroll_rect_into_view_from(i, caret, true, false, input);
     }
 
     /// After layout: resolves a pending `reveal(key)` against the frame
@@ -364,17 +367,24 @@ impl Core {
     /// (positions is the only pass scroll offsets feed into); without it
     /// the next frame does.
     pub(crate) fn scroll_rect_into_view(&mut self, i: usize, rect: Rect, relayout: bool) {
-        self.scroll_rect_into_view_from(i, rect, relayout, false);
+        self.scroll_rect_into_view_from(i, rect, relayout, false, self.active_input);
     }
 
     /// The same, easing the nudge on a container that declares a
     /// `transition`: what `reveal` asks for, where a caret nudge
     /// and a focus move take the content there at once.
     pub(crate) fn scroll_rect_into_view_smooth(&mut self, i: usize, rect: Rect, relayout: bool) {
-        self.scroll_rect_into_view_from(i, rect, relayout, true);
+        self.scroll_rect_into_view_from(i, rect, relayout, true, self.active_input);
     }
 
-    fn scroll_rect_into_view_from(&mut self, i: usize, rect: Rect, relayout: bool, smooth: bool) {
+    pub(super) fn scroll_rect_into_view_from(
+        &mut self,
+        i: usize,
+        rect: Rect,
+        relayout: bool,
+        smooth: bool,
+        input: InputStamp,
+    ) {
         // Slack so the target isn't glued to the container edge.
         const MARGIN: f32 = 4.0;
         let mut a = self.tree.parent[i];
@@ -400,6 +410,7 @@ impl Core {
                 }
                 if delta.x != 0.0 || delta.y != 0.0 {
                     let key = self.tree.keys[a as usize];
+                    self.note_scroll_input(key, input);
                     if smooth {
                         self.scroll.scroll_by_smooth(key, delta);
                     } else {

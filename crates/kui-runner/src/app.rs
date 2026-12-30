@@ -70,19 +70,68 @@ pub fn initialize(app: &kui_lua::LuaExtension) -> mlua::Result<Function> {
     globals.get("__kui_run_tasks")
 }
 
+/// Core automatically places only providers that export the root alone.
+/// Apps with component exports need the same explicit root on each host.
+pub struct AppRoot(bool);
+
+impl AppRoot {
+    /// Watched scripts can gain or lose component exports on any save.
+    pub fn explicit() -> Self {
+        Self(true)
+    }
+
+    pub fn new(app: &kui_lua::LuaExtension) -> Self {
+        Self(!kui_core::Extension::components(app).is_empty())
+    }
+
+    pub fn place(&self, ui: &mut kui_core::Ui<'_>) {
+        use kui_core::Value;
+        if self.0 {
+            // Kit's one-time seed changes the automatic key order.
+            ui.component("app/root", &Value::map([("key", Value::str("app/root"))]));
+        }
+    }
+}
+
 /// A packaged frame drains once before layout. Check pending work after
 /// event delivery, including tasks enqueued by the last root fill.
 pub struct FrameTasks {
+    root: AppRoot,
     drain: Function,
     pending: Function,
 }
 impl FrameTasks {
+    /// Initialize before freezing exported component names in the host.
+    pub fn mount(
+        mut app: kui_lua::LuaExtension,
+        extensions: &mut kui_core::Extensions,
+    ) -> mlua::Result<Self> {
+        let drain = initialize(&app)?;
+        app.refresh_components()?;
+        let tasks = Self::with_drain(&app, drain)?;
+        extensions
+            .push_as("app", Box::new(app))
+            .map_err(mlua::Error::runtime)?;
+        Ok(tasks)
+    }
+
+    /// For drivers that manage their own extension registration.
     pub fn new(app: &kui_lua::LuaExtension) -> mlua::Result<Self> {
+        Self::with_drain(app, initialize(app)?)
+    }
+
+    fn with_drain(app: &kui_lua::LuaExtension, drain: Function) -> mlua::Result<Self> {
         Ok(Self {
-            drain: initialize(app)?,
+            root: AppRoot::new(app),
+            drain,
             pending: app.lua().globals().get("__kui_tasks_pending")?,
         })
     }
+    pub fn view(&self, ui: &mut kui_core::Ui<'_>, kit: kui_core::OriginId) {
+        crate::kit::seed(ui, kit);
+        self.root.place(ui);
+    }
+
     pub fn before_frame(&self) {
         if let Err(error) = self.drain.call::<()>(()) {
             eprintln!("{error}");

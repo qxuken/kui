@@ -561,7 +561,7 @@ impl Core {
                 // can still see (backlog F147).
                 selected: self.edit.focused() == Some(key)
                     || ((self.menu.is_some() || self.menu_bar_open.is_some())
-                        && self.menu_editor == Some(key)),
+                        && self.menu_editor.is_some_and(|target| target.key == key)),
                 faint: self.theme.faint,
                 danger: self.theme.danger,
                 pad: self.tree.specs[i].layout.padding,
@@ -813,10 +813,20 @@ impl Core {
         use kui_trace::{Origin, analysis};
         let span = self.span_begin_as(analysis::LAYOUT, Origin::Kui);
         self.layout_frame(source);
+        self.commit_timer_changes();
         self.span_end(span);
-        let span = self.span_begin_as(analysis::EMIT, Origin::Kui);
-        self.emit_frame(source);
-        self.span_end(span);
+        // A bounded retry needs only the layout decisions. Publish one
+        // hit list and one set of focus, hover and capture changes.
+        if self.provisional() {
+            self.session
+                .state()
+                .audio
+                .discard_declarations(self.env.window.id);
+        } else {
+            let span = self.span_begin_as(analysis::EMIT, Origin::Kui);
+            self.emit_frame(source);
+            self.span_end(span);
+        }
         if self.edit.spelling.pending() {
             self.request_frame_at(self.now() + 0.04);
         }
@@ -832,8 +842,15 @@ impl Core {
         // keeps for them, and for whatever may depart next (backlog C110).
         self.settle_rooms();
         self.replay_finish_frame();
-        self.finish_timers();
-        self.submenu_frame_end();
+        if !self.provisional() {
+            self.finish_timers();
+            self.deliveries
+                .reconcile(self.env.window.id, &self.placements);
+        }
+        if !self.provisional() {
+            self.settle_requests();
+            self.submenu_frame_end();
+        }
         // An exit named for a removal is for this frame's departures,
         // which `emit_frame` has collected (backlog F136).
         if !self.exits_named.is_empty() {
@@ -842,7 +859,9 @@ impl Core {
         // A focus the view moved, or a focused node the frame declared
         // `on_focus` on or dropped (backlog DX18).
         let mut out = std::mem::take(&mut self.pending);
-        self.report_focus("program", &mut out);
+        if !self.provisional() {
+            self.report_focus("program", &mut out);
+        }
         self.pending = out;
         self.snapshot_nodes();
         self.devtools_after_frame();
@@ -1048,6 +1067,11 @@ impl Core {
         } else {
             self.lazy_hosted_choices.clear();
         }
+        if let Some((key, input)) = self.edit.pending_key_focus.take()
+            && !self.provisional()
+        {
+            self.with_focus_input(input, |core| core.move_focus(key));
+        }
         self.scroll_caret_into_view();
         // An explicit `reveal` after the caret nudge: the app asked for
         // this one, so it wins the offset if both want to move it.
@@ -1067,7 +1091,7 @@ impl Core {
         if self.tree.any_layout {
             self.emit_layout_events();
         }
-        if self.tree.any_range {
+        if self.tree.any_range && !self.provisional() {
             self.emit_range_events();
         }
         // A label a view asked for before it declared it read "none", and
@@ -1117,6 +1141,9 @@ impl Core {
             self.window_events_seen_origin = self.window_events_origin;
         }
         self.finished_any = true;
+        if source == FrameSource::Build && !self.provisional() {
+            self.settle_menu_owners();
+        }
         // The frame's modal scope, and the focus it moves: emission reads
         // it (everything outside is inert) and so does the Tab ring.
         self.modal = if self.tree.any_modal {
@@ -1124,6 +1151,12 @@ impl Core {
         } else {
             None
         };
+        // A missing control or modal can return in the settled tree.
+        // Defer automatic moves (and their key releases) until we know
+        // which controls the user will actually see.
+        if self.provisional() {
+            return;
+        }
         // Focus left on a composite item this frame no longer has moves to
         // the item now at its place (backlog C125), and a `focus_item`
         // asked for lands — both before the modal's bookkeeping, so a modal
@@ -1141,8 +1174,8 @@ impl Core {
         // the build lands here, so it wins over both the modal's own focus
         // move and a same-frame `set_focus`. Like a real Tab press, the
         // scroll it triggers shows on the next frame.
-        if let Some(forward) = self.pending_focus_step.take() {
-            self.focus_next(forward);
+        if let Some((forward, input)) = self.pending_focus_step.take() {
+            self.with_focus_input(input, |core| core.focus_next(forward));
         }
         // A type-ahead answer a view gave while building goes where it
         // says now that the tree is whole (backlog C104): onto the row, or
@@ -1911,7 +1944,53 @@ impl Core {
 
         let shapes = std::mem::take(&mut self.hit_shapes);
         self.hit_viewport = self.viewport;
-        self.interaction.set_hits_shaped(hits.finish(), shapes);
+        let scroll_input = self.scroll_hover_input(&scroll_regions);
+        // Retire a press even if the old placement returns before key-up.
+        self.keys_held.retain(|held| {
+            self.tree.index_of(held.sink).is_some_and(|i| {
+                self.tree.slot_of(i) == held.owner.map(|p| p.key)
+                    && held.owner.is_none_or(|p| self.placements.contains(&p))
+            })
+        });
+        // Reframes keep the same placements. Compare only at the build
+        // boundary, before another press can begin on the new tree.
+        if source == FrameSource::Build {
+            // A live component that stopped drawing one row still
+            // receives that row's final hover leave and focus out.
+            let lost_owner = |key, cancel_if_missing| {
+                let Some(previous) = self.previous_placements.owner(key) else {
+                    return false;
+                };
+                !self.placements.contains(&previous)
+                    || self.tree.index_of(key).map_or(cancel_if_missing, |i| {
+                        self.tree.slot_of(i) != Some(previous.key)
+                    })
+            };
+            let retired = |key| lost_owner(key, false);
+            let replaced = |key| lost_owner(key, true);
+            // A force click can still focus a new control in the same
+            // component. A replacement component never owned this press.
+            if let Some(key) = self.interaction.pressed_key()
+                && let Some(owner) = self.previous_placements.owner(key)
+                && !self.placements.contains(&owner)
+            {
+                self.interaction.primary_retired = true;
+            }
+            self.focus_reported.retain(|(key, _, _)| !retired(*key));
+            self.interaction.drop_replaced_captures(replaced, retired);
+            // Drag-to-select belongs to the opener. If it disappears while
+            // held, releasing cannot pick or dismiss an unrelated new menu.
+            if self
+                .press_opened
+                .is_some_and(|(key, _)| self.tree.index_of(key).is_none() || replaced(key))
+            {
+                self.press_opened = None;
+            }
+        }
+        self.interaction.scroll_regions = scroll_regions;
+        self.interaction.scrollbars = scrollbars;
+        self.interaction
+            .set_scrolled_hits(hits.finish(), shapes, scroll_input);
         self.interaction
             .set_blockers(std::mem::take(&mut self.blockers));
         self.blockers_live |= self.record_blockers;
@@ -1927,10 +2006,11 @@ impl Core {
             // window finishing a frame with no `<audio>` in it says nothing
             // about the main window's loop.
             let window = self.env.window.id;
-            self.session.state().audio.reconcile(window);
+            self.session
+                .state()
+                .audio
+                .reconcile(window, &self.placements);
         }
-        self.interaction.scroll_regions = scroll_regions;
-        self.interaction.scrollbars = scrollbars;
         self.ime_rect = self.focused_caret_rect();
         self.note_sink_caret();
         self.atlas.end_frame();
@@ -2686,12 +2766,21 @@ impl Core {
             // Seen last frame, or this one: a frame built again
             // (`Core::reframe`) lays out under the number of the build
             // it repeats, and reported every range again as new (F259).
-            let changed = match self.ranges.get(&key) {
-                Some((last, seen)) if frame_no - *seen <= 1 => *last != range,
-                _ => true,
-            };
-            self.ranges.insert(key, (range, frame_no));
-            if !changed {
+            let owner = self.placement_at(i);
+            let previous = self
+                .ranges
+                .get(&key)
+                .filter(|last| self.report_is_recent(last.seen) && last.owner == owner);
+            let reported = super::Report::new(previous.map(|p| p.reported), Some(range));
+            self.ranges.insert(
+                key,
+                super::RangeRecord {
+                    owner,
+                    reported,
+                    seen: frame_no,
+                },
+            );
+            if !reported.changed() {
                 continue;
             }
             let data = Value::map([
@@ -2728,24 +2817,32 @@ impl Core {
             }
             let key = self.tree.keys[i];
             let rect = Rect::from_pos_size(self.tree.pos[i], self.tree.size[i]);
-            let previous = self.layouts.insert(
+            let owner = self.placement_at(i);
+            let previous = self
+                .layouts
+                .get(&key)
+                .filter(|last| self.report_is_recent(last.seen) && last.owner == owner);
+            let mut reported = super::Report::new(previous.map(|p| p.reported), tag.map(|_| rect));
+            if self.provisional() {
+                reported.retry();
+            }
+            let moved = previous.is_none_or(|last| last.rect != rect);
+            self.layouts.insert(
                 key,
                 super::LayoutRecord {
+                    owner,
                     rect,
                     seen: frame_no,
-                    reported: tag.is_some(),
+                    reported,
                 },
             );
-            // A frame built again keeps its build number.
-            if previous.is_some_and(|last| {
-                frame_no - last.seen <= 1 && last.rect == rect && (tag.is_none() || last.reported)
-            }) {
-                continue;
-            }
             let Some(tag) = tag else {
-                tracked_change = true;
+                tracked_change |= moved;
                 continue;
             };
+            if !reported.changed() {
+                continue;
+            }
             let parent = self.tree.parent[i];
             let parent_rect = if parent == NIL {
                 Rect::new(0.0, 0.0, self.viewport.w, self.viewport.h)

@@ -474,6 +474,7 @@ function channel(columns) end
 ---`on_event`'s second argument: the envelope alone, whatever fields the message has.
 ---The first argument's envelope fields give way to the message's own; these never do.
 ---@class kui.Envelope
+---@field key_repeat? boolean True for OS key repeats.
 ---@field event "click"|"drag"|"key"|"text"|"preedit"|"select"|"selectionrange"|"contextmenu"|"menu"|"forceclick"|"button"|"scroll"|"focus"|"hover"|"drop"|"files"|"open"|"layout"|"resize"|"window"|"system"|"fonts"|"modifiers"|"change"|"submit"|"cancel"|"boundary"|"sound"|"capture"|"dismiss"|"component"|"range"|"query"|"typeahead"|"itemkey"|"timer"
 ---@field node_key integer
 ---@field window integer The window it came from, as `env.window.id` reads.

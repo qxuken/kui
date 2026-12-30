@@ -460,12 +460,20 @@ impl Tree {
     /// was in, which for the host's own view is [`NO_SLOT`] and so none
     /// (ADR 0060).
     pub fn slot_of(&self, i: usize) -> Option<Key> {
+        Self::slot_in(&self.fills, i)
+    }
+
+    pub(crate) fn slot_in(fills: &[(Key, u32, u32)], i: usize) -> Option<Key> {
+        Self::fill_in(fills, i).filter(|slot| *slot != NO_SLOT)
+    }
+
+    // An explicit host-owned range (NO_SLOT) masks any still-open fill.
+    pub(crate) fn fill_in(fills: &[(Key, u32, u32)], i: usize) -> Option<Key> {
         let i = i as u32;
-        self.fills
+        fills
             .iter()
             .find(|(_, first, end)| (*first..*end).contains(&i))
             .map(|(slot, _, _)| *slot)
-            .filter(|slot| *slot != NO_SLOT)
     }
 
     /// Notes what a spec asks of the frame, so a pass whose work exists

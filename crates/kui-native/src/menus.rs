@@ -20,42 +20,40 @@ impl DynShell<'_> {
             let Some(native) = self.native_menu.as_ref() else {
                 return;
             };
-            // Only the main window's menu: a popup window's owner is what
-            // a context menu belongs to, and no pane but the main one has
-            // asked for one yet. And only a core that still says the
-            // platform shows menus: an app that opted out with
-            // `set_native_menus(false)` is drawing this one itself, and
-            // presenting it here as well put the two on screen together.
-            let Some(i) = self
-                .panes
-                .iter()
-                .position(|p| p.core.menu().is_some() && p.core.native_menus())
-            else {
-                self.menu_shown = false;
+            if native.busy() {
                 return;
-            };
-            if !self.menu_shown {
-                let menu = self.panes[i].core.menu().expect("checked").clone();
+            }
+            let open = |p: &Pane| p.core.menu().is_some() && p.core.native_menus();
+            let Some((window, revision)) = self.menu_shown.take() else {
+                let Some(i) = self.panes.iter().position(open) else {
+                    return;
+                };
                 let pane = &self.panes[i];
-                self.menu_shown = native.present(&pane.window, menu.at, &menu.items);
-                if !self.menu_shown {
-                    // No view to show it over: fall back to the drawn
-                    // menu rather than leaving one open that never shows.
+                let menu = pane.core.menu().expect("checked");
+                if native.present(&pane.window, menu.at, &menu.items) {
+                    self.menu_shown = Some((pane.window.id(), pane.core.menu_revision()));
+                } else {
+                    // No view to show it over: fall back to the drawn menu.
                     self.panes[i].core.set_native_menus(false);
                     self.panes[i].redraw_for(FrameCause::MENU);
                 }
                 return;
-            }
-            if native.busy() {
+            };
+            let chosen = native.take_chosen();
+            let Some(i) = self.panes.iter().position(|p| {
+                p.window.id() == window && open(p) && p.core.menu_revision() == revision
+            }) else {
+                // A replacement still needs a turn to present its own menu.
+                if let Some(pane) = self.panes.iter().find(|p| open(p)) {
+                    pane.redraw_for(FrameCause::MENU);
+                }
                 return;
-            }
-            self.menu_shown = false;
+            };
             // The platform's menu is gone either way, so a row the core
             // refuses — one it could not choose, which the platform never
             // reports — closes the core's rather than leaving it to be
             // presented again.
-            let events = native
-                .take_chosen()
+            let events = chosen
                 .and_then(|path| self.panes[i].core.activate_menu_path(&path))
                 .unwrap_or_else(|| {
                     self.panes[i].core.close_menu();
@@ -114,6 +112,7 @@ impl DynShell<'_> {
                 }
                 _ => AppliedBar::Standard,
             };
+            let chosen = chosen.filter(|_| stamp.accepts(self.applied_menu_bar));
             if self.applied_menu_bar != Some(stamp) {
                 match stamp {
                     AppliedBar::Declared(_, _) => {
@@ -127,7 +126,7 @@ impl DynShell<'_> {
             // Which of the standard Edit rows apply, read off the window a
             // chord would go to (W14). A handful of `Option` reads and one
             // byte stored, every batch, only while that bar is up.
-            if stamp == AppliedBar::Standard
+            if stamp.uses_standard_edit(front.and_then(|i| self.panes[i].core.menu_bar()))
                 && let Some(i) = self
                     .panes
                     .iter()
@@ -141,33 +140,9 @@ impl DynShell<'_> {
                 // Reported to the window the bar was applied from, which
                 // is the one the items are about.
                 Some(macos_menu::BarPick::Item(menu, path)) => {
-                    let Some(i) = self
-                        .applied_menu_bar
-                        .and_then(|a| match a {
-                            AppliedBar::Declared(w, _) => self.pane_of(w),
-                            AppliedBar::Standard => None,
-                        })
-                        .or_else(|| (!self.panes.is_empty()).then_some(0))
-                    else {
+                    let (AppliedBar::Declared(_, _), Some(i)) = (stamp, front) else {
                         return;
                     };
-                    // A row that is its chord is played as one, to the
-                    // window with the keyboard (backlog F151).
-                    let replayed = self.panes[i]
-                        .core
-                        .menu_bar()
-                        .and_then(|bar| bar.menus.get(menu))
-                        .and_then(|m| kui_core::MenuItem::at_path(&m.items, &path))
-                        .and_then(kui_core::MenuItem::replayed);
-                    if let Some(kp) = replayed {
-                        let to = self
-                            .panes
-                            .iter()
-                            .position(|p| p.core.env.focused)
-                            .unwrap_or(i);
-                        self.replay_key(event_loop, to, kp);
-                        return;
-                    }
                     let events = self.panes[i].core.activate_menu_bar_path(menu, &path);
                     // A chosen row is input that reached the app, so the
                     // frame after it waits for the host's answer where the
@@ -180,18 +155,19 @@ impl DynShell<'_> {
                     self.apply_window_commands(event_loop);
                     self.panes[i].redraw_for(FrameCause::MENU);
                 }
-                // A row of the standard Edit menu is the chord it spells,
+                // A standard Edit command or replay row is a chord,
                 // and a chord goes to the window with the keyboard.
                 Some(macos_menu::BarPick::Chord(chord)) => {
                     let Some(i) = self
                         .panes
                         .iter()
                         .position(|p| p.core.env.focused)
+                        .or(front)
                         .or_else(|| (!self.panes.is_empty()).then_some(0))
                     else {
                         return;
                     };
-                    self.replay_edit_chord(event_loop, i, chord);
+                    self.replay_key(event_loop, i, chord);
                 }
             }
         }

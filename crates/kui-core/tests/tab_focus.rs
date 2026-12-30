@@ -417,6 +417,32 @@ fn focus_returns_where_the_modal_found_it() {
 }
 
 #[test]
+fn replacing_a_modal_preserves_the_original_focus_target() {
+    let mut core = Core::new();
+    let open = modal_frame(&mut core, false, false)[0];
+    core.set_focus(Some(open));
+    modal_frame(&mut core, true, false);
+    let mut ui = core.frame(Size::new(200., 300.), 1.);
+    ui.configure_root(NodeSpec::column().fill());
+    ui.leaf_keyed("open", NodeSpec::row().size(100., 20.).on_click("open"));
+    ui.with_keyed(
+        "next",
+        NodeSpec::column()
+            .size(100., 20.)
+            .float(FloatConfig::viewport())
+            .modal("next")
+            .label("Next"),
+        |ui| {
+            ui.leaf_keyed("answer", NodeSpec::row().size(100., 20.).on_click("answer"));
+        },
+    );
+    ui.finish();
+    assert_eq!(core.focus(), Some(Key::ROOT.str("next").str("answer")));
+    modal_frame(&mut core, false, false);
+    assert_eq!(core.focus(), Some(open));
+}
+
+#[test]
 fn a_modal_with_no_controls_holds_focus_by_holding_none() {
     let mut core = Core::new();
     let k = modal_frame(&mut core, false, false);

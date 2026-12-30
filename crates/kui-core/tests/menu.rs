@@ -1180,3 +1180,17 @@ fn a_standard_rows_own_accelerator_performs_its_role() {
         "copied"
     );
 }
+
+#[test]
+fn reopening_the_same_context_menu_invalidates_a_native_choice() {
+    let mut core = Core::new();
+    let scope = frame(&mut core);
+    let menu = || Menu::new(scope, Vec2::new(40.0, 30.0), items());
+    core.set_native_menus(true);
+    core.open_menu(menu());
+    let presented = core.menu_revision();
+    frame(&mut core);
+    assert_eq!(core.menu_revision(), presented);
+    core.open_menu(menu());
+    assert_ne!(core.menu_revision(), presented);
+}

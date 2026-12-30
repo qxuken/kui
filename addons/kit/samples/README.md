@@ -13,6 +13,12 @@ exporting slides](presentations/README.md).
 | [field-notes](field-notes/) | Notes with checklists in notebooks, kept in sqlite: search, pin, sort, autosave, a confirm before deleting. Lua. | [note](field-notes/shots/field-notes-note.png) · [checklist](field-notes/shots/field-notes-checklist.png) · [search](field-notes/shots/field-notes-search.png) · [delete](field-notes/shots/field-notes-delete.png) · [empty](field-notes/shots/field-notes-empty.png) · [error](field-notes/shots/field-notes-error.png) |
 | [preferences](preferences/) | A settings window (Tidewater, a pretend sync client): sections, every input kind, validation, search across settings, save and revert over TOML. Lua. | [general](preferences/shots/preferences-general.png) · [sync](preferences/shots/preferences-sync.png) · [network](preferences/shots/preferences-network.png) · [invalid](preferences/shots/preferences-invalid.png) · [a bad name](preferences/shots/preferences-named.png) · [notifications](preferences/shots/preferences-notifications.png) · [advanced](preferences/shots/preferences-advanced.png) · [search](preferences/shots/preferences-search.png) · [nothing found](preferences/shots/preferences-nothing.png) · [reverted, with Undo](preferences/shots/preferences-reverted.png) · [reset](preferences/shots/preferences-reset.png) |
 
+The [coroutine experiment](workflows/) adds optional multi-step dialogs
+to Field Notes and Preferences. Run either with `-- --workflows` from
+a checkout built with the current core. Preferences also accepts
+`-- --onboarding coroutine` or `-- --onboarding explicit` to compare
+the same guided setup with a state machine.
+
 Run these commands from the repository root. For any of the four apps,
 substitute its directory name for `relay`. The screenshot command
 selects apps with a `test/shots.json` file. Each entry sets the skin and

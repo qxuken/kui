@@ -80,8 +80,7 @@ local function list_channel(notes)
   return list_ch
 end
 
-local function list_pane(m)
-  local notes = visible(m)
+local function list_pane(m, notes)
   local selected = nil
   for i, n in ipairs(notes) do if n.id == m.selected then selected = i - 1 end end
   local body
@@ -172,6 +171,7 @@ end
 -- ---------- window ----------
 
 return function(m)
+  local notes = visible(m)
   local doomed = m.confirm and find(m, m.confirm)
   local status
   if m.error then status = "not open"
@@ -184,8 +184,15 @@ return function(m)
       text("Field Notes", { size = "$kitSizeTitle", family = "$kitUi", bold = true, color = "$kitFg" }),
       row { key = "search", width = 280,
         kit.search({ key = "query", value = m.query, placeholder = "Search notes", label = "Search the notes", focus = m.focus_search,
-          count = m.query ~= "" and (#visible(m) .. " found") or nil, on_change = { kind = "query" } }) },
+          count = m.query ~= "" and (#notes .. " found") or nil, on_change = { kind = "query" } }) },
       trailing = {
+        boot.workflows and m.selected and component("workflows/copy", {
+          key = "copy." .. m.notes_revision, label = "Copy…",
+          input = { revision = m.notes_revision,
+            visible_count = (#notes > 1 or (#notes == 1 and notes[1].id ~= m.selected))
+              and require("copy").count(#notes) or nil },
+          on_done = { kind = "copy_notes" },
+        }) or nil,
         kit.button({ key = "new", label = "New note", icon = "plus", variant = "primary", disabled = m.loading or m.error ~= nil,
           on_press = { kind = "new" } }),
         row { key = "skin", width = 120, kit.select({ key = "skin-select", options = SKINS, value = m.skin, on_change = { kind = "skin" } }) },
@@ -195,7 +202,7 @@ return function(m)
       first = { sidebar(m) },
       second = {
         kit.split({ key = "inner", fraction = m.mid, min = 240, on_resize = { kind = "mid" } }, {
-          first = { list_pane(m) },
+          first = { list_pane(m, notes) },
           second = { editor(m) },
         }),
       },

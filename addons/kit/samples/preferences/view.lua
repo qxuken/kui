@@ -49,6 +49,9 @@ end
 -- A setting: its section and group, what it reads as, a line of help,
 -- words a search also finds it by, and its control.
 
+local other_folders = {}
+for i = 2, #settings.FOLDERS do other_folders[i - 1] = settings.FOLDERS[i][1] end
+
 local ROWS = {
   -- General
   { "general", "This device", "device_name", "Device name", "How your phone and other computers list this one.", "computer",
@@ -69,7 +72,7 @@ local ROWS = {
   { "sync", "Folder", "mode", "Direction", "Upload only keeps the cloud a backup; nothing deleted there reaches this device.", "two-way backup upload download",
     function(v) return kit.segmented({ key = "mode", label = "Sync direction", value = v.mode, on_change = set("mode"), options = {
       { value = "two-way", label = "Two-way" }, { value = "upload", label = "Upload only" }, { value = "download", label = "Download only" } } }) end },
-  { "sync", "What syncs", "photos", "Folders", "Tick the folders in your home folder to sync as well.", "photos documents desktop downloads",
+  { "sync", "What syncs", settings.FOLDERS[1][1], "Folders", "Tick the folders in your home folder to sync as well.", "photos documents desktop downloads",
     function(v)
       local n = 0
       for _, f in ipairs(settings.FOLDERS) do if v[f[1]] then n = n + 1 end end
@@ -82,7 +85,7 @@ local ROWS = {
           on_toggle = { kind = "all_folders" } }),
         column { width = "grow", gap = 2, pad = { l = 22 }, table.unpack(boxes) },
       }
-    end },
+    end, also = other_folders },
   { "sync", "History", "versions", "Keep old versions", "Earlier versions of a changed file stay restorable this long.", "history retention days",
     function(v) return column { width = 320, kit.slider({ key = "versions", label = "Kept for", value_label = string.format("%d days", v.versions), value = v.versions,
       min = 1, max = 90, step = 1, on_change = set("versions", { integer = true }) }) } end },
@@ -214,6 +217,28 @@ end
 
 local function section_of(value)
   for _, s in ipairs(settings.SECTIONS) do if s.value == value then return s end end
+end
+
+-- Keep the list of affected settings in the app. The extension sees only counts.
+local function reset_action(m, total)
+  local keys = {}
+  local function add(key)
+    if m.draft[key] ~= settings.DEFAULTS[key] then keys[#keys + 1] = key end
+  end
+  for _, r in ipairs(ROWS) do
+    if r[1] == m.section then
+      add(r[3])
+      for _, key in ipairs(r.also or {}) do add(key) end
+    end
+  end
+  local label = section_of(m.section).label
+  local revision = m.draft_revision
+  return component("workflows/restore", {
+    key = "restore." .. revision, label = "Reset…", disabled = total == 0,
+    tooltip = total == 0 and "All settings already match their defaults." or nil,
+    input = { revision = revision, label = label, changed = #keys, total = total },
+    on_done = { kind = "restore_draft", keys = keys, section = m.section, label = label },
+  })
 end
 
 local function heading(title, detail)
@@ -364,6 +389,13 @@ return function(m)
     kit.toolbar({ key = "top" }, {
       text("Tidewater Settings", { size = "$kitSizeTitle", family = "$kitUi", bold = true, color = "$kitFg" }),
       trailing = {
+        boot.onboarding and component("workflows/guide_" .. boot.onboarding, {
+          key = "setup." .. m.draft_revision,
+          label = boot.onboarding == "sync" and "Change sync…" or "Start setup…",
+          input = { revision = m.draft_revision, name = boot.onboarding == "sync" and m.draft.device_name or nil },
+          on_done = { kind = "setup_done" },
+        }) or nil,
+        boot.workflows and reset_action(m, changed_from_default) or nil,
         row { key = "search", width = 260,
           kit.search({ key = "query", value = m.query, placeholder = "Search settings", label = "Search the settings", focus = m.focus_search,
             on_change = { kind = "query" } }) },

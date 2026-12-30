@@ -25,8 +25,20 @@ fn preload(lua: &Lua, name: &str, source: &'static str) -> mlua::Result<()> {
     )
 }
 
-/// Makes `require("kit.ui")` Kit's host module in the app's state.
+// The prompt helpers use only the component DSL. Each placed extension
+// gets its own copy, without installing runner services in its interpreter.
+fn install_prompts(lua: &Lua) -> mlua::Result<()> {
+    kui_lua::set_extension_setup(lua, install_prompts);
+    preload(
+        lua,
+        "kit.ask",
+        include_str!("../../../addons/kit/host/lua/kit/ask.lua"),
+    )
+}
+
+/// Makes Kit's host modules available in the app's state.
 pub fn install_ui(lua: &Lua) -> mlua::Result<()> {
+    install_prompts(lua)?;
     preload(lua, "kit.ui", UI)?;
     preload(
         lua,

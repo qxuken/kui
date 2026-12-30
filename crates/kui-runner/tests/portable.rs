@@ -65,7 +65,7 @@ fn packaged_frames_handle_startup_static_view_and_nested_dispatch() -> mlua::Res
             for frame in 0..3 {
                 tasks.before_frame();
                 core.build_settled(Size::new(100., 100.), 1., Some(&mut ex), |ui| {
-                    kit::seed(ui, id);
+                    tasks.view(ui, id);
                 });
                 assert_eq!(
                     core.drawn().0.quads.len(),
@@ -139,4 +139,96 @@ fn image_load_uses_the_apps_reader_and_reports_both_errors() -> mlua::Result<()>
     )
     .set_name("@assets.lua")
     .exec()
+}
+
+#[test]
+fn packed_app_with_component_exports_mounts_its_flow_once() -> mlua::Result<()> {
+    use kui_core::{Core, Extensions, Fill, Size};
+    use kui_runner::kit;
+    let ext = kui_lua::LuaExtension::from_source_with(
+        "main",
+        r#"
+        local flow=require("kui.flow")
+        launches=0
+        components={job=flow.component(function()
+          launches=launches+1
+          flow.wait(function(reply)
+            return row{label="Waiting",role="button",width=70,height=30,on_click=reply("finish")}
+          end)
+        end)}
+        function view() return component("app/job",{key="job"}) end
+    "#,
+        |lua| app::install_web(lua, "Test", "dev.kui.test", "1"),
+    )?;
+    let lua = ext.lua().clone();
+
+    let mut ex = Extensions::new();
+    let palette = kit::extension()?;
+    let id = ex.add("kit", Box::new(palette)).unwrap();
+    let tasks = app::FrameTasks::mount(ext, &mut ex)?;
+    let mut core = Core::new();
+    for frame in 0..5 {
+        core.set_time(frame as f64 * 0.1);
+        tasks.before_frame();
+        core.build_settled(Size::new(300., 150.), 1., Some(&mut ex), |ui| {
+            tasks.view(ui, id)
+        });
+        ex.route(core.take_pending_events(), |_| {});
+        assert!(core.take_warnings().is_empty());
+    }
+    assert_eq!(lua.globals().get::<u32>("launches")?, 1);
+    assert_eq!(
+        core.access_tree()
+            .nodes
+            .iter()
+            .filter(|node| node.name.as_deref() == Some("Waiting"))
+            .count(),
+        1
+    );
+    Ok(())
+}
+
+#[test]
+fn packed_init_exports_a_flow_to_a_different_extension() -> mlua::Result<()> {
+    use kui_core::{Core, Extensions, Fill, Size};
+    let ext = kui_lua::LuaExtension::from_source_with(
+        "main",
+        r#"
+        local flow=require("kui.flow")
+        launches=0
+        function init()
+          components={job=flow.component(function()
+            launches=launches+1
+            flow.wait(function() return text("Waiting") end)
+          end)}
+          return {}
+        end
+        function view() return row{component("child/box",{})} end
+    "#,
+        |lua| app::install_web(lua, "Test", "dev.kui.test", "1"),
+    )?;
+    let child = kui_lua::LuaExtension::from_source(
+        "child",
+        r#"
+        components={box=function() return row{component("app/job",{key="stable"})} end}
+    "#,
+    )?;
+    let lua = ext.lua().clone();
+    let mut ex = Extensions::new();
+    let palette = kui_runner::kit::extension()?;
+    let id = ex.add("kit", Box::new(palette)).unwrap();
+    let tasks = app::FrameTasks::mount(ext, &mut ex)?;
+    ex.push_as("child", Box::new(child)).unwrap();
+    let mut core = Core::new();
+    for frame in 0..5 {
+        core.set_time(frame as f64 * 0.1);
+        tasks.before_frame();
+        core.build_settled(Size::new(300., 150.), 1., Some(&mut ex), |ui| {
+            tasks.view(ui, id)
+        });
+        ex.route(core.take_pending_events(), |_| {});
+        assert!(core.take_warnings().is_empty());
+    }
+    assert_eq!(lua.globals().get::<u32>("launches")?, 1);
+    Ok(())
 }

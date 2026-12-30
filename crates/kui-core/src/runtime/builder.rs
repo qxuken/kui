@@ -551,7 +551,7 @@ impl Core {
             || self.interaction.is_hovered(key)
             || self.hover_chain.contains(&key)
             || group.is_some_and(|g| self.interaction.is_group_hovered(g));
-        let focused = self.focus_visible && self.focus == Some(key);
+        let focused = self.focus_visible && self.key_focus() == Some(key);
         if pressed && let Some(c) = pressed_bg {
             spec.style.bg = c;
         } else if focused && let Some(c) = focus_bg {
@@ -652,7 +652,7 @@ impl Core {
     /// the node — a kept fill runs again when it changes, and only then.
     pub fn pointer_in(&self, key: Key) -> Option<Rect> {
         let r = self.pointer_in_raw(key);
-        self.note_read(|| replay::Read::PointerIn(key, r));
+        self.note_measurement(replay::Read::PointerIn(key, r));
         r
     }
 
@@ -731,6 +731,22 @@ impl Core {
     /// first in tree order wins and an `ambiguous-key` warning says so.
     pub fn key_of(&mut self, label: &str) -> Option<Key> {
         self.find_label(label, true)
+    }
+
+    /// A geometry lookup that cannot yet resolve its label can become
+    /// a measurement on retry. An unrelated focus lookup is not one.
+    #[doc(hidden)]
+    pub fn measurement_key(&mut self, label: &str) -> Option<Key> {
+        let key = self.key_of(label);
+        if key.is_none() && self.build_pass == super::BuildPass::First {
+            self.note_measurement(super::replay::Read::LabelMissing {
+                label: label.into(),
+                origin: self.origin,
+                ns: self.label_ns,
+                guest: self.origin != crate::tree::OriginId::HOST,
+            });
+        }
+        key
     }
 
     /// The one label lookup: the first node in tree order
@@ -885,6 +901,16 @@ impl Core {
 
     #[inline]
     pub(crate) fn open_with_key(&mut self, key: Key, spec: NodeSpec) {
+        // A memo can replay a lazy branch without calling its renderer.
+        let resume = self.build_pass == BuildPass::Retry
+            && spec.rules_ref().and_then(|r| r.lazy()).is_some();
+        self.open_container(key, spec);
+        if resume {
+            self.resume_commands();
+        }
+    }
+
+    fn open_container(&mut self, key: Key, spec: NodeSpec) {
         // The spec as declared, before hover, accent and easing touch
         // it (ADR 0045): a replay resolves those for its own frame.
         if self.keeping() {
@@ -1207,7 +1233,7 @@ impl Core {
     /// `Ui::lazy`, Lua's lazy table, `<Lazy>` and `kui_lazy`.
     pub fn lazy_open(&mut self, spec: crate::rules::LazySpec) -> Option<bool> {
         let key = self.auto_key();
-        self.lazy_open_key(key, spec, None)
+        self.lazy_open_key(key, spec, None, false)
     }
 
     /// [`Self::lazy_open`] for a binding that took the decision itself,
@@ -1227,7 +1253,7 @@ impl Core {
             Some(l) => self.child_key(l),
             None => self.auto_key(),
         };
-        let built = self.lazy_open_key(key, spec, Some(built));
+        let built = self.lazy_open_key(key, spec, Some(built), false);
         if !self.tree.is_empty() {
             self.lazy_hosted.push(key);
             if let Some(l) = label {
@@ -1247,11 +1273,45 @@ impl Core {
     /// [`Self::lazy_open`] under a label key.
     pub fn lazy_open_keyed(&mut self, label: &str, spec: crate::rules::LazySpec) -> Option<bool> {
         let key = self.child_key(label);
-        let built = self.lazy_open_key(key, spec, None);
+        let built = self.lazy_open_key(key, spec, None, false);
         if !self.tree.is_empty() {
             self.note_label(key, label);
         }
         built
+    }
+
+    /// A binding with optional renderers must establish that the chosen
+    /// renderer exists before restoring commands from the previous pass.
+    #[doc(hidden)]
+    pub fn lazy_open_renderer<T, E>(
+        &mut self,
+        label: Option<&str>,
+        spec: crate::rules::LazySpec,
+        pick: impl FnOnce(bool) -> Result<Option<T>, E>,
+    ) -> Result<Option<T>, E> {
+        let key = match label {
+            Some(name) => self.child_key(name),
+            None => self.auto_key(),
+        };
+        let built = self.lazy_open_key(key, spec, None, true);
+        if let Some(name) = label {
+            self.note_label(key, name);
+        }
+        let selected = match built.map(pick).transpose() {
+            Ok(renderer) => renderer.flatten(),
+            Err(e) => {
+                self.lazy_close();
+                return Err(e);
+            }
+        };
+        if self.build_pass == BuildPass::Retry {
+            if selected.is_some() {
+                self.resume_commands();
+            } else {
+                self.release_empty_renderer();
+            }
+        }
+        Ok(selected)
     }
 
     fn lazy_open_key(
@@ -1259,6 +1319,7 @@ impl Core {
         key: Key,
         mut spec: crate::rules::LazySpec,
         taken: Option<Option<bool>>,
+        defer_commands: bool,
     ) -> Option<bool> {
         if self.tree.is_empty() {
             return None;
@@ -1295,8 +1356,10 @@ impl Core {
                 });
             }
         }
-        let built = taken.unwrap_or_else(|| self.lazy_decision(key, &spec));
-        self.note_read(|| replay::Read::Lazy(key, Box::new(spec.clone()), built));
+        // Replay checks reads before it re-enters this fill.
+        let owner = self.current_placement();
+        let built = taken.unwrap_or_else(|| self.lazy_decision(key, owner, &spec));
+        self.note_read(|| replay::Read::Lazy(key, owner, Box::new(spec.clone()), built));
         spec.built = built;
         let mut node = NodeSpec::column();
         // The branch takes the room its parent offers in the axes the
@@ -1327,7 +1390,11 @@ impl Core {
             node.hidden = true;
         }
         node.rules_mut().lazy = Some(spec);
-        self.open_with_key(key, node);
+        if defer_commands {
+            self.open_container(key, node);
+        } else {
+            self.open_with_key(key, node);
+        }
         built
     }
 
@@ -1347,11 +1414,16 @@ impl Core {
 
     /// What a lazy branch at `key` decides now, from the last layout's
     /// room: `None` before any layout has offered it any.
-    pub(crate) fn lazy_decision(&self, key: Key, spec: &crate::rules::LazySpec) -> Option<bool> {
+    pub(crate) fn lazy_decision(
+        &self,
+        key: Key,
+        owner: Option<Placement>,
+        spec: &crate::rules::LazySpec,
+    ) -> Option<bool> {
         let memo = self
             .lazy_memo
             .get(&key)
-            .filter(|m| m.seen + 1 >= self.frame_no)?;
+            .filter(|m| self.report_is_recent(m.seen) && m.owner == owner)?;
         let mut held = memo.held;
         Some(spec.decide(memo.room, memo.parent, &self.rule_facts(0), &mut held))
     }
@@ -1670,7 +1742,7 @@ impl Core {
             accent: Some(opts.accent.unwrap_or(self.theme.selection)),
             ..opts.clone()
         };
-        let edge = {
+        {
             let origin = self.origin;
             let scale = self.scale;
             let sess = &mut *self.session.state();
@@ -1688,15 +1760,18 @@ impl Core {
                 scale,
                 &mut sess.fonts,
                 &sess.resources,
-            )
-        };
+            );
+        }
         // Autofocus takes the keyboard only while nothing holds it — never
         // from a control Tab landed on — and only on the frame the editor
         // starts being declared (`docs/adr/0022`, decision 9): asked every
         // frame, it would take focus straight back from every blur, and an
         // app with an autofocus field could never have nothing focused.
-        if opts.autofocus && edge && self.focus.is_none() && !spec.disabled {
-            self.move_focus(Some(key));
+        if opts.autofocus {
+            self.autofocus.push(key);
+            if self.key_focus().is_none() && !spec.disabled && !self.autofocus_last.contains(&key) {
+                self.focus_on_declaration(key);
+            }
         }
         self.push_leaf(key, spec, NodeContent::Edit(key));
         // A leaf keyed by its label, like `open_keyed`: `key_of` must find

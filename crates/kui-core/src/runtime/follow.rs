@@ -357,7 +357,10 @@ impl Core {
                             // later content — the pointer below — is
                             // negative.
                             let wheel = Vec2::new(-delta.x, -delta.y);
-                            if let Some(ev) = self.scroll_event(key, f.point, wheel) {
+                            if let Some(mut ev) = self.scroll_event(key, f.point, wheel) {
+                                // Edge scrolling is driven by the held drag,
+                                // even on frames without a new pointer event.
+                                ev.input_frame = self.interaction.primary_press_frame;
                                 self.pending.push(ev);
                             }
                             true
@@ -512,6 +515,7 @@ impl Core {
                 go(g.offset.y, delta.y, g.max_offset.y),
             );
             if d != Vec2::ZERO {
+                self.note_drag_scroll(key);
                 self.scroll.scroll_by(key, d);
                 moved = Vec2::new(moved.x + d.x, moved.y + d.y);
                 by = by.or(Some(key));

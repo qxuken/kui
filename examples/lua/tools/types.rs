@@ -17,10 +17,12 @@ fn main() -> std::io::Result<()> {
             .nth(1)
             .expect("usage: lua-types <directory>"),
     );
-    std::fs::create_dir_all(&dir)?;
+    std::fs::create_dir_all(dir.join("kui"))?;
     for (name, text) in [
         ("kui.lua", kui_lua::luals_meta()),
         ("kui.d.tl", kui_lua::teal_decls()),
+        ("kui/flow.lua", kui_lua::FLOW_META.to_owned()),
+        ("kui/flow.d.tl", kui_lua::FLOW_DECLS.to_owned()),
     ] {
         let path = dir.join(name);
         std::fs::write(&path, text)?;

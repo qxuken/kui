@@ -139,9 +139,9 @@ const ENV_CALLS: &[(&str, &str, &str)] = &[
     ("set_clipboard", "text: string, html?: string", ""),
     ("set_clipboard_secret", "text: string", ""),
     ("set_clipboard_files", "paths: {string}", "boolean"),
-    ("request_paste", "", ""),
+    ("request_paste", "opts?: PasteOptions", ""),
     ("awaiting_paste", "", "boolean"),
-    ("request_files", "opts?: any", "boolean"),
+    ("request_files", "opts?: FileOptions", "boolean"),
     ("awaiting_files", "", "boolean"),
     ("selection_ends", "", "SelectionEnds"),
     ("cell_selection", "", "CellSelection"),
@@ -315,6 +315,41 @@ pub fn teal_decls() -> String {
     let _ = writeln!(
         body,
         "  -- A key a call takes: the integer an event carried, or the label a `key` prop declared.\n  type KeyRef = integer | string\n"
+    );
+
+    body.push_str("  enum FileDialogMode\n");
+    for mode in kui_core::FileDialogMode::ALL {
+        let _ = writeln!(body, "    {:?}", mode.name());
+    }
+    body.push_str("  end\n\n");
+    body.push_str(
+        r#"  enum RetryPriority
+    "first"
+    "settled"
+  end
+
+  record PasteOptions
+    retry_priority: RetryPriority
+  end
+
+  record FileFilter
+    name: string
+    extensions: {string}
+  end
+
+  record FileOptions
+    retry_priority: RetryPriority
+    mode: FileDialogMode
+    multiple: boolean
+    title: string
+    filters: {FileFilter}
+    directory: string
+    file_name: string
+    fileName: string
+    tag: any
+  end
+
+"#,
     );
 
     // Every prop a node table may carry, and its children at 1, 2, ….
@@ -511,6 +546,7 @@ fn events(t: &mut Teal, body: &mut String) {
          end\n\n  \
          -- `on_event`'s second argument: the envelope alone, whatever fields the message has.\n  \
          record Envelope\n    \
+         key_repeat: boolean\n    \
          event: {kind}\n    \
          node_key: integer\n    \
          window: integer\n    \
@@ -718,6 +754,11 @@ impl Teal {
             "WindowEvents",
             "WindowEntry",
             "KeyRef",
+            "RetryPriority",
+            "PasteOptions",
+            "FileFilter",
+            "FileOptions",
+            "FileDialogMode",
             "Theme",
             "Metrics",
             "Tokens",
