@@ -6,7 +6,7 @@
 
 ## Try the prototype
 
-Run `python3 scripts/folio.py` to build and launch the release pair. Alice runs Lua standalone. Bob runs Rust Wasm in the remote page. Use `--full-sync` for the previous protocol, or `--runtime swap` to exchange languages. The default draft directories are separate. Drafts are scoped to pack digests. Changing the guest can start a fresh draft. Use distinct `--state` directories for concurrent launches.
+See [pending edits on reconnect](remote-folio-resume.md) for the new default. Run `python3 scripts/folio.py --cursor-only` to build and launch this earlier release pair. Alice runs Lua standalone. Bob runs Rust Wasm in the remote page. Use `--full-sync` for the previous protocol, or `--runtime swap` to exchange languages. The default draft directories are separate. Drafts are scoped to pack digests. Changing the guest can start a fresh draft. Use distinct `--state` directories for concurrent launches.
 
 1. Choose **Allow sync** in both windows. The arrows under the TLS address show the last outgoing and incoming framed service records in bytes. Each direction starts at 350 ± 35 ms and 256 kbps. The profile button cycles speeds.
 2. Type one ASCII character on Alice. After a pause, expect 39 B up and 32 B down for the acknowledgement. Bob should receive 72 B. Click **Cut 12s** on Bob, let Alice publish a few changes, then click **Reconnect**. The incoming size includes the missing edits.

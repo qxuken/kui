@@ -23,16 +23,32 @@ probe = runpy.run_path(str(Path(__file__).with_name("probe-folio.py")))
 blob, response, patch = (probe[k] for k in ("blob", "response", "patch_bytes"))
 
 
-def seed(folder, size, edits):
+def seed(folder, size, edits, resume=False):
     path = folder / "shared.json"
     text = "alpha\n" + ("Folio field notes go here. " * size)[:size-12] + "\nomega"
     assert len(text) == size
     path.write_text(json.dumps([1, "Studio", text]))
-    return (folio.EditNotebook if edits else folio.Notebook)(path)
+    return (folio.ResumeNotebook if resume else folio.EditNotebook if edits else folio.Notebook)(path)
 
 
-async def native(folder, packs, size, edits, tls, ca):
-    book = seed(folder, size, edits)
+async def native(folder, packs, size, edits, tls, ca, resume=False, drop=False):
+    book = seed(folder, size, edits, resume)
+    joins = {"Alice": 0, "Bob": 0}
+    frames = []
+
+    def trace(user, upload, data):
+        tag = data[:1]
+        if upload and data.startswith(b"FOLIO/"):
+            joins[user] += 1
+            offset = 29 + data[8]
+            tag = data[offset:offset+1] or b"H"
+        # Cold join and clean reconnect precede the offline race.
+        if joins[user] >= 3:
+            frames.append((user, upload, tag.decode(), len(data)+4))
+
+    book.trace = trace
+    if drop:
+        book.drop_resume_ack = 2  # Lose the rebased writer's first acknowledgement.
     service = await asyncio.start_server(book.session, "127.0.0.1", 0, ssl=tls)
     port = service.sockets[0].getsockname()[1]
     viewers = []
@@ -42,7 +58,7 @@ async def native(folder, packs, size, edits, tls, ca):
                 env = dict(os.environ, KUI_BENCH_SYNC=role, KUI_DEMO_USER=user, KUI_FOLIO_RETAIN="1",
                            KUI_DEMO_SERVICE=f"127.0.0.1:{port}", KUI_DEMO_CA=str(ca),
                            KUI_DEMO_DRAFTS=str(folder / user))
-                if "--offline" in sys.argv:
+                if "--offline" in sys.argv or "--resume" in sys.argv:
                     env["KUI_BENCH_OFFLINE"] = "1"
                 viewers.append(await asyncio.create_subprocess_exec(
                     folio.CLI, "__surface-bench", pack, env=env, stdout=asyncio.subprocess.PIPE))
@@ -50,11 +66,21 @@ async def native(folder, packs, size, edits, tls, ca):
             assert all(p.returncode == 0 for p in viewers), results
             reader, writer = (json.loads(out.splitlines()[-1]) for out, _ in results)
             offline = {}
-            if "--offline" in sys.argv:
+            if "--offline" in sys.argv or "--resume" in sys.argv:
                 assert book.rev == 4 and book.body.startswith("α") and book.body.endswith("界")
                 offline["offline_ms"] = max(writer["offline_ms"], reader["offline_ms"])
             else:
                 assert book.rev == 2 and len(book.body) == size + 1
+            if offline and edits:
+                sent = sorted(tag for _, up, tag, _ in frames if up)
+                if resume:
+                    assert sent == (["+", "+", "?"] if drop else ["+", "+"]), frames
+                    assert sorted(tag for _, up, tag, _ in frames if not up) == ["A", "K", "S"]
+                    assert all(sum(up and u == user and tag == "+" for u, up, tag, _ in frames) == 1
+                               for user in joins)
+                print("Offline race", frames, file=sys.stderr)
+                offline.update(race_bytes=sum(f[3] for f in frames), requests=len(sent),
+                               responses=len(frames)-len(sent))
             return {k: round(v, 1) for k, v in dict(
                 cold_ms=writer["cold_ms"], input_ack_ms=writer["update_ms"],
                 resume_ms=writer["resume_ms"], reader_resume_ms=reader["resume_ms"], **offline).items()}
@@ -101,12 +127,16 @@ class Client:
         self.state = self.draft[pos+4+sent]
         return reply["send"]
 
-    async def connect(self, port, ctx):
+    async def open(self, port, ctx):
         self.reader, self.writer = await asyncio.open_connection("127.0.0.1", port, ssl=ctx)
         # Ensure a failed assertion cannot leave the server waiting on a peer.
         self.stack.callback(self.writer.close)
-        hello = self.send(self.turn("O"))
-        return hello + await self.receive(b"S")
+        self.hello = self.turn("O")
+        return self.send(self.hello)
+
+    async def connect(self, port, ctx, kind=b"S"):
+        hello = await self.open(port, ctx)
+        return hello + await self.receive(kind)
 
     async def close(self, *, cut=False):
         if cut:
@@ -126,7 +156,7 @@ class Client:
 
     async def receive(self, kind):
         packet = await asyncio.wait_for(folio.record(self.reader), timeout=3)
-        assert packet[:1] == kind
+        assert packet[:1] == kind, (self.user, self.rev, packet[:1], kind)
         self.mode = packet[22+packet[21]:23+packet[21]] if self.edits else b"F"
         return len(packet)+4 + self.send(self.turn("D", record=packet))
 
@@ -137,9 +167,9 @@ class Client:
         return self.send(write)
 
 
-async def wire(folder, packs, size, edits, tls, ca):
+async def wire(folder, packs, size, edits, tls, ca, resume=False):
     ctx = ssl.create_default_context(cafile=str(ca.with_name("cert.pem")))
-    book = seed(folder, size, edits)
+    book = seed(folder, size, edits, resume)
     server = await asyncio.start_server(book.session, "127.0.0.1", 0, ssl=tls)
     async with contextlib.AsyncExitStack() as stack:
         await stack.enter_async_context(server)
@@ -171,18 +201,21 @@ async def wire(folder, packs, size, edits, tls, ca):
         report = dict(cold_bytes=cold, upload=upload, ack=ack, push=push, edit_bytes=upload+ack+push,
                       current_bytes=current, ten_missing_bytes=missing)
 
-        # Both go offline, then resume with disjoint edits. Bob's first reply
-        # rebases and submits his local draft. No extra round trip to fetch it.
+        # Resume disjoint drafts sequentially. With FOLIO/03 the first
+        # reply to each hello already covers that user's offline change.
         await a.close()
         await b.close()
         before = book.body
         a.edit("🌿" + before)
         b.edit(before + "界")
-        await a.connect(port, ctx)
-        await a.receive(b"A")
-        catchup = await b.connect(port, ctx)
+        await a.connect(port, ctx, b"A" if resume else b"S")
+        if not resume:
+            await a.receive(b"A")
+        catchup = await b.connect(port, ctx, b"K" if resume else b"S")
         assert not edits or b.mode == b"P"
-        report["rebase_bytes"] = catchup + await b.receive(b"A") + await a.receive(b"S")
+        if not resume:
+            catchup += await b.receive(b"A")
+        report["rebase_bytes"] = catchup + await a.receive(b"S")
         assert book.body == "🌿" + before + "界"
         synced()
 
@@ -205,9 +238,10 @@ async def wire(folder, packs, size, edits, tls, ca):
         before = book.body
         a.edit("X" + before)
         b.edit("Y" + before)
-        await b.connect(port, ctx)
-        await b.receive(b"A")
-        await a.connect(port, ctx)
+        await b.connect(port, ctx, b"A" if resume else b"S")
+        if not resume:
+            await b.receive(b"A")
+        await a.connect(port, ctx, b"R" if resume else b"S")
         assert a.state == 1 and a.value == "X"+before and a.base == "Y"+before
         assert not a.turn(action=3)
         synced()
@@ -242,12 +276,13 @@ async def extra_checks(a, b, book, server, ctx, tls, stack):
     await a.close()
     server.close()
     await server.wait_closed()
-    book = folio.EditNotebook(book.path)
+    resume = isinstance(book, folio.ResumeNotebook)
+    book = type(book)(book.path)
     server = await stack.enter_async_context(await asyncio.start_server(
         book.session, "127.0.0.1", 0, ssl=tls))
     port = server.sockets[0].getsockname()[1]
     await a.connect(port, ctx)
-    await b.connect(port, ctx)
+    await b.connect(port, ctx, b"K" if resume else b"S")
     assert b.mode == b"P" and b.state == 2
     await b.receive(b"A")
     await a.receive(b"S")
@@ -267,7 +302,7 @@ async def extra_checks(a, b, book, server, ctx, tls, stack):
     for _ in range(33):
         a.edit(book.body+"z")
         await a.receive(b"A")
-    await b.connect(port, ctx)
+    await b.connect(port, ctx, b"R" if resume else b"S")
     assert b.mode == b"F" and b.state == 2
     await b.receive(b"A")
     await a.receive(b"S")
@@ -290,22 +325,136 @@ async def extra_checks(a, b, book, server, ctx, tls, stack):
     await a.connect(port, ctx)
     await b.connect(port, ctx)
     assert a.mode == b.mode == b"F" and a.value == b.value == book.body
+    if resume:
+        await receipt_checks(a, b, book, server, ctx, tls, stack)
+
+
+async def receipt_checks(a, b, book, server, ctx, tls, stack):
+    """Lose the ACK of a transformed proposal, then restart and replay it."""
+    port = server.sockets[0].getsockname()[1]
+    for client, peer in ((a, b), (b, a)):
+        before, rev = book.body, book.rev
+        await client.close()
+        client.edit(before + "🌊")
+        # Two committed patches shift the local offset by different byte counts.
+        for prefix in ("🌲", "é"):
+            peer.edit(prefix + book.body)
+            await peer.receive(b"A")
+        book.drop_resume_ack = 1
+        await client.open(port, ctx)
+        original = client.hello
+        assert original[29+original[8]:].startswith(b"+")
+        await peer.receive(b"S")
+        assert await asyncio.wait_for(client.reader.read(1), 3) == b""
+        await client.close()
+        assert client.state == 2 and book.rev == rev + 3
+        assert book.body == "é🌲" + before + "🌊"
+        client.edit(client.value + "!")
+        peer.edit("P" + peer.value)
+        await peer.receive(b"A")
+        await peer.close()
+        server.close()
+        await server.wait_closed()
+        book = folio.ResumeNotebook(book.path)
+        server = await stack.enter_async_context(await asyncio.start_server(
+            book.session, "127.0.0.1", 0, ssl=tls))
+        port = server.sockets[0].getsockname()[1]
+
+        # A worker restored from a pre-send checkpoint might repeat the
+        # original proposal, including its old offsets. It must be idempotent.
+        reader, writer = await asyncio.open_connection("127.0.0.1", port, ssl=ctx)
+        stack.callback(writer.close)
+        writer.write(blob(original))
+        repeated = await asyncio.wait_for(folio.record(reader), 3)
+        assert repeated[:1] == b"K" and book.rev == rev + 4
+        writer.close()
+        await writer.wait_closed()
+
+        await peer.connect(port, ctx)
+        await client.connect(port, ctx, b"K")
+        assert client.hello[29+client.hello[8]:] == b"?"
+        await client.receive(b"A")
+        await peer.receive(b"S")
+        assert client.value == peer.value == book.body == "Pé🌲" + before + "🌊!"
+        assert book.rev == rev + 5 and client.state == peer.state == 0
+
+        # Also lose a direct receipt. Reconnecting with just the query
+        # should confirm the saved submission without appending it twice.
+        before, rev = book.body, book.rev
+        await client.close()
+        client.edit(before + "a")
+        book.drop_resume_ack = 1
+        await client.open(port, ctx)
+        await peer.receive(b"S")
+        assert await asyncio.wait_for(client.reader.read(1), 3) == b""
+        await client.close()
+        await client.connect(port, ctx, b"K")
+        assert client.value == peer.value == book.body == before + "a" and book.rev == rev + 1
+
+        # Input during the first round trip stays ahead of the receipt.
+        before = book.body
+        await client.close()
+        client.edit("draft:" + before)
+        await client.open(port, ctx)
+        assert not client.turn(text="draft:hello" + before)
+        await client.receive(b"A")
+        await peer.receive(b"S")
+        await client.receive(b"A")
+        await peer.receive(b"S")
+        assert client.value == peer.value == book.body == "draft:hello" + before
+        assert book.rev == rev + 3
+
+    # The write never reached the server. A negative lookup lets the
+    # worker submit the saved draft through the normal write path.
+    await b.close()
+    rev = book.rev
+    b.edit(book.body + "X")
+    b.reader, b.writer = await asyncio.open_connection("127.0.0.1", port, ssl=ctx)
+    stack.callback(b.writer.close)
+    assert b.turn("O").startswith(b"FOLIO/03")
+    await b.close(cut=True)
+    await b.connect(port, ctx, b"R")
+    await b.receive(b"A")
+    await a.receive(b"S")
+    assert book.rev == rev + 1 and book.body == a.value == b.value
+
+    # A receipt outside retained history is ambiguous. No automatic retry.
+    await a.close()
+    a.edit("?" + book.body)
+    book.drop_resume_ack = 1
+    await a.open(port, ctx)
+    await b.receive(b"S")
+    await a.close(cut=True)
+    rev = book.rev
+    for _ in range(32):
+        b.edit(book.body + "z")
+        await b.receive(b"A")
+    await a.connect(port, ctx, b"U")
+    assert a.state == 1 and a.mode == b"F" and book.rev == rev + 32
+    assert not a.turn(action=3) and a.value == b.value == book.body
 
 
 async def main():
+    if "--drop-ack" in sys.argv and "--resume" not in sys.argv:
+        raise SystemExit("use --resume --drop-ack for the lost reply trace")
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp)
         tls, ca = folio.local_tls(root)
-        for edits in (True, False):
-            packs = [folio.package(runtime, 3, edits) for runtime in ("lua", "wasm")]
+        for protocol in ((3, 2) if "--resume" in sys.argv else (2, 1)):
+            edits, resume = protocol >= 2, protocol == 3
+            packs = [folio.package(runtime, 3, edits, resume) for runtime in ("lua", "wasm")]
             for size in (2048, 59000):
-                report = dict(protocol=2 if edits else 1, note_bytes=size)
+                report = dict(protocol=protocol, note_bytes=size)
                 with contextlib.redirect_stdout(sys.stderr):
                     with tempfile.TemporaryDirectory() as folder:
-                        report.update(await wire(Path(folder), packs, size, edits, tls, ca))
+                        report.update(await wire(Path(folder), packs, size, edits, tls, ca, resume))
                     if "--wire-only" not in sys.argv:
                         with tempfile.TemporaryDirectory() as folder:
-                            report.update(await native(Path(folder), packs, size, edits, tls, ca))
+                            report.update(await native(Path(folder), packs, size, edits, tls, ca, resume))
+                    if resume and "--drop-ack" in sys.argv and "--wire-only" not in sys.argv:
+                        with tempfile.TemporaryDirectory() as folder:
+                            lost = await native(Path(folder), packs, size, edits, tls, ca, resume, True)
+                            report.update(lost_ack_ms=lost["offline_ms"], lost_ack_bytes=lost["race_bytes"])
                 print(json.dumps(report), flush=True)
 
 

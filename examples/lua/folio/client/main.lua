@@ -64,7 +64,7 @@ end
 
 local function replay(record)
   local kind,r,id,writer,mode,pos=unpack("<c1I4c16s1c1",record)
-  assert(kind=="A" or kind=="R" or kind=="S")
+  assert(kind=="A" or kind=="R" or kind=="S" or (resume_sync and (kind=="K" or kind=="U")))
   if pending and kind=="S" then return end
   local other=base
   if mode=="=" then
@@ -96,7 +96,7 @@ local function replay(record)
       other=table.concat(pieces)..other:sub(cursor+1)
       assert(#other<=60000)
       -- Lost ACK followed by more remote edits. Merge from our commit.
-      if step==from+1 and who==user and other==sent then base=other end
+      if not resume_sync and step==from+1 and who==user and other==sent then base=other end
     end
   end
   assert(pos==#record+1 and #other<=60000 and utf8.len(other))
@@ -132,7 +132,12 @@ local function receive(record)
     kind,nextrev,writer,other=unpack("<c1I4s1s4",record)
     if nextrev<rev or (kind=="S" and pending) then return end
   end
-  if kind=="A" or (sent and other==sent and nextrev==rev+1 and writer==user) then
+  -- K proves the submitted text was integrated, possibly after rebasing.
+  -- Only changes since submission remain local. U needs explicit review.
+  if kind=="K" then base=assert(sent) end
+  if kind=="U" then
+    conflict=mine~=other
+  elseif kind=="A" or (not resume_sync and sent and other==sent and nextrev==rev+1 and writer==user) then
     -- Commit may have succeeded before a cut. Preserve typing since submission.
     conflict=false
   elseif conflict then
@@ -181,7 +186,16 @@ return function(bytes)
   if #action>0 then update({note=action,version=version},now) end
   local out=""
   if event=="O" then
-    out=incremental_sync and ("FOLIO/02"..pack("<s1I4c16",user,rev,token)) or ("FOLIO/01"..pack("s1",user))
+    if resume_sync then
+      out="FOLIO/03"..pack("<s1I4c16",user,rev,token)
+      if sent then
+        out=out.."?" -- Ask about the in-flight write before sending newer text.
+      elseif rev>0 and not conflict and mine~=base and #mine<=60000 then
+        out=out.."+"..diff(base,mine)
+        sent,pending=mine,true
+      end
+    elseif incremental_sync then out="FOLIO/02"..pack("<s1I4c16",user,rev,token)
+    else out="FOLIO/01"..pack("s1",user) end
   elseif event=="D" then receive(record) end
   local _,wake=flush(now,function(b) out=b return true end)
   local status=#mine>60000 and "Too large to share" or conflict and "Review changes" or

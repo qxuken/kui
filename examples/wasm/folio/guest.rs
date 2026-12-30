@@ -56,6 +56,7 @@ fn blob(v: &mut Vec<u8>, s: &[u8]) {
     v.extend(s)
 }
 // FOLIO/02 prototype. Keep UTF-8 boundaries even when code points share bytes.
+const RESUME: bool = cfg!(resume_sync);
 const EDITS: bool = cfg!(incremental_sync);
 fn splice<'a>(a: &str, b: &'a str) -> (usize, usize, &'a str) {
     let mut i = a.bytes().zip(b.bytes()).take_while(|(x, y)| x == y).count();
@@ -140,7 +141,7 @@ fn replay(
         assert!(next.len() <= 60000);
         other = next;
         // Lost ACK followed by later commits. Preserve edits made since submit.
-        if step == from + 1 && who == user && sent == Some(&other) {
+        if !RESUME && step == from + 1 && who == user && sent == Some(&other) {
             base.clone_from(&other);
         }
     }
@@ -232,11 +233,27 @@ fn propose(mut input: Read) -> Vec<u8> {
     }
     let mut out = Vec::new();
     if event == b'O' {
-        out.extend(if EDITS { b"FOLIO/02" } else { b"FOLIO/01" });
+        out.extend(if RESUME {
+            b"FOLIO/03"
+        } else if EDITS {
+            b"FOLIO/02"
+        } else {
+            b"FOLIO/01"
+        });
         small(&mut out, user);
         if EDITS {
             out.extend(rev.to_le_bytes());
             out.extend(token);
+        }
+        if RESUME {
+            if sent.is_some() {
+                out.push(b'?');
+            } else if rev > 0 && !conflict && mine != base && mine.len() <= 60000 {
+                out.push(b'+');
+                diff(&mut out, &base, &mine);
+                sent = Some(&mine);
+                pending = true;
+            }
         }
     }
     if event == b'D' {
@@ -246,7 +263,9 @@ fn propose(mut input: Read) -> Vec<u8> {
             let id = if EDITS { record.take(16) } else { token };
             let writer = record.small();
             let other = if EDITS {
-                assert!(matches!(kind, b'A' | b'R' | b'S'));
+                assert!(
+                    matches!(kind, b'A' | b'R' | b'S') || (RESUME && matches!(kind, b'K' | b'U'))
+                );
                 let text = match record.byte() {
                     b'=' if kind == b'A' => {
                         assert!(pending && r == rev + 1);
@@ -266,7 +285,16 @@ fn propose(mut input: Read) -> Vec<u8> {
                 record.text().to_owned()
             };
             token = id;
-            if kind == b'A' || (sent == Some(&other) && r == rev + 1 && writer == user) {
+            // An integrated proposal moves the merge base to the submitted
+            // value. An expired receipt cannot safely resolve an uncertain write.
+            if kind == b'K' {
+                base = sent.unwrap().to_owned();
+            }
+            if kind == b'U' {
+                conflict = mine != other;
+            } else if kind == b'A'
+                || (!RESUME && sent == Some(&other) && r == rev + 1 && writer == user)
+            {
                 conflict = false
             } else if conflict {
                 conflict = mine != other
