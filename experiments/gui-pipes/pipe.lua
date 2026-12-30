@@ -28,6 +28,15 @@ local function count(rows)
   return n
 end
 
+-- Lua string comparison follows the process collation locale.
+local function earlier(a,b)
+  for i=1,math.min(#a,#b) do
+    local x,y=a:byte(i),b:byte(i)
+    if x~=y then return x<y end
+  end
+  return #a<#b
+end
+
 function P.validate(c)
   fields(c, "contract issuer dataset epoch revision coverage window path rows")
   assert(c.contract == P.contract and c.coverage == "partial" and c.window == "tail32", "incompatible input")
@@ -45,7 +54,7 @@ function P.validate(c)
     if r.bytes~=nil then
       assert(type(r.bytes)=="number" and r.bytes>=0 and r.bytes<=2147483647 and r.bytes%1==0,"bad byte count")
     end
-    assert(not last or last.ms<r.ms or (last.ms==r.ms and last.id<r.id), "unordered")
+    assert(not last or last.ms<r.ms or (last.ms==r.ms and earlier(last.id,r.id)), "unordered")
     last=r
   end
   return c

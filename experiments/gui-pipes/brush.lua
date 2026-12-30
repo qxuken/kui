@@ -3,7 +3,13 @@ local M={}
 function M.new()
   return {mode="recent", ids={}, serial=0}
 end
-function M.step(m,e)
+local function copy(t)
+  local result={}
+  for k,v in pairs(t) do result[k]=v end
+  return result
+end
+
+local function apply(m,e)
   local k=e.kind
   if k=="input" then
     m.input=e.cut
@@ -34,7 +40,36 @@ function M.step(m,e)
   end
   m.serial=m.serial+1
   local base=m.base or m.input
-  m.output=base and m.mode~="stopped" and P.project(base,m.ids,m.mode,tostring(m.serial)) or nil
+  if m.mode=="saved" then
+    -- Reopening a copy changes the publishing stream, never its ancestry.
+    m.output=copy(base)
+    m.output.revision=tostring(m.serial)
+  elseif base and m.mode~="stopped" then
+    local ok,result=pcall(P.project,base,m.ids,m.mode,tostring(m.serial))
+    if not ok then return nil,"Projection refused. Check input or path length." end
+    m.output=result
+  else
+    m.output=nil
+  end
   return true
+end
+function M.step(m,e)
+  if e.serial and e.serial~=m.serial then return false end
+  local next=copy(m)
+  next.ids=copy(m.ids)
+  local changed,err=apply(next,e)
+  if err then
+    m.note=err
+    if e.kind~="input" then return false end
+    -- A failed live replacement must retire the old publication.
+    m.serial,m.input,m.output,m.stream=m.serial+1,nil,nil,"unavailable"
+    m.ids={}
+    return true
+  end
+  if changed or e.kind=="input" then
+    m.base,m.input,m.output=next.base,next.input,next.output
+    m.mode,m.serial,m.ids=next.mode,next.serial,next.ids
+  end
+  return changed
 end
 return M

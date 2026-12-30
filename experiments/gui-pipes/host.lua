@@ -13,19 +13,21 @@ local function poll(m)
       cut.dataset~=m.cut.dataset or cut.issuer~=m.cut.issuer then
     m.state=C.init()
   elseif m.cut.revision==cut.revision then return end
+  m.generation=m.generation+1
   m.cut,m.stream,m.status=cut,stream,nil
   if C.receive then C.receive(m.state,cut) end
 end
 
 function init()
-  local m={}
+  local m={generation=0}
   poll(m)
   return m
 end
-local timer=B.watch(150)
+-- Opening a saved copy is a single read. Later saves affect only future opens.
+local timer=not saved and B.watch(150)
 function update(msg)
-  if msg.kind=="pipe_poll" then poll(model)
-  elseif model.cut and msg.kind=="pipe_event" and msg.stream==model.stream and msg.rev==model.cut.revision then
+  if msg.kind=="pipe_poll" then if not saved then poll(model) end
+  elseif model.cut and msg.kind=="pipe_event" and msg.generation==model.generation then
     C.update(model.state,msg.event,model.cut)
   end
 end
@@ -33,7 +35,7 @@ end
 function view()
   local c=model.cut
   local function send(event)
-    return {kind="pipe_event",stream=model.stream,rev=c.revision,event=event}
+    return {kind="pipe_event",generation=model.generation,event=event}
   end
   local caption=c and string.format("%s   /   %s   •   %d visible   •   Partial tail   •   %s",
     kui.args[2],c.dataset,#c.rows,c.path) or ("Input "..model.status)
@@ -41,5 +43,5 @@ function view()
     kit.settings({skin="neutral",appearance="light",roles={accent="#087864"}}),
     row {width="grow",height=46,bg="#162e39",cross_align="center",pad={x=18},
       text(caption,{color="#aff5da",size=13,bold=true,max_lines=1,ellipsis=true})},
-    c and C.view(model.state,c,send) or column{pad=24,text("Waiting for an available input.",{size=18,color="#152f3b"})} }
+    c and C.view(model.state,c,send) or column{pad=24,text(saved and "Cannot open this copy. Check the workspace and reopen." or "Waiting for an available input.",{size=18,color="#152f3b"})} }
 end
