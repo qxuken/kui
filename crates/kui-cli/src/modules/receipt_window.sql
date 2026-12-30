@@ -18,6 +18,17 @@ INSERT INTO observed_head SELECT slot, stamp FROM receipt_head WHERE EXISTS(SELE
 CREATE TEMP VIEW receipt_window AS
  SELECT head, floor, stamp IS NOT (SELECT stamp FROM observed_head) AS rollback
  FROM receipt_head UNION ALL SELECT 0,0,1 WHERE NOT EXISTS(SELECT 1 FROM receipt_head);
+-- A separate sequence tracks *all* durable transitions, including quote changes.
+-- The client can prove that its last observation belongs to this recent branch.
+CREATE TABLE IF NOT EXISTS main.continuity (
+    position INTEGER PRIMARY KEY, stamp TEXT NOT NULL
+);
+INSERT INTO continuity SELECT 1,stamp FROM receipt_head
+ WHERE NOT EXISTS(SELECT 1 FROM continuity);
+CREATE TEMP TRIGGER advance_history AFTER UPDATE OF stamp ON main.receipt_head BEGIN
+    INSERT INTO continuity(stamp) VALUES(NEW.stamp);
+    DELETE FROM continuity WHERE position <= (SELECT max(position)-64 FROM continuity);
+END;
 CREATE TEMP TRIGGER record_decision AFTER INSERT ON main.operation_receipts BEGIN
     SELECT CASE WHEN (SELECT rollback FROM receipt_window) OR
       NEW.seq != (SELECT head+1 FROM receipt_head)

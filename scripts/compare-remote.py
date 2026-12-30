@@ -57,6 +57,7 @@ def main():
         print(__doc__)
         print("Pass kui connect options to the viewer(s). Preferences defaults:", *DEFAULTS)
         print("Chat/shop --rollback switches F7 between a stale backup and the current database.")
+        print("Chat/shop --restore-pair restores both server files together. F7 again returns to the original.")
         print("Set KUI_RECEIPT_LIMIT to the number of decisions retained. Default 64, zero expires immediately.")
         print("Chat --ledger PATH keeps the journal and viewer outboxes across launches.")
         print("Shop: --cold uses a private empty cache, --basic skips resources and local play, --layout-major 1 simulates a mismatch.")
@@ -107,9 +108,13 @@ def main():
             raise SystemExit("--ledger requires a database path")
         ledger = Path(flags[i + 1]).resolve()
         del flags[i:i + 2]
+    paired = sample in ("--chat", "--shop") and "--restore-pair" in flags
+    if paired:
+        flags.remove("--restore-pair")
     rollback = sample in ("--chat", "--shop") and "--rollback" in flags
     if rollback:
         flags.remove("--rollback")
+    rollback = rollback or paired
     if "--cold" in flags and cold:
         flags.remove("--cold")
     if basic:
@@ -131,6 +136,8 @@ def main():
         env = os.environ.copy()
         if position:
             env["KUI_WINDOW_AT"] = position
+        if sample in ("--chat","--shop") and args[0] == "serve":
+            env["KUI_DEMO_HISTORY"] = str(ledger)
         if sample == "--chat" and args[0] == "serve":
             env["KUI_DEMO_JOURNAL"] = str(ledger)
         if sample in ("--chat", "--shop") and args[0] == "connect":
@@ -188,6 +195,8 @@ def main():
                     restart = Path(directory) / "restart-host"
                     fault = Path(directory) / "kill-host"
                     args = ["--db", ledger, "--fault", fault]
+                    if "--outbox-dir" not in flags:
+                        flags += ["--outbox-dir", str(ledger)+".outbox"]
                     print(f"Shop ledger {ledger}", flush=True)
                 server, addr = listen(start, app, mode, args)
                 servers.append(server)
@@ -195,6 +204,8 @@ def main():
                     original = ledger
                     stale = Path(directory) / "stale.sqlite"
                     snapshot(original, stale)
+                    if paired:
+                        shutil.copyfile(str(original)+".witness", str(stale)+".witness")
                 viewer_addr = addr
                 if transport:
                     udp_gate = Path(directory) / "block-udp"
@@ -262,7 +273,8 @@ def main():
                             with closing(sqlite3.connect(stale)) as backup, closing(sqlite3.connect(original)) as live:
                                 stamp = "SELECT stamp FROM receipt_head"
                                 if backup.execute(stamp).fetchone() != live.execute(stamp).fetchone():
-                                    shutil.copyfile(str(original)+".witness", str(stale)+".witness")
+                                    if not paired:
+                                        shutil.copyfile(str(original)+".witness", str(stale)+".witness")
                                     ledger = stale
                                 else:
                                     print("No decisions since snapshot. Keeping current database.", flush=True)

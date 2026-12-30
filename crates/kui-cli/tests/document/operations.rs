@@ -20,6 +20,9 @@ fn with_limit(app: &str, dir: &Path, limit: usize) -> (Server, SocketAddr) {
         .arg(sample)
         .args(["--mode", "document", "--listen", "127.0.0.1:0"]);
     let db = dir.join("app.sqlite");
+    if dir.join("client-witness").exists() {
+        cmd.env("KUI_DEMO_HISTORY", &db);
+    }
     if app == "chat" {
         cmd.env("KUI_DEMO_JOURNAL", db);
     } else {
@@ -396,4 +399,121 @@ fn durable_checkout_expiry_and_rollback() {
         }
     }
     eprintln!("checkout paused {:?}", now.elapsed());
+}
+
+// Each restore copies a consistent pair. A server-side stamp check alone passes.
+fn copy_pair(from: &Path, to: &Path) {
+    for name in ["app.sqlite", "app.sqlite.witness", "client-witness"] {
+        std::fs::copy(from.join(name), to.join(name)).unwrap();
+    }
+    let db = rusqlite::Connection::open(to.join("app.sqlite")).unwrap();
+    db.execute(
+        "ATTACH ? AS witness",
+        [to.join("app.sqlite.witness").to_str().unwrap()],
+    )
+    .unwrap();
+    assert!(
+        db.query_row(
+            "SELECT receipt_head.stamp=observed_head.stamp FROM receipt_head,observed_head",
+            [],
+            |r| r.get::<_, bool>(0)
+        )
+        .unwrap()
+    );
+}
+
+fn observed(addr: SocketAddr, point: &Value, join: Value) -> Snapshot {
+    let mut p = Peer::new(addr);
+    let start = Instant::now();
+    let witness = json!({"Witness":point});
+    // Schedule both records at the same instant, as in the interactive viewer.
+    let mut profile = Profile::default();
+    profile.adjust(3);
+    profile.adjust(3);
+    profile.latency = 350;
+    let first = p.up.due(
+        start,
+        4 + serde_json::to_vec(&witness).unwrap().len(),
+        profile,
+    );
+    let second =
+        p.up.due(start, 4 + serde_json::to_vec(&join).unwrap().len(), profile);
+    sleep(first - start);
+    send(&mut p.socket, witness);
+    sleep(second.saturating_duration_since(Instant::now()));
+    send(&mut p.socket, join);
+    let s = p.read();
+    eprintln!(
+        "client witness {:?} {:?}",
+        start.elapsed(),
+        s.root.props.get("witness_error")
+    );
+    s
+}
+
+#[test]
+fn client_witness_chat_rejects_rollback_and_longer_fork() {
+    let live = tempfile::tempdir().unwrap();
+    let stale = tempfile::tempdir().unwrap();
+    std::fs::write(live.path().join("client-witness"), "").unwrap();
+    let (host, addr) = launch("chat", live.path());
+    let mut p = Peer::new(addr);
+    p.send(json!({"Join":{"client":"Alice"}}));
+    let first = p.read();
+    let epoch = &first.root.props["journal"];
+    let initial = &first.root.props["witness_point"];
+    drop(p);
+    copy_pair(live.path(), stale.path());
+    let write = |actor: &str, body: &str| {
+        json!({"Resume":{"client":actor,"epoch":epoch,
+        "pending":{"kind":"append","source":"print","op":body,"values":{"body":body}},
+        "watch":{"kind":"watch","source":"print","op":"watch","since":0,"starts":[1]}}})
+    };
+    let s = observed(addr, initial, write("Alice", "original"));
+    let seen = &s.root.props["witness_point"];
+    assert_ne!(initial, seen);
+    drop(host);
+    let (host, addr) = launch("chat", stale.path());
+    let blocked = observed(addr, seen, write("Alice", "queued"));
+    assert_eq!(blocked.root.props["witness_error"], "rollback");
+    assert_eq!(receipt_count(stale.path()), 0);
+    // Bob only saw the common ancestor. He cannot detect the restore.
+    let b = observed(addr, initial, write("Bob", "alternate"));
+    assert_eq!(b.root.props["reply"]["changed"], true);
+    let equal = observed(addr, seen, write("Alice", "queued"));
+    assert_eq!(equal.root.props["witness_error"], "fork");
+    observed(addr, &b.root.props["witness_point"], write("Bob", "next"));
+    let ahead = observed(addr, seen, write("Alice", "queued"));
+    assert_eq!(ahead.root.props["witness_error"], "fork");
+    assert_eq!(receipt_count(stale.path()), 2);
+    drop(host);
+    let (_host, addr) = launch("chat", live.path());
+    let ok = observed(addr, seen, write("Alice", "queued"));
+    assert_eq!(ok.root.props["reply"]["changed"], true);
+    assert_eq!(receipt_count(live.path()), 2);
+}
+
+#[test]
+fn client_witness_shop_blocks_restored_quote() {
+    let live = tempfile::tempdir().unwrap();
+    let stale = tempfile::tempdir().unwrap();
+    std::fs::write(live.path().join("client-witness"), "").unwrap();
+    let (host, addr) = launch("shop", live.path());
+    let mut p = Peer::new(addr);
+    p.send(json!("Attach"));
+    let s = p.until("qty-wake");
+    p.click(&s, "qty-wake", json!({"value":"1"}));
+    let s = p.until("review");
+    p.click(&s, "review", Value::Null);
+    let quote = p.until("confirm");
+    copy_pair(live.path(), stale.path());
+    p.click(&quote, "confirm", Value::Null);
+    let done = p.until("retry");
+    let seen = &done.root.props["witness_point"];
+    assert_ne!(seen, &quote.root.props["witness_point"]);
+    drop(host);
+    let (_host, addr) = launch("shop", stale.path());
+    let blocked = observed(addr, seen, json!("Attach"));
+    assert_eq!(blocked.root.props["witness_error"], "rollback");
+    assert_eq!(receipt_count(stale.path()), 0);
 }

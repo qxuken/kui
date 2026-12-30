@@ -10,6 +10,7 @@ mod resources;
 mod service;
 mod surface;
 mod viewer;
+mod witness;
 pub(crate) mod worker;
 
 pub(crate) use host::Publisher;
@@ -27,6 +28,7 @@ const MAX_DOCUMENT: usize = 4 << 20;
 
 #[derive(Debug, Serialize, Deserialize)]
 enum Request {
+    Witness(witness::Point),
     Attach,
     Follow,
     FollowSlots,

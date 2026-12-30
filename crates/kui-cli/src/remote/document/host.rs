@@ -405,6 +405,8 @@ impl Publisher {
                         )
                         .map_err(|e| e.to_string())?;
                         peers.push(Peer {
+                            history: std::env::var_os("KUI_DEMO_HISTORY").map(Into::into),
+                            blocked: None,
                             client: "Local".into(),
                             assets: assets.as_ref(),
                             replies: Default::default(),
@@ -461,6 +463,8 @@ impl Publisher {
 }
 
 struct Peer<'a> {
+    history: Option<std::path::PathBuf>,
+    blocked: Option<&'static str>,
     assets: Option<&'a resources::Server>,
     client: String,
     replies: std::collections::VecDeque<(u64, u64, Value)>,
@@ -496,6 +500,18 @@ impl Peer<'_> {
         }
         for _ in 0..128 {
             match self.io.requests.try_recv() {
+                Ok(Request::Witness(point)) if !self.attached => {
+                    self.blocked = match &self.history {
+                        Some(path) => super::witness::check(path, &point)?,
+                        None => Some("unknown"),
+                    };
+                    if self.blocked.is_some() {
+                        // Never dispatch the pending resume or invoke against stale state.
+                        self.attached = true;
+                        return Ok(false);
+                    }
+                }
+                Ok(_) if self.blocked.is_some() => continue,
                 Ok(Request::FollowLeased) if !self.attached => {
                     self.attached = true;
                     self.follow = true;
@@ -700,6 +716,25 @@ impl Peer<'_> {
         if self.sent == self.applied {
             self.last = Instant::now()
         }
+        let mut annotated;
+        let root = if let Some(reason) = self.blocked {
+            annotated = Node {
+                kind: Kind::Column,
+                props: [("witness_error".into(), serde_json::json!(reason))].into(),
+                groups: Default::default(),
+                events: Default::default(),
+            };
+            &annotated
+        } else if let Some(path) = &self.history {
+            let point = super::witness::tip(path)?;
+            annotated = root.clone();
+            annotated
+                .props
+                .insert("witness_point".into(), serde_json::json!(point));
+            &annotated
+        } else {
+            root
+        };
         let body = Body::next(self.previous.as_ref(), root, self.sent, self.slots);
         if self.follow {
             self.previous = Some(root.clone());

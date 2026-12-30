@@ -156,7 +156,7 @@ class Notebook:
             hello = await record(reader)
             if self.trace and len(hello) >= 9:
                 self.trace(hello[9:9+hello[8]].decode(), True, hello)
-            proposal = len(hello) >= 30 and hello.startswith(b"FOLIO/05") and hello[29+hello[8]:30+hello[8]] == b"+"
+            proposal = len(hello) >= 54 and hello.startswith(b"FOLIO/06") and hello[53+hello[8]:54+hello[8]] == b"+"
             if proposal and self.fault == "unseen":
                 self.fault = None
                 print("Cut before delivery", flush=True)
@@ -171,6 +171,14 @@ class Notebook:
                 if not self.drop_resume_ack:
                     print(user, "cut before resume acknowledgement", flush=True)
                     return
+            if kind in (b"C", b"X"):
+                if self.trace:
+                    self.trace(user, False, kind)
+                writer.write(struct.pack("<Ic", 1, kind))
+                await writer.drain()
+                # A peer with incompatible history gets no subscription or write slot.
+                await reader.read(1)
+                return
             self.clients[writer] = user
             self.publish(writer, kind, *cursor)
             while True:
@@ -272,7 +280,7 @@ class EditNotebook(Notebook):
 
 
 class ResumeNotebook(EditNotebook):
-    """FOLIO/05. Receipts survive independently of the small replay window."""
+    """FOLIO/06. Receipts survive independently of the small replay window."""
 
     def __init__(self, path, limit=None):
         Notebook.__init__(self, path)
@@ -307,7 +315,34 @@ class ResumeNotebook(EditNotebook):
                 self.trace(self.clients[writer], False, b"B")
             writer.write(struct.pack("<Ic", 1, b"B"))
             return
-        super().publish(writer, kind + struct.pack("<Q", self.head), rev, token)
+        super().publish(writer, kind + struct.pack("<Q", self.head) + self.point(), rev, token)
+
+    def point(self):
+        pos, stamp = self.db.execute(
+            "SELECT position,stamp FROM continuity ORDER BY position DESC LIMIT 1").fetchone()
+        return struct.pack("<Q16s", pos, bytes.fromhex(stamp))
+
+    def compare(self, point):
+        if point == bytes(24):
+            return None
+        pos, stamp = struct.unpack("<Q16s", point)
+        current, observed = self.db.execute(
+            "SELECT max(position),(SELECT stamp FROM continuity WHERE position=?) FROM continuity",
+            (pos,)).fetchone()
+        if current < pos:
+            return b"C"
+        if observed is None:
+            return b"X"
+        return None if observed == stamp.hex() else b"C"
+
+    def arm_pair(self, folder):
+        self.fault = "restore-pair"
+        self.baseline = self.point()
+        self.scratch = folder
+        stale = folder / "pair.sqlite"
+        with contextlib.closing(sqlite3.connect(stale)) as snapshot:
+            self.db.backup(snapshot)
+        shutil.copyfile(self.path.with_suffix(".sqlite.witness"), folder / "pair.sqlite.witness")
 
     def persist(self, updated, receipt=None):
         with self.db:
@@ -389,15 +424,28 @@ class ResumeNotebook(EditNotebook):
         return result
 
     def resume(self, hello):
-        if hello[:8] != b"FOLIO/05" or len(hello) < 30 or not hello[8]:
+        if hello[:8] != b"FOLIO/06" or len(hello) < 9 or len(hello) < 53+hello[8] or not hello[8]:
             raise ValueError("bad hello")
         stop = 9 + hello[8]
         user = hello[9:stop].decode()
         rev, token = struct.unpack_from("<I16s", hello, stop)
-        extra = hello[stop+20:]
+        point, extra = hello[stop+20:stop+44], hello[stop+44:]
         cursor = rev, token
+        if self.fault == "restore-pair" and extra[:1] == b"+" and self.point() != self.baseline:
+            self.db.close()
+            clients, trace = self.clients, self.trace
+            self.__init__(self.scratch / "pair.json")
+            self.clients, self.trace = clients, trace
+            assert not self.rollback
+            for peer in list(clients):
+                peer.close()
+            print("Restored both files. Server-side checks agree.", flush=True)
         if self.rollback:
             return user, b"B", cursor
+        error = self.compare(point)
+        if error:
+            print(user, "client history mismatch", error, flush=True)
+            return user, error, cursor
         if not extra:
             return user, b"S", cursor
 
@@ -439,6 +487,8 @@ async def launch(args, folder):
     book = backend(args.state / "shared.json")
     book.drop_resume_ack = int(args.drop_resume_ack)
     book.fault, book.scratch = args.fault, folder
+    if args.fault == "restore-pair":
+        book.arm_pair(folder)
     context, root = local_tls(folder)
     service = await asyncio.start_server(book.session, "127.0.0.1", 0, ssl=context)
     address = "127.0.0.1:%d" % service.sockets[0].getsockname()[1]
@@ -498,7 +548,7 @@ async def launch(args, folder):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--fault", choices=["rollback","unseen"], help="on first reconnect proposal, restore a stale snapshot or cut before delivery")
+    parser.add_argument("--fault", choices=["rollback","unseen","restore-pair"], help="on first reconnect proposal, restore a stale snapshot or cut before delivery")
     parser.add_argument("--drop-resume-ack", action="store_true", help="cut once after committing a reconnect edit, before replying")
     parser.add_argument("--cursor-only", action="store_true", help="compare FOLIO/02 reconnect before sending edits")
     parser.add_argument("--full-sync", action="store_true", help="compare the original whole-note protocol")
@@ -510,14 +560,14 @@ if __name__ == "__main__":
     parser.add_argument("--runtime", default="mixed", choices=["mixed", "swap", "lua", "wasm"])
     args = parser.parse_args()
     if (args.drop_resume_ack or args.fault) and (args.abi != 3 or args.full_sync or args.cursor_only):
-        parser.error("--drop-resume-ack requires the FOLIO/05 demo")
+        parser.error("--drop-resume-ack requires the FOLIO/06 demo")
     if args.abi == 2 and args.codec != "msgpack":
         parser.error("--codec only applies to ABI 3")
     args.retained = args.abi == 3 and args.codec == "msgpack" and not args.stateless
     if not args.state:
         args.state = TARGET / ("folio-workers" if args.abi == 2 else
                                "folio-documents" if args.full_sync else
-                               "folio-incremental" if args.cursor_only else "folio-bounded")
+                               "folio-incremental" if args.cursor_only else "folio-witness")
     print("ABI", args.abi, args.codec if args.abi == 3 else "legacy", "retained" if args.retained else "stateless", flush=True)
     subprocess.run(["cargo", "build", "--locked", "--release", "-p", "kui-cli", "--features", "surface-wasm"],
                    cwd=ROOT, check=True)

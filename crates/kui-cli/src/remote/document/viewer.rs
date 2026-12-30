@@ -306,6 +306,14 @@ fn run(options: Options, pack: Option<Pack>) -> Result<i32, String> {
     )?;
     let (w, h) = options.size;
     let mut app = viewer(options, kit, lua, intents);
+    if let Some(dir) = &app.options.outbox_dir {
+        let path = app
+            .options
+            .client
+            .as_ref()
+            .map_or_else(|| dir.clone(), |name| dir.join(name));
+        app.pin = super::witness::Pin::open(&path).map_err(|e| e.to_string())?;
+    }
     app.pack = pack;
     if let Some((id, dir)) = &app.options.surface {
         // Incompatible packs still use the installed-surface fallback.
@@ -354,6 +362,7 @@ fn viewer(options: Options, kit: OriginId, lua: Lua, intents: Receiver<Intent>) 
         options.layout_major,
     );
     Viewer {
+        pin: Default::default(),
         embedded: None,
         pack: None,
         worker: None,
@@ -401,6 +410,7 @@ struct Pulse {
 }
 
 struct Viewer {
+    pin: super::witness::Pin,
     embedded: Option<Box<Viewer>>,
     pack: Option<Pack>,
     worker: Option<super::worker::Document>,
@@ -754,6 +764,9 @@ impl Viewer {
                             None => Request::Follow,
                         }
                     };
+                    if let Some(point) = self.pin.seen() {
+                        self.send(Request::Witness(point))?;
+                    }
                     self.send(join)?;
                 }
                 Event::Closed(g, e) if g == self.generation => return Err(invalid(e)),
@@ -814,6 +827,7 @@ impl Viewer {
                 self.detach(self.options.offline);
                 break;
             }
+            self.pin.accept(&snap.root.props)?;
             self.apply(snap, bytes, core)?;
         }
         if let Some(p) = self.pulse.as_mut().filter(|p| p.next <= now) {
@@ -899,7 +913,7 @@ impl Viewer {
 // Kept outside the document so status also works when the host is unreachable.
 // A viewport float leaves the app's layout and scroll offsets alone.
 fn connection_notice(ui: &mut Ui<'_>, online: bool, pending: usize, rejected: bool) {
-    let message = if !online {
+    let message: String = if !online {
         match pending {
             0 => "Offline · Reconnecting…".into(),
             1 => "Offline · 1 local draft · Reconnecting…".into(),
@@ -910,6 +924,10 @@ fn connection_notice(ui: &mut Ui<'_>, online: bool, pending: usize, rejected: bo
     } else {
         return;
     };
+    connection_status(ui, &message);
+}
+
+fn connection_status(ui: &mut Ui<'_>, message: &str) {
     ui.with_keyed(
         "kui:connection",
         NodeSpec::row()
@@ -925,7 +943,7 @@ fn connection_notice(ui: &mut Ui<'_>, online: bool, pending: usize, rejected: bo
             .live(Live::Polite),
         |ui| {
             ui.text(
-                &message,
+                message,
                 TextStyle::new(13.0).bold().color(Color::hex(0x32220aff)),
             );
         },
@@ -1042,7 +1060,9 @@ impl App for Viewer {
             );
         }
         let p = self.options.profile;
-        let status = if self.drop_receipt {
+        let status = if let Some(reason) = self.pin.blocked {
+            reason
+        } else if self.drop_receipt {
             "F6 · Drop next receipt"
         } else if self.pulse.as_ref().is_some_and(|p| p.waiting) {
             "Waiting for host"
@@ -1112,7 +1132,9 @@ impl App for Viewer {
         if self.draft_warning.is_some_and(|t| t <= Instant::now()) {
             self.draft_warning = None;
         }
-        if self.snapshot.is_some() && !self.collection() {
+        if let Some(message) = self.pin.blocked {
+            connection_status(ui, message);
+        } else if self.snapshot.is_some() && !self.collection() {
             connection_notice(
                 ui,
                 self.online,

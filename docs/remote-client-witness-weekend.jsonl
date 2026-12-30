@@ -1,0 +1,2 @@
+{"draft_bytes": 2048, "paired_restore_detected": true, "writes": 100, "p50_us": 8961, "p95_us": 11485, "reopen_us": 1762, "file_bytes": 1675264, "compact_bytes": 36864, "compact_us": 33696}
+{"draft_bytes": 59000, "paired_restore_detected": true, "writes": 100, "p50_us": 9193, "p95_us": 15707, "reopen_us": 4882, "file_bytes": 7409664, "compact_bytes": 94208, "compact_us": 43170}

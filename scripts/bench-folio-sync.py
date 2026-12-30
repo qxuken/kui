@@ -36,6 +36,8 @@ def seed(folder, size, edits, resume=False, limit=None):
 async def native(folder, packs, size, edits, tls, ca, resume=False, drop=False, fault=None):
     book = seed(folder, size, edits, resume, 0 if fault=="expired" else None)
     book.fault, book.scratch = fault, folder
+    if fault == "restore-pair":
+        book.arm_pair(folder)
     if fault == "expired":
         book.drop_resume_ack = 1
     joins = {"Alice": 0, "Bob": 0}
@@ -45,7 +47,7 @@ async def native(folder, packs, size, edits, tls, ca, resume=False, drop=False, 
         tag = data[:1]
         if upload and data.startswith(b"FOLIO/"):
             joins[user] += 1
-            offset = 29 + data[8]
+            offset = (53 if resume else 29) + data[8]
             tag = data[offset:offset+1] or b"H"
         # Cold join and clean reconnect precede the offline race.
         if joins[user] >= 3:
@@ -65,8 +67,8 @@ async def native(folder, packs, size, edits, tls, ca, resume=False, drop=False, 
                            KUI_DEMO_DRAFTS=str(folder / user))
                 if "--offline" in sys.argv or "--resume" in sys.argv:
                     env["KUI_BENCH_OFFLINE"] = "1"
-                if fault in ("expired","rollback"):
-                    env["KUI_BENCH_HOLD"] = "Receipt expired" if fault == "expired" else "Database rollback"
+                if fault in ("expired","rollback","restore-pair"):
+                    env["KUI_BENCH_HOLD"] = {"expired":"Receipt expired", "rollback":"Database rollback", "restore-pair":"Client saw"}[fault]
                 viewers.append(await asyncio.create_subprocess_exec(
                     folio.CLI, "__surface-bench", pack, env=env, stdout=asyncio.subprocess.PIPE))
             results = await asyncio.gather(*(p.communicate() for p in viewers))
@@ -74,12 +76,12 @@ async def native(folder, packs, size, edits, tls, ca, resume=False, drop=False, 
             reader, writer = (json.loads(out.splitlines()[-1]) for out, _ in results)
             offline = {}
             if "--offline" in sys.argv or "--resume" in sys.argv:
-                if fault in ("expired","rollback"):
-                    assert book.rev == (3 if fault=="expired" else 2)
+                if fault in ("expired","rollback","restore-pair"):
+                    assert book.rev == {"expired":3,"rollback":2,"restore-pair":1}[fault]
                     assert bool(book.rollback) == (fault=="rollback")
                     assert sum(1 for _,up,tag,_ in frames if up and tag == "+") == 2
                     assert not any(up and tag=="W" for _,up,tag,_ in frames)
-                    assert sum(1 for _,up,tag,_ in frames if not up and tag==("E" if fault=="expired" else "B")) == 2
+                    assert sum(1 for _,up,tag,_ in frames if not up and tag=={"expired":"E","rollback":"B","restore-pair":"C"}[fault]) == 2
                     if fault=="expired":
                         assert book.db.execute("SELECT count(*) FROM operation_receipts").fetchone()[0]==0
                 else:
@@ -219,7 +221,7 @@ async def wire(folder, packs, size, edits, tls, ca, resume=False):
         report = dict(cold_bytes=cold, upload=upload, ack=ack, push=push, edit_bytes=upload+ack+push,
                       current_bytes=current, ten_missing_bytes=missing)
 
-        # Resume disjoint drafts sequentially. With FOLIO/05 the first
+        # Resume disjoint drafts sequentially. With FOLIO/06 the first
         # reply to each hello already covers that user's offline change.
         await a.close()
         await b.close()
@@ -361,7 +363,7 @@ async def receipt_checks(a, b, book, server, ctx, tls, stack):
         book.drop_resume_ack = 1
         await client.open(port, ctx)
         original = client.hello
-        assert original[29+original[8]:].startswith(b"+")
+        assert original[53+original[8]:].startswith(b"+")
         await peer.receive(b"S")
         assert await asyncio.wait_for(client.reader.read(1), 3) == b""
         await client.close()
@@ -398,9 +400,9 @@ async def receipt_checks(a, b, book, server, ctx, tls, stack):
 
         await peer.connect(port, ctx)
         await client.connect(port, ctx, b"K")
-        assert client.hello[29+client.hello[8]:] == b"?" + original[30+original[8]:70+original[8]]
-        assert repeated[-44:-12] == original[30+original[8]:62+original[8]]
-        assert struct.unpack("<I",repeated[-12:-8])[0] == rev+3
+        assert client.hello[53+client.hello[8]:] == b"?" + original[54+original[8]:94+original[8]]
+        assert repeated[-68:-36] == original[54+original[8]:86+original[8]]
+        assert struct.unpack("<I",repeated[-36:-32])[0] == rev+3
         await client.receive(b"A")
         await peer.receive(b"S")
         assert client.value == peer.value == book.body == "Pé🌲" + before + "🌊!"
@@ -439,7 +441,7 @@ async def receipt_checks(a, b, book, server, ctx, tls, stack):
     b.edit(book.body + "X")
     b.reader, b.writer = await asyncio.open_connection("127.0.0.1", port, ssl=ctx)
     stack.callback(b.writer.close)
-    assert b.turn("O").startswith(b"FOLIO/05")
+    assert b.turn("O").startswith(b"FOLIO/06")
     await b.close(cut=True)
     await b.connect(port, ctx, b"N")
     await b.receive(b"A")
@@ -468,12 +470,12 @@ async def main():
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp)
         tls, ca = folio.local_tls(root)
-        for protocol in ((5, 2) if "--resume" in sys.argv else (2, 1)):
-            edits, resume = protocol >= 2, protocol == 5
+        for protocol in ((6, 2) if "--resume" in sys.argv else (2, 1)):
+            edits, resume = protocol >= 2, protocol == 6
             packs = [folio.package(runtime, 3, edits, resume) for runtime in ("lua", "wasm")]
             if "--window-faults" in sys.argv:
                 assert resume
-                for fault in ("unseen", "expired", "rollback"):
+                for fault in ("restore-pair", "unseen", "expired", "rollback"):
                     with contextlib.redirect_stdout(sys.stderr), tempfile.TemporaryDirectory() as folder:
                         result = await native(Path(folder), packs, 2048, True, tls, ca, True, fault=fault)
                     print(json.dumps(dict(fault=fault, **result)), flush=True)

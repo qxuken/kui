@@ -2,9 +2,10 @@
 local pack,unpack=string.pack,string.unpack
 local rev,base,mine,sent,conflict,user=0,"","",nil,false
 local ready,pending,author,due=false,false,"",0
-local token,operation,candidate,head,expired,rollback
+local token,operation,candidate,head,expired,rollback,point
 local function init(data,name)
   operation,head,expired,rollback="",string.rep("\0",8),false,false
+  point=string.rep("\0",24)
   token=string.rep("\0",16)
   user=name
   rev,base,mine,sent,conflict,author=0,"","",nil,false,""
@@ -15,11 +16,15 @@ local function init(data,name)
     expired=flag==3
     conflict=flag==1 or expired
     if flag~=2 then sent=nil elseif resume_sync then operation=unpack("c32",data,pos+16) end
-    if resume_sync and #data==pos+15+#operation+8 then head=data:sub(-8) end
+    if resume_sync then
+      local start=pos+16+#operation
+      if #data>=start+7 then head=data:sub(start,start+7) end
+      if #data==start+31 then point=data:sub(-24) end
+    end
   end
 end
 local function draft()
-  return pack("<I4s4s4s4Bs1",rev,base,mine,sent or "",sent and 2 or expired and 3 or conflict and 1 or 0,author)..(incremental_sync and token or "")..(sent and operation or "")..(resume_sync and head or "")
+  return pack("<I4s4s4s4Bs1",rev,base,mine,sent or "",sent and 2 or expired and 3 or conflict and 1 or 0,author)..(incremental_sync and token or "")..(sent and operation or "")..(resume_sync and head..point or "")
 end
 
 -- The app owns this protocol. Offsets count UTF-8 bytes, starting at zero.
@@ -69,7 +74,7 @@ local function replay(record)
   local kind,r,id,writer,mode,pos=unpack("<c1I4c16s1c1",record)
   assert(kind=="A" or kind=="R" or kind=="S" or (resume_sync and (kind=="K" or kind=="U" or kind=="E" or kind=="N")))
   if pending and kind=="S" then return end
-  if resume_sync then head,record=record:sub(-8),record:sub(1,-9) end
+  if resume_sync then head,point,record=record:sub(-32,-25),record:sub(-24),record:sub(1,-33) end
   if resume_sync and kind~="S" then
     local op,revision=unpack("<c32I4",record,#record-35)
     assert(sent and op==operation and revision<=r)
@@ -192,7 +197,7 @@ return function(bytes)
   if #session>0 then
     local r,p
     r,p,due=unpack("<BBd",session)
-    ready,pending,rollback=r==1,p==1,r==2
+    ready,pending,rollback=r==1,p==1,r>=2 and r or false
   end
   if flags&2==0 or event=="O" then ready,pending=false,false end
   if flags&4~=0 then update({note="edit",change={text=value}},now) end
@@ -200,7 +205,7 @@ return function(bytes)
   local out=""
   if event=="O" then
     if resume_sync then
-      out="FOLIO/05"..pack("<s1I4c16",user,rev,token)
+      out="FOLIO/06"..pack("<s1I4c16",user,rev,token)..point
       if sent then
         out=out.."?"..operation..head -- Ask about the in-flight write before sending newer text.
       elseif rev>0 and not conflict and mine~=base and #mine<=60000 then
@@ -211,11 +216,11 @@ return function(bytes)
     elseif incremental_sync then out="FOLIO/02"..pack("<s1I4c16",user,rev,token)
     else out="FOLIO/01"..pack("s1",user) end
   elseif event=="D" then
-    rollback=resume_sync and record=="B"
+    rollback=resume_sync and ({B=2,C=3,X=4})[record]
     if rollback then ready,pending=false,false else receive(record) end
   end
   local _,wake=flush(now,function(b) out=b return true end)
-  local status=rollback and "Database rollback · Draft held" or expired and "Receipt expired · Review" or #mine>60000 and "Too large to share" or conflict and "Review changes" or
+  local status=rollback==3 and "Client saw newer or different history" or rollback==4 and "History unavailable · Draft held" or rollback and "Database rollback · Draft held" or expired and "Receipt expired · Review" or #mine>60000 and "Too large to share" or conflict and "Review changes" or
     flags&1==0 and "Private draft" or not ready and "Waiting to reconnect" or
     pending and "Sending…" or mine~=base and "Pending changes" or "In sync"
   local n=0
@@ -224,7 +229,7 @@ return function(bytes)
   if rollback or expired then detail=detail.."  /  "..status end
   local heading=expired and "Outcome unknown. Compare before sending again." or conflict and ("Also edited by "..author.."  ·  Shared version "..rev) or ""
   local function field(key,v) return pack("<s1s4",key,v) end
-  return pack("<ds4s4s4I4",wake or 0,draft(),pack("<BBd",rollback and 2 or ready and 1 or 0,pending and 1 or 0,due),out,rev)
+  return pack("<ds4s4s4I4",wake or 0,draft(),pack("<BBd",rollback or ready and 1 or 0,pending and 1 or 0,due),out,rev)
     ..field("value",mine)..field("status",status)..field("detail",detail)
     ..field("conflict",heading)..field("shared",conflict and (base=="" and "(empty)" or base) or "")
 end

@@ -192,7 +192,8 @@ fn propose(mut input: Read) -> Vec<u8> {
     let (action, version) = (input.small(), input.int());
     let candidate: &[u8] = if RESUME { input.take(32) } else { &[] };
     let mut expired = false;
-    let mut rollback = false;
+    let mut rollback = 0u8;
+    let mut point: &[u8] = &[0; 24];
     let mut head: &[u8] = &[0; 8];
     let mut operation: &[u8] = &[];
     let mut token: &[u8] = &[0; 16];
@@ -217,13 +218,16 @@ fn propose(mut input: Read) -> Vec<u8> {
             }
             if RESUME && !saved.0.is_empty() {
                 head = saved.take(8);
+                if !saved.0.is_empty() {
+                    point = saved.take(24);
+                }
             }
         }
     }
     let (mut ready, mut pending, mut due) = (false, false, 0.);
     if !session.0.is_empty() {
         let state = session.byte();
-        rollback = state == 2;
+        rollback = if state >= 2 { state } else { 0 };
         ready = state == 1;
         pending = session.byte() != 0;
         due = session.number();
@@ -249,7 +253,7 @@ fn propose(mut input: Read) -> Vec<u8> {
     let mut out = Vec::new();
     if event == b'O' {
         out.extend(if RESUME {
-            b"FOLIO/05"
+            b"FOLIO/06"
         } else if EDITS {
             b"FOLIO/02"
         } else {
@@ -261,6 +265,7 @@ fn propose(mut input: Read) -> Vec<u8> {
             out.extend(token);
         }
         if RESUME {
+            out.extend(point);
             if sent.is_some() {
                 out.push(b'?');
                 out.extend(operation);
@@ -280,12 +285,16 @@ fn propose(mut input: Read) -> Vec<u8> {
             }
         }
     }
-    if event == b'D' && RESUME && record.0 == b"B" {
-        rollback = true;
+    if event == b'D' && RESUME && matches!(record.0, b"B" | b"C" | b"X") {
+        rollback = match record.0 {
+            b"C" => 3,
+            b"X" => 4,
+            _ => 2,
+        };
         ready = false;
         pending = false;
     } else if event == b'D' {
-        rollback = false;
+        rollback = 0;
         let (kind, r) = (record.byte(), record.int());
         // A stale submission gets an ordered rejection with all missing edits.
         if (EDITS || r >= rev) && !(pending && kind == b'S') {
@@ -314,6 +323,7 @@ fn propose(mut input: Read) -> Vec<u8> {
                 }
                 if RESUME {
                     head = record.take(8);
+                    point = record.take(24);
                 }
                 assert!(record.0.is_empty() && text.len() <= 60000);
                 text
@@ -372,7 +382,11 @@ fn propose(mut input: Read) -> Vec<u8> {
             pending = true;
         }
     }
-    let status = if rollback {
+    let status = if rollback == 3 {
+        "Client saw newer or different history"
+    } else if rollback == 4 {
+        "History unavailable · Draft held"
+    } else if rollback != 0 {
         "Database rollback · Draft held"
     } else if expired {
         "Receipt expired · Review"
@@ -400,7 +414,7 @@ fn propose(mut input: Read) -> Vec<u8> {
         detail.push_str("  /  ");
         detail.push_str(author)
     }
-    if rollback || expired {
+    if rollback != 0 || expired {
         detail.push_str("  /  ");
         detail.push_str(status);
     }
@@ -438,8 +452,12 @@ fn propose(mut input: Read) -> Vec<u8> {
     }
     if RESUME {
         draft.extend(head);
+        draft.extend(point);
     }
-    let mut state = vec![if rollback { 2 } else { ready as u8 }, pending as u8];
+    let mut state = vec![
+        if rollback != 0 { rollback } else { ready as u8 },
+        pending as u8,
+    ];
     state.extend(due.to_le_bytes());
     let mut reply = wake.to_le_bytes().to_vec();
     for bytes in [&draft, &state, &out] {

@@ -1,5 +1,7 @@
 # How much history does a safe retry need?
 
+This describes `prototype/receipt-window`. The [client witness experiment](remote-client-witness.md) also restores the server database and its witness together.
+
 A lookup can prove **no decision committed** while the service still has
 a complete record of the relevant interval. It cannot prove whether the
 request packet reached the server. Once history has gaps, an absent ID
