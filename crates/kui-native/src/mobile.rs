@@ -586,6 +586,7 @@ impl<A: App> ApplicationHandler<MobileEvent> for Host<A> {
 
     fn exiting(&mut self, _: &ActiveEventLoop) {
         self.renderer = None;
+        self.extensions.forget_window(kui_core::WindowId::MAIN);
         self.app.teardown();
     }
 

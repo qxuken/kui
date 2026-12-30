@@ -2,7 +2,9 @@
 //! live `Core`, including the badge-inside-a-floating-HUD arrangement that
 //! motivated the flag.
 
-use kui_core::{Align, Core, FloatConfig, InputEvent, Key, NodeSpec, Size, Value, Vec2};
+use kui_core::{
+    Align, Core, FloatConfig, InputEvent, Key, Needs, NodeSpec, Size, Ui, Value, Vec2, testing,
+};
 
 fn frame(core: &mut Core, badge_spec: NodeSpec) -> Key {
     let mut ui = core.frame(Size::new(400.0, 300.0), 1.0);
@@ -404,4 +406,87 @@ fn a_hover_bg_row_stays_lit_over_its_clickable_children() {
         Some(ROW),
         "and dark once the pointer leaves"
     );
+}
+
+fn assert_host_leave(core: &mut Core, tag: &str) {
+    let batch = core.take_pending_events();
+    assert_eq!(batch.len(), 1, "{batch:?}");
+    assert_eq!(batch[0].event.name(), "hover");
+    assert_eq!(
+        batch[0].data().and_then(|d| d.get_str("phase")),
+        Some("leave")
+    );
+    assert_eq!(batch[0].payload.get_str("tag"), Some(tag));
+    assert!(batch[0].instance.is_none());
+}
+#[test]
+fn a_hover_listener_only_in_the_provisional_layout_emits_nothing() {
+    let mut c = Core::new();
+    let frame = |c: &mut Core, w: f32| {
+        c.build_settled(Size::new(w, 200.), 1., None, |ui| {
+            ui.configure_root(NodeSpec::column().fill());
+            let draw = |ui: &mut Ui<'_>, wide: bool| {
+                let mut spec = NodeSpec::row().size(100., 40.).on_click("click");
+                if w < 200. && wide {
+                    spec = spec.on_hover("new");
+                }
+                ui.leaf_keyed("item", spec);
+            };
+            ui.lazy(Needs::w(200.), |ui| draw(ui, true))
+                .fallback(|ui| draw(ui, false));
+        });
+    };
+    frame(&mut c, 300.);
+    c.take_pending_events();
+    let _ = testing::hover(&mut c, Vec2::new(20., 20.));
+
+    frame(&mut c, 150.);
+    assert!(c.take_pending_events().is_empty());
+}
+#[test]
+fn a_queued_host_leave_keeps_its_original_handler_across_a_retry() {
+    let mut c = Core::new();
+    let frame = |c: &mut Core, w: f32, tag: &str, pad: f32| {
+        c.build_settled(Size::new(w, 200.), 1., None, |ui| {
+            ui.configure_root(NodeSpec::column().fill());
+            ui.leaf_keyed("pad", NodeSpec::row().size(100., pad));
+            ui.leaf_keyed("item", NodeSpec::row().size(100., 40.).on_hover(tag));
+            ui.lazy(Needs::w(200.), |ui| {
+                ui.leaf(NodeSpec::row().size(10., 10.));
+            });
+        });
+    };
+    frame(&mut c, 300., "A", 0.);
+    c.take_pending_events();
+    let _ = testing::hover(&mut c, Vec2::new(20., 20.));
+    frame(&mut c, 300., "A", 50.);
+    frame(&mut c, 150., "B", 50.);
+    assert_host_leave(&mut c, "A");
+}
+#[test]
+fn a_disappearing_host_control_leaves_through_its_last_visible_handler() {
+    let mut c = Core::new();
+    let frame = |c: &mut Core, w: f32| {
+        c.build_settled(Size::new(w, 200.), 1., None, |ui| {
+            ui.configure_root(NodeSpec::column().fill());
+            ui.lazy(Needs::w(200.), |ui| {
+                ui.leaf_keyed(
+                    "item",
+                    NodeSpec::row().size(100., 40.).on_hover(if w < 200. {
+                        "provisional"
+                    } else {
+                        "visible"
+                    }),
+                );
+            })
+            .fallback(|ui| {
+                ui.leaf_keyed("other", NodeSpec::row().size(100., 40.));
+            });
+        });
+    };
+    frame(&mut c, 300.);
+    c.take_pending_events();
+    let _ = testing::hover(&mut c, Vec2::new(20., 20.));
+    frame(&mut c, 150.);
+    assert_host_leave(&mut c, "visible");
 }

@@ -516,3 +516,35 @@ fn an_instance_that_heard_its_own_event_is_asked_again() {
         texts(&mut r)
     );
 }
+
+#[test]
+fn a_component_in_host_children_emits_to_the_placer_even_when_forwarded() {
+    for (name, target) in [("kit/card", "footer"), ("kit/pair", "")] {
+        let mut r = rig(Kit::default());
+        r.exts.push_as("buttons", Box::new(Kit::default())).unwrap();
+        let draw = |ui: &mut Ui<'_>| {
+            ui.component_with(name, &Value::Null, |group, ui| {
+                if group == target {
+                    ui.component(
+                        "buttons/button",
+                        &Value::map([("onClick", Value::str("save"))]),
+                    );
+                }
+            });
+        };
+        for _ in 0..2 {
+            r.frame(draw);
+            let rect = r
+                .core
+                .nodes()
+                .iter()
+                .find(|n| n.text.as_deref().is_some_and(|s| s.starts_with("clicks ")))
+                .expect("button content")
+                .rect;
+            let host = r.click(rect.x + 1., rect.y + 1.);
+            assert_eq!(host.len(), 1, "{name}: {host:?}");
+            assert_eq!(host[0].event, EventKind::Component);
+            assert_eq!(host[0].instance, None, "{name}: a group is not an instance");
+        }
+    }
+}

@@ -13,6 +13,8 @@ fn the_committed_type_files_are_current() {
     for (name, want) in [
         ("kui.lua", kui_lua::luals_meta()),
         ("kui.d.tl", kui_lua::teal_decls()),
+        ("kui/flow.lua", kui_lua::FLOW_META.to_owned()),
+        ("kui/flow.d.tl", kui_lua::FLOW_DECLS.to_owned()),
     ] {
         let got = std::fs::read_to_string(dir.join(name)).unwrap_or_default();
         if got != want {

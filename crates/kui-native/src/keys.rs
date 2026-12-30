@@ -1008,38 +1008,6 @@ impl DynShell<'_> {
         true
     }
 
-    /// A row of the standard Edit menu was chosen:
-    /// the chord it spells, replayed exactly as the keyboard would have
-    /// sent it — the press to the key-focused sink, the runner's own half
-    /// of the chord, the release — so an app that binds ⌘C itself hears
-    /// the same thing from the menu, and an editor copies through the
-    /// same code the key takes. AppKit consumed the key before winit saw
-    /// it, which is why nothing arrives here twice.
-    #[cfg(target_os = "macos")]
-    pub(super) fn replay_edit_chord(
-        &mut self,
-        event_loop: &ActiveEventLoop,
-        i: usize,
-        chord: macos_menu::EditChord,
-    ) {
-        let mods = KeyMods {
-            shift: chord.shift,
-            super_key: true,
-            ..KeyMods::default()
-        };
-        // What the keyboard would have carried: the layout's character
-        // heeds Shift (⇧⌘Z arrives as `Z`, winit's `logical_key`), the
-        // physical key is the letter either way.
-        let code = if chord.shift {
-            chord.letter.to_ascii_uppercase()
-        } else {
-            chord.letter
-        };
-        let kp =
-            KeyPress::new(KeyCode::Char(code), mods).with_physical(KeyCode::Char(chord.letter));
-        self.replay_key(event_loop, i, kp);
-    }
-
     /// A chord replayed as the keyboard would have sent it: the press to
     /// the key-focused sink, then what the runner does with the rest of a
     /// press — its own clipboard half for the primary modifier and a

@@ -46,13 +46,13 @@
 
 use std::cell::{Cell, OnceCell, RefCell};
 
-use kui_core::{MenuBar, MenuItem, MenuRole, Vec2};
+use kui_core::{KeyCode, KeyMods, KeyPress, MenuBar, MenuItem, MenuRole, Vec2};
 use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, Sel};
 use objc2::{AnyThread, DefinedClass, MainThreadOnly, define_class, msg_send, sel};
 use objc2_app_kit::{
-    NSApplication, NSAttributedStringNSStringDrawing, NSColor, NSEventModifierFlags, NSFont,
-    NSFontAttributeName, NSForegroundColorAttributeName, NSMenu, NSMenuItem,
+    NSApplication, NSAttributedStringNSStringDrawing, NSColor, NSEventModifierFlags, NSEventType,
+    NSFont, NSFontAttributeName, NSForegroundColorAttributeName, NSMenu, NSMenuItem,
     NSMutableParagraphStyle, NSParagraphStyleAttributeName, NSTextAlignment, NSTextTab, NSView,
 };
 use objc2_foundation::{
@@ -60,6 +60,14 @@ use objc2_foundation::{
     NSObject, NSObjectProtocol, NSPoint, NSRange, NSString, ns_string,
 };
 use winit::window::Window;
+
+// AppKit consumes key equivalents before winit can report repeat.
+// Only keyboard events support isARepeat. Mouse picks are ordinary.
+fn repeated_accelerator(mtm: MainThreadMarker) -> bool {
+    NSApplication::sharedApplication(mtm)
+        .currentEvent()
+        .is_some_and(|event| event.r#type() == NSEventType::KeyDown && event.isARepeat())
+}
 
 /// What one presentation needs to know once it is finally shown: the view
 /// to show over, where, the rows, and who to tell.
@@ -99,7 +107,9 @@ define_class!(
         /// so the answer needs no menu walk.
         #[unsafe(method(kuiMenuPick:))]
         fn pick(&self, sender: &NSMenuItem) {
-            self.ivars().chosen.set(sender.tag());
+            if !repeated_accelerator(MainThreadMarker::from(self)) {
+                self.ivars().chosen.set(sender.tag());
+            }
         }
 
         /// The deferred presentation (see the module docs): entered from
@@ -682,8 +692,8 @@ impl MacMenu {
 struct BarIvars {
     /// The flat index of the chosen item in the map the last `apply` built,
     /// or [`CHORD_TAG`] plus a row of [`EDIT_ROWS`] for the standard Edit
-    /// menu, or `-1` for none. Read and cleared by the runner's drain.
-    chosen: Cell<isize>,
+    /// menu, plus the repeat state at the time of the pick.
+    chosen: Cell<Option<(isize, bool)>>,
     /// The loop to wake when one arrives. A ⌘-shortcut chosen from the
     /// menu bar is the whole of the event as far as winit is concerned —
     /// AppKit consumed the key — so without this the app would sit still
@@ -712,7 +722,8 @@ define_class!(
         /// `apply` built, so the answer needs no lookup and no menu walk.
         #[unsafe(method(kuiBarPick:))]
         fn pick(&self, sender: &NSMenuItem) {
-            self.ivars().chosen.set(sender.tag());
+            let repeat = repeated_accelerator(MainThreadMarker::from(self));
+            self.ivars().chosen.set(Some((sender.tag(), repeat)));
             if let Some(waker) = self.ivars().waker.borrow().as_ref() {
                 waker.wake();
             }
@@ -747,7 +758,7 @@ define_class!(
 impl BarTarget {
     fn new(mtm: MainThreadMarker) -> Retained<Self> {
         let this = Self::alloc(mtm).set_ivars(BarIvars {
-            chosen: Cell::new(-1),
+            chosen: Cell::new(None),
             waker: RefCell::new(None),
             edit_state: Cell::new(0),
         });
@@ -764,8 +775,8 @@ impl BarTarget {
 /// declaration or that window changes.
 pub struct MacMenuBar {
     target: Retained<BarTarget>,
-    /// `(menu, path)` per flat tag, so a pick is one index lookup.
-    map: RefCell<Vec<(usize, Vec<usize>)>>,
+    /// Row path or replay chord per flat tag, so a pick is one index lookup.
+    map: RefCell<Vec<BarPick>>,
     /// Capture winit's application item before installing any declaration.
     /// Its Services submenu is registered with AppKit and must move intact.
     app_head: OnceCell<Retained<NSMenuItem>>,
@@ -789,16 +800,6 @@ struct Standard {
 /// indices into `map`, which never reaches this; a tag at or past it is a
 /// row of [`EDIT_ROWS`].
 const CHORD_TAG: isize = 1 << 20;
-
-/// A row of the standard Edit menu: the chord it spells.
-/// Chosen from the menu, it is *replayed* as that chord
-/// rather than performed as a role, so the sink that would have heard
-/// ⌘C from the keyboard hears it from the menu too.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct EditChord {
-    pub letter: char,
-    pub shift: bool,
-}
 
 /// The standard Edit menu, top to bottom: title, letter, Shift. `None` is
 /// a separator. The wording and the order are macOS's own.
@@ -870,8 +871,44 @@ pub enum BarPick {
     /// `(menu, path)` of the declared bar: the row's path inside that
     /// menu, `[item]` for one of its own rows (backlog F128).
     Item(usize, Vec<usize>),
-    /// A row of the standard Edit menu.
-    Chord(EditChord),
+    /// A standard Edit command or a declared replay row.
+    Chord(KeyPress),
+}
+
+impl BarPick {
+    fn resolve(map: &[Self], tag: isize, repeat: bool) -> Option<Self> {
+        let pick = if tag >= CHORD_TAG {
+            let (_, letter, shift) = EDIT_ROWS
+                .get((tag - CHORD_TAG) as usize)
+                .copied()
+                .flatten()?;
+            let mods = KeyMods {
+                shift,
+                super_key: true,
+                ..KeyMods::default()
+            };
+            let code = if shift {
+                letter.to_ascii_uppercase()
+            } else {
+                letter
+            };
+            Self::Chord(
+                KeyPress::new(KeyCode::Char(code), mods).with_physical(KeyCode::Char(letter)),
+            )
+        } else {
+            map.get(tag as usize)?.clone()
+        };
+        // As for drawn menus, an accelerator activates a row once.
+        // Real editing chords can repeat and keep their input metadata.
+        match pick {
+            Self::Chord(mut kp) => {
+                kp.repeat = repeat;
+                Some(Self::Chord(kp))
+            }
+            Self::Item(..) if repeat => None,
+            item => Some(item),
+        }
+    }
 }
 
 impl MacMenuBar {
@@ -1102,7 +1139,7 @@ impl MacMenuBar {
         mtm: MainThreadMarker,
         mi: usize,
         menu: &kui_core::BarMenu,
-        map: &mut Vec<(usize, Vec<usize>)>,
+        map: &mut Vec<BarPick>,
     ) -> (Retained<NSMenuItem>, Retained<NSMenu>) {
         let title = NSString::from_str(&menu.label);
         let head = NSMenuItem::new(mtm);
@@ -1142,7 +1179,7 @@ impl MacMenuBar {
         mi: usize,
         items: &[MenuItem],
         path: &[usize],
-        map: &mut Vec<(usize, Vec<usize>)>,
+        map: &mut Vec<BarPick>,
     ) {
         let hints = HintTab::of(items);
         for (ii, item) in items.iter().enumerate() {
@@ -1159,7 +1196,10 @@ impl MacMenuBar {
                 continue;
             }
             let tag = map.len();
-            map.push((mi, here));
+            map.push(
+                item.replayed()
+                    .map_or(BarPick::Item(mi, here), BarPick::Chord),
+            );
             into.addItem(&self.row(mtm, item, tag, hints));
         }
     }
@@ -1173,25 +1213,38 @@ impl MacMenuBar {
     /// What the last pick chose, taken. `None` when nothing has been
     /// chosen since the last drain.
     pub fn take_chosen(&self) -> Option<BarPick> {
-        let tag = self.target.ivars().chosen.replace(-1);
-        if tag < 0 {
-            return None;
-        }
-        if tag >= CHORD_TAG {
-            let (_, letter, shift) = EDIT_ROWS
-                .get((tag - CHORD_TAG) as usize)
-                .copied()
-                .flatten()?;
-            return Some(BarPick::Chord(EditChord { letter, shift }));
-        }
-        let (menu, path) = self.map.borrow().get(tag as usize).cloned()?;
-        Some(BarPick::Item(menu, path))
+        let (tag, repeat) = self.target.ivars().chosen.take()?;
+        BarPick::resolve(&self.map.borrow(), tag, repeat)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn repeated_menu_shortcuts_only_replay_chords_and_preserve_repeat() {
+        let row = BarPick::Item(0, vec![0]);
+        let paste = CHORD_TAG
+            + EDIT_ROWS
+                .iter()
+                .position(|entry| matches!(entry, Some((_, 'v', false))))
+                .unwrap() as isize;
+        let chord = BarPick::resolve(&[], paste, false).unwrap();
+        let map = [row.clone(), chord.clone()];
+        assert_eq!(BarPick::resolve(&map, 0, false), Some(row));
+        assert_eq!(BarPick::resolve(&map, 0, true), None);
+        for tag in [paste, 1] {
+            for repeat in [false, true] {
+                let Some(BarPick::Chord(kp)) = BarPick::resolve(&map, tag, repeat) else {
+                    panic!("missing Paste")
+                };
+                assert_eq!(kp.repeat, repeat);
+                assert_eq!(kp.code, KeyCode::Char('v'));
+                assert!(kp.mods.super_key);
+            }
+        }
+    }
 
     /// The application menu's roles are AppKit's own actions, worded with
     /// the process's name where a Mac words them so (backlog F152).

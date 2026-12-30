@@ -517,3 +517,23 @@ fn an_accelerator_chooses_its_row_while_the_bars_menu_is_open() {
     assert_eq!(chose[0].data().unwrap().get_str("item"), Some("file.new"));
     assert_eq!(core.menu_bar_open(), None, "and closes");
 }
+
+#[test]
+fn a_discarded_first_layout_cannot_install_a_sticky_bar() {
+    let mut core = Core::new();
+    let mut builds = 0;
+    core.build_settled(Size::new(300., 200.), 1., None, |ui| {
+        builds += 1;
+        ui.configure_root(NodeSpec::column().fill());
+        if builds == 1 {
+            ui.core().declare_menu_bar(bar());
+            ui.core().declare_menu_bar(MenuBar::default());
+        }
+        ui.lazy(kui_core::Needs::w(100.), |ui| {
+            ui.leaf(NodeSpec::row().size(20., 10.));
+        });
+    });
+    assert_eq!(builds, 2);
+    assert!(core.menu_bar().is_none());
+    assert_eq!(core.menu_bar_revision(), 0);
+}

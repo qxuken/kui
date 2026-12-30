@@ -154,6 +154,116 @@ clock, `next_frame(id, message)` for the frame after this one and
 `cancel_timer(id)`. Each instance has its own names. The host has its
 own set per window and can schedule from a handler through `Core`.
 
+## Wait for a reply in Lua
+
+A placed component can describe a sequence of interactions as a function.
+Load `kui.flow` in the extension. The binding runs the function
+once per placement, starting with a message on the next frame.
+
+```lua
+local flow = require("kui.flow")
+
+components = {
+  confirm = flow.component(function(props)
+    local accepted = flow.wait(function(reply)
+      return row {
+        button { label = "Cancel", on_click = reply(false) },
+        button { label = "Continue", on_click = reply(true) },
+      }
+    end)
+    if accepted then return emit("on_done", { id = props.id }) end
+    return emit("on_cancel", {})
+  end),
+}
+```
+
+The renderer may run repeatedly. It builds the tree and declares messages.
+The body advances only on an event. `reply(value)` creates a message with
+an opaque token. Kui keeps the answer in this wait, so a child can supply
+`ev.value` or `ev.op` without changing it. Each wait gets a new subtree
+key. A press that began on an earlier question cannot answer the next one.
+Kui ignores OS key repeats for launches and answers. A custom `on_event`
+can check `at.key_repeat` for the same distinction while accepting edits.
+A memo builder can call `reply` or reuse a message from the same wait. Kui keeps that answer
+while the recording is live. Include changing inputs in the memo dependencies.
+For custom modals use `initial_focus = true` to pick an entry control and
+preserve the launcher as the return target. Setting `key_focus = true` on
+a replacement explicitly overrides restoration under ADR 0003.
+`flow.wait(draw, ms, edit)` passes `(reply, change, ticket)` to the renderer.
+Wire the optional `change` message to a field's `on_change`. The synchronous
+`edit(ev)` callback can update the field without resuming the body.
+The wait returns the answer and event, or nil and the timer event on expiry. `flow.sleep(ms)` waits without drawing a prompt.
+Only one answer wins. Removing the placement or calling `flow.cancel()`
+closes the suspended body and its Lua `<close>` locals without an emit.
+
+For a repeatable action, pass a second function to `flow.component`.
+It receives `(props, start)` and returns a control wired to the start
+message. While busy, `start` is nil. The body receives props from launch.
+Give the placement a new key to retire a conversation when the underlying
+object changes. Reusing the same component and key across a layout
+retry keeps one-shot commands issued directly by that component, even
+if its props change. Use distinct keys when the switch should cancel them.
+
+Only one file picker and one paste request can be pending at a time.
+By default (`retry_priority = "settled"`), a stable owner keeps priority on a layout retry. Kui decides when the
+caller asks. It uses declarations that parents have already returned.
+For parents yet to draw, changed props or a change to the layout,
+focus or pending requests they observed makes the child's reservation
+uncertain. Forwarded children also depend on whether their receiver draws them. In these
+cases the first request in settled draw order wins. An uncontested
+request follows its returning owner.
+
+Use `retry_priority = "first"` to reserve a slot for the first accepted
+request through a layout retry. Choose separately for each operation.
+
+```lua
+local accepted = env.request_files { tag = "import", retry_priority = "first" }
+env.request_paste { retry_priority = "settled" }
+```
+
+The accepted request sets the rule. If its owner disappears, a
+`"first"` reservation expires without sending a command. Kui schedules
+another frame so a blocked caller can ask again. Kui never runs a child
+early to decide who wins.
+
+A rejected request stays rejected even if a later action removes the
+owner. For example, if moving focus should hide the previous requester,
+move focus before asking for the picker. Check the return value of
+`request_files` and try again on a later frame if needed.
+
+Give different components in alternative lazy branches
+distinct keys, too. Drawing another component at a flow's key closes the
+flow immediately, even if a layout retry brings it back. Simply omitting
+a component during the first pass of `build_settled` preserves its wait
+when the final layout restores it.
+Use only the flow waits in the body. Keep work between waits short and
+leave file or network operations to the host. A suspended stack lives
+only as long as its interpreter.
+
+A `flow.component` body returns one `emit(...)`, a dense list of emits,
+or nil. Use event prop names such as `on_done` or `onDone`. Kui checks
+the whole list before routing any part. With Kit,
+`require("kit.ask").action(run)` wraps that contract. It passes `props.input`
+to `run` and wraps a non-nil data result such as `{name = "Ada"}` in
+`emit("on_done", result)`. Returning nil finishes silently in both cases.
+
+The Lua binding owns the session for each window, placement and component.
+It reserves the `$flow` message envelope and `$kui.flow` timer ID on these
+placements. Script handlers still receive ordinary messages and unmounts.
+Errors in `on_unmount` reach the host error handler even in scripts without
+flows. Lua extensions loaded by an app inherit its error handler unless
+they install their own. In a normal headless CLI run, a cleanup error
+changes a successful exit to status 1. The CLI closes waits before `on_exit`.
+Failure to draw a prompt, including a failed child component, cancels the
+wait and reaches the host error handler. Its timeout cannot commit a result.
+A successful CLI watch reload closes the old app's flows and rebuilds the
+views. Declare `components` and `on_unmount` at the top level so every
+reload installs them. When the model survives a save, Kui skips `init()`.
+Under watch the app resolves component names at draw time, including
+placements from other extensions. A failed reload, including an invalid
+component declaration, restores the declarations and preserves pending
+waits. Extensions loaded into separate interpreters retain their own lifetimes.
+
 ## The test
 
 The [headless driver](testing.md#rust-apps) loads extensions too.

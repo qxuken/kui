@@ -155,6 +155,23 @@ pub fn emit_of(reply: &Value) -> Option<(&str, &Value)> {
     Some((prop, reply.get(EMIT_FIELDS).unwrap_or(&NULL_PARAMS)))
 }
 
+/// The slot owns its key. Providers see just the remaining props.
+#[doc(hidden)]
+pub fn provider_props(props: &Value) -> std::borrow::Cow<'_, Value> {
+    if let Value::Map(entries) = props
+        && entries.iter().any(|(k, _)| k == "key")
+    {
+        return std::borrow::Cow::Owned(Value::Map(
+            entries
+                .iter()
+                .filter(|(k, _)| k != "key")
+                .cloned()
+                .collect(),
+        ));
+    }
+    std::borrow::Cow::Borrowed(props)
+}
+
 /// Whether a component prop is an event prop: `on` and then an upper-case
 /// letter (`onSelect`) or an underscore (Lua's `on_select`).
 pub fn is_event_prop(name: &str) -> bool {
@@ -252,9 +269,11 @@ pub trait Fill {
     /// A frame starts in this window. Instance keys are local to its tree;
     /// a shared extension list must retain other windows' event routes.
     fn begin(&mut self, _window: WindowId) {}
-    /// After the host's view: place every `ns/root` the host did not, and
-    /// forget the instances this window's frame did not place.
+    /// After the host's view, place every `ns/root` the host did not.
     fn finish(&mut self, ui: &mut Ui<'_>);
+    /// After the final layout, forget instances this window no longer
+    /// places. A bounded layout retry can still bring a placement back.
+    fn presented(&mut self) {}
     /// Loads `ext` under `namespace`, mid-frame, and answers with the
     /// origin it got — what a guest that hosts guests of its own calls
     /// (`env.add_extension` in Lua). It joins the same list as everyone
@@ -303,6 +322,10 @@ pub trait Fill {
         let _ = (full_name, key, props, placer, slot);
         false
     }
+    /// Restore the input that requested this draw, including for a
+    /// component drawn inline by its own provider via `Ui::component_by`.
+    fn begin_fill(&mut self, _key: Key, _core: &mut crate::Core) {}
+
     /// The full names of the components contributed to the slot `slot`
     /// (ADR 0067), by `order` with ties in load order. The default has none.
     fn contributions(&self, slot: &str) -> Vec<String> {
@@ -335,6 +358,53 @@ pub trait Fill {
     }
 }
 
+/// A component table and its contributions validated together.
+pub struct Exports {
+    components: Vec<String>,
+    contributions: Vec<Contribution>,
+}
+
+impl Exports {
+    pub fn new(
+        name: &str,
+        components: Vec<String>,
+        contributions: Vec<Contribution>,
+    ) -> Result<Self, String> {
+        Self::validate(name, &components, &contributions)?;
+        Ok(Self {
+            components,
+            contributions,
+        })
+    }
+    fn validate(
+        name: &str,
+        components: &[String],
+        contributions: &[Contribution],
+    ) -> Result<(), String> {
+        if let Some(bad) = components
+            .iter()
+            .find(|s| s.is_empty() || s.contains(NAMESPACE_SEPARATOR))
+        {
+            return Err(format!(
+                "extension `{}` lists component {bad:?}: a name is one word without `{}` — the \
+                 host adds the namespace",
+                name, NAMESPACE_SEPARATOR
+            ));
+        }
+        validate_contributions(name, components, contributions)
+    }
+}
+
+/// Publish validated exports to a mounted extension at the next frame.
+#[derive(Clone, Default)]
+pub struct Reload(std::rc::Rc<std::cell::Cell<Option<Exports>>>);
+
+impl Reload {
+    pub fn replace(&self, exports: Exports) {
+        self.0.set(Some(exports));
+    }
+}
+
 /// One loaded extension: its namespace, itself, and the answers of its
 /// that are read while it is busy.
 struct Entry {
@@ -350,11 +420,10 @@ struct Entry {
     /// children of one of its instances. One deeper than the deepest
     /// nesting so far; each comes back after its fill.
     spares: Vec<Box<dyn Extension>>,
-    /// `Extension::name` and `Extension::components` as they answered at
-    /// load: read while `ext` is taken, and every binding reads its list
-    /// once, at load.
+    /// The last successful registration, readable while `ext` is taken.
     name: String,
     components: Vec<String>,
+    reload: Option<Reload>,
     /// The current list, initially from `Extension::contributions`.
     contributions: Vec<Contribution>,
     /// The generation its `root` was last placed in by someone: a root
@@ -387,11 +456,13 @@ pub struct Extensions {
     /// Instances an event reached since they were last placed: their
     /// extension may have changed what it would draw, so the next
     /// placement asks it rather than replaying.
-    heard: rustc_hash::FxHashSet<(WindowId, Key)>,
+    heard: rustc_hash::FxHashMap<(WindowId, Key), crate::input::DeferredInput>,
 }
 
 /// What [`Extensions::route`] needs of a placed instance after the frame.
 struct PlacedInstance {
+    owner: crate::runtime::Placement,
+    mounted_at: u32,
     provider: usize,
     name: Box<str>,
     /// The origin that placed it, and the instance the placer's own nodes
@@ -406,6 +477,10 @@ struct PlacedInstance {
 }
 
 impl PlacedInstance {
+    fn mount(&self) -> crate::runtime::Placement {
+        self.owner.mounted(self.mounted_at)
+    }
+
     /// Whether `props`' event props are exactly these, without building
     /// a list to compare: a frame that passes the same ones allocates
     /// nothing.
@@ -505,6 +580,18 @@ impl Extensions {
         self.insert(namespace.into(), ext).map(|_| ())
     }
 
+    /// Attach a provider whose exports can be replaced between builds.
+    pub fn push_reloadable_as(
+        &mut self,
+        namespace: &str,
+        ext: Box<dyn Extension>,
+    ) -> Result<Reload, String> {
+        let id = self.insert(namespace.to_owned(), ext)?;
+        let reload = Reload::default();
+        self.list[id.0 as usize - 1].reload = Some(reload.clone());
+        Ok(reload)
+    }
+
     fn validate_registration(
         &self,
         namespace: &str,
@@ -524,17 +611,7 @@ impl Extensions {
                 taken.name, name
             ));
         }
-        if let Some(bad) = components
-            .iter()
-            .find(|s| s.is_empty() || s.contains(NAMESPACE_SEPARATOR))
-        {
-            return Err(format!(
-                "extension `{}` lists component {bad:?}: a name is one word without `{}` — the \
-                 host adds the namespace",
-                name, NAMESPACE_SEPARATOR
-            ));
-        }
-        validate_contributions(name, components, contributions)
+        Exports::validate(name, components, contributions)
     }
 
     /// `push_as` answering with the origin the extension got, which is
@@ -553,15 +630,14 @@ impl Extensions {
         )?;
         let origin = OriginId(self.list.len() as u16 + 1);
         let mut ext = ext;
-        let spares = if ext.components().is_empty() {
-            Vec::new()
-        } else {
-            ext.reentry().into_iter().collect()
-        };
+        // A root-only script can gain local components on a watch reload.
+        // Its normal handle is busy when it replaces a child during a fill.
+        let spares = ext.reentry().into_iter().collect();
         self.list.push(Entry {
             namespace,
             name: ext.name().to_owned(),
             components: ext.components().to_vec(),
+            reload: None,
             contributions: ext.contributions().to_vec(),
             ext: Some(ext),
             spares,
@@ -694,11 +770,17 @@ impl Extensions {
         // below would only queue them up to say so. This is every host
         // that loaded nothing, so it is the common case.
         if self.list.is_empty() {
-            events.into_iter().for_each(to_host);
+            events
+                .into_iter()
+                .filter(UiEvent::deliverable)
+                .for_each(to_host);
             return;
         }
-        let mut queue: std::collections::VecDeque<(OriginId, usize, UiEvent)> =
-            events.into_iter().map(|ev| (ev.origin, 0, ev)).collect();
+        let mut queue: std::collections::VecDeque<(OriginId, usize, UiEvent)> = events
+            .into_iter()
+            .filter(UiEvent::deliverable)
+            .map(|ev| (ev.origin, 0, ev))
+            .collect();
         while let Some((to, depth, ev)) = queue.pop_front() {
             if to == OriginId::HOST {
                 to_host(ev);
@@ -714,7 +796,10 @@ impl Extensions {
             if let Some(inst) = ev.instance
                 && self.instances.contains_key(&(ev.window, inst))
             {
-                self.heard.insert((ev.window, inst));
+                self.heard
+                    .entry((ev.window, inst))
+                    .or_default()
+                    .include(&ev);
             }
             for payload in replies {
                 // A component's event (ADR 0060): the host's own message
@@ -735,6 +820,9 @@ impl Extensions {
                         UiEvent::component(rec.placer, inst, message, field, fields.clone());
                     out.window = ev.window;
                     out.instance = rec.slot;
+                    out.input_frame = ev.input_frame;
+                    out.input_scope = ev.outer_input_scope();
+                    out.key_repeat = ev.key_repeat;
                     // Who raised it: what tells a slot's contributors
                     // apart, since each raises the host's one message.
                     out.from = self.namespace_of(ev.origin).map(str::to_owned);
@@ -755,7 +843,7 @@ impl Extensions {
 
     /// Only the roots drawn into this window's retained tree can validate it.
     pub fn roots_unchanged_for(&self, window: WindowId) -> bool {
-        if self.heard.iter().any(|(w, _)| *w == window) {
+        if self.heard.keys().any(|(w, _)| *w == window) {
             return false;
         }
         self.roots.get(&window).is_some_and(|snapshot| {
@@ -777,7 +865,7 @@ impl Extensions {
                 ext.unmount(window, None);
             }
         }
-        self.heard.retain(|(w, _)| *w != window);
+        self.heard.retain(|(w, _), _| *w != window);
     }
 
     fn retire_instances(&mut self, window: WindowId, keep: Option<u32>) {
@@ -898,6 +986,15 @@ impl TryFrom<Vec<Box<dyn Extension>>> for Extensions {
 impl Fill for Extensions {
     fn begin(&mut self, window: WindowId) {
         self.window = window;
+        for entry in &mut self.list {
+            if let Some(exports) = entry.reload.as_ref().and_then(|r| r.0.take()) {
+                entry.components = exports.components;
+                entry.contributions = exports.contributions;
+                for snapshot in self.roots.values_mut() {
+                    snapshot.contributions_current = false;
+                }
+            }
+        }
         let snapshot = self.roots.entry(window).or_default();
         snapshot.revisions.clear();
         // A plugin loaded mid-frame may contribute to a slot the host
@@ -910,7 +1007,6 @@ impl Fill for Extensions {
         // The instances this frame placed are the ones whose events can
         // still arrive; the rest are gone (ADR 0060).
         let generation = self.generation;
-        let window = self.window;
         // `heard` is pruned at the end, not here: the roots drawn below
         // place their instances after this point, and an instance a root
         // places (every instance of a runner app, whose view is its
@@ -942,13 +1038,24 @@ impl Fill for Extensions {
             }
             i += 1;
         }
-        // After the roots, which record their instances under this one.
-        self.retire_instances(window, Some(generation));
-        if !self.heard.is_empty() {
-            let instances = &self.instances;
-            self.heard.retain(|k| instances.contains_key(k));
+        // A child can remove itself through an emit. Its closing
+        // gesture still matters when focus returns to a surviving node.
+        for (&(window, key), input) in &self.heard {
+            if window == self.window
+                && let Some(record) = self.instances.get(&(window, key))
+                && record.generation != generation
+            {
+                ui.core().remember_removed_input(record.mount(), input);
+            }
         }
         self.generation = generation.wrapping_add(1);
+    }
+
+    fn presented(&mut self) {
+        self.retire_instances(self.window, Some(self.generation.wrapping_sub(1)));
+        // Both evaluations of a bounded build have the same cause.
+        // Other windows have yet to draw their own responses.
+        self.heard.retain(|(w, _), _| *w != self.window);
     }
 
     fn add(&mut self, namespace: &str, ext: Box<dyn Extension>) -> Result<OriginId, String> {
@@ -989,10 +1096,15 @@ impl Fill for Extensions {
     ) -> bool {
         let generation = self.generation;
         let address = (self.window, key);
-        let heard = !self.heard.is_empty() && self.heard.remove(&address);
+        let heard = !self.heard.is_empty() && self.heard.contains_key(&address);
+        let (ns, name) = split_name(full_name);
+        let parent = slot
+            .and_then(|k| self.instances.get(&(self.window, k)))
+            .map(PlacedInstance::mount);
+        let owner = crate::runtime::Placement::new(key, ns, name, parent);
         let mut replaced = false;
         if let Some(rec) = self.instances.get_mut(&address) {
-            if rec.name.as_ref() == full_name {
+            if rec.owner == owner && rec.name.as_ref() == full_name {
                 if !rec.same_events(props) {
                     rec.events = PlacedInstance::events_of(props);
                 }
@@ -1003,17 +1115,22 @@ impl Fill for Extensions {
             }
             // A key identifies a position. A different component at that
             // position must start fresh, even with exactly the same props.
-            if let Some(ext) = self.list[rec.provider].ext.as_mut() {
+            // A component may replace its own child while the main
+            // handle is drawing. Its spare shares the same owner state.
+            let provider = &mut self.list[rec.provider];
+            if let Some(ext) = provider.ext.as_mut().or_else(|| provider.spares.last_mut()) {
                 ext.unmount(self.window, Some(key));
             }
             self.instances.remove(&address);
+            self.heard.remove(&address);
             replaced = true;
         }
-        let (ns, _) = split_name(full_name);
         if let Some(provider) = self.list.iter().position(|e| e.namespace == ns) {
             self.instances.insert(
                 address,
                 PlacedInstance {
+                    owner,
+                    mounted_at: generation,
                     provider,
                     name: full_name.into(),
                     placer,
@@ -1024,6 +1141,15 @@ impl Fill for Extensions {
             );
         }
         heard || replaced
+    }
+
+    fn begin_fill(&mut self, key: Key, core: &mut crate::Core) {
+        if let Some(record) = self.instances.get(&(self.window, key)) {
+            core.bind_mount(record.mount());
+        }
+        if let Some(input) = self.heard.get(&(self.window, key)) {
+            core.set_fill_input(input.clone());
+        }
     }
 
     fn slot_contributors(&self, slot: &str) -> usize {
@@ -1070,6 +1196,9 @@ impl<F: Fill + ?Sized> Fill for &mut F {
     fn finish(&mut self, ui: &mut Ui<'_>) {
         F::finish(&mut **self, ui);
     }
+    fn presented(&mut self) {
+        F::presented(&mut **self);
+    }
     fn add(&mut self, namespace: &str, ext: Box<dyn Extension>) -> Result<OriginId, String> {
         F::add(&mut **self, namespace, ext)
     }
@@ -1092,6 +1221,9 @@ impl<F: Fill + ?Sized> Fill for &mut F {
         slot: Option<Key>,
     ) -> bool {
         F::placed(&mut **self, full_name, key, props, placer, slot)
+    }
+    fn begin_fill(&mut self, key: Key, core: &mut crate::Core) {
+        F::begin_fill(&mut **self, key, core);
     }
     fn contributions(&self, slot: &str) -> Vec<String> {
         F::contributions(&**self, slot)
@@ -1124,6 +1256,9 @@ impl<F: Fill + ?Sized> Fill for Box<F> {
     fn finish(&mut self, ui: &mut Ui<'_>) {
         F::finish(&mut **self, ui);
     }
+    fn presented(&mut self) {
+        F::presented(&mut **self);
+    }
     fn add(&mut self, namespace: &str, ext: Box<dyn Extension>) -> Result<OriginId, String> {
         F::add(&mut **self, namespace, ext)
     }
@@ -1146,6 +1281,9 @@ impl<F: Fill + ?Sized> Fill for Box<F> {
         slot: Option<Key>,
     ) -> bool {
         F::placed(&mut **self, full_name, key, props, placer, slot)
+    }
+    fn begin_fill(&mut self, key: Key, core: &mut crate::Core) {
+        F::begin_fill(&mut **self, key, core);
     }
     fn contributions(&self, slot: &str) -> Vec<String> {
         F::contributions(&**self, slot)

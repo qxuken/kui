@@ -249,7 +249,7 @@ pub use runtime::perf;
 pub use runtime::perf::{LoopNote, SpanId};
 pub use runtime::{
     Content, Core, Extension, FillAnswer, MenuPopupAnswer, MenuPopupSubmenu, Owed, PaintAudit,
-    PaintEscape, SvgOpts, SvgSource,
+    PaintEscape, RetryPriority, SvgOpts, SvgSource,
 };
 pub use runtime::{SvgAssetRequest, SvgFileResolver, SvgFileUpdate, SvgStamp};
 pub use scroll::{MAX_UNDECLARED_SCROLLS, ScrollGeometry, WheelFeel};

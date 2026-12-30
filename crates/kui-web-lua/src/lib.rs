@@ -28,7 +28,10 @@ impl App for AppModel {
         TASKS.with(|t| t.get().unwrap().0.before_frame());
     }
     fn view(&mut self, ui: &mut Ui<'_>) {
-        TASKS.with(|t| kit::seed(ui, t.get().unwrap().1));
+        TASKS.with(|t| {
+            let (tasks, origin) = t.get().unwrap();
+            tasks.view(ui, *origin);
+        });
     }
 }
 
@@ -101,7 +104,7 @@ fn load() -> Result<(), Box<dyn std::error::Error>> {
         }
         app::install_web(lua, name, id, version)
     })?;
-    let frames = app::FrameTasks::new(&app)?;
+
     let mut extensions = Extensions::new();
     let kit = kit::extension()?;
     kui_lua::set_script_dir(kit.lua(), root)?;
@@ -109,7 +112,7 @@ fn load() -> Result<(), Box<dyn std::error::Error>> {
         playground::install(kit.lua())?;
     }
     let origin = extensions.add(kit::NAMESPACE, Box::new(kit))?;
-    extensions.push_as("app", Box::new(app))?;
+    let frames = app::FrameTasks::mount(app, &mut extensions)?;
     TASKS.with(|tasks| {
         tasks
             .set((frames, origin))

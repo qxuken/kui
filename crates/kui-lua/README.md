@@ -72,6 +72,13 @@ end
 
 `on_event(ev)` hears the message the node declared — `{ kind = "toggle", index = 1 }` here — with the event's data in one field named for the event (a drag's under `drag`, an edit's text under `change`), and the envelope beside it: `ev.event` (what happened: `"click"`, `"drag"`, `"change"`, …), `ev.node_key`, `ev.window`, `ev.instance` and `ev.component`. A message's own field of one of those names keeps its value there, so the envelope also comes whole as the second argument, `on_event(ev, at)`: `at.event`, `at.node_key`, `at.window`, and `at.instance`, `at.component` and `at.from` where they apply.
 
+For a placed component that waits for an answer, `require("kui.flow")` provides
+`component`, `wait`, `sleep` and `cancel`. Kui dispatches the placement's private
+messages and closes suspended bodies on removal. A host that replaces code
+in place can call `kui_lua::reset_flows(lua)` after committing the reload
+and `Core::invalidate_views()` before each window's next frame. Keep the
+`kui/flow.lua` and `kui/flow.d.tl` declarations beside the main type files.
+
 The crate docs list everything a script gets: the builders, the `env` facts and functions, the `inst` argument, the props shapes, `kui_lua::luals_meta()` for editor completion, and `kui_lua::teal_decls()` for a script written in [Teal](https://teal-language.org), typed Lua, checked by `tl check` and compiled by `tl gen` to the Lua this crate loads. Both files are also in the repository, under [`packages/lua`](https://github.com/qxuken/kui/tree/main/packages/lua), to copy.
 
 ## Drawing on a canvas

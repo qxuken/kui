@@ -244,6 +244,38 @@ global type kui = record
   -- A key a call takes: the integer an event carried, or the label a `key` prop declared.
   type KeyRef = integer | string
 
+  enum FileDialogMode
+    "open"
+    "save"
+    "folder"
+  end
+
+  enum RetryPriority
+    "first"
+    "settled"
+  end
+
+  record PasteOptions
+    retry_priority: RetryPriority
+  end
+
+  record FileFilter
+    name: string
+    extensions: {string}
+  end
+
+  record FileOptions
+    retry_priority: RetryPriority
+    mode: FileDialogMode
+    multiple: boolean
+    title: string
+    filters: {FileFilter}
+    directory: string
+    file_name: string
+    fileName: string
+    tag: any
+  end
+
   -- Every prop a node table may carry; its children at 1, 2, ….
   interface Props is {Node | string}
     -- Horizontal size: px | "fit" | "grow" | "N%" | a size expression — `"clamp(400px, 80%, 1000px)"`, `"min(720px, 100%)"`, `"max(50%, 300)"`, nested — which layout resolves against the parent's content box, the box a percentage takes its cut of (backlog F109). An expression with no percentage in it is a length; a calc does not ease under `transition`. A percentage or an expression gives, with the fit children, when its parent overflows — two `"50%"` children and a gap fit their row (backlog F110) — where a px size keeps its own. A row holding one gives as CSS's flex items do: every child that can give gives in proportion to its size, and stops at its content — the widest thing in it that cannot wrap, a label's longest word — unless `minWidth` says otherwise (backlog RG92). The process keeps 65 536 distinct expressions and never lets one go: past that a new one leaves its prop at its default, with a `size-expressions-full` warning, so declare one per layout — a px size for the part that moves each frame, a splitter's drag — not one per frame (backlog RG93).
@@ -955,6 +987,7 @@ global type kui = record
 
   -- `on_event`'s second argument: the envelope alone, whatever fields the message has.
   record Envelope
+    key_repeat: boolean
     event: EventKind
     node_key: integer
     window: integer
@@ -1765,11 +1798,11 @@ global type kui = record
     -- Posts files for the clipboard, which the host writes as the platform's file list — CF_HDROP, file URLs, text/uri-list — so they paste into a file manager or a mail as the files: "Copy file" (backlog F247).
     set_clipboard_files: function(paths: {string}): boolean
     -- A key sink's own Ctrl-V: the clipboard comes back as a commit, marked `concealed` / `transient` when the pasteboard said so (backlog F84). One ask at a time — a second while one is unanswered is dropped.
-    request_paste: function()
+    request_paste: function(opts?: PasteOptions)
     -- Whether a paste asked for is still unanswered (backlog AR34).
     awaiting_paste: function(): boolean
     -- Asks for the platform's Open, Save or folder dialog; the answer is a `files` event to whoever asked. One at a time — a second while one is out is dropped (backlog C51).
-    request_files: function(opts?: any): boolean
+    request_files: function(opts?: FileOptions): boolean
     -- Whether a file dialog asked for is still unanswered.
     awaiting_files: function(): boolean
     -- Opens a context menu on a node at a point.

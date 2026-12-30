@@ -770,6 +770,10 @@ impl DynShell<'_> {
         let cmds = self.panes[i].core.take_window_commands();
         #[cfg(target_os = "macos")]
         {
+            // A new pane may reuse both the logical ID and the revision.
+            if matches!(self.applied_menu_bar, Some(AppliedBar::Declared(w, _)) if w == id) {
+                self.applied_menu_bar = None;
+            }
             macos_text_input::detach(&self.panes[i].window);
             macos_drop::detach(&self.panes[i].window);
             macos_key::release(&self.panes[i].window);

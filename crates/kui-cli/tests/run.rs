@@ -1228,6 +1228,486 @@ fn watch_reloads_the_app_and_keeps_its_model() {
 }
 
 #[test]
+fn watch_retains_a_wait_on_rollback_and_restarts_it_after_a_successful_reload() {
+    let dir = app(
+        "watch-flow",
+        &[(
+            "main.lua",
+            r#"
+local flow = require("kui.flow")
+model = { closed = 0 }
+function view() return row { component("app/job", { key = "stable" }) } end
+components = { job = flow.component(function()
+  local guard <close> = setmetatable({}, { __close = function()
+    model.closed = model.closed + 1
+  end })
+  flow.sleep(850)
+  assert(model.closed == 0 and components.job and on_unmount)
+  print("survived rollback")
+  -- Save after the child is already asleep, with unchanged props and no pending reply.
+  kui.timer.after(450, function()
+    kui.fs.write("main.lua", [=[
+      local flow = require("kui.flow")
+      function view() return row { component("app/job", { key = "stable" }) } end
+      components = { job = flow.component(function()
+        assert(model.closed == 1)
+        flow.sleep(30)
+        print("new flow resumed")
+        kui.exit(0)
+      end) }
+    ]=])
+  end)
+  flow.sleep(10000)
+end) }
+function on_unmount() end
+kui.timer.after(300, function() kui.fs.write("main.lua", "error('broken save')") end)
+"#,
+        )],
+    );
+    let o = kui(&dir, &["run", "--headless", "--watch"], 20);
+    let s = out(&o);
+    assert!(
+        o.status.success()
+            && s.contains("broken save")
+            && s.contains("survived rollback")
+            && s.contains("new flow resumed"),
+        "{s}"
+    );
+}
+
+#[test]
+fn watch_checks_component_declarations_before_discarding_a_wait() {
+    for (decl, diagnostic) in [
+        ("components={job=1}", "components.job"),
+        ("function init() components={job=1} end", "components.job"),
+        (
+            "components={function() return row{} end}",
+            "component names must be strings",
+        ),
+        (
+            "components={['']=function() return row{} end}",
+            "component names must not be empty",
+        ),
+        (
+            "components={['app/job']=function() return row{} end}",
+            "component names must not contain `/`",
+        ),
+    ] {
+        let dir = app(
+            "watch-invalid-components",
+            &[(
+                "main.lua",
+                r#"
+local flow=require("kui.flow")
+function view() return row {component("app/job",{key="stable"})} end
+components={job=flow.component(function()
+  local guard <close> = setmetatable({},{__close=function() print("closed") end})
+  kui.timer.after(50,function()
+    kui.fs.write("main.lua",[=[
+      DECLARATION
+      function view() return row {component("app/job",{key="stable"})} end
+      kui.timer.after(500,function() print("broken script ran") kui.exit(7) end)
+    ]=])
+  end)
+  flow.sleep(800)
+  print("original resumed")
+  kui.exit(0)
+end)}
+"#
+                .replace("DECLARATION", decl)
+                .as_str(),
+            )],
+        );
+        let o = kui(&dir, &["run", "--headless", "--watch"], 20);
+        let s = out(&o);
+        assert!(
+            o.status.success()
+                && s.contains(diagnostic)
+                && s.contains("original resumed")
+                && !s.contains("broken script ran"),
+            "{decl}: {s}"
+        );
+    }
+}
+
+const JOB_CONSUMER: &str = r#"
+components={box=function() return row {component("app/job",{key="stable"})} end}
+"#;
+
+#[test]
+fn init_exports_a_flow_to_another_extension_with_or_without_watch() {
+    let dir = app(
+        "init-export",
+        &[
+            (
+                "main.lua",
+                r#"
+local flow = require("kui.flow")
+function init()
+  components = {job=flow.component(function()
+    print("job started")
+    kui.exit(0)
+  end)}
+  kui.timer.after(1200, function() kui.exit(7) end)
+  return {}
+end
+function view(env)
+  assert(env.add_extension("child",kui.dir.."/child"))
+  return row {component("child/box",{})}
+end
+"#,
+            ),
+            ("child/init.lua", JOB_CONSUMER),
+        ],
+    );
+    for args in [
+        &["run", "--headless"][..],
+        &["run", "--headless", "--watch"],
+    ] {
+        let o = kui(&dir, args, 20);
+        let s = out(&o);
+        assert!(
+            o.status.success() && s.contains("job started") && !s.contains("unknown-component"),
+            "{args:?}: {s}"
+        );
+    }
+}
+
+#[test]
+fn watch_validates_contributions_against_the_declared_exports() {
+    let dir = app(
+        "watch-exports",
+        &[(
+            "main.lua",
+            r#"
+components={valid=function() return row{} end}
+contributes={["app.tools"]="not_exported"}
+function view(env)
+  print("registered",env.slot_contributors("app.tools"))
+  kui.exit(0)
+  return row{}
+end
+"#,
+        )],
+    );
+    for args in [
+        &["run", "--headless"][..],
+        &["run", "--headless", "--watch"],
+    ] {
+        let o = kui(&dir, args, 20);
+        let s = out(&o);
+        assert!(
+            !o.status.success()
+                && s.contains("a component it does not provide")
+                && !s.contains("registered\t"),
+            "{args:?}: {s}"
+        );
+    }
+}
+
+#[test]
+fn watch_replaces_contributions_with_their_exports_and_rolls_back_invalid_saves() {
+    let dir = app(
+        "watch-contributions",
+        &[(
+            "main.lua",
+            r#"
+local flow=require("kui.flow")
+components={old=flow.component(function()
+  local guard <close> = setmetatable({},{__close=function() print("closed prior flow") end})
+  print("started prior flow")
+  flow.sleep(800)
+  print("survived invalid contribution")
+  kui.fs.write("main.lua",[=[
+    components={new=function() print("new rendered") return text("new") end}
+    contributes={["app.tools"]="new"}
+    function view(env)
+      assert(env.slot_contributors("app.tools")==1)
+      return row{slot("app.tools",{})}
+    end
+    kui.timer.after(250,function() kui.exit(0) end)
+  ]=])
+  flow.sleep(10000)
+end)}
+contributes={["app.tools"]="old"}
+function view() return row{slot("app.tools",{})} end
+kui.timer.after(250,function()
+  kui.fs.write("main.lua",[=[
+    components={new=function() return text("new") end}
+    contributes={["app.tools"]="not_exported"}
+    function view() print("invalid script committed") return row{} end
+  ]=])
+end)
+kui.timer.after(5000,function() kui.exit(7) end)
+"#,
+        )],
+    );
+    let o = kui(&dir, &["run", "--headless", "--watch"], 20);
+    let s = out(&o);
+    assert!(
+        o.status.success()
+            && s.contains("a component it does not provide")
+            && s.contains("survived invalid contribution")
+            && s.matches("started prior flow").count() == 1
+            && s.matches("closed prior flow").count() == 1
+            && s.contains("new rendered")
+            && !s.contains("invalid script committed")
+            && !s.contains("script defines no components.old"),
+        "{s}"
+    );
+}
+
+#[test]
+fn watch_exposes_a_new_flow_to_another_extension() {
+    let dir = app(
+        "watch-export",
+        &[
+            (
+                "main.lua",
+                r#"
+function view() return text("before") end
+kui.timer.after(300, function()
+  kui.fs.write("main.lua",[=[
+    local flow = require("kui.flow")
+    components = {job=flow.component(function()
+      print("new job started")
+      kui.exit(0)
+    end)}
+    function view(env)
+      assert(env.add_extension("child",kui.dir.."/child"))
+      return row {component("child/box",{})}
+    end
+    kui.timer.after(1200, function() kui.exit(7) end)
+  ]=])
+end)
+"#,
+            ),
+            ("child/init.lua", JOB_CONSUMER),
+        ],
+    );
+    let o = kui(&dir, &["run", "--headless", "--watch"], 20);
+    let s = out(&o);
+    assert!(
+        o.status.success() && s.contains("new job started") && !s.contains("unknown-component"),
+        "{s}"
+    );
+}
+
+#[test]
+fn watch_does_not_restart_a_deleted_declaration() {
+    let dir = app(
+        "watch-delete",
+        &[(
+            "main.lua",
+            r#"
+local flow = require("kui.flow")
+function view() return row { component("app/job", {key="stable"}) } end
+function on_unmount() print("obsolete unmount") end
+components = {job=flow.component(function()
+  local guard <close> = setmetatable({}, {__close=function() print("retired") end})
+  print("started")
+  flow.sleep(5000)
+end)}
+kui.timer.after(300, function()
+  kui.fs.write("main.lua", [=[
+    function view() return row { component("app/job", {key="stable"}) } end
+    kui.timer.after(500, function()
+      print("new script")
+      kui.exit((components or on_unmount) and 3 or 0)
+    end)
+  ]=])
+end)
+"#,
+        )],
+    );
+    let o = kui(&dir, &["run", "--headless", "--watch"], 20);
+    let s = out(&o);
+    assert!(
+        o.status.success() && s.contains("new script") && !s.contains("obsolete unmount"),
+        "{s}"
+    );
+    assert_eq!(s.matches("started").count(), 1, "{s}");
+    assert_eq!(s.matches("retired").count(), 1, "{s}");
+}
+
+#[test]
+fn watch_releases_a_flow_added_after_startup_before_replacement() {
+    let dir = app(
+        "watch-add",
+        &[(
+            "main.lua",
+            r#"
+function view() return text("original") end
+kui.timer.after(500,function() kui.fs.write("main.lua", [=[
+  local flow=require("kui.flow")
+  local stage="waiting"
+  local closed=0
+  components={
+    waiting=flow.component(function()
+      local guard <close> = setmetatable({}, {__close=function() closed=closed+1 print("guard closed") end})
+      print("flow started")
+      kui.timer.after(250,function() stage="plain" end)
+      flow.sleep(5000)
+    end),
+    plain=function()
+      print("replacement drew",closed)
+      kui.exit(closed==1 and 0 or 4)
+      return text("replacement")
+    end
+  }
+  function view() return row { component("app/"..stage, {key="stable"}) } end
+  kui.timer.after(1900,function() print("no replacement") kui.exit(9) end)
+]=]) end)
+"#,
+        )],
+    );
+    let o = kui(&dir, &["run", "--headless", "--watch"], 20);
+    let s = out(&o);
+    assert!(
+        o.status.success() && s.contains("guard closed") && s.contains("flow started"),
+        "{s}"
+    );
+}
+
+#[test]
+fn watch_cancels_the_timer_when_a_flow_becomes_an_ordinary_component() {
+    let dir = app(
+        "watch-stale",
+        &[(
+            "main.lua",
+            r#"
+local flow = require("kui.flow")
+function view() return row{component("app/job",{key="same"})} end
+components={job=flow.component(function()
+  local guard <close> = setmetatable({},{__close=function() print("closed") end})
+  print("old job started")
+  flow.sleep(900)
+end)}
+kui.timer.after(300, function()
+kui.fs.write("main.lua", [=[
+function view() return row{component("app/job",{key="same"})} end
+components={job=function() return row{} end}
+function on_event(ev,at) if ev["$flow"] then print("stale",ev["$flow"].op,at.event,at.component) kui.exit(2) end end
+kui.timer.after(1200,function() print("ok") kui.exit(0) end)
+]=])
+end)
+kui.timer.after(2500,function() print("timeout") kui.exit(3) end)
+
+"#,
+        )],
+    );
+    let o = kui(&dir, &["run", "--headless", "--watch"], 20);
+    let s = out(&o);
+    assert!(
+        o.status.success()
+            && s.contains("old job started")
+            && s.contains("closed")
+            && !s.contains("stale"),
+        "{s}"
+    );
+}
+
+#[test]
+fn headless_shutdown_retires_the_same_root_and_its_child_before_exit() {
+    let dir = app(
+        "headless-guard",
+        &[(
+            "main.lua",
+            r#"
+local flow = require("kui.flow")
+local root, exiting, closed, unmounted = nil, false, 0, false
+function view(env,inst)
+  root = root or inst.key
+  if root ~= inst.key then print("root changed") end
+  return row {component("app/job",{key="same"})}
+end
+components = {job=flow.component(function()
+  local guard <close> = setmetatable({}, {__close=function()
+    if exiting then closed=closed+1 end
+    error("closing on shutdown")
+  end})
+  kui.timer.after(50, function() exiting=true kui.exit(0) end)
+  flow.sleep(10000)
+end)}
+function on_unmount(w,k)
+  if not exiting then print("early unmount") end
+  if not k then unmounted=true end
+end
+function on_exit() if closed==1 and unmounted then print("clean exit order") end end
+"#,
+        )],
+    );
+    let o = kui(&dir, &["run", "--headless"], 20);
+    let s = out(&o);
+    assert_eq!(o.status.code(), Some(1), "{s}");
+    assert!(
+        s.contains("clean exit order")
+            && s.contains("closing on shutdown")
+            && !s.contains("early unmount")
+            && !s.contains("root changed"),
+        "{s}"
+    );
+}
+
+#[test]
+fn child_extension_cleanup_errors_reach_the_host() {
+    let dir = app(
+        "child-guard",
+        &[
+            (
+                "main.lua",
+                r#"
+function view(env)
+  assert(env.add_extension("child",kui.dir.."/child"))
+  return row{component("child/job",{key="same"})}
+end
+kui.timer.after(1200,function() kui.exit(0) end)
+"#,
+            ),
+            (
+                "child/init.lua",
+                r#"
+local flow = require("kui.flow")
+components={job=flow.component(function()
+  local guard <close> = setmetatable({},{__close=function() error("child guard failed") end})
+  flow.sleep(10000)
+end)}
+function on_unmount(w,k) if k then error("child hook failed") end end
+"#,
+            ),
+        ],
+    );
+    let o = kui(&dir, &["run", "--headless"], 20);
+    let s = out(&o);
+    assert_eq!(o.status.code(), Some(1), "{s}");
+    assert!(
+        s.contains("child guard failed") && s.contains("child hook failed"),
+        "{s}"
+    );
+}
+
+#[test]
+fn ordinary_unmount_errors_reach_the_host_without_loading_flows() {
+    let dir = app(
+        "ordinary-unmount",
+        &[(
+            "main.lua",
+            r#"
+function view() return row { component("app/control",{}) } end
+components = { control=function()
+  kui.exit(0)
+  return row{}
+end }
+function on_unmount(w,k) if k then error("ordinary unmount") end end
+"#,
+        )],
+    );
+    let o = kui(&dir, &["run", "--headless"], 20);
+    assert_eq!(o.status.code(), Some(1), "{}", out(&o));
+    assert!(out(&o).contains("ordinary unmount"), "{}", out(&o));
+}
+
+#[test]
 fn watch_keeps_running_past_a_broken_save_and_takes_the_fix() {
     let dir = app("broken", &[("main.lua", "this is not lua (\n")]);
     let fixer = {
@@ -2340,14 +2820,17 @@ fn the_kit_app_places_every_component() {
 
 /// Runs a Kit sample's own headless test (addons/kit/samples/<name>/test),
 /// in place: each writes only to the temp folder and serves on a free port.
-fn kit_sample(name: &str) {
+fn kit_sample(name: &str, cases: usize) {
     let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../../addons/kit/samples")
         .join(name);
     let (_refused, url) = refused_http();
     let mut cmd = Command::new(KUI);
     let artifacts = tempfile::tempdir().unwrap();
-    cmd.arg("test")
+    // Several scenarios share one file deadline. Scale it with the outer
+    // process deadline on slower test hosts.
+    cmd.args(["test", "--timeout"])
+        .arg(scaled_timeout(30).as_millis().to_string())
         .arg("--output")
         .arg(artifacts.path())
         .current_dir(&dir)
@@ -2355,7 +2838,7 @@ fn kit_sample(name: &str) {
     let o = run_kui(cmd, 60);
     let s = out(&o);
     assert!(
-        o.status.success() && s.contains("1 passed, 0 failed"),
+        o.status.success() && s.contains(&format!("{cases} passed, 0 failed")),
         "{name}:\n{s}"
     );
     assert!(!s.contains("warning"), "{name}:\n{s}");
@@ -2381,23 +2864,34 @@ fn the_books_task_list_passes_its_own_test() {
 }
 
 #[test]
+fn sample_explicit_driver_rejects_stale_replies_and_validates_pages() {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../addons/kit/samples/workflows");
+    let output = kui(&dir, &["run", "check.lua", "--headless"], 20);
+    let text = out(&output);
+    assert!(
+        output.status.success() && text.contains("Workflow checks passed"),
+        "{text}"
+    );
+}
+
+#[test]
 fn the_relay_sample_sends_real_requests_to_its_mock_api() {
-    kit_sample("relay");
+    kit_sample("relay", 1);
 }
 
 #[test]
 fn the_watchtower_sample_runs_its_teal_dashboard() {
-    kit_sample("watchtower");
+    kit_sample("watchtower", 1);
 }
 
 #[test]
 fn the_field_notes_sample_keeps_its_notes_in_sqlite() {
-    kit_sample("field-notes");
+    kit_sample("field-notes", 5);
 }
 
 #[test]
 fn the_preferences_sample_validates_saves_and_reads_back() {
-    kit_sample("preferences");
+    kit_sample("preferences", 17);
 }
 
 #[test]
@@ -2419,6 +2913,10 @@ fn types_writes_what_editors_read() {
         ".kui/types/kui.lua",
         ".kui/types/kui_runner.lua",
         ".kui/types/kit/ui.lua",
+        ".kui/types/kit/ask.lua",
+        ".kui/types/kit/ask.d.tl",
+        ".kui/types/kui/flow.lua",
+        ".kui/types/kui/flow.d.tl",
         ".luarc.json",
         "tlconfig.lua",
     ] {

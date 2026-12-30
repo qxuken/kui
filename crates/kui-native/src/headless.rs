@@ -793,6 +793,7 @@ impl DynHeadless<'_> {
                     a.escapes.len()
                 );
             }
+            self.extensions.forget_window(WindowId::MAIN);
             self.app.teardown();
             let _ = self.core.perf_flush();
         }

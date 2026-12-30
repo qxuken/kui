@@ -12,18 +12,38 @@
 use super::*;
 use crate::rules::{Base, Facts, Platform, RulesSpec, field, state};
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) struct RetrySite {
+    pub owner: Option<Placement>,
+    pub(super) path: Key,
+    pub memo: Option<Key>,
+    enclosing: Option<Key>,
+}
+
+impl RetrySite {
+    // A memo replay carries the original builder's commands. A fresh
+    // builder on a different lazy path owns a different set of commands,
+    // even when both alternatives chose the same memo key.
+    pub(super) fn resumes(self, prior: Self) -> bool {
+        self.owner == prior.owner
+            && self.path == prior.path
+            && (self.enclosing.is_none() || self.enclosing == prior.enclosing)
+    }
+}
+
 /// What one node matched, kept by key across frames: each window and
 /// own-size range's last answer (for the band), the entries it matched,
 /// and the frame it was last seen.
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct RuleMemo {
+    owner: Option<Placement>,
     win_w: u64,
     win_h: u64,
     held_w: u64,
     held_h: u64,
     static_ok: u64,
     /// The own-size and window entries matched, as `query` reported them.
-    reported: u64,
+    reported: Report<u64>,
     /// Every entry matched.
     matched: u64,
     seen: u64,
@@ -34,10 +54,12 @@ pub(crate) struct RuleMemo {
 /// whether it built `render`.
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct LazyMemo {
+    pub(super) owner: Option<Placement>,
     pub room: Size,
     pub parent: Size,
     pub held: u8,
     pub decided: bool,
+    reported: Report<bool>,
     pub seen: u64,
 }
 
@@ -135,7 +157,7 @@ impl Core {
             || self.interaction.is_hovered(key)
             || self.hover_chain.contains(&key)
             || group.is_some_and(|g| self.interaction.is_group_hovered(g));
-        let focused = self.focus == Some(key);
+        let focused = self.key_focus() == Some(key);
         let mut s = 0;
         if hovered {
             s |= state::HOVERED;
@@ -192,7 +214,7 @@ impl Core {
             .rule_memo
             .get(&key)
             .copied()
-            .filter(|m| m.seen + 1 >= self.frame_no)
+            .filter(|m| self.report_is_recent(m.seen) && m.owner == self.current_placement())
             .unwrap_or_default();
         let reads = rules.entries().iter().fold(0, |m, r| m | r.cond.state_mask);
         let facts = self.rule_facts(if reads != 0 {
@@ -297,6 +319,7 @@ impl Core {
     /// next frame, and a `query` event where its own-size and window
     /// matches moved.
     pub(super) fn settle_rules(&mut self) {
+        let before_queries = self.pending.len();
         let frame_no = self.frame_no;
         let ruled = std::mem::take(&mut self.tree.ruled);
         for &i in &ruled {
@@ -310,12 +333,18 @@ impl Core {
             }
             let live = &rules.live;
             let reads = rules.sized() | rules.window;
-            let reported = live.matched & reads;
-            let last = self.rule_memo.get(&key).copied();
-            let fresh = last.is_none_or(|m| m.seen + 1 < frame_no);
+            let tag = self.tree.specs[i].events().on_query();
+            let owner = self.placement_at(i);
+            let last = self
+                .rule_memo
+                .get(&key)
+                .copied()
+                .filter(|m| m.owner == owner && self.report_is_recent(m.seen));
+            let reported = Report::new(last.map(|m| m.reported), tag.map(|_| live.matched & reads));
             self.rule_memo.insert(
                 key,
                 RuleMemo {
+                    owner,
                     win_w: live.win_w,
                     win_h: live.win_h,
                     held_w: live.held_w,
@@ -326,11 +355,10 @@ impl Core {
                     seen: frame_no,
                 },
             );
-            let moved = fresh || last.is_some_and(|m| m.reported != reported);
-            if reads == 0 || !moved {
+            if reads == 0 || !reported.changed() {
                 continue;
             }
-            let Some(tag) = self.tree.specs[i].events().on_query().cloned() else {
+            let Some(tag) = tag.cloned() else {
                 continue;
             };
             let matched: Vec<Value> = (0..rules.entries().len())
@@ -353,10 +381,84 @@ impl Core {
         }
         self.tree.ruled = ruled;
         self.settle_lazy();
+        if self.provisional() {
+            // Keep the geometry and branch decisions, but compare the
+            // next reports to the last presented tree. Even a removed
+            // listener changes the baseline without queuing an event.
+            self.pending.truncate(before_queries);
+            for &i in &self.tree.ruled {
+                let key = &self.tree.keys[i as usize];
+                if let Some(memo) = self.rule_memo.get_mut(key)
+                    && memo.seen == frame_no
+                {
+                    memo.reported.retry();
+                }
+                if let Some(memo) = self.lazy_memo.get_mut(key)
+                    && memo.seen == frame_no
+                {
+                    memo.reported.retry();
+                }
+            }
+        }
         if let Some(cutoff) = crate::retain::sweep_cutoff(frame_no) {
             self.rule_memo.retain(|_, m| m.seen >= cutoff);
             self.lazy_memo.retain(|_, m| m.seen >= cutoff);
         }
+    }
+
+    // Each fill, memo or forwarded group starts a namespace. A namespace
+    // can survive a switch in its enclosing lazy builder. Inside it, the
+    // selected lazy alternatives are part of the command's identity.
+    pub(super) fn retry_site(&self) -> RetrySite {
+        let start = if self.ns_depth == usize::MAX {
+            0
+        } else {
+            self.ns_depth
+        };
+        let mut path = self.ns_key;
+        let memo = self.building_memo.filter(|key| *key == self.ns_key);
+        let mut enclosing = memo.map(|_| Key::ROOT);
+        // A shared child keeps its commands across changes to its
+        // parent's layout. Only branches inside this fill distinguish sites.
+        let fill_start = self.fill_frames.last().map_or(0, |f| f.depth);
+        for (depth, &node) in self.stack.iter().enumerate().skip(fill_start) {
+            let target = if depth >= start {
+                &mut path
+            } else if let Some(outer) = &mut enclosing {
+                outer
+            } else {
+                continue;
+            };
+            let i = node as usize;
+            if let Some(lazy) = self.tree.specs[i].rules_ref().and_then(|r| r.lazy()) {
+                *target = target.index(self.tree.keys[i].0).index(match lazy.built {
+                    None => 0,
+                    Some(false) => 1,
+                    Some(true) => 2,
+                });
+            }
+        }
+        RetrySite {
+            owner: self.current_placement(),
+            path,
+            memo,
+            enclosing,
+        }
+    }
+
+    // Re-entering a scope can be a live build or a memo replay.
+    pub(super) fn resume_commands(&mut self) {
+        if self.retry_focus.is_empty()
+            && self.retry_paste.is_none()
+            && self.retry_picker.is_none()
+            && self.timer_changes.is_empty()
+        {
+            return;
+        }
+        let site = self.retry_site();
+        self.restore_requests(site);
+        self.restore_focus_commands(site);
+        self.restore_timer_changes(site);
     }
 
     /// After layout: each lazy branch's room, the decision it gives, and
@@ -380,32 +482,49 @@ impl Core {
             } else {
                 (self.lazy_room(i, p as usize), self.tree.size[p as usize])
             };
+            let owner = self.placement_at(i);
             let last = self
                 .lazy_memo
                 .get(&key)
                 .copied()
-                .filter(|m| m.seen + 1 >= frame_no);
+                .filter(|m| self.report_is_recent(m.seen) && m.owner == owner);
             let mut held = last.map_or(0, |m| m.held);
             let decided = lazy.decide(room, parent, &facts, &mut held);
-            self.lazy_memo.insert(
-                key,
-                LazyMemo {
-                    room,
-                    parent,
-                    held,
-                    decided,
-                    seen: frame_no,
-                },
-            );
-            if lazy.built != Some(decided) {
-                crossed.get_or_insert(key);
-            }
             let tag = lazy
                 .on_query
                 .clone()
                 .or_else(|| self.tree.specs[i].events().on_query().cloned());
+            let reported = Report::new(last.map(|m| m.reported), tag.as_ref().map(|_| decided));
+            self.lazy_memo.insert(
+                key,
+                LazyMemo {
+                    owner,
+                    room,
+                    parent,
+                    held,
+                    decided,
+                    reported,
+                    seen: frame_no,
+                },
+            );
+            if lazy.built != Some(decided) {
+                // A manual frame may already have requested this build.
+                // Its next crossing waits for a later frame, so there is
+                // no second pass here to reclaim parked commands.
+                if self.build_pass == BuildPass::First && !self.in_rerun {
+                    self.retry_from = self.retry_from.min(i);
+                    self.hold_branch_requests(i..self.tree.subtree_end(i));
+                }
+                if self.in_rerun && last.is_none() && lazy.built.is_none() {
+                    // A new owner first appeared during another branch's
+                    // retry. It has no earlier decision to disagree with.
+                    self.owe_frame("lazy");
+                } else {
+                    crossed.get_or_insert(key);
+                }
+            }
             if let Some(tag) = tag
-                && last.is_none_or(|m| m.decided != decided)
+                && reported.changed()
             {
                 let matched = if decided {
                     vec![Value::Int(0)]

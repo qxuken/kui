@@ -14,11 +14,14 @@ if not boot then
     name = "preferences",
     about = "Tidewater's preferences window: a settings sample for Kit",
     options = {
+      onboarding = { choices = { "coroutine", "explicit", "sync" }, value = "engine",
+        help = "show guided setup from the samples checkout" },
+      workflows = { default = false, help = "try the coroutine dialogs from the samples checkout" },
       config = { default = kui.data_dir .. "/tidewater.toml", value = "path",
         help = "the settings file it reads and saves" },
     },
   })
-  boot = { config = opts.config }
+  boot = { workflows = opts.workflows, onboarding = opts.onboarding, config = opts.config }
 end
 
 function init()
@@ -31,6 +34,7 @@ function init()
     side = 0.22,
     saved = saved,
     draft = settings.copy(saved),
+    draft_revision = 0,
     problem = problem,
     confirm = nil,          -- "reset" while the reset waits on the dialog
     toast = nil,            -- the newest toast, the last of `toasts`
@@ -62,6 +66,36 @@ end
 function update(msg)
   local m = model
   local k = msg.kind
+  if boot.onboarding and k == "setup_done" then
+    if msg.done.revision ~= m.draft_revision then return end
+    local changes = msg.done.changes
+    local draft = settings.copy(m.draft)
+    draft.device_name, draft.mode = changes.device_name, changes.mode
+    if changes.mode == "upload" then
+      draft.upload_limit = changes.upload_limit
+    else
+      draft.conflicts = changes.conflicts
+    end
+    local before = m.draft
+    local n = #settings.diff(before, draft)
+    if n == 0 then
+      toast(m, "No settings changed.", "neutral")
+      return
+    end
+    m.draft, m.draft_revision = draft, m.draft_revision + 1
+    toast(m, string.format("Changed %d setting%s. Save to keep changes.", n, n == 1 and "" or "s"), "ok", before)
+    return
+  end
+  if boot.workflows and k == "restore_draft" then
+    if msg.done.revision ~= m.draft_revision or msg.section ~= m.section then return end
+    if msg.done.scope == "all" then k = "confirm_reset"
+    elseif msg.done.scope == "section" then k = "reset_section"
+    else return end
+  end
+  if (boot.workflows or boot.onboarding) and (k == "set" or k == "all_folders" or k == "section" or k == "reset_section"
+      or k == "revert" or k == "undo" or k == "confirm_reset") then
+    m.draft_revision = m.draft_revision + 1
+  end
   if k == "set" then
     -- every control proposes through this: the key, and the event's value
     local v
@@ -97,11 +131,19 @@ function update(msg)
     toast(m, "Changes reverted.", "neutral", before)
   elseif k == "reset" then m.confirm = "reset"
   elseif k == "cancel" then m.confirm = nil
-  elseif k == "confirm_reset" then
-    m.confirm = nil
+  elseif k == "confirm_reset" or (k == "reset_section" and boot.workflows) then
     local before = settings.copy(m.draft)
-    m.draft = settings.copy(settings.DEFAULTS)
-    toast(m, "Every setting is back to its default. Save to keep them.", "accent", before)
+    local scope = ""
+    if k == "reset_section" then
+      scope = msg.label .. " "
+      for _, key in ipairs(msg.keys) do m.draft[key] = settings.DEFAULTS[key] end
+    else
+      m.confirm = nil
+      m.draft = settings.copy(settings.DEFAULTS)
+    end
+    local n = #settings.diff(before, m.draft)
+    toast(m, string.format("%d %ssetting%s reset. Save to keep changes.", n, scope,
+      n == 1 and "" or "s"), "accent", before)
   elseif k == "undo" then
     -- A toast's Undo: the draft from before its revert or reset.
     for _, t in ipairs(m.toasts) do
@@ -120,6 +162,7 @@ function update(msg)
   end
 end
 
-function view()
+function view(env)
+  if boot.workflows or boot.onboarding then assert(env.add_extension("workflows", kui.dir .. "/../workflows")) end
   return view_of(model)
 end

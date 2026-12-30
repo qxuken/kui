@@ -1740,9 +1740,75 @@ pub struct UiEvent {
     /// (`Core::resolve_window_facts`), and none leaves the core unresolved
     /// (ADR 0048).
     pub(crate) fact: bool,
+    // A child may emit through a handler that has changed since this input.
+    pub(crate) input_frame: u64,
+    /// Build that first queued this report, including host controls.
+    pub(crate) queued_frame: u64,
+    pub(crate) input_scope: Option<std::sync::Arc<InputScope>>,
+    pub(crate) delivery: Option<crate::runtime::Delivery>,
+    pub(crate) key_repeat: bool,
 }
 
 impl UiEvent {
+    pub(crate) fn deliverable(&self) -> bool {
+        self.delivery
+            .as_ref()
+            .is_none_or(crate::runtime::Delivery::live)
+    }
+
+    /// Whether this event came from an OS key repeat, including a click
+    /// or submit translated from a held key and forwarded by a child.
+    /// A new question's on-mount response is local to that question.
+    /// Its outer recipients still see the initiating repeat.
+    pub fn is_key_repeat(&self) -> bool {
+        self.key_repeat && self.placement_scope().is_none()
+    }
+
+    /// Frame where the input began, including a key or pointer press behind a release.
+    /// Child emits and requests scheduled on the resulting draw carry
+    /// the same frame. A component timer without input uses its build
+    /// frame. Events with no associated input or build have no stamp.
+    pub fn input_frame(&self) -> Option<u64> {
+        (self.input_frame != 0).then_some(self.input_frame)
+    }
+
+    /// The start of the input as seen by its receiving placement.
+    /// A child mounted for a new question may answer that question
+    /// locally. A result forwarded out still carries the original press.
+    pub fn placement_input_frame(&self) -> Option<u64> {
+        self.placement_scope()
+            .map(|s| s.frame)
+            .or_else(|| self.input_frame())
+    }
+
+    fn placement_scope(&self) -> Option<&InputScope> {
+        let mut scope = self.input_scope.as_deref();
+        while let Some(current) = scope {
+            if Some(current.owner) == self.instance {
+                return Some(current);
+            }
+            scope = current.outer.as_deref();
+        }
+        None
+    }
+
+    /// Keep the input that advanced a component, without retaining its
+    /// event payload. Pass it to [`crate::Core::set_fill_input`] on redraw.
+    pub fn deferred_input(&self) -> DeferredInput {
+        let mut input = DeferredInput::default();
+        input.include(self);
+        input
+    }
+
+    pub(crate) fn outer_input_scope(&self) -> Option<std::sync::Arc<InputScope>> {
+        let scope = self.input_scope.as_ref()?;
+        if Some(scope.owner) == self.instance {
+            scope.outer.clone()
+        } else {
+            self.input_scope.clone()
+        }
+    }
+
     /// An event as it arrives at the app: the message that declared it —
     /// a node's handler row, a playback's tag, a file dialog's — with the
     /// event's `data` written into it under the event's name (ADR 0047).
@@ -1794,6 +1860,11 @@ impl UiEvent {
             data: has_data,
             field: None,
             fact: false,
+            input_frame: 0,
+            queued_frame: 0,
+            input_scope: None,
+            delivery: None,
+            key_repeat: false,
         }
     }
 
@@ -1837,6 +1908,11 @@ impl UiEvent {
             data: has_data,
             field: Some(field.into()),
             fact: false,
+            input_frame: 0,
+            queued_frame: 0,
+            input_scope: None,
+            delivery: None,
+            key_repeat: false,
         }
     }
 
@@ -1857,6 +1933,11 @@ impl UiEvent {
             data: false,
             field: None,
             fact: true,
+            input_frame: 0,
+            queued_frame: 0,
+            input_scope: None,
+            delivery: None,
+            key_repeat: false,
         }
     }
 
@@ -2371,6 +2452,10 @@ pub struct ScrollRegion {
 }
 
 impl ScrollRegion {
+    pub(crate) fn hit(&self, p: Vec2) -> bool {
+        !self.inert && self.clip.contains(p) && self.under(p)
+    }
+
     /// Whether `p` (viewport px) is over the scroller's box: pulled back
     /// through its turn first, when it has one (ADR 0043).
     pub(crate) fn under(&self, p: Vec2) -> bool {
@@ -2470,6 +2555,7 @@ impl DragState {
 /// its motion and its release go to `owner` wherever the pointer is.
 #[derive(Clone, Debug)]
 struct ButtonCapture {
+    press_frame: u64,
     button: MouseButton,
     owner: ButtonOwner,
     /// Where the pointer was last seen: a repeat at the same point is not
@@ -2527,6 +2613,97 @@ impl HitIndex {
     }
 }
 
+/// The gesture that caused a deferred focus or hover report. Both the
+/// starting frame and key repeat must survive layout and virtual rows.
+#[derive(Default, Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct InputStamp {
+    pub frame: u64,
+    pub key_repeat: bool,
+}
+
+/// Only deferred requests in a newly entered interaction need an
+/// allowance for their local owner. Sibling requests share the chain.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct InputScope {
+    owner: Key,
+    frame: u64,
+    outer: Option<std::sync::Arc<InputScope>>,
+}
+
+/// The gesture behind a deferred action, including nested interactions.
+#[derive(Default, Clone)]
+pub struct DeferredInput {
+    pub(crate) source: InputStamp,
+    scope: Option<std::sync::Arc<InputScope>>,
+}
+
+impl From<InputStamp> for DeferredInput {
+    fn from(source: InputStamp) -> Self {
+        Self {
+            source,
+            scope: None,
+        }
+    }
+}
+
+impl DeferredInput {
+    pub(crate) fn at(frame: u64) -> Self {
+        Self {
+            source: InputStamp {
+                frame,
+                key_repeat: false,
+            },
+            scope: None,
+        }
+    }
+
+    /// A surface opened by a new question cannot accept a press from
+    /// before that question, even when the press started the workflow.
+    pub(crate) fn surface_frame(&self) -> u64 {
+        self.scope
+            .as_ref()
+            .map_or(self.source.frame, |scope| scope.frame)
+    }
+
+    pub(crate) fn enter(&mut self, owner: Key, frame: u64) {
+        if self.source.frame != 0 && self.source.frame < frame {
+            self.scope = Some(std::sync::Arc::new(InputScope {
+                owner,
+                frame,
+                outer: self.scope.take(),
+            }));
+        }
+    }
+
+    // A single draw can respond to several queued events. A delayed
+    // effect is safe only if all the contributing input is current.
+    pub(crate) fn include(&mut self, event: &UiEvent) {
+        let outer = event.outer_input_scope();
+        // A repeat arriving after an initial focus or mount cannot
+        // borrow that earlier event's local allowance. Nor may an
+        // older event arriving late grant one to a pending repeat.
+        let incompatible = self.source.frame != 0
+            && self.scope != outer
+            && (self.source.key_repeat || event.key_repeat);
+        if self.source.frame == 0
+            || (event.input_frame != 0 && event.input_frame < self.source.frame)
+        {
+            self.source.frame = event.input_frame;
+            self.scope = outer;
+        }
+        if incompatible {
+            self.scope = None;
+        }
+        self.source.key_repeat |= event.key_repeat;
+    }
+
+    pub(crate) fn stamp(&self, event: &mut UiEvent) {
+        event.input_frame = self.source.frame;
+        event.input_scope = self.scope.clone();
+        event.key_repeat |= self.source.key_repeat;
+    }
+}
+
 #[derive(Default)]
 pub struct Interaction {
     /// In paint order: later entries are on top.
@@ -2556,6 +2733,10 @@ pub struct Interaction {
     /// Sounds nodes asked for (`click_sound` on click, `hover_sound` on
     /// enter); the core turns them into play commands (`take_sound_requests`).
     pub(crate) sound_requests: Vec<crate::resources::SoundId>,
+    /// Clicks, drags, slides and hover can reach a newly enabled handler.
+    pub(crate) primary_press_frame: u64,
+    /// A force click deepening this press must not reach a replacement.
+    pub(crate) primary_retired: bool,
     /// Pointer-captured drag on an `on_drag` node.
     drag: Option<DragState>,
     /// The enclosing drag the core found for the press it is about to
@@ -2576,6 +2757,9 @@ pub struct Interaction {
     /// Last reported physical modifier state.
     modifiers: KeyMods,
     cursor: Option<Vec2>,
+    /// Last pointer movement. An on_hover handler reattached under a
+    /// still cursor can be notified without a fresh gesture.
+    pub(crate) cursor_frame: u64,
     hovered: Option<Key>,
     pressed: Option<Key>,
     /// The hovered region's `press_to`: the node a press here would be
@@ -2592,8 +2776,8 @@ pub struct Interaction {
     /// Hover group of the hovered / pressed region, for group styling.
     hovered_group: Option<u64>,
     pressed_group: Option<u64>,
-    /// The `on_hover` leave event for the hovered node, prepared on enter.
-    hovered_leave: Option<UiEvent>,
+    /// Last live handler, even when the next build removes the node.
+    hovered_leave: Option<(OriginId, Value)>,
     /// The zone files dragged in from the OS are over, with the `leave`
     /// prepared at `enter` — the region may be gone from the next
     /// frame's hits.
@@ -2656,12 +2840,51 @@ impl DropRegions {
 }
 
 impl Interaction {
+    /// A different component occupying the same node key did not receive
+    /// the press. Neither a click nor an ongoing drag transfers to it.
+    pub(crate) fn drop_replaced_captures(
+        &mut self,
+        replaced: impl Fn(Key) -> bool,
+        retired: impl Fn(Key) -> bool,
+    ) {
+        // The cached leave event belongs to the component that received
+        // enter. A replacement under the cursor gets its own enter.
+        if self.hovered.is_some_and(retired) {
+            self.hovered = None;
+            self.hovered_leave = None;
+        }
+        if self.pressed.is_some_and(&replaced) || self.press_via.is_some_and(&replaced) {
+            self.pressed = None;
+            self.press_via = None;
+            self.pressed_group = None;
+        }
+        if self.drag.as_ref().is_some_and(|d| replaced(d.key)) {
+            self.drag = None;
+        }
+        if self.slide.as_ref().is_some_and(|s| replaced(s.0)) {
+            self.slide = None;
+        }
+        if self.scrollbar_drag.is_some_and(|s| replaced(s.0)) {
+            self.scrollbar_drag = None;
+        }
+        self.held_buttons.retain(|held| !replaced(held.owner.key));
+    }
+
     pub fn set_hits(&mut self, hits: Vec<HitRegion>) {
         self.set_hits_shaped(hits, HitShapes::default());
     }
 
     /// `set_hits` with the points the regions' shapes index.
     pub fn set_hits_shaped(&mut self, hits: Vec<HitRegion>, shapes: HitShapes) {
+        self.set_scrolled_hits(hits, shapes, InputStamp::default());
+    }
+
+    pub(crate) fn set_scrolled_hits(
+        &mut self,
+        hits: Vec<HitRegion>,
+        shapes: HitShapes,
+        scroll: InputStamp,
+    ) {
         self.hit_index
             .get_mut()
             .unwrap_or_else(|e| e.into_inner())
@@ -2671,7 +2894,7 @@ impl Interaction {
         let mut out = std::mem::take(&mut self.pending);
         // The pointer is where it was: whatever changed under it is the
         // content (backlog DX20).
-        self.refresh_hover(&mut out, "content");
+        self.refresh_hover(&mut out, "content", scroll);
         self.pending = out;
     }
 
@@ -2910,7 +3133,7 @@ impl Interaction {
         self.scroll_regions
             .iter()
             .rev()
-            .filter(move |r| point.is_some_and(|p| !r.inert && r.clip.contains(p) && r.under(p)))
+            .filter(move |r| point.is_some_and(|p| r.hit(p)))
     }
 
     /// Whether a long press here can open an editor, selection, or application menu.
@@ -2958,7 +3181,7 @@ impl Interaction {
     /// moved: `"pointer"` for the cursor, `"content"` for a frame that put
     /// something else under a still one — a list scrolled by the wheel or
     /// the keyboard, a row that grew.
-    fn refresh_hover(&mut self, out: &mut Vec<UiEvent>, by: &'static str) {
+    fn refresh_hover(&mut self, out: &mut Vec<UiEvent>, by: &'static str, scroll: InputStamp) {
         let before = self.hovered;
         // Through `target_at`, like the press and the cursor shape (ADR
         // 0023, decision 4): over a bar painted above the node, nothing
@@ -2980,40 +3203,82 @@ impl Interaction {
         self.hovered = hovered;
         self.hovered_group = group;
         self.hovered_press_to = press_to;
-        if before == hovered {
+        let handler = idx.and_then(|i| {
+            self.hits[i]
+                .hover
+                .as_ref()
+                .map(|tag| (self.hits[i].origin, tag))
+        });
+        // A lazy branch can replace a hit at the same key. A newly
+        // attached listener still needs its enter, and a removed one
+        // must not leave an unpublished entry behind on a retry.
+        if before == hovered && self.hovered_leave.is_some() == handler.is_some() {
+            if by == "content"
+                && let (Some((origin, old)), Some((next, tag))) = (&mut self.hovered_leave, handler)
+            {
+                *origin = next;
+                if old != tag {
+                    old.clone_from(tag);
+                }
+            }
             return;
         }
-        // The old region may be gone from a new frame's hits, so the leave
-        // event was prepared when the node was entered.
-        out.extend(self.hovered_leave.take().map(|ev| Self::moved_by(ev, by)));
+        let first = out.len();
+        let event = |origin, key, tag: &Value, phase| {
+            UiEvent::declared(
+                EventKind::Hover,
+                origin,
+                key,
+                Some(tag),
+                Value::map([("phase", Value::str(phase)), ("by", Value::str(by))]),
+            )
+        };
+        if let (Some(key), Some((origin, tag))) = (before, self.hovered_leave.take()) {
+            let tag = if by == "content" {
+                self.hits
+                    .iter()
+                    .find(|h| h.key == key && h.origin == origin)
+                    .and_then(|h| h.hover.as_ref())
+                    .unwrap_or(&tag)
+            } else {
+                &tag
+            };
+            out.push(event(origin, key, tag, "leave"));
+        }
         if let Some(i) = idx {
-            out.extend(Self::hover_event(&self.hits[i], "enter").map(|ev| Self::moved_by(ev, by)));
-            self.hovered_leave = Self::hover_event(&self.hits[i], "leave");
-            if let Some(sound) = self.hits[i].hover_sound {
+            if let Some((origin, tag)) = handler {
+                out.push(event(origin, self.hits[i].key, tag, "enter"));
+                self.hovered_leave = Some((origin, tag.clone()));
+            }
+            if before != hovered
+                && let Some(sound) = self.hits[i].hover_sound
+            {
                 self.sound_requests.push(sound);
             }
         }
-    }
-
-    /// A hover event's `by`, set as it goes out: a `leave` is built when
-    /// its node is entered, before anyone knows what will move.
-    fn moved_by(mut ev: UiEvent, by: &'static str) -> UiEvent {
-        if let Some(hover) = ev.data_fields_mut() {
-            hover.push(("by".to_string(), Value::str(by)));
+        // Hover is shared by the pointer's captures. While a button is
+        // held, both pointer movement and scrolling under it can change
+        // the hovered node. Neither starts a new gesture.
+        if first != out.len() {
+            let movement = if by == "content" && scroll.frame == 0 {
+                self.cursor_frame
+            } else {
+                scroll.frame
+            };
+            let frame = [
+                movement,
+                self.primary_press_frame,
+                self.held_buttons.first().map_or(0, |held| held.press_frame),
+            ]
+            .into_iter()
+            .filter(|&n| n != 0)
+            .min()
+            .unwrap_or_default();
+            for event in &mut out[first..] {
+                event.input_frame = frame;
+                event.key_repeat |= scroll.key_repeat;
+            }
         }
-        ev
-    }
-
-    fn hover_event(region: &HitRegion, phase: &str) -> Option<UiEvent> {
-        let tag = region.hover.as_ref()?;
-        let data = Value::map([("phase", Value::str(phase))]);
-        Some(UiEvent::declared(
-            EventKind::Hover,
-            region.origin,
-            region.key,
-            Some(tag),
-            data,
-        ))
     }
 
     fn context_menu_event(region: &HitRegion, p: Vec2) -> Option<UiEvent> {
@@ -3086,29 +3351,25 @@ impl Interaction {
 
     /// `{button: {phase, button, x, y, clicks?}}` in the owner's message;
     /// `clicks` on the press only.
-    fn button_event(
-        owner: &ButtonOwner,
-        button: MouseButton,
-        phase: &str,
-        p: Vec2,
-        clicks: Option<u8>,
-    ) -> UiEvent {
+    fn button_event(held: &ButtonCapture, phase: &str, p: Vec2, clicks: Option<u8>) -> UiEvent {
         let mut fields = vec![
             ("phase", Value::str(phase)),
-            ("button", button.to_value()),
+            ("button", held.button.to_value()),
             ("x", Value::Float(p.x as f64)),
             ("y", Value::Float(p.y as f64)),
         ];
         if let Some(clicks) = clicks {
             fields.push(("clicks", Value::Int(clicks as i64)));
         }
-        UiEvent::declared(
+        let mut event = UiEvent::declared(
             EventKind::Button,
-            owner.origin,
-            owner.key,
-            Some(&owner.tag),
+            held.owner.origin,
+            held.owner.key,
+            Some(&held.owner.tag),
             Value::map(fields),
-        )
+        );
+        event.input_frame = held.press_frame;
+        event
     }
 
     /// A non-primary press the core found an `on_button` owner for:
@@ -3125,6 +3386,7 @@ impl Interaction {
         button: MouseButton,
         clicks: u8,
         owner: ButtonOwner,
+        press_frame: u64,
         out: &mut Vec<UiEvent>,
     ) -> usize {
         out.append(&mut self.pending);
@@ -3134,15 +3396,17 @@ impl Interaction {
         let mut n = 0;
         if let Some(i) = self.held_buttons.iter().position(|h| h.button == button) {
             let held = self.held_buttons.remove(i);
-            out.push(Self::button_event(&held.owner, button, "release", p, None));
+            out.push(Self::button_event(&held, "release", p, None));
             n += 1;
         }
-        out.push(Self::button_event(&owner, button, "press", p, Some(clicks)));
-        self.held_buttons.push(ButtonCapture {
+        let held = ButtonCapture {
+            press_frame,
             button,
             owner,
             last: p,
-        });
+        };
+        out.push(Self::button_event(&held, "press", p, Some(clicks)));
+        self.held_buttons.push(held);
         n + 1
     }
 
@@ -3155,13 +3419,7 @@ impl Interaction {
         let n = self.held_buttons.len();
         for held in std::mem::take(&mut self.held_buttons) {
             let p = self.cursor.unwrap_or(held.last);
-            out.push(Self::button_event(
-                &held.owner,
-                held.button,
-                "release",
-                p,
-                None,
-            ));
+            out.push(Self::button_event(&held, "release", p, None));
         }
         n
     }
@@ -3221,7 +3479,7 @@ impl Interaction {
         match ev {
             InputEvent::CursorMoved(p) => {
                 self.cursor = Some(p);
-                self.refresh_hover(out, "pointer");
+                self.refresh_hover(out, "pointer", InputStamp::default());
                 if let Some((key, origin, track, last)) = &mut self.slide {
                     let v = track.value_at(p);
                     if v != *last {
@@ -3250,14 +3508,14 @@ impl Interaction {
                 for held in &mut self.held_buttons {
                     if p != held.last {
                         held.last = p;
-                        out.push(Self::button_event(&held.owner, held.button, "move", p, None));
+                        out.push(Self::button_event(held, "move", p, None));
                         pointer_made += 1;
                     }
                 }
             }
             InputEvent::CursorLeft => {
                 self.cursor = None;
-                self.refresh_hover(out, "pointer");
+                self.refresh_hover(out, "pointer", InputStamp::default());
             }
             InputEvent::MouseDown { button, .. } if button != MouseButton::Primary => {
                 // Nothing but the primary button presses: no pressed
@@ -3364,7 +3622,7 @@ impl Interaction {
                 if let Some(i) = self.held_buttons.iter().position(|h| h.button == button) {
                     let held = self.held_buttons.remove(i);
                     let p = self.cursor.unwrap_or(held.last);
-                    out.push(Self::button_event(&held.owner, button, "release", p, None));
+                    out.push(Self::button_event(&held, "release", p, None));
                     pointer_made += 1;
                 }
             }
@@ -3545,6 +3803,10 @@ impl Interaction {
     /// The hovered node, if any (its key from the last finished frame).
     pub fn hovered(&self) -> Option<Key> {
         self.hovered
+    }
+
+    pub(crate) fn hover_exit(&self) -> Option<(Key, &Value)> {
+        Some((self.hovered?, &self.hovered_leave.as_ref()?.1))
     }
 
     /// The node a press is held on, if any.

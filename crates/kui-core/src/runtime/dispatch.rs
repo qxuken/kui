@@ -9,6 +9,13 @@ use super::*;
 use crate::input::Target;
 use crate::window::DismissReason;
 
+pub(super) struct HeldKey {
+    press: KeyPress,
+    frame: u64,
+    pub(super) sink: Key,
+    pub(super) owner: Option<fills::Placement>,
+}
+
 impl Core {
     /// Starts a primary press from a completed tap at the current cursor.
     /// A button can use what was typed into the focused editor, so it sees
@@ -56,6 +63,20 @@ impl Core {
         // click it makes to carry (backlog C101's facts): a key's own —
         // the raw press, or the press an editing key is the second channel
         // of — else the pointer's held ones.
+        // Preserve OS repeat through both channels of the same press.
+        let repeated = match &ev {
+            InputEvent::KeyDown(kp) => kp.repeat,
+            InputEvent::Key(..) | InputEvent::Text(_) => self.repeated_key.is_some(),
+            InputEvent::Paste { .. } | InputEvent::Commit(_) => self
+                .pending_paste
+                .as_ref()
+                .is_some_and(|request| request.input.source.key_repeat),
+            _ => false,
+        };
+        self.repeated_key = match &ev {
+            InputEvent::KeyDown(kp) if kp.repeat => Some(kp.code),
+            _ => None,
+        };
         self.input_mods = match &ev {
             InputEvent::KeyDown(kp) => kp.mods,
             InputEvent::Key(_, m) => self.pressed_mods.unwrap_or(crate::input::KeyMods {
@@ -96,11 +117,95 @@ impl Core {
         // (ADR 0024, decision 4): the press goes no further, and what
         // was pending still goes out.
         self.drain_timers();
+        // A Force Touch event can deepen an existing press even when its
+        // first stage was consumed by a menu or a modal dismissal.
+        if matches!(
+            ev,
+            InputEvent::MouseDown {
+                button: MouseButton::Primary,
+                ..
+            }
+        ) {
+            self.interaction.primary_retired = false;
+            self.interaction.primary_press_frame = self.frame_no;
+        }
+        let primary_up = matches!(
+            ev,
+            InputEvent::MouseUp {
+                button: MouseButton::Primary
+            }
+        );
+        // Continuations keep the frame of the original interaction even
+        // when their target changes. This includes resulting focus reports.
+        let gesture_frame = |frame: &mut u64, begins: bool| {
+            if begins || *frame == 0 {
+                *frame = self.frame_no;
+            }
+            *frame
+        };
+        let continued = match &ev {
+            InputEvent::ScrollGesture { begins, .. } | InputEvent::Wheel { begins, .. } => {
+                gesture_frame(&mut self.scroll_frame, *begins)
+            }
+            InputEvent::Scroll(_) => gesture_frame(&mut self.scroll_frame, true),
+            InputEvent::DragFiles { .. } => *self.file_drag_frame.get_or_insert(self.frame_no),
+            InputEvent::DropFiles { .. } | InputEvent::DragCancel => {
+                self.file_drag_frame.take().unwrap_or_default()
+            }
+            InputEvent::Pinch { begins, .. } => gesture_frame(&mut self.pinch_frame, *begins),
+            InputEvent::ForceClick(_) => self.interaction.primary_press_frame,
+            InputEvent::Paste { .. } | InputEvent::Commit(_) => self
+                .pending_paste
+                .as_ref()
+                .map_or(0, |request| request.input.source.frame),
+            _ => 0,
+        };
+        self.active_input = InputStamp {
+            frame: if self.interaction.primary_press_frame != 0
+                && (primary_up || matches!(ev, InputEvent::CursorMoved(_)))
+            {
+                self.interaction.primary_press_frame
+            } else if continued == 0 {
+                self.frame_no
+            } else {
+                continued
+            },
+            key_repeat: repeated,
+        };
+        let caret = (self.edit.caret_stamp(), self.edit.caret_moved);
+        let paste_input = if matches!(ev, InputEvent::Paste { .. } | InputEvent::Commit(_)) {
+            self.pending_paste.as_ref().map(|p| p.input.clone())
+        } else {
+            None
+        };
+        let stamp_input = |events: &mut [UiEvent]| {
+            if let Some(input) = &paste_input {
+                for event in events {
+                    input.stamp(event);
+                }
+            } else if repeated || continued != 0 {
+                for event in events {
+                    event.key_repeat |= repeated;
+                    if event.input_frame == 0 {
+                        event.input_frame = continued;
+                    }
+                }
+            }
+        };
         let mut out = if self.devtools_intercept(&ev) {
             std::mem::take(&mut self.pending)
         } else {
-            self.route_input(ev)
+            // route_input starts with previously queued events. Only
+            // direct output of this press inherits its repeat flag.
+            let queued = self.pending.len();
+            let mut batch = self.route_input(ev);
+            stamp_input(&mut batch[queued..]);
+            batch
         };
+        if primary_up {
+            self.interaction.primary_press_frame = 0;
+            self.press_opened = None;
+        }
         if !moved.is_empty() {
             moved.append(&mut out);
             out = moved;
@@ -109,7 +214,9 @@ impl Core {
         // releases a focus move forces — belongs to this batch, not to the
         // next frame's drain.
         out.append(&mut self.pending);
+        let before_focus = out.len();
         self.report_focus(by, &mut out);
+        stamp_input(&mut out[before_focus..]);
         // A click on a select field opens its menu and is nobody's
         // (`widgets::select`); before the menu's own consumer, since the
         // menu it opens is that one's from here on.
@@ -125,6 +232,10 @@ impl Core {
         // titles and rows post ordinary clicks, and none of them is the
         // app's (`docs/adr/0018-a-menu-bar-the-app-declares.md`).
         self.consume_menu_bar_events(&mut out);
+        if caret != (self.edit.caret_stamp(), self.edit.caret_moved) {
+            self.caret_input = self.active_input;
+        }
+        self.active_input = InputStamp::default();
         self.outbound(&mut out);
         out
     }
@@ -233,6 +344,13 @@ impl Core {
     }
 
     fn attach_pointer(&mut self, out: &mut [UiEvent], n: usize) {
+        // Each captured non-primary button already carries its own press
+        // frame. The remaining pointer events come from the primary hold.
+        for event in out.iter_mut().rev().take(n) {
+            if !event.is(EventKind::Button) {
+                event.input_frame = self.interaction.primary_press_frame;
+            }
+        }
         if n == 0 || self.tree.is_empty() || !(self.tree.any_text || self.tree.any_line) {
             return;
         }
@@ -378,7 +496,44 @@ impl Core {
     /// keyboard was released in the popup, which never saw the press, and
     /// the owner held it until it lost focus.
     pub fn holds_key(&self, key: &KeyPress) -> bool {
-        self.keys_held.iter().any(|h| h.same_key(key))
+        self.keys_held.iter().any(|h| h.press.same_key(key))
+    }
+
+    pub(super) fn control_exits(
+        &self,
+    ) -> impl Iterator<Item = (Option<Placement>, Key, EventKind, &Value)> {
+        self.focus_reported
+            .iter()
+            .map(|(k, _, tag)| (*k, EventKind::Focus, tag))
+            .chain(
+                self.interaction
+                    .hover_exit()
+                    .map(|(k, tag)| (k, EventKind::Hover, tag)),
+            )
+            .map(|(k, kind, tag)| (self.previous_placements.owner(k), k, kind, tag))
+    }
+
+    /// Messages this placement can still receive across a redraw,
+    /// including final exits from controls about to be removed. A
+    /// binding can keep their original answers until delivery.
+    pub fn pending_component_reports(&self) -> impl Iterator<Item = (Key, EventKind, &Value)> {
+        let owner = self.current_placement();
+        self.control_exits()
+            .filter_map(move |(p, k, kind, tag)| {
+                (owner.is_some() && p == owner).then_some((k, kind, tag))
+            })
+            .chain(
+                self.pending
+                    .iter()
+                    .filter(move |ev| {
+                        // Include synthetic releases and driver callbacks.
+                        // Only messages still held by this window are pending.
+                        ev.window == self.env.window.id
+                            && ev.deliverable()
+                            && owner.is_some_and(|p| ev.instance == Some(p.key))
+                    })
+                    .map(|ev| (ev.key, ev.event, &ev.payload)),
+            )
     }
 
     /// Says which window every event on its way out came from.
@@ -390,35 +545,43 @@ impl Core {
     /// at each of the two exits covers every event every binding will
     /// ever see, and a multi-window driver has only to hand each core its id.
     ///
-    /// The one producer that does know is the audio store, whose mounts
-    /// are per window and whose `ended` / `refused` events are folded
-    /// back through whichever core the driver holds — the main one, in the
-    /// runner. An event it stamped with another window keeps that stamp; a
-    /// `MAIN` one is indistinguishable from an unstamped one and takes the
-    /// draining core's, which is right wherever the draining core is the
-    /// main window, as every driver's is.
-    pub(crate) fn stamp(&self, out: &mut [UiEvent]) {
+    /// The audio store already recorded the declaring window and component.
+    /// Keep both even when a different window drains the notification and
+    /// has a node at the same key.
+    pub(crate) fn stamp(&mut self, out: &mut Vec<UiEvent>) {
+        out.retain(UiEvent::deliverable);
         let id = self.env.window.id;
         // The instance a node was drawn in, from the last frame's fill
-        // ranges (`Tree::fills`): a frame with no extension recorded none,
-        // and pays one emptiness check per batch.
-        if !self.tree.fills.is_empty() {
+        // ranges (`Tree::fills`). A placement can also return no nodes.
+        if !self.tree.fills.is_empty() || !self.placements.is_empty() {
             for ev in out.iter_mut() {
-                if ev.instance.is_none()
-                    && let Some(i) = self.tree.index_of(ev.key)
-                {
-                    ev.instance = self.tree.slot_of(i);
+                if ev.queued_frame == 0 && !ev.is(EventKind::Sound) && ev.instance.is_none() {
+                    ev.instance = match self.tree.index_of(ev.key) {
+                        Some(i) => self.tree.slot_of(i),
+                        // The final leave or blur outlives its row.
+                        None if ev.is(EventKind::Hover) || ev.is(EventKind::Focus) => {
+                            self.previous_placements.owner(ev.key).map(|p| p.key)
+                        }
+                        None => None,
+                    };
+                    if ev.instance.is_some() && ev.input_frame == 0 {
+                        ev.input_frame = self.frame_no;
+                    }
                 }
             }
         }
-        if id == WindowId::MAIN {
-            // What producers already wrote. Skipped rather than written so
-            // the single-window case stays free.
-            return;
-        }
         for ev in out {
+            if ev.is(EventKind::Sound) {
+                continue;
+            }
             if ev.window == WindowId::MAIN {
                 ev.window = id;
+            }
+            if ev.delivery.is_none()
+                && let Some(instance) = ev.instance
+                && let Some(owner) = self.placements.iter().find(|p| p.key == instance)
+            {
+                self.deliveries.bind(ev, *owner, None);
             }
         }
     }
@@ -460,6 +623,8 @@ impl Core {
             let mut declared = UiEvent::declared(ev.event, origin, ev.key, Some(message), data);
             declared.window = ev.window;
             declared.instance = ev.instance;
+            declared.input_frame = ev.input_frame;
+            declared.key_repeat = ev.key_repeat;
             *ev = declared;
             true
         });
@@ -564,7 +729,14 @@ impl Core {
                 }
             }
             InputEvent::Files(paths) => {
-                if let Some(ev) = self.file_ask.answer(&paths) {
+                if let Some(mut ev) = self.file_ask.answer(&paths)
+                    && let Some(picker) = self.file_input.take()
+                {
+                    picker.input.stamp(&mut ev);
+                    if let Some(owner) = picker.requester {
+                        ev.window = self.env.window.id;
+                        self.deliveries.bind(&mut ev, owner, picker.tag_lifetime);
+                    }
                     out.push(ev);
                 }
             }
@@ -587,7 +759,14 @@ impl Core {
                 // which is what lets the next ask through (AR34). The same
                 // rule says whether this *is* the answer: a `Paste`, or any
                 // commit while an ask is out (backlog DX14).
-                let pasted = std::mem::replace(&mut self.awaiting_paste, false) || paste;
+                let request = self.pending_paste.take();
+                // The original editor may have been replaced while the
+                // host was reading the clipboard. End the request without
+                // inserting its text into the newly focused control.
+                if request.as_ref().is_some_and(|req| req.cancelled) {
+                    return out;
+                }
+                let pasted = request.is_some() || paste;
                 self.tab_armed = None;
                 if let Some(key) = self.edit.focused() {
                     if self.edit_with_fonts(|edit, fs| edit.apply_text(key, &s, !pasted, fs)) {
@@ -869,14 +1048,19 @@ impl Core {
                 if self.item_key(&kp, &mut out) {
                     return out;
                 }
-                if self.route_key(&kp, KeyPhase::Down, &mut out) {
+                if let Some(sink) = self.route_key(&kp, KeyPhase::Down, &mut out) {
                     // Held from here until its release, focus moving, or
                     // the window losing the keyboard. A repeat of a key
                     // already down is the same key, not a second one —
                     // matched by position, since Shift moving mid-hold
                     // changes the repeat's `code` (`KeyPress::same_key`).
-                    if !self.keys_held.iter().any(|h| h.same_key(&kp)) {
-                        self.keys_held.push(kp.released());
+                    if !self.holds_key(&kp) {
+                        self.keys_held.push(HeldKey {
+                            press: kp,
+                            frame: self.frame_no,
+                            sink,
+                            owner: self.placement_of(sink),
+                        });
                     }
                 }
             }
@@ -884,9 +1068,9 @@ impl Core {
                 // Only a key whose press was delivered has a release to
                 // deliver: one pressed while an editor held focus, or
                 // already let go of synthetically, resolves nothing.
-                if let Some(i) = self.keys_held.iter().position(|h| h.same_key(&kp)) {
-                    self.keys_held.remove(i);
-                    self.route_key(&kp.released(), KeyPhase::Up, &mut out);
+                if let Some(i) = self.keys_held.iter().position(|h| h.press.same_key(&kp)) {
+                    let held = self.keys_held.remove(i);
+                    self.route_release(&kp, &held, &mut out);
                 }
             }
             InputEvent::MouseDown { button, clicks } => {
@@ -1031,7 +1215,7 @@ impl Core {
                         // inside the bar by then, so asking again would
                         // record "no field" over the real answer.
                         if in_bar && self.menu_bar_open().is_none() {
-                            self.note_menu_bar_editor();
+                            self.remember_menu_focus();
                         }
                         match hit {
                             Some((key, Some(origin), true, _, _)) => {
@@ -1113,9 +1297,13 @@ impl Core {
                 let claimed_button = owner.is_some();
                 self.interaction.lent_drag = lent;
                 let n = match owner {
-                    Some(owner) => self
-                        .interaction
-                        .press_button(button, clicks, owner, &mut out),
+                    Some(owner) => self.interaction.press_button(
+                        button,
+                        clicks,
+                        owner,
+                        self.frame_no,
+                        &mut out,
+                    ),
                     None => self
                         .interaction
                         .handle(InputEvent::MouseDown { button, clicks }, &mut out),
@@ -1141,6 +1329,9 @@ impl Core {
                 }
             }
             InputEvent::CursorMoved(p) => {
+                if self.interaction.cursor() != Some(p) {
+                    self.interaction.cursor_frame = self.frame_no.max(1);
+                }
                 if let Some((key, axis, grab)) = self.interaction.scrollbar_drag
                     && let Some(bar) = self
                         .interaction
@@ -1178,7 +1369,13 @@ impl Core {
                 if button == MouseButton::Primary
                     && let Some((trigger, at)) = self.press_opened.take()
                 {
+                    // Drag-to-select synthesizes a click or dismissal at
+                    // release. It still belongs to the original press.
+                    let before = out.len();
                     self.release_opened(trigger, at, &mut out);
+                    for event in &mut out[before..] {
+                        event.input_frame = self.interaction.primary_press_frame;
+                    }
                 }
             }
             InputEvent::ForceClick(p) => self.force_click(p, &mut out),
@@ -1240,6 +1437,9 @@ impl Core {
     /// that is still running, and stealing the caret out from under a
     /// drag would be a gesture fighting itself.
     fn force_click(&mut self, p: Vec2, out: &mut Vec<UiEvent>) {
+        if self.interaction.primary_press_frame != 0 && self.interaction.primary_retired {
+            return;
+        }
         let Some(region) = self.interaction.hit_at(p) else {
             return;
         };
@@ -1271,7 +1471,7 @@ impl Core {
             let local = Vec2::new(q.x - content_origin.x, q.y - content_origin.y);
             self.move_focus(Some(key));
             self.edit_with_fonts(|edit, fs| edit.click(key, local, 2, false, fs));
-            self.menu_editor = Some(key);
+            self.menu_editor = Some(self.control_target(key));
             if let Some(action) = self.lookup_action() {
                 self.menu_actions.push(action);
             }
@@ -1591,8 +1791,8 @@ impl Core {
     }
 
     /// Delivers one key event to the sink it resolves to, as that sink's
-    /// `on_key` message with the event's data in it; returns whether
-    /// anything took it. *Which*
+    /// `on_key` message with the event's data in it; returns the key
+    /// of the sink that took it. *Which*
     /// sink is [`Self::key_target`]'s answer: the focused one, or — when a
     /// control holds focus and does not claim this key — the nearest one
     /// above it.
@@ -1603,29 +1803,19 @@ impl Core {
     /// sink above it, as a chord bubbles from a control (`docs/adr/0011`,
     /// amended for backlog F144). A release goes where its press went:
     /// it only arrives here for a press a sink took.
-    fn route_key(&mut self, kp: &KeyPress, phase: KeyPhase, out: &mut Vec<UiEvent>) -> bool {
+    fn route_key(&mut self, kp: &KeyPress, phase: KeyPhase, out: &mut Vec<UiEvent>) -> Option<Key> {
         let target = match self.edit.focused() {
             Some(editor) => {
                 if phase == KeyPhase::Down && self.editor_claims(editor, kp) {
-                    return false;
+                    return None;
                 }
-                let Some(j) = self
+                let j = self
                     .tree
                     .index_of(editor)
-                    .and_then(|i| self.enclosing_sink(i))
-                else {
-                    return false;
-                };
+                    .and_then(|i| self.enclosing_sink(i))?;
                 self.tree.keys[j]
             }
-            None => {
-                let Some(target) =
-                    self.key_target(kp.code, kp.mods.ctrl || kp.mods.alt || kp.mods.super_key)
-                else {
-                    return false;
-                };
-                target
-            }
+            None => self.key_target(kp.code, kp.mods.ctrl || kp.mods.alt || kp.mods.super_key)?,
         };
         // A sink hears releases only by asking (`key_up`): press-only is
         // the keymap case, and a keymap handed both halves runs every
@@ -1636,7 +1826,7 @@ impl Core {
                 .sink_node(target)
                 .is_some_and(|i| self.tree.specs[i].events().key_up)
         {
-            return false;
+            return None;
         }
         // A modifier or lock key reaches only a sink that asked for them
         // (`modifier_keys`, backlog F108): to any other it is held, not
@@ -1647,7 +1837,7 @@ impl Core {
                 .sink_node(target)
                 .is_some_and(|i| self.tree.specs[i].events().modifier_keys)
         {
-            return false;
+            return None;
         }
         let delivered = self.deliver_to_sink(target, EventKind::Key, kp.to_value(phase), out);
         // A key the sink took is the keyboard in use, and the focus shows
@@ -1658,7 +1848,7 @@ impl Core {
         if delivered && phase == KeyPhase::Down && !kp.code.is_modifier() {
             self.focus_visible = true;
         }
-        delivered
+        delivered.then_some(target)
     }
 
     /// The node the sink `key` names, in the last frame's tree: one that
@@ -1737,6 +1927,23 @@ impl Core {
         self.deliver_to_sink(target, event, data, out)
     }
 
+    // Both real and synthesized releases belong to the delivered down.
+    // A new sink may have first seen a held key as an OS repeat.
+    fn route_release(&mut self, kp: &KeyPress, held: &HeldKey, out: &mut Vec<UiEvent>) {
+        if self.placement_of(held.sink) != held.owner {
+            return;
+        }
+        let before = out.len();
+        if self.route_key(&kp.clone().released(), KeyPhase::Up, out) != Some(held.sink) {
+            out.truncate(before);
+            return;
+        }
+        for event in &mut out[before..] {
+            event.input_frame = held.frame;
+            event.key_repeat = held.press.repeat;
+        }
+    }
+
     /// Lets go of every key the focused sink is holding, as if the user
     /// had released them: each becomes a `key: {phase="up"}` in the
     /// message of the sink that took the press. Called when focus moves — a keymap that
@@ -1751,12 +1958,13 @@ impl Core {
         let mut out = Vec::new();
         let mut held = std::mem::take(&mut self.keys_held);
         while !held.is_empty() {
-            let mut kp = held.remove(0);
+            let mut down = held.remove(0);
+            let kp = &mut down.press;
             // A modifier key's release reports the state after it, as a
             // real one does (ADR 0002, decision 15): its own bit off
             // unless its twin is still down to be let go of next. The
             // press stored it on (backlog RG85).
-            let on = held.iter().any(|h| h.code == kp.code);
+            let on = held.iter().any(|h| h.press.code == kp.code);
             match kp.code {
                 KeyCode::Shift => kp.mods.shift = on,
                 KeyCode::Ctrl => kp.mods.ctrl = on,
@@ -1764,7 +1972,7 @@ impl Core {
                 KeyCode::Super => kp.mods.super_key = on,
                 _ => {}
             }
-            self.route_key(&kp, KeyPhase::Up, &mut out);
+            self.route_release(&down.press, &down, &mut out);
         }
         // Pending rather than returned: the writers are `set_focus` and the
         // driver's window-focus report, neither of which is answering an
@@ -1821,8 +2029,10 @@ impl Core {
             self.select_dragging = None;
             self.press_slop = None;
             self.interaction.scrollbar_drag = None;
+            self.press_opened = None;
             let n = self.interaction.release_primary(&mut out);
             self.attach_pointer(&mut out, n);
+            self.interaction.primary_press_frame = 0;
             self.pending.append(&mut out);
             // And a held drag's follow: the release will not come here,
             // and a scroller stepping toward a pointer nobody holds any
@@ -2226,8 +2436,8 @@ impl Core {
         let back = self
             .modal_focus
             .iter()
-            .find(|(k, _)| *k == key)
-            .and_then(|(_, f)| *f)
+            .find(|entry| entry.key == key)
+            .and_then(|entry| entry.displaced)
             .filter(|k| self.tree.index_of(*k).is_some());
         self.move_focus(back);
         true
@@ -2341,10 +2551,15 @@ impl Core {
     /// pending for the caller to route — like a `resize`, since the
     /// caller is not answering an input event.
     pub fn cut_selection(&mut self) -> Option<String> {
+        let input = self.clipboard_input('x');
         let key = self.edit.focused()?;
         let text = self.cut_editor(key)?;
+        self.caret_input = input.source;
         let mut out = Vec::new();
         self.push_edit_event(key, EventKind::Change, &mut out);
+        for event in &mut out {
+            input.stamp(event);
+        }
         self.pending.append(&mut out);
         Some(text)
     }

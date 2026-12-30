@@ -319,6 +319,7 @@ impl Core {
                 column,
                 tries: 0,
                 since: 0,
+                input: self.active_input,
             },
             toward,
         )
@@ -395,7 +396,7 @@ impl Core {
     /// [`Self::resolve_composite_reach`] lands the focus.
     fn reach_unbuilt(&mut self, from: usize, reach: Reach, toward: Rect) {
         self.focus_visible = true;
-        self.scroll_rect_into_view(from, toward, false);
+        self.scroll_rect_into_view_from(from, toward, false, false, reach.input);
         self.composite_reach = Some(Reach {
             since: self.frame_no,
             ..reach
@@ -476,8 +477,7 @@ impl Core {
         };
         self.items_scratch = items;
         if let Some(j) = landing {
-            self.land_focus(j);
-            self.focus_visible = true;
+            self.land_reached_row(j, reach.input);
             return;
         }
         if hit.is_some() || reach.tries + 1 >= TRIES {
@@ -491,7 +491,7 @@ impl Core {
         if let Some(from) = near.filter(|&u| crate::composite::data_index(&self.tree, u).is_some())
         {
             let toward = self.estimate_row(from, &units, reach.index);
-            self.scroll_rect_into_view(from, toward, false);
+            self.scroll_rect_into_view_from(from, toward, false, false, reach.input);
             reach.tries += 1;
             self.composite_reach = Some(reach);
             self.owe_frame("composite_reach");
@@ -596,7 +596,7 @@ impl Core {
             Some(tag),
             data,
         ));
-        self.typeahead_asked = Some(self.tree.keys[c]);
+        self.typeahead_asked = Some((self.tree.keys[c], self.active_input));
     }
 
     /// The app's answer to a `typeahead` event (ADR 0070): the data index
@@ -613,27 +613,26 @@ impl Core {
     /// frame built, as a reach is landed (backlog C104); it is dropped
     /// there if focus has left the composite by then.
     pub fn answer_typeahead(&mut self, key: Key, index: u64) -> bool {
-        if self.typeahead_asked != Some(key) {
+        let Some((_, input)) = self.typeahead_asked.take_if(|(asked, _)| *asked == key) else {
             return false;
-        }
-        self.typeahead_asked = None;
+        };
         if self.building {
-            self.typeahead_answer = Some((key, index));
+            self.typeahead_answer = Some((key, index, input));
             return true;
         }
-        self.apply_typeahead_answer(key, index)
+        self.apply_typeahead_answer(key, index, input)
     }
 
     /// An answer taken while the view built, applied now that the frame's
     /// tree is whole and laid out (backlog C104).
     pub(crate) fn resolve_typeahead_answer(&mut self) {
-        if let Some((key, index)) = self.typeahead_answer.take() {
-            self.apply_typeahead_answer(key, index);
+        if let Some((key, index, input)) = self.typeahead_answer.take() {
+            self.apply_typeahead_answer(key, index, input);
         }
     }
 
     /// Goes to row `index` of composite `key`, if focus is still inside it.
-    fn apply_typeahead_answer(&mut self, key: Key, index: u64) -> bool {
+    fn apply_typeahead_answer(&mut self, key: Key, index: u64, input: InputStamp) -> bool {
         let (Some(c), Some(f)) = (self.tree.index_of(key), self.focus_index()) else {
             return false;
         };
@@ -645,7 +644,7 @@ impl Core {
         }
         let column = (crate::composite::role(&self.tree, c) == Some(crate::access::Role::Table))
             .then(|| self.column_of(c, f));
-        self.reach_index(c, f, index, column);
+        self.reach_index(c, f, index, column, input);
         true
     }
 
@@ -866,6 +865,18 @@ impl Core {
             .unwrap_or(0)
     }
 
+    /// Typeahead and a reach for a virtual row can both finish after the
+    /// input batch has gone out. The focus report still belongs to it.
+    fn land_reached_row(&mut self, j: usize, input: InputStamp) {
+        self.land_focus_from(j, input);
+        if input.frame != 0 {
+            self.focus_input = input.into();
+            if self.edit.caret_moved == Some(self.tree.keys[j]) {
+                self.caret_input = input;
+            }
+        }
+    }
+
     /// Goes to data row `index` of the composite at `container`, from its
     /// built item `from`: onto the row when the frame has it (a table's
     /// cell nearest `column`), else a reach for it, as a step to an
@@ -876,6 +887,7 @@ impl Core {
         from: usize,
         index: u64,
         column: Option<usize>,
+        input: InputStamp,
     ) {
         use crate::access::Role;
         let Some(role) = crate::composite::role(&self.tree, container) else {
@@ -929,10 +941,7 @@ impl Core {
         };
         self.items_scratch = items;
         match landing {
-            Some(j) => {
-                self.focus_visible = true;
-                self.land_focus(j);
-            }
+            Some(j) => self.land_reached_row(j, input),
             None if built.is_none() => {
                 let toward = self.estimate_row(from_unit, &units, index);
                 let reach = Reach {
@@ -941,6 +950,7 @@ impl Core {
                     column,
                     tries: 0,
                     since: 0,
+                    input,
                 };
                 self.reach_unbuilt(from_unit, reach, toward);
             }
@@ -1128,7 +1138,13 @@ impl Core {
             if index < n && !built {
                 return;
             }
-            self.reach_index(c, items[0], index, table.then_some(place.column));
+            self.reach_index(
+                c,
+                items[0],
+                index,
+                table.then_some(place.column),
+                self.active_input,
+            );
             if self.composite_reach.is_none() {
                 self.focus_visible = visible;
             }
@@ -1157,16 +1173,19 @@ impl Core {
     /// closing modal's restore, and the focus shows as the last input left
     /// it (backlog C125).
     pub fn focus_item(&mut self, key: Key, index: u64) {
-        self.pending_item_focus = Some((key, index));
+        self.focus_command(focus::Command::Item(key, index));
         self.owe_frame("focus_item");
     }
 
     /// Lands a `focus_item` asked for since the last frame's end, against
     /// the tree this frame built.
     pub(crate) fn resolve_item_focus(&mut self) {
-        let Some((key, index)) = self.pending_item_focus.take() else {
-            return;
-        };
+        if let Some((key, index, input)) = self.pending_item_focus.take() {
+            self.with_focus_input(input, |core| core.enter_item(key, index));
+        }
+    }
+
+    fn enter_item(&mut self, key: Key, index: u64) {
         let Some(c) = self.tree.index_of(key) else {
             return;
         };
@@ -1186,7 +1205,7 @@ impl Core {
         let visible = self.focus_visible;
         let before = self.focus;
         if crate::composite::row_count(&self.tree, first, c).is_some() {
-            self.reach_index(c, items[0], index, table.then_some(0));
+            self.reach_index(c, items[0], index, table.then_some(0), self.active_input);
         } else {
             let indexed = |u: usize| crate::composite::data_index(&self.tree, u);
             let unit = match units.iter().copied().find(|&u| indexed(u) == Some(index)) {
@@ -1453,4 +1472,5 @@ pub(crate) struct Reach {
     /// answer) has scrolled already, and is landed by the frame it owes,
     /// not reached for twice in the one it began in (backlog C125).
     pub since: u64,
+    input: InputStamp,
 }

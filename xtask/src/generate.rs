@@ -27,6 +27,13 @@ pub fn validate(skip: &[String]) -> Result<()> {
     Ok(())
 }
 
+const LUA_OUTPUTS: &[&str] = &[
+    "packages/lua/kui.lua",
+    "packages/lua/kui.d.tl",
+    "packages/lua/kui/flow.lua",
+    "packages/lua/kui/flow.d.tl",
+];
+
 pub fn run(Options { check, skip, only }: Options) -> Result<()> {
     validate(&skip)?;
     validate(&only)?;
@@ -42,24 +49,20 @@ pub fn run(Options { check, skip, only }: Options) -> Result<()> {
         }
         println!("=== {step}");
         let result = match step {
-            "lua" => written(
-                &["packages/lua/kui.lua", "packages/lua/kui.d.tl"],
-                check,
-                || {
-                    cargo()
-                        .args([
-                            "run",
-                            "-q",
-                            "-p",
-                            "kui-lua",
-                            "--example",
-                            "lua-types",
-                            "--",
-                            "packages/lua",
-                        ])
-                        .run()
-                },
-            ),
+            "lua" => written(LUA_OUTPUTS, check, || {
+                cargo()
+                    .args([
+                        "run",
+                        "-q",
+                        "-p",
+                        "kui-lua",
+                        "--example",
+                        "lua-types",
+                        "--",
+                        "packages/lua",
+                    ])
+                    .run()
+            }),
             "addons" => addons(check),
             "node" => written(
                 &[
@@ -416,6 +419,41 @@ mod tests {
             .run()?;
         assert!(Outputs::default().apply(false, Some(&dir)).is_err());
         assert_eq!(read(note)?, "keep me");
+        Ok(())
+    }
+
+    #[test]
+    fn checking_lua_detects_and_restores_both_flow_declarations() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let outputs: Vec<_> = LUA_OUTPUTS
+            .iter()
+            .map(|name| tmp.path().join(name).to_str().unwrap().to_owned())
+            .collect();
+        let paths: Vec<_> = outputs.iter().map(String::as_str).collect();
+        let dir = tmp.path().join("packages/lua/kui");
+        fs::create_dir_all(&dir)?;
+        let meta = dir.join("flow.lua");
+        let teal = dir.join("flow.d.tl");
+        for file in &paths {
+            fs::write(file, "current")?;
+        }
+        fs::write(&meta, "outdated")?;
+        if teal.exists() {
+            fs::remove_file(&teal)?;
+        }
+        let err = written(&paths, true, || {
+            fs::write(&meta, "current")?;
+            fs::write(&teal, "current")?;
+            Ok(())
+        })
+        .unwrap_err()
+        .to_string();
+        assert!(
+            err.contains("flow.lua") && err.contains("flow.d.tl"),
+            "{err}"
+        );
+        assert_eq!(read(meta)?, "outdated");
+        assert!(!teal.exists());
         Ok(())
     }
 

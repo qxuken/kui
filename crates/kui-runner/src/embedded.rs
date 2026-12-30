@@ -74,12 +74,12 @@ impl EmbeddedApp {
                     &paths,
                 )
             })?;
-        let tasks = app::FrameTasks::new(&app)?;
+
         let mut extensions = Extensions::new();
         let palette = kit::extension()?;
         kui_lua::set_script_dir(palette.lua(), &root)?;
         let kit = extensions.add(kit::NAMESPACE, Box::new(palette))?;
-        extensions.push_as("app", Box::new(app))?;
+        let tasks = app::FrameTasks::mount(app, &mut extensions)?;
         Ok((Self { tasks, kit }, extensions))
     }
 }
@@ -95,7 +95,7 @@ impl kui_native::App for EmbeddedApp {
 
     fn view(&mut self, ui: &mut Ui<'_>) {
         ui.configure_root(NodeSpec::column().fill().padding(ui.safe_area()));
-        kit::seed(ui, self.kit);
+        self.tasks.view(ui, self.kit);
     }
 }
 

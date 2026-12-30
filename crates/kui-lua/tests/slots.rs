@@ -251,13 +251,19 @@ fn a_slots_global_or_a_bad_components_table_is_refused_at_load() {
         .err()
         .expect("a number is not a function");
     assert!(err.to_string().contains("must be a function"), "{err}");
-    // A separator in a name is refused where the host loads it.
-    let ext = LuaExtension::from_source(
+    // Reject invalid exports before a watch reload can discard a live wait.
+    let err = LuaExtension::from_source(
         "bad.lua",
         r#"components = { ["a/b"] = function() return column {} end }"#,
     )
-    .unwrap();
-    let err = Extensions::new().push(Box::new(ext)).unwrap_err();
+    .err()
+    .expect("component names cannot include the namespace separator");
+    assert!(err.to_string().contains("\"a/b\""), "{err}");
+
+    // A shared handle can supply its own names. Core still checks those.
+    let ext = LuaExtension::from_source("shared.lua", "").unwrap();
+    let shared = ext.share(vec!["a/b".into()], Vec::new());
+    let err = Extensions::new().push(Box::new(shared)).unwrap_err();
     assert!(err.contains("\"a/b\""), "{err}");
 }
 

@@ -72,9 +72,11 @@ pub fn load_app(
         let source = std::fs::read_to_string(entry)
             .map_err(|e| mlua::Error::runtime(format!("{}: {e}", entry.display())))?;
         let src = crate::teal::source_for(entry, &source)?;
-        let ext =
+        let mut ext =
             LuaExtension::from_source_with(format!("@{}", entry.display()), &src, setup.clone())?;
-        init(ext.lua())?;
+        if init(ext.lua())? {
+            ext.refresh_components()?;
+        }
         Ok(ext)
     })();
     let ext = match attempt {
@@ -106,7 +108,8 @@ pub fn load_app(
 
 /// `model = init()` when the app defines `init` and has no model yet; and
 /// the app's `view` wrapped so `kui.next_frame` callbacks run first.
-fn init(lua: &Lua) -> mlua::Result<()> {
+/// Returns whether the script ran an initializer that could change its exports.
+fn init(lua: &Lua) -> mlua::Result<bool> {
     let g = lua.globals();
     g.get::<mlua::Table>("kui")?
         .get::<mlua::Function>("__instrument")?
@@ -119,8 +122,9 @@ fn init(lua: &Lua) -> mlua::Result<()> {
     {
         let m: mlua::Value = f.call(())?;
         g.set("model", m)?;
+        return Ok(true);
     }
-    Ok(())
+    Ok(false)
 }
 
 /// Files that changed since the last look, by modification time: a thread
@@ -215,6 +219,10 @@ fn snapshot(dir: &Path, include: &[String], exclude: &[String]) -> Vec<(PathBuf,
 }
 
 pub struct Runner {
+    app_root: kui_runner::app::AppRoot,
+    exports: Option<kui_core::slot::Reload>,
+    /// Windows that have rebuilt their component views since the last reload.
+    rebuilt: std::collections::HashSet<WindowId>,
     kit: kui_core::OriginId,
     lua: Lua,
     shared: Arc<Shared>,
@@ -343,10 +351,20 @@ impl Runner {
         let (app, kit) = extensions;
         let lua = app.lua().clone();
         let mut exts = kui_core::Extensions::new();
-        exts.push_as("app", Box::new(app))?;
+        let (app_root, exports) = if watch.is_some() {
+            let exports = exts.push_reloadable_as("app", Box::new(app))?;
+            (kui_runner::app::AppRoot::explicit(), Some(exports))
+        } else {
+            let root = kui_runner::app::AppRoot::new(&app);
+            exts.push_as("app", Box::new(app))?;
+            (root, None)
+        };
         let kit = exts.add(crate::kit::NAMESPACE, Box::new(kit))?;
         Ok((
             Runner {
+                app_root,
+                exports,
+                rebuilt: Default::default(),
                 shot,
                 kit,
                 lua,
@@ -418,12 +436,33 @@ impl Runner {
                 .set_name(format!("@{}", self.entry.display()))
                 .into_function()?;
             let reload: mlua::Function = self.lua.named_registry_value("kui:reload")?;
-            let initialize = self.lua.create_function(|lua, ()| init(lua))?;
-            reload.call::<()>((chunk, self.baseline.borrow().clone(), initialize))
+            let pending = Rc::new(std::cell::Cell::new(None));
+            let candidate = pending.clone();
+            let initialize = self.lua.create_function(move |lua, ()| {
+                let mut components = LuaExtension::declared_components(lua)?;
+                if init(lua)? {
+                    components = LuaExtension::declared_components(lua)?;
+                }
+                let contributions = LuaExtension::declared_contributions(lua)?;
+                let exports = kui_core::slot::Exports::new("app", components, contributions)
+                    .map_err(mlua::Error::runtime)?;
+                candidate.set(Some(exports));
+                Ok(())
+            })?;
+            reload.call::<()>((chunk, self.baseline.borrow().clone(), initialize))?;
+            if let (Some(target), Some(exports)) = (&self.exports, pending.take()) {
+                target.replace(exports);
+            }
+            Ok(())
         })();
         modules::audio::after_reload(&self.lua);
         match result {
             Ok(()) => {
+                self.rebuilt.clear();
+                if let Err(err) = kui_lua::reset_flows(&self.lua) {
+                    self.shared
+                        .task_error(format!("flow cleanup on reload: {err}"));
+                }
                 kui_lua::root_moved(&self.lua);
                 if self.load_error.take().is_some() {
                     eprintln!("kui: reloaded");
@@ -575,6 +614,9 @@ impl App for Runner {
         if self.watch.as_ref().is_some_and(Watch::take) {
             self.reload();
         }
+        if self.watch.is_some() && self.rebuilt.insert(core.env.window.id) {
+            core.invalidate_views();
+        }
         match modules::drain(&self.lua) {
             Ok(true) => kui_lua::root_moved(&self.lua),
             Ok(false) => {}
@@ -618,6 +660,7 @@ impl App for Runner {
         self.default_menu(ui);
         self.devtools(ui);
         self.overlay(ui);
+        self.app_root.place(ui);
     }
 
     /// The app's state as the frames see it (backlog C138): the script's

@@ -133,7 +133,7 @@ impl Core {
     /// the nothing it now declares stops each mount by the rule a removed
     /// node follows (`finish` releases a one-shot, a loop stops).
     fn release_window_audio(&mut self, id: WindowId) {
-        self.session.state().audio.reconcile(id);
+        self.session.state().audio.reconcile(id, &[]);
     }
 
     /// The driver reports that window `id` was asked to go away — a press

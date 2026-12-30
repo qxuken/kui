@@ -15,6 +15,15 @@
 //! replacement draws. Closing a window retires its instances and then calls
 //! `on_unmount(window, nil)` for any remaining window state.
 //!
+//! `require("kui.flow")` supplies resumable components. A flow starts on
+//! the next frame or from a launch control, yields a renderer with
+//! `flow.wait`, and returns an `emit` from the event that completes it.
+//! A body returns nil, one emit or a dense list of emits. Kit's
+//! `ask.action` wraps a plain result in `emit("on_done", result)`.
+//! The binding reserves the `$flow` envelope and `$kui.flow` timer on
+//! flow placements. Script hooks remain independent. Unmount closes
+//! the suspended body even if the script also defines `on_unmount`.
+//!
 //! Two readers meet here. A Rust application wants scriptable panels or
 //! plugins: it places the script's component in its own view, loads the
 //! script under a namespace, and counts the messages that come back, without ever looking at
@@ -224,7 +233,7 @@
 //!   `cell_selection()`, `select_all_in(key)`, `clear_selection()`,
 //!   `answer_selection_range(text)`.
 //! - Clipboard and dialogs: `set_clipboard(text, html)`,
-//!   `set_clipboard_secret(text)`, `request_copy()`, `request_paste()`,
+//!   `set_clipboard_secret(text)`, `request_copy()`, `request_paste(opts?)`,
 //!   `awaiting_paste()`, `request_files(opts)`, `awaiting_files()`.
 //! - Menus and windows: `open_menu(key, x, y, items, opts)`, `close_menu()`,
 //!   `set_window_size(window, w, h)`, `focus_window(window)`.
@@ -386,6 +395,13 @@ use mlua::{Lua, Table};
 
 use kui_channel::lua as channel;
 mod canvas;
+mod flow;
+pub use flow::reset_flows;
+
+/// Lua language server declarations for the preloaded kui.flow module.
+pub const FLOW_META: &str = include_str!("flow_meta.lua");
+/// Teal declarations for the preloaded kui.flow module.
+pub const FLOW_DECLS: &str = include_str!("flow.d.tl");
 mod meta;
 mod rows;
 mod teal;
@@ -396,6 +412,15 @@ pub use teal::teal_decls;
 type SetupFn<'a> = &'a mut dyn FnMut(&Lua) -> mlua::Result<()>;
 
 const PRELUDE: &str = include_str!("prelude.lua");
+
+/// Install host-provided modules in fresh interpreters opened by this
+/// script's `env.add_extension`. No parent globals or handles are copied.
+pub fn set_extension_setup(lua: &Lua, setup: fn(&Lua) -> mlua::Result<()>) {
+    lua.set_app_data(ExtensionSetup(setup));
+}
+
+#[derive(Clone, Copy)]
+struct ExtensionSetup(fn(&Lua) -> mlua::Result<()>);
 
 /// What `env.add_extension` opens a path that is not Lua with: a C
 /// library, in practice, by `kui_ffi`'s loader. kui-lua does not depend on
@@ -524,6 +549,72 @@ enum PluginSource {
 }
 
 impl LuaExtension {
+    /// Read and validate the current script declarations. A host reloading
+    /// in place can check them inside its rollback boundary.
+    pub fn declared_components(lua: &Lua) -> mlua::Result<Vec<String>> {
+        if !lua.globals().get::<mlua::Value>("slots")?.is_nil() {
+            return Err(mlua::Error::runtime(
+                "`slots` is gone (ADR 0067): list what this script provides as `components = { \
+                 panel = function(env, props, inst) … end }` (`[\"*\"]` for any name), and draw \
+                 `view` as its root",
+            ));
+        }
+        let components = match lua.globals().get::<mlua::Value>("components")? {
+            mlua::Value::Nil => Vec::new(),
+            mlua::Value::Table(t) => {
+                let mut names = Vec::new();
+                for pair in t.pairs::<mlua::Value, mlua::Value>() {
+                    let (key, f) = pair?;
+                    let mlua::Value::String(key) = key else {
+                        return Err(mlua::Error::runtime("component names must be strings"));
+                    };
+                    let name = key.to_str()?.to_string();
+                    if name.is_empty() {
+                        return Err(mlua::Error::runtime("component names must not be empty"));
+                    }
+                    if name.contains(kui_core::NAMESPACE_SEPARATOR) {
+                        return Err(mlua::Error::runtime(format!(
+                            "invalid component {name:?}: component names must not contain `{}`: the host adds the namespace",
+                            kui_core::NAMESPACE_SEPARATOR
+                        )));
+                    }
+                    if !matches!(f, mlua::Value::Function(_)) {
+                        return Err(mlua::Error::runtime(format!(
+                            "`components.{name}` must be a function (env, props, inst) returning \
+                             the instance's tree, not {}",
+                            f.type_name()
+                        )));
+                    }
+                    names.push(name);
+                }
+                names.sort();
+                names
+            }
+            other => {
+                return Err(mlua::Error::runtime(format!(
+                    "`components` must be a table of functions by name, not {}",
+                    other.type_name()
+                )));
+            }
+        };
+        Ok(components)
+    }
+
+    /// Slot declarations must be validated with the same generation of names.
+    pub fn declared_contributions(lua: &Lua) -> mlua::Result<Vec<kui_core::Contribution>> {
+        parse_contributions(&lua.globals().get::<mlua::Value>("contributes")?)
+    }
+
+    /// Re-read the exported names after host initialization and before
+    /// mounting. Once mounted, Core owns its copy of the registration.
+    pub fn refresh_components(&mut self) -> mlua::Result<()> {
+        let components = Self::declared_components(&self.lua)?;
+        let contributions = Self::declared_contributions(&self.lua)?;
+        self.components = components;
+        self.contributions = contributions;
+        Ok(())
+    }
+
     /// Loads a script from its source text; `name` is what errors call it.
     ///
     /// The prelude is injected first, then the script runs once, and its
@@ -584,6 +675,7 @@ impl LuaExtension {
         rows::register(&lua)?;
         channel::register(&lua)?;
         lua.load(PRELUDE).set_name("kui:prelude").exec()?;
+        flow::register(&lua)?;
         if let Some(dir) = dir {
             // `dir/?.lua;dir/?/init.lua;` ahead of the default path, so a
             // script made of modules `require`s the files beside it. A
@@ -599,39 +691,8 @@ impl LuaExtension {
             setup(&lua)?;
         }
         lua.load(source).set_name(chunk).exec()?;
-        if !lua.globals().get::<mlua::Value>("slots")?.is_nil() {
-            return Err(mlua::Error::runtime(
-                "`slots` is gone (ADR 0067): list what this script provides as `components = { \
-                 panel = function(env, props, inst) … end }` (`[\"*\"]` for any name), and draw \
-                 `view` as its root",
-            ));
-        }
-        let components = match lua.globals().get::<mlua::Value>("components")? {
-            mlua::Value::Nil => Vec::new(),
-            mlua::Value::Table(t) => {
-                let mut names = Vec::new();
-                for pair in t.pairs::<String, mlua::Value>() {
-                    let (name, f) = pair?;
-                    if !matches!(f, mlua::Value::Function(_)) {
-                        return Err(mlua::Error::runtime(format!(
-                            "`components.{name}` must be a function (env, props, inst) returning \
-                             the instance's tree, not {}",
-                            f.type_name()
-                        )));
-                    }
-                    names.push(name);
-                }
-                names.sort();
-                names
-            }
-            other => {
-                return Err(mlua::Error::runtime(format!(
-                    "`components` must be a table of functions by name, not {}",
-                    other.type_name()
-                )));
-            }
-        };
-        let contributions = parse_contributions(&lua.globals().get::<mlua::Value>("contributes")?)?;
+        let components = Self::declared_components(&lua)?;
+        let contributions = Self::declared_contributions(&lua)?;
         let tokens = match lua.globals().get::<mlua::Value>("tokens")? {
             mlua::Value::Nil => None,
             mlua::Value::Table(t) => Some(parse_tokens(&t)?),
@@ -768,15 +829,18 @@ impl LuaExtension {
     /// `init.lua` — named for the directory, its modules beside `init.lua`.
     /// What every host's door does with a path [`is_lua_path`] accepts.
     pub fn from_path(path: impl AsRef<std::path::Path>) -> mlua::Result<Self> {
-        let path = path.as_ref();
+        Self::path(path.as_ref(), None)
+    }
+
+    fn path(path: &std::path::Path, setup: Option<SetupFn<'_>>) -> mlua::Result<Self> {
         if path.is_dir() {
-            let mut ext = Self::from_file(path.join("init.lua"))?;
+            let mut ext = Self::file(&path.join("init.lua"), setup)?;
             if let Some(n) = path.file_name() {
                 ext.name = n.to_string_lossy().into_owned();
             }
             Ok(ext)
         } else {
-            Self::from_file(path)
+            Self::file(path, setup)
         }
     }
 }
@@ -813,12 +877,13 @@ pub fn root_moved(lua: &Lua) {
     }
 }
 
-struct EventErrors(Box<dyn Fn(String) + Send + Sync>);
+#[derive(Clone)]
+struct EventErrors(std::sync::Arc<dyn Fn(String) + Send + Sync>);
 
 /// Report event handler and return conversion failures to the host of this state.
 /// Without a handler the extension writes diagnostics to stderr.
 pub fn set_event_error_handler(lua: &Lua, report: impl Fn(String) + Send + Sync + 'static) {
-    lua.set_app_data(EventErrors(Box::new(report)));
+    lua.set_app_data(EventErrors(std::sync::Arc::new(report)));
 }
 
 impl LuaExtension {
@@ -840,10 +905,14 @@ impl Extension for LuaExtension {
                 .borrow_mut()
                 .retain(|(w, _), _| *w != window);
         }
+        // Always run both cleanup paths, including when one fails.
+        if let Err(e) = flow::unmount(&self.lua, window, key) {
+            self.event_error(format!("kui-lua: '{}' flow unmount: {e}", self.name));
+        }
         if let Ok(f) = self.lua.globals().get::<mlua::Function>("on_unmount")
             && let Err(e) = f.call::<()>((window.0, key.map(|k| k.0 as i64)))
         {
-            eprintln!("kui-lua: '{}' on_unmount: {e}", self.name);
+            self.event_error(format!("kui-lua: '{}' on_unmount: {e}", self.name));
         }
     }
 
@@ -915,9 +984,10 @@ impl Extension for LuaExtension {
     fn on_event(&mut self, ev: &UiEvent) -> Vec<Value> {
         // Whatever the script does with it moves its state (C138).
         root_moved(&self.lua);
-        let Ok(f) = self.lua.globals().get::<mlua::Function>("on_event") else {
+        let handler = self.lua.globals().get::<mlua::Function>("on_event").ok();
+        if handler.is_none() && ev.payload.get("$flow").is_none() {
             return Vec::new();
-        };
+        }
         let from = self.event_from(ev);
         let payload = event_payload(&self.lua, &ev.payload).and_then(|t| {
             // The envelope rides beside the message (ADR 0047): `event`
@@ -958,7 +1028,7 @@ impl Extension for LuaExtension {
                     t.set("from", ns)?;
                 }
             }
-            Ok(mlua::Value::Table(t))
+            Ok(t)
         });
         // What `on_event` returns is the script's emits (ADR 0067):
         // nothing, one `emit(...)`, or a sequence of them — the list-or-map
@@ -970,10 +1040,15 @@ impl Extension for LuaExtension {
         // what happened and where (the alpha.60 pre-tag pass, backlog
         // RG157). A script that names one argument never sees it.
         let at = self.envelope(ev, from.as_deref());
-        match payload
-            .and_then(|p| Ok((p, at?)))
-            .and_then(|(p, at)| f.call::<mlua::Value>((p, at)))
-        {
+        match payload.and_then(|p| Ok((p, at?))).and_then(|(p, at)| {
+            if let Some(result) = flow::event(&self.lua, ev, &p, &at)? {
+                return Ok(result);
+            }
+            match handler {
+                Some(f) => f.call((p, at)),
+                None => Ok(mlua::Value::Nil),
+            }
+        }) {
             Ok(mlua::Value::Nil) => Vec::new(),
             Ok(v) => match lua_to_value(&v) {
                 Ok(Value::List(emits)) => emits,
@@ -1040,16 +1115,19 @@ impl LuaExtension {
     /// called as `(env, props, inst)` and its tree built (ADR 0060).
     fn draw_component(&self, inst: &Instance<'_>, ui: &mut Ui<'_>) -> Result<(), String> {
         // The function by its name, or the wildcard's for any name.
-        let f: mlua::Function = self
-            .lua
-            .globals()
-            .get::<Table>("components")
-            .and_then(|t| match t.get::<Option<mlua::Function>>(inst.name)? {
+        let f = self.lua.globals().get::<Table>("components").and_then(|t| {
+            match t.get::<Option<mlua::Function>>(inst.name)? {
                 Some(f) => Ok(f),
                 None => t.get(kui_core::ANY_COMPONENT),
-            })
-            .map_err(|_| format!("script defines no components.{}", inst.name))?;
-        self.draw(&f, inst, true, ui)
+            }
+        });
+        flow::before_draw(&self.lua, ui, inst.key, f.as_ref().ok()).map_err(|e| {
+            self.event_error(format!("kui-lua: '{}' flow replacement: {e}", self.name));
+            e.to_string()
+        })?;
+        let f = f.map_err(|_| format!("script defines no components.{}", inst.name))?;
+        let result = self.draw(&f, inst, true, ui);
+        flow::after_draw(self, ui, inst.key, f, result)
     }
 
     /// A view or a component's function called and its tree built: the
@@ -1066,6 +1144,11 @@ impl LuaExtension {
         self.instance_names
             .borrow_mut()
             .entry((ui.core().env.window.id, slot.key))
+            .and_modify(|name| {
+                if kui_core::split_name(name) != (slot.namespace, slot.name) {
+                    *name = slot.full_name();
+                }
+            })
             .or_insert_with(|| slot.full_name());
         // Which instance this is, as an argument rather than a field of
         // `env`: `env`'s value keys are pinned to `schema::ENV_FIELDS`
@@ -1170,12 +1253,19 @@ impl LuaExtension {
     fn build_root(&self, root: &Table, slot: &Instance<'_>, ui: &mut Ui<'_>) -> Result<(), String> {
         let outer = VIEW_ROOT.replace(root.to_pointer());
         let outer_dir = BUILD_DIR.replace(self.dir.0.borrow().clone());
+        let waiting = flow::is_waiting(&self.lua, ui.core().env.window.id, slot.key);
         let outer_ext = BUILD_EXT.replace(Some(BuildExt {
             ext: self as *const LuaExtension,
+            flow: waiting,
             namespace: slot.namespace.as_ptr(),
             namespace_len: slot.namespace.len(),
         }));
-        let built = build_node(ui, root).map_err(|e| format!("view table: {e}"));
+        let build = |ui: &mut Ui<'_>| build_node(ui, root).map_err(|e| format!("view table: {e}"));
+        let built = if waiting {
+            ui.try_components(build)
+        } else {
+            build(ui)
+        };
         BUILD_EXT.set(outer_ext);
         BUILD_DIR.set(outer_dir);
         VIEW_ROOT.set(outer);
@@ -1191,6 +1281,9 @@ impl LuaExtension {
     fn envelope(&self, ev: &UiEvent, from: Option<&str>) -> mlua::Result<Table> {
         let t = self.lua.create_table()?;
         t.set("event", ev.event.name())?;
+        if ev.is_key_repeat() {
+            t.set("key_repeat", true)?;
+        }
         t.set("node_key", ev.key.0 as i64)?;
         t.set("window", ev.window.0)?;
         if let Some(k) = ev.instance {
@@ -1365,6 +1458,14 @@ fn key_arg(ui: &mut Ui<'_>, v: mlua::Value) -> mlua::Result<Key> {
 /// typo is a bug worth naming. What a key may *be* is the
 /// same question for both, so anything that is not an integer or a string
 /// is refused here too.
+fn measurement_key(ui: &mut Ui<'_>, v: mlua::Value) -> mlua::Result<Option<Key>> {
+    if let mlua::Value::String(label) = v {
+        Ok(ui.core().measurement_key(&label.to_str()?))
+    } else {
+        key_query(ui, v)
+    }
+}
+
 fn key_query(ui: &mut Ui<'_>, v: mlua::Value) -> mlua::Result<Option<Key>> {
     match v {
         mlua::Value::Integer(i) => Ok(Some(Key(i as u64))),
@@ -2257,10 +2358,28 @@ fn env_table(
             Ok(ui.borrow_mut()?.set_clipboard_files(paths))
         })?,
     )?;
+    fn priority(options: &Value) -> mlua::Result<kui_core::RetryPriority> {
+        use kui_core::RetryPriority;
+        match options.get("retry_priority") {
+            None | Some(Value::Null) => Ok(RetryPriority::Settled),
+            Some(v) => match v.as_str() {
+                Some("first") => Ok(RetryPriority::First),
+                Some("settled") => Ok(RetryPriority::Settled),
+                _ => Err(mlua::Error::runtime(
+                    "retry_priority must be 'settled' or 'first'",
+                )),
+            },
+        }
+    }
     t.set(
         "request_paste",
-        lua.create_function(move |_, ()| {
-            ui.borrow_mut()?.request_paste();
+        lua.create_function(move |_, opts: Option<Table>| {
+            let options = match opts {
+                Some(t) => lua_to_value(&mlua::Value::Table(t))?,
+                None => Value::Null,
+            };
+            let priority = priority(&options)?;
+            ui.borrow_mut()?.request_paste_with_priority(priority);
             Ok(())
         })?,
     )?;
@@ -2283,7 +2402,17 @@ fn env_table(
             };
             let dialog = kui_core::FileDialog::from_value(&v)
                 .map_err(|e| mlua::Error::runtime(format!("request_files: {e}")))?;
-            Ok(ui.borrow_mut()?.request_files(dialog))
+            let priority = priority(&v)?;
+            let mut frame = ui.borrow_mut()?;
+            let accepted = frame.request_files_with_priority(dialog, priority);
+            if accepted && let Some(mlua::Value::Table(options)) = opts {
+                flow::bind_reply(
+                    &mut frame,
+                    &options.raw_get("tag")?,
+                    flow::ReplySource::Picker,
+                )?;
+            }
+            Ok(accepted)
         })?,
     )?;
     t.set(
@@ -2375,7 +2504,7 @@ fn env_table(
         lua.create_function(move |lua, (key, byte): (mlua::Value, mlua::Value)| {
             let byte = measure_arg(&byte, "caret_rect: byte")?;
             let mut ui = ui.borrow_mut()?;
-            let Some(key) = key_query(&mut ui, key)? else {
+            let Some(key) = measurement_key(&mut ui, key)? else {
                 return Ok(mlua::Value::Nil);
             };
             let Some(r) = ui.caret_rect(key, byte) else {
@@ -2388,7 +2517,7 @@ fn env_table(
         "scroll_geometry",
         lua.create_function(move |lua, key: mlua::Value| {
             let mut ui = ui.borrow_mut()?;
-            let Some(key) = key_query(&mut ui, key)? else {
+            let Some(key) = measurement_key(&mut ui, key)? else {
                 return Ok(mlua::Value::Nil);
             };
             let Some(g) = ui.scroll_geometry(key) else {
@@ -2404,7 +2533,7 @@ fn env_table(
         "layout_of",
         lua.create_function(move |lua, key: mlua::Value| {
             let mut ui = ui.borrow_mut()?;
-            let Some(key) = key_query(&mut ui, key)? else {
+            let Some(key) = measurement_key(&mut ui, key)? else {
                 return Ok(mlua::Value::Nil);
             };
             let Some(r) = ui.layout_of(key) else {
@@ -2423,7 +2552,7 @@ fn env_table(
         "pointer_in",
         lua.create_function(move |lua, key: mlua::Value| {
             let mut ui = ui.borrow_mut()?;
-            let Some(key) = key_query(&mut ui, key)? else {
+            let Some(key) = measurement_key(&mut ui, key)? else {
                 return Ok(mlua::Value::Nil);
             };
             let Some(r) = ui.pointer_in(key) else {
@@ -2715,7 +2844,7 @@ fn env_table(
     // this adds is a plugin that draws in the script's own tree.
     t.set(
         "add_extension",
-        lua.create_function(move |_, (namespace, path): (String, String)| {
+        lua.create_function(move |lua, (namespace, path): (String, String)| {
             let path = std::path::PathBuf::from(path);
             // Empty names resolve to the extension's own name. Remember
             // that name for sharing and refresh, and recognize repeated
@@ -2746,8 +2875,16 @@ fn env_table(
             // code runs in this process on this frame: a script naming
             // one is trusting it as the host trusts the script.
             let ext: Box<dyn Extension> = if is_lua_path(&path) {
-                match LuaExtension::from_path(&path) {
-                    Ok(ext) => Box::new(ext),
+                let mut setup = lua.app_data_ref::<ExtensionSetup>().map(|s| s.0);
+                match LuaExtension::path(&path, setup.as_mut().map(|f| f as SetupFn<'_>)) {
+                    Ok(ext) => {
+                        if let Some(handler) = lua.app_data_ref::<EventErrors>()
+                            && ext.lua().app_data_ref::<EventErrors>().is_none()
+                        {
+                            ext.lua().set_app_data(handler.clone());
+                        }
+                        Box::new(ext)
+                    }
                     Err(e) => return Ok((None, Some(e.to_string()))),
                 }
             } else if let Some(open) = NATIVE_LOADER.get() {
@@ -3088,11 +3225,11 @@ fn bad(msg: impl std::fmt::Display) -> mlua::Error {
 /// a word. A constructor leaves `#t` at its last positional value; the
 /// prelude's containers close the gaps where their own `t.type =` rehash
 /// would have moved it (`seal` in prelude.lua).
-fn each_child(t: &Table, mut f: impl FnMut(Table) -> mlua::Result<()>) -> mlua::Result<()> {
+fn each_child(t: &Table, mut f: impl FnMut(usize, Table) -> mlua::Result<()>) -> mlua::Result<()> {
     for i in 1..=t.raw_len() {
         match t.raw_get::<mlua::Value>(i)? {
             mlua::Value::Nil => {}
-            mlua::Value::Table(child) => f(child)?,
+            mlua::Value::Table(child) => f(i, child)?,
             other => {
                 return Err(bad(format!(
                     "child {i} is a {}, not a node",
@@ -3104,19 +3241,224 @@ fn each_child(t: &Table, mut f: impl FnMut(Table) -> mlua::Result<()>) -> mlua::
     Ok(())
 }
 
+enum Container {
+    Box,
+    Fragment,
+    Widget,
+}
+
+fn container(ty: &[u8]) -> Option<Container> {
+    match ty {
+        b"row" | b"column" | b"grid" => Some(Container::Box),
+        b"fragment" => Some(Container::Fragment),
+        b"titlebar" | b"tooltip" | b"radio_group" => Some(Container::Widget),
+        _ => None,
+    }
+}
+
+// A table returned by a renderer is available before any of its lazy
+// builders run. Match its literal declarations by label or list position,
+// leaving component fills and deferred renderers to their own scopes.
+#[derive(Clone, Copy)]
+struct Declaration {
+    root: Key,
+    path: Key,
+    window_buttons: bool,
+}
+
+impl Declaration {
+    fn root(ui: &Ui<'_>) -> Self {
+        let root = ui.child_key("kui:declarations");
+        Self {
+            root,
+            path: root,
+            window_buttons: widgets::draws_window_buttons(ui),
+        }
+    }
+
+    // Only inspect literal metadata. A table-valued __index can supply
+    // defaults, but a function may observe earlier siblings or run commands.
+    // Leave dynamic fields to the real builder, in ordinary draw order.
+    fn field(node: &Table, name: &str) -> mlua::Result<Option<mlua::Value>> {
+        let mut table = node.clone();
+        for _ in 0..MAX_VIEW_DEPTH {
+            let value = table.raw_get::<mlua::Value>(name)?;
+            if !value.is_nil() {
+                return Ok(Some(value));
+            }
+            let Some(mt) = table.metatable() else {
+                return Ok(Some(value));
+            };
+            match mt.raw_get::<mlua::Value>("__index")? {
+                mlua::Value::Table(next) => table = next,
+                mlua::Value::Nil => return Ok(Some(value)),
+                _ => return Ok(None),
+            }
+        }
+        Ok(None)
+    }
+
+    fn child(self, next: &mut u64, node: &Table) -> mlua::Result<Self> {
+        let ty = Self::field(node, "type")?;
+        let ty = match &ty {
+            Some(mlua::Value::String(s)) => Some(s.as_bytes()),
+            _ => None,
+        };
+        let ty = ty.as_deref().unwrap_or_default();
+        let placed = matches!(ty, b"component" | b"slot");
+        let name = if placed {
+            Self::field(node, "name")?
+        } else {
+            None
+        };
+        // Follow the key paths in build_one and build_widget. Only nodes
+        // opened with auto_key advance the next positional placement.
+        let key = match ty {
+            b"component" | b"slot" => match Self::field(node, "props")? {
+                Some(mlua::Value::Table(props)) => props.raw_get("key")?,
+                _ => mlua::Value::Nil,
+            },
+            b"children" | b"menu_bar" | b"devtools_tab" => return Ok(self),
+            b"window_buttons" if !self.window_buttons => return Ok(self),
+            b"titlebar" => {
+                return Ok(Self {
+                    path: self.path.str("kui:titlebar"),
+                    ..self
+                });
+            }
+            // A stock control always supplies its own key (label, key
+            // or button index). Only the group has nested declarations.
+            b"button" | b"checkbox" | b"radio" | b"switch" | b"slider" | b"progress" | b"edit"
+            | b"input" | b"dropdown" => return Ok(self),
+            b"radio_group" => Self::field(node, "label")?.unwrap_or_default(),
+            b"text" | b"image" | b"tooltip" | b"latency_graph" | b"latency_hud"
+            | b"window_buttons" => mlua::Value::Nil,
+            b"lazy" | b"memo" | b"audio" | b"" => Self::field(node, "key")?.unwrap_or_default(),
+            _ => match node.raw_get("index")? {
+                mlua::Value::Nil => node.raw_get("key")?,
+                index => {
+                    if let Some(i) = measure(&index) {
+                        return Ok(Self {
+                            path: self.path.index(i),
+                            ..self
+                        });
+                    }
+                    mlua::Value::Nil
+                }
+            },
+        };
+        let mut path = match MemoKey::parse(key) {
+            Some(MemoKey::Label(s)) => self.path.str(&s.to_str()?),
+            Some(MemoKey::Index(i)) => self.path.index(i),
+            None if ty == b"slot" => match &name {
+                Some(mlua::Value::String(name)) => self.path.str(&name.to_str()?),
+                _ => self.path,
+            },
+            None => {
+                let i = *next;
+                *next += 1;
+                self.path.index(i)
+            }
+        };
+        if let Some(mlua::Value::String(name)) = name {
+            path = path
+                .str(if ty == b"slot" {
+                    "kui:slot"
+                } else {
+                    "kui:component"
+                })
+                .str(&name.to_str()?);
+        } else if ty == b"lazy" || ty.is_empty() {
+            path = path.str("kui:lazy");
+        }
+        Ok(Self { path, ..self })
+    }
+
+    fn preview(self, ui: &mut Ui<'_>, node: &Table, list: bool) -> mlua::Result<()> {
+        ui.core().preview_memo_inputs(self.root, || {
+            let mut inputs = Vec::new();
+            self.collect(node, list, 0, &mut inputs)?;
+            Ok::<_, mlua::Error>(inputs)
+        })
+    }
+
+    fn collect(
+        self,
+        node: &Table,
+        list: bool,
+        depth: usize,
+        inputs: &mut Vec<(Key, Value)>,
+    ) -> mlua::Result<()> {
+        if depth >= MAX_VIEW_DEPTH {
+            return Err(bad("memo declarations nested too deeply"));
+        }
+        if !list {
+            let Some(mlua::Value::String(ty)) = Self::field(node, "type")? else {
+                if matches!(Self::field(node, "render")?, Some(mlua::Value::Function(_))) {
+                    inputs.push((self.path, Value::Null));
+                }
+                return Ok(());
+            };
+            match ty.as_bytes().as_ref() {
+                b"component" | b"slot" => {
+                    // Children are the placer's code and may never run.
+                    // Their own declarations are inspected at expansion.
+                    if let Some(props) = Self::field(node, "props")? {
+                        let props = lua_to_value(&props)?;
+                        let props = if ty.as_bytes().as_ref() == b"slot" {
+                            kui_core::slot::provider_props(&props).into_owned()
+                        } else {
+                            props
+                        };
+                        inputs.push((self.path, props));
+                    }
+                    return Ok(());
+                }
+                b"lazy" => {
+                    inputs.push((self.path, Value::Null));
+                    return Ok(());
+                }
+                b"memo" => {
+                    if let Some(deps) = Self::field(node, "deps")? {
+                        inputs.push((self.path, lua_to_value(&deps)?));
+                    }
+                    return Ok(());
+                }
+                ty if container(ty).is_some() => {}
+                _ => return Ok(()),
+            }
+        }
+        let mut next = 0;
+        each_child(node, |_, child| {
+            self.child(&mut next, &child)?
+                .collect(&child, false, depth + 1, inputs)
+        })
+    }
+
+    fn children(self, ui: &mut Ui<'_>, t: &Table) -> mlua::Result<()> {
+        let mut next = 0;
+        each_child(t, |_, child| {
+            build_declared(ui, &child, self.child(&mut next, &child)?)
+        })
+    }
+}
+
 fn build_children(ui: &mut Ui<'_>, t: &Table) -> mlua::Result<()> {
-    each_child(t, |child| build_node(ui, &child))
+    let scope = Declaration::root(ui);
+    scope.preview(ui, t, true)?;
+    scope.children(ui, t)
 }
 
 /// Builds `t`'s children inside a widget's content closure, carrying the
 /// first error out (widget closures can't return one).
 fn with_children(
+    declaration: Declaration,
     ui: &mut Ui<'_>,
     t: &Table,
     widget: impl FnOnce(&mut Ui<'_>, &mut dyn FnMut(&mut Ui<'_>)),
 ) -> mlua::Result<()> {
     let mut result = Ok(());
-    widget(ui, &mut |ui| result = build_children(ui, t));
+    widget(ui, &mut |ui| result = declaration.children(ui, t));
     result
 }
 
@@ -3142,9 +3484,9 @@ fn element_of(ty: &str) -> &str {
 /// arrives as, with `menu = { role, item }` in it (ADR 0048), and whether
 /// the platform's standard menus stay around it (ADR 0052). A bar with no
 /// `on_menu` posts nothing.
-fn menu_bar_of(t: &Table) -> mlua::Result<(kui_core::MenuBar, Vec<String>)> {
+fn menu_bar_of(ui: &mut Ui<'_>, t: &Table) -> mlua::Result<(kui_core::MenuBar, Vec<String>)> {
     let (mut bar, stray) = menus_of(t)?;
-    let on_menu = t.get::<mlua::Value>("on_menu")?;
+    let on_menu = flow::handler(ui, t, "on_menu")?;
     if !on_menu.is_nil() {
         bar = bar.on_menu(lua_to_value(&on_menu)?);
     }
@@ -3271,10 +3613,7 @@ fn build_devtools_tab(ui: &mut Ui<'_>, t: &Table) -> mlua::Result<()> {
                     &format!("bad component {component:?} (a full \"namespace/name\")"),
                 );
             }
-            let props = match t.get::<mlua::Value>("props")? {
-                mlua::Value::Nil => Value::Null,
-                v => lua_to_value(&v)?,
-            };
+            let props = component_props(ui, t)?;
             ui.devtools_tab(&name, &label, &component, &props);
             Ok(())
         }
@@ -3328,6 +3667,12 @@ thread_local! {
 }
 
 fn build_node(ui: &mut Ui<'_>, t: &Table) -> mlua::Result<()> {
+    let scope = Declaration::root(ui).child(&mut 0, t)?;
+    scope.preview(ui, t, false)?;
+    build_declared(ui, t, scope)
+}
+
+fn build_declared(ui: &mut Ui<'_>, t: &Table, declaration: Declaration) -> mlua::Result<()> {
     let at = t.to_pointer();
     VIEW_PATH.with_borrow_mut(|path| {
         if path.contains(&at) {
@@ -3339,7 +3684,7 @@ fn build_node(ui: &mut Ui<'_>, t: &Table) -> mlua::Result<()> {
         path.push(at);
         Ok(())
     })?;
-    let built = build_one(ui, t);
+    let built = build_one(ui, t, declaration);
     VIEW_PATH.with_borrow_mut(|path| path.pop());
     built
 }
@@ -3349,8 +3694,24 @@ fn build_node(ui: &mut Ui<'_>, t: &Table) -> mlua::Result<()> {
 #[derive(Clone, Copy)]
 struct BuildExt {
     ext: *const LuaExtension,
+    flow: bool,
     namespace: *const u8,
     namespace_len: usize,
+}
+
+fn widget_message(ui: &mut Ui<'_>, node: &Table, name: &str) -> mlua::Result<Option<Value>> {
+    match flow::handler(ui, node, name)? {
+        mlua::Value::Nil => Ok(None),
+        value => lua_to_value(&value).map(Some),
+    }
+}
+
+fn component_props(ui: &mut Ui<'_>, node: &Table) -> mlua::Result<Value> {
+    let props = node.get::<mlua::Value>("props")?;
+    if let mlua::Value::Table(table) = &props {
+        flow::bind_replies(ui, table)?;
+    }
+    lua_to_value(&props)
 }
 
 /// A `component` node (ADR 0060): `name` (`namespace/component`),
@@ -3358,14 +3719,11 @@ struct BuildExt {
 /// array part the unnamed group, a named group under its name. A
 /// component of the building script's own namespace is filled by it in
 /// place; any other goes to the extension list.
-fn build_component(ui: &mut Ui<'_>, t: &Table) -> mlua::Result<()> {
+fn build_component(ui: &mut Ui<'_>, t: &Table, declaration: Declaration) -> mlua::Result<()> {
     let name: String = t
         .get::<Option<String>>("name")?
         .ok_or_else(|| bad("component needs a name, \"namespace/component\""))?;
-    let props = match t.get::<mlua::Value>("props")? {
-        mlua::Value::Nil => Value::Null,
-        v => lua_to_value(&v)?,
-    };
+    let props = component_props(ui, t)?;
     let groups: Option<Table> = t.get("children")?;
     let failed: std::cell::RefCell<Option<mlua::Error>> = Default::default();
     // The script building this node: its children are its own, built when
@@ -3407,7 +3765,17 @@ fn build_component(ui: &mut Ui<'_>, t: &Table) -> mlua::Result<()> {
         let Some(list) = list else {
             return;
         };
-        if let Err(e) = each_child(&list, |n| build_node(ui, &n)) {
+        let root = declaration.path.str("kui:children").str(group);
+        let slot = Declaration {
+            root,
+            path: root,
+            ..declaration
+        };
+        let result = ui.with_component_declaration(root, root, None, |ui| {
+            slot.preview(ui, &list, true)?;
+            slot.children(ui, &list)
+        });
+        if let Err(e) = result {
             failed.borrow_mut().get_or_insert(e);
         }
     };
@@ -3417,26 +3785,28 @@ fn build_component(ui: &mut Ui<'_>, t: &Table) -> mlua::Result<()> {
         let ns = unsafe { std::slice::from_raw_parts(b.namespace, b.namespace_len) };
         kui_core::slot::split_name(&name).0.as_bytes() == ns
     });
-    match own {
-        Some(b) => {
-            ui.component_by(&name, &props, children, |inst, ui| {
-                // SAFETY: the script is borrowed for the build `build_root`
-                // runs, which this is inside.
-                let ext = unsafe { &*b.ext };
-                if let Err(e) = ext.draw_component(inst, ui) {
-                    failed.borrow_mut().get_or_insert(mlua::Error::runtime(e));
-                }
-            });
+    ui.with_component_declaration(declaration.root, declaration.path, Some(&props), |ui| {
+        match own {
+            Some(b) => {
+                ui.component_by(&name, &props, children, |inst, ui| {
+                    // SAFETY: the script is borrowed for the build `build_root`
+                    // runs, which this is inside.
+                    let ext = unsafe { &*b.ext };
+                    if let Err(e) = ext.draw_component(inst, ui) {
+                        failed.borrow_mut().get_or_insert(mlua::Error::runtime(e));
+                    }
+                });
+            }
+            // No host children: a placement a kept fill can journal, so the
+            // fill placing it stays replayable.
+            None if groups.is_none() => {
+                ui.component(&name, &props);
+            }
+            None => {
+                ui.component_with(&name, &props, children);
+            }
         }
-        // No host children: a placement a kept fill can journal, so the
-        // fill placing it stays replayable.
-        None if groups.is_none() => {
-            ui.component(&name, &props);
-        }
-        None => {
-            ui.component_with(&name, &props, children);
-        }
-    }
+    });
     match failed.into_inner() {
         Some(e) => Err(e),
         None => Ok(()),
@@ -3469,13 +3839,13 @@ fn script_relative(src: &str) -> String {
 /// frame gone before the children are built. One function holding the
 /// whole match was 64 KB of stack a level in a debug build, and 32
 /// nested columns overflowed a test thread.
-fn build_one(ui: &mut Ui<'_>, t: &Table) -> mlua::Result<()> {
+fn build_one(ui: &mut Ui<'_>, t: &Table, declaration: Declaration) -> mlua::Result<()> {
     // The lazy form as a bare child table (ADR 0069): no constructor set
     // its `type`, and its `render` says what it is.
     let ty: Option<mlua::LuaString> = t.get("type")?;
     let Some(ty) = ty else {
         if matches!(t.get::<mlua::Value>("render")?, mlua::Value::Function(_)) {
-            return build_lazy(ui, t);
+            return build_lazy(ui, t, declaration);
         }
         return Err(bad(
             "a child table with no `type`: build it with a constructor (row { }, text(...))",
@@ -3483,37 +3853,37 @@ fn build_one(ui: &mut Ui<'_>, t: &Table) -> mlua::Result<()> {
     };
     let ty = ty.to_str()?;
     let ty: &str = &ty;
+    if let Some(container) = container(ty.as_bytes()) {
+        match container {
+            Container::Box => open_box(ui, t, ty)?,
+            Container::Fragment => open_fragment(ui, t)?,
+            Container::Widget => return build_holder(ui, t, ty, declaration),
+        }
+        declaration.children(ui, t)?;
+        ui.close();
+        return Ok(());
+    }
     match ty {
         "devtools_tab" => build_devtools_tab(ui, t),
-        "row" | "column" | "grid" => {
-            open_box(ui, t, ty)?;
-            build_children(ui, t)?;
-            ui.close();
-            Ok(())
-        }
-        "fragment" => {
-            open_fragment(ui, t)?;
-            build_children(ui, t)?;
-            ui.close();
-            Ok(())
-        }
-        "titlebar" | "tooltip" | "radio_group" => build_holder(ui, t, ty),
-        "component" => build_component(ui, t),
+        "component" => build_component(ui, t, declaration),
         // A contribution slot (ADR 0067): every component the loaded
         // extensions contribute to `name`, placed here as siblings.
         "slot" => {
             let name: String = t.get::<Option<String>>("name")?.ok_or_else(|| {
                 mlua::Error::runtime("slot needs a name: slot(\"owner.place\", props)")
             })?;
-            let props = match t.get::<mlua::Value>("props")? {
-                mlua::Value::Nil => Value::Null,
-                v => lua_to_value(&v)?,
-            };
-            ui.slot(&name, &props);
+            let props = component_props(ui, t)?;
+            let provider_props = kui_core::slot::provider_props(&props);
+            ui.with_component_declaration(
+                declaration.root,
+                declaration.path,
+                Some(&provider_props),
+                |ui| ui.slot(&name, &props),
+            );
             Ok(())
         }
-        "lazy" => build_lazy(ui, t),
-        "memo" => build_memo(ui, t),
+        "lazy" => build_lazy(ui, t, declaration),
+        "memo" => build_memo(ui, t, declaration),
         // Where a component's fill puts its host's children (ADR 0060).
         "children" => {
             let group = t.get::<Option<String>>("group")?.unwrap_or_default();
@@ -3530,7 +3900,7 @@ fn build_one(ui: &mut Ui<'_>, t: &Table) -> mlua::Result<()> {
 /// room, and the function it picks is called while the branch's node is
 /// open; neither is called before any layout.
 #[inline(never)]
-fn build_lazy(ui: &mut Ui<'_>, t: &Table) -> mlua::Result<()> {
+fn build_lazy(ui: &mut Ui<'_>, t: &Table, declaration: Declaration) -> mlua::Result<()> {
     let mut spec = match t.get::<mlua::Value>("query")? {
         mlua::Value::Nil => {
             let needs: Option<Table> = t.get("needs")?;
@@ -3555,25 +3925,34 @@ fn build_lazy(ui: &mut Ui<'_>, t: &Table) -> mlua::Result<()> {
         }
     };
     if let v @ (mlua::Value::Table(_) | mlua::Value::String(_) | mlua::Value::Integer(_)) =
-        t.get::<mlua::Value>("on_query")?
+        flow::handler(ui, t, "on_query")?
     {
         spec = spec.on_query(lua_to_value(&v)?);
     }
-    let built = match t.get::<Option<String>>("key")? {
-        Some(k) => ui.core().lazy_open_keyed(&k, spec),
-        None => ui.core().lazy_open(spec),
-    };
-    let pick = match built {
-        Some(true) => t.get::<Option<mlua::Function>>("render")?,
-        Some(false) => t.get::<Option<mlua::Function>>("fallback")?,
-        None => None,
-    };
+    let label = t.get::<Option<String>>("key")?;
+    let pick = ui
+        .core()
+        .lazy_open_renderer(label.as_deref(), spec, |show| {
+            t.get::<Option<mlua::Function>>(if show { "render" } else { "fallback" })
+        })?;
     let result = match pick {
-        Some(f) => build_rendered(ui, &f, "a lazy branch's function"),
-        None => Ok(()),
+        Some(f) => ui.with_component_declaration(
+            declaration.root,
+            declaration.path,
+            Some(&Value::Null),
+            |ui| build_rendered(ui, &f, "a lazy branch's function"),
+        ),
+        None => empty_renderer(ui),
     };
     ui.core().lazy_close();
     result
+}
+
+// Nil and an absent branch both declare the same children as an empty
+// list. A retry must release reservations left by the previous children.
+fn empty_renderer(ui: &mut Ui<'_>) -> mlua::Result<()> {
+    let root = Declaration::root(ui).root;
+    ui.core().preview_memo_inputs(root, || Ok(Vec::new()))
 }
 
 /// What a `render` function returned, built: a node, a list of nodes, or
@@ -3583,13 +3962,13 @@ fn build_rendered(ui: &mut Ui<'_>, f: &mlua::Function, what: &str) -> mlua::Resu
     // frame for the callback so drawing tokens resolve and their reads
     // belong to the memo that recorded them.
     match with_frame(ui, || f.call::<mlua::Value>(()))? {
-        mlua::Value::Nil => Ok(()),
+        mlua::Value::Nil => empty_renderer(ui),
         mlua::Value::Table(node) => {
             if matches!(node.get::<mlua::Value>("type")?, mlua::Value::Nil)
                 && !matches!(node.get::<mlua::Value>("render")?, mlua::Value::Function(_))
             {
                 // A list of nodes.
-                each_child(&node, |n| build_node(ui, &n))
+                build_children(ui, &node)
             } else {
                 build_node(ui, &node)
             }
@@ -3601,10 +3980,28 @@ fn build_rendered(ui: &mut Ui<'_>, f: &mlua::Function, what: &str) -> mlua::Resu
     }
 }
 
+enum MemoKey {
+    Label(mlua::LuaString),
+    Index(u64),
+}
+
+impl MemoKey {
+    fn parse(key: mlua::Value) -> Option<Self> {
+        match key {
+            mlua::Value::String(s) => Some(Self::Label(s)),
+            mlua::Value::Integer(i) => Some(Self::Index(i as u64)),
+            mlua::Value::Number(f) if f.fract() == 0.0 && f.is_finite() => {
+                Some(Self::Index(f as i64 as u64))
+            }
+            _ => None,
+        }
+    }
+}
+
 /// A memo (backlog F285): `render` called only when `deps` moved or what
 /// it read did, its nodes pushed again otherwise. A string key names it,
 /// an integer (or a whole number) indexes it as a list's row.
-fn build_memo(ui: &mut Ui<'_>, t: &Table) -> mlua::Result<()> {
+fn build_memo(ui: &mut Ui<'_>, t: &Table, declaration: Declaration) -> mlua::Result<()> {
     let render: mlua::Function = t
         .get::<Option<mlua::Function>>("render")?
         .ok_or_else(|| bad("memo needs a function: memo(key, deps, function() return … end)"))?;
@@ -3613,16 +4010,26 @@ fn build_memo(ui: &mut Ui<'_>, t: &Table) -> mlua::Result<()> {
         v => lua_to_value(&v)?,
     };
     let build = |ui: &mut Ui<'_>| build_rendered(ui, &render, "a memo's function");
-    match t.get::<mlua::Value>("key")? {
-        mlua::Value::String(s) => ui.try_memo(&s.to_str()?, &deps, build),
-        mlua::Value::Integer(i) => ui.try_memo_indexed(i as u64, &deps, build),
-        mlua::Value::Number(f) if f.fract() == 0.0 && f.is_finite() => {
-            ui.try_memo_indexed(f as i64 as u64, &deps, build)
+    let child = match MemoKey::parse(t.get("key")?) {
+        Some(MemoKey::Label(s)) => {
+            let label = s.to_str()?;
+            let key = ui.child_key(&label);
+            ui.try_memo(&label, &deps, build)?;
+            key
         }
-        _ => Err(bad(
-            "memo needs a key, a string or an integer: memo(key, deps, function() … end)",
-        )),
-    }?;
+        Some(MemoKey::Index(i)) => {
+            let key = ui.child_key_indexed(i);
+            ui.try_memo_indexed(i, &deps, build)?;
+            key
+        }
+        None => {
+            return Err(bad(
+                "memo needs a key, a string or an integer: memo(key, deps, function() … end)",
+            ));
+        }
+    };
+    ui.core()
+        .note_memo_declaration(declaration.root, declaration.path, child);
     Ok(())
 }
 
@@ -3660,14 +4067,21 @@ fn open_fragment(ui: &mut Ui<'_>, t: &Table) -> mlua::Result<()> {
 /// The widgets that hold children besides the boxes, apart from the
 /// rest for the same reason as [`open_box`].
 #[inline(never)]
-fn build_holder(ui: &mut Ui<'_>, t: &Table, ty: &str) -> mlua::Result<()> {
+fn build_holder(
+    ui: &mut Ui<'_>,
+    t: &Table,
+    ty: &str,
+    declaration: Declaration,
+) -> mlua::Result<()> {
     if ty != "radio_group" {
         check_props(ui, t, element_of(ty))?;
     }
     match ty {
         "titlebar" => {
             if t.raw_len() > 0 {
-                with_children(ui, t, |ui, body| widgets::titlebar_with(ui, body))
+                with_children(declaration, ui, t, |ui, body| {
+                    widgets::titlebar_with(ui, body)
+                })
             } else {
                 let title: String = t.get::<Option<String>>("title")?.unwrap_or_default();
                 widgets::titlebar(ui, &title);
@@ -3676,7 +4090,9 @@ fn build_holder(ui: &mut Ui<'_>, t: &Table, ty: &str) -> mlua::Result<()> {
         }
         "tooltip" => {
             if t.raw_len() > 0 {
-                with_children(ui, t, |ui, body| widgets::tooltip_with(ui, body))
+                with_children(declaration, ui, t, |ui, body| {
+                    widgets::tooltip_with(ui, body)
+                })
             } else {
                 let value: String = t.get("value")?;
                 widgets::tooltip(ui, &value);
@@ -3689,7 +4105,9 @@ fn build_holder(ui: &mut Ui<'_>, t: &Table, ty: &str) -> mlua::Result<()> {
             let label: String = t.get("label")?;
             let (p, _) = node_props(ui, t, false, element_of(ty))?;
             let mut result = Ok(());
-            widgets::radio_group_with(ui, &label, p.spec, |ui| result = build_children(ui, t));
+            widgets::radio_group_with(ui, &label, p.spec, |ui| {
+                result = declaration.children(ui, t)
+            });
             result
         }
         other => unreachable!("{other} holds no children"),
@@ -4078,13 +4496,17 @@ fn build_widget(ui: &mut Ui<'_>, t: &Table, ty: &str) -> mlua::Result<()> {
             if t.get::<Option<bool>>("finish")?.unwrap_or(false) {
                 spec = spec.finish();
             }
-            if let Some(tag) = t.get::<Option<mlua::Value>>("tag")? {
+            let tag = t.get::<mlua::Value>("tag")?;
+            if !tag.is_nil() {
                 spec.tag = Some(lua_to_value(&tag)?);
             }
-            match t.get::<Option<String>>("key")? {
+            let key = match t.get::<Option<String>>("key")? {
                 Some(k) => ui.audio_keyed(&k, spec),
                 None => ui.audio(spec),
             };
+            if BUILD_EXT.get().is_some_and(|b| b.flow) {
+                flow::bind_reply(ui, &tag, flow::ReplySource::Audio(key))?;
+            }
             Ok(())
         }
         "input" => {
@@ -4095,15 +4517,10 @@ fn build_widget(ui: &mut Ui<'_>, t: &Table, ty: &str) -> mlua::Result<()> {
             // on its key (ADR 0047).
             let label: String = t.get("label")?;
             let (text, value) = editor_text(t)?;
-            let message = |name: &str| -> mlua::Result<Option<Value>> {
-                t.get::<Option<mlua::Value>>(name)?
-                    .map(|v| lua_to_value(&v))
-                    .transpose()
-            };
             let messages = widgets::InputMessages {
-                change: message("on_change")?,
-                submit: message("on_submit")?,
-                cancel: message("on_cancel")?,
+                change: widget_message(ui, t, "on_change")?,
+                submit: widget_message(ui, t, "on_submit")?,
+                cancel: widget_message(ui, t, "on_cancel")?,
             };
             let key = widgets::text_input_with(ui, &label, &text, value.declared, &messages);
             value.warn(ui, key, &label);
@@ -4150,9 +4567,8 @@ fn build_widget(ui: &mut Ui<'_>, t: &Table, ty: &str) -> mlua::Result<()> {
             // `on_menu` is the message the choice arrives as, `menu = {
             // role, item }` in it; without one the field still reports,
             // as the field alone (ADR 0047).
-            match t.get::<Option<mlua::Value>>("on_menu")? {
+            match widget_message(ui, t, "on_menu")? {
                 Some(msg) => {
-                    let msg = lua_to_value(&msg)?;
                     let (theme, m) = (ui.theme(), ui.metrics());
                     let spec = widgets::select_spec(&theme, &m).on_menu(msg);
                     let text = kui_core::TextStyle::new(m.chrome_text);
@@ -4203,7 +4619,7 @@ fn build_widget(ui: &mut Ui<'_>, t: &Table, ty: &str) -> mlua::Result<()> {
             Ok(())
         }
         "menu_bar" => {
-            let (bar, stray) = menu_bar_of(t)?;
+            let (bar, stray) = menu_bar_of(ui, t)?;
             warn_stray_menu_keys(ui.core(), stray);
             widgets::menu_bar(ui, bar);
             Ok(())
@@ -4238,10 +4654,7 @@ fn build_widget(ui: &mut Ui<'_>, t: &Table, ty: &str) -> mlua::Result<()> {
             let key: String = t
                 .get::<Option<String>>("key")?
                 .unwrap_or_else(|| label.clone());
-            let payload = match t.get::<Option<mlua::Value>>("on_click")? {
-                Some(v) => lua_to_value(&v)?,
-                None => Value::Null,
-            };
+            let payload = widget_message(ui, t, "on_click")?.unwrap_or(Value::Null);
             let mut out = PropsOut::new();
             out.spec = widgets::button_spec(&ui.theme(), &ui.metrics())
                 .on_click(payload)
@@ -4289,10 +4702,7 @@ fn build_widget(ui: &mut Ui<'_>, t: &Table, ty: &str) -> mlua::Result<()> {
             let key: String = t
                 .get::<Option<String>>("key")?
                 .unwrap_or_else(|| label.clone());
-            let payload = match t.get::<Option<mlua::Value>>("on_click")? {
-                Some(v) => lua_to_value(&v)?,
-                None => Value::Null,
-            };
+            let payload = widget_message(ui, t, "on_click")?.unwrap_or(Value::Null);
             let mut out = PropsOut::new();
             out.spec = widgets::toggle_spec(&ui.metrics())
                 .on_click(payload)
@@ -4335,6 +4745,9 @@ fn build_widget(ui: &mut Ui<'_>, t: &Table, ty: &str) -> mlua::Result<()> {
                 .unwrap_or_else(|| label.clone());
             let mut out = PropsOut::new();
             out.spec = widgets::slider_spec(&ui.metrics()).label(label.as_str());
+            if let Some(message) = widget_message(ui, t, "on_change")? {
+                out.spec = out.spec.on_change(message);
+            }
             if let Some(hint) = t.get::<Option<String>>("tooltip")? {
                 out.apply_tooltip(&hint);
             }
@@ -4349,7 +4762,6 @@ fn build_widget(ui: &mut Ui<'_>, t: &Table, ty: &str) -> mlua::Result<()> {
                     "value_max",
                     "value_step",
                     "value_text",
-                    "on_change",
                     "width",
                     "min_width",
                     "max_width",
@@ -5266,6 +5678,7 @@ fn node_props(
     is_row: bool,
     element: &str,
 ) -> mlua::Result<(PropsOut, Walked)> {
+    flow::bind_replies(ui, t)?;
     let check = if !ui.core().diagnostics() {
         Check::Off
     } else if schema::element_rows(element, schema::Spelling::Snake).is_some() {

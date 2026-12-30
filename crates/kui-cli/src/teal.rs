@@ -102,6 +102,16 @@ const RUNNER_META: &str = include_str!("lua/runner_meta.lua");
 pub fn write_types(dir: &Path) -> std::io::Result<()> {
     std::fs::create_dir_all(dir.join("kit"))?;
     std::fs::create_dir_all(dir.join("kui"))?;
+    write_whole(&dir.join("kui/flow.lua"), kui_lua::FLOW_META)?;
+    write_whole(&dir.join("kui/flow.d.tl"), kui_lua::FLOW_DECLS)?;
+    write_whole(
+        &dir.join("kit/ask.lua"),
+        include_str!("../../../addons/kit/host/lua/kit/ask.lua"),
+    )?;
+    write_whole(
+        &dir.join("kit/ask.d.tl"),
+        include_str!("../../../addons/kit/host/lua/kit/ask.d.tl"),
+    )?;
     write_whole(&dir.join("kui/test.d.tl"), include_str!("lua/test.d.tl"))?;
     write_whole(&dir.join("kui/test.lua"), include_str!("lua/test_meta.lua"))?;
     write_whole(&dir.join("kui.d.tl"), &kui_decls())?;
@@ -227,6 +237,142 @@ pub fn check(dir: &Path, files: &[PathBuf]) -> Result<Vec<Problem>, String> {
 
 #[cfg(test)]
 mod decls_tests {
+    #[test]
+    fn placed_flows_and_kit_prompts_type_check() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("flow.tl");
+        std::fs::write(
+            &file,
+            r#"
+            local flow = require("kui.flow")
+            local ask = require("kit.ask")
+            local function run(props: {string:any}): any
+              flow.sleep(10)
+              local name: string = ask.input({ title = "Name" })
+              return emit("on_done", { name = name, id = props.id })
+            end
+            local function requests(env: kui.Env)
+              env.request_paste()
+              env.request_paste({retry_priority="first"})
+              env.request_files()
+              env.request_files({retry_priority="settled", mode="open", multiple=true,
+                title="Pick", filters={{name="Text", extensions={"txt"}}},
+                directory=".", file_name="a.txt", tag={kind="picked"}})
+            end
+            local card: flow.Component = flow.component(run)
+            local function normalize(text: string): string, string
+              return nil, text:lower()
+            end
+            local function check(text: string): string
+              if text == "" then return "Enter a name" end
+              return nil
+            end
+            local function silent(_props: {string:any})
+              ask.input { title = "Name", validate = check }
+              ask.input { title = "Name", validate = normalize }
+              ask.number { title = "Limit", validate = function(_n: number): string return nil end }
+              ask.choice { title = "Save?", choices = {{ id="go", label="Save", variant="primary" }} }
+            end
+            local function render(reply: flow.Reply): kui.Node
+              local options: ask.Options = {title="Save?",choices={{id="save",label="Save"}}}
+              local progress: ask.Progress = {title="Is the name available?",delay=100}
+              ask.validate(options)
+              ask.validate(progress)
+              ask.validate({title="Name",field="Name",value="Ada"})
+              ask.dialog({title="Wait",delay=300,choices={{id="go",label="Go"}}}, reply, nil, 1)
+              ask.dialog({title="Name",field="Name",value="Ada"}, reply, nil, 2)
+              ask.dialog(options, reply, nil, 3)
+              return ask.dialog(progress, reply, nil, 4)
+            end
+            local quiet: flow.Component = flow.component(silent)
+            local action: flow.Component = ask.action(function(_input: any) flow.sleep(1) end)
+            local done: flow.Component = ask.action(function(input: any): any return {id=input} end)
+            "#,
+        )
+        .unwrap();
+        if let Some(problem) = super::check(dir.path(), &[file]).unwrap().first() {
+            panic!("{}:{} {}", problem.line, problem.col, problem.msg);
+        }
+    }
+
+    #[test]
+    fn picker_and_paste_priorities_are_checked() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("main.tl");
+        std::fs::write(
+            &file,
+            r#"local function requests(env: kui.Env)
+            env.request_files({retry_priority="bogus"})
+            env.request_paste({retry_priority="bogus"})
+            env.request_files({mode="typo"})
+        end"#,
+        )
+        .unwrap();
+        let problems = super::check(dir.path(), &[file]).unwrap();
+        for (line, field) in [(2, "retry_priority"), (3, "retry_priority"), (4, "mode")] {
+            assert!(
+                problems
+                    .iter()
+                    .any(|p| p.line == line && p.msg.contains(field))
+            );
+        }
+    }
+
+    #[test]
+    fn inline_field_pages_cannot_also_be_choices_or_timed() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("mixed.tl");
+        std::fs::write(
+            &file,
+            r#"local ask = require("kit.ask")
+local flow = require("kui.flow")
+local function draw(reply: flow.Reply)
+  ask.validate({title="Name",field="Name",value="Ada",delay=100})
+  ask.dialog({title="Name",field="Name",value="Ada",delay=100},reply,nil,1)
+  ask.validate({title="Name",field="Name",choices={{id="go",label="Go"}}})
+  ask.dialog({title="Name",field="Name",choices={{id="go",label="Go"}}},reply,nil,2)
+end"#,
+        )
+        .unwrap();
+        let problems = super::check(dir.path(), &[file]).unwrap();
+        for line in 4..=7 {
+            assert!(
+                problems.iter().any(|p| p.line == line),
+                "mixed page accepted at line {line}"
+            );
+        }
+    }
+
+    #[test]
+    fn invalid_prompt_fields_are_diagnosed() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("bad.tl");
+        std::fs::write(
+            &file,
+            r#"
+            local ask = require("kit.ask")
+            local name = ask.input { titlle = 123, validate = 23 }
+            local expired = ask.countdown { title="Question", field="Text", value="prior",
+                delay=300, choices={{id="submit",label="Apply"}} }
+            ask.choice { title="Save?", delay=100, choices={{id="save", label="Save"}} }
+            ask.progress { title="Save?", delay=100, choices={{id="save", label="Save"}} }
+            local choice = ask.choice { title="Save?", choices={{id="save",label="Save",variant="typo"}} }
+        "#,
+        )
+        .unwrap();
+        let problems = super::check(dir.path(), &[file]).unwrap();
+        for field in [
+            "titlle",
+            "validate",
+            "field: got",
+            "variant",
+            "delay",
+            "choices: got",
+        ] {
+            assert!(problems.iter().any(|p| p.msg.contains(field)), "{field}");
+        }
+    }
+
     #[test]
     fn audio_streams_and_widget_props_share_the_runner_namespace() {
         let dir = tempfile::tempdir().unwrap();

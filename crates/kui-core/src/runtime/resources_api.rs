@@ -391,13 +391,13 @@ impl Core {
         sound: crate::resources::SoundId,
         opts: crate::audio::PlayOptions,
     ) -> crate::audio::PlaybackId {
-        let origin = self.origin;
+        let target = self.playback_target();
         let window = self.env.window.id;
         let sess = &mut *self.session.state();
         // The driver's backend resolves the handle when it plays; a
         // headless app has no driver, so a foreign handle is noticed here.
         let _ = sess.resources.sound(sound);
-        sess.audio.play(origin, window, Key::ROOT, sound, opts)
+        sess.audio.play(target, window, Key::ROOT, sound, opts)
     }
 
     /// Stops a playback, fading over `fade_ms` (0 = at once). A stopped
@@ -454,13 +454,31 @@ impl Core {
         key
     }
 
+    fn playback_target(&self) -> crate::audio::PlaybackTarget {
+        crate::audio::PlaybackTarget {
+            origin: self.origin,
+            owner: self.current_placement(),
+            input: self.fill_input(),
+            tag_lifetime: None,
+        }
+    }
+
     fn declare_audio(&mut self, key: Key, spec: crate::audio::AudioSpec) {
         self.taint_kept("it declared audio");
-        let origin = self.origin;
+        let target = self.playback_target();
         let window = self.env.window.id;
         let sess = &mut *self.session.state();
         let _ = sess.resources.sound(spec.src);
-        sess.audio.declare(window, key, origin, spec);
+        sess.audio.declare(window, key, target, spec);
+    }
+
+    /// Lifetime of the just-declared audio tag, including delivery after
+    /// an `AudioSpec::finish` node leaves. Used by callback bindings.
+    pub fn audio_tag_lifetime(&mut self, key: Key) -> Option<std::sync::Weak<()>> {
+        self.session
+            .state()
+            .audio
+            .tag_lifetime(self.env.window.id, key)
     }
 
     /// The playback an `audio` node of this window holds, if it is

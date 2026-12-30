@@ -440,6 +440,61 @@ impl Core {
         }
     }
 
+    /// A thumb or an edge drag can be released before layout updates
+    /// hover. Capture the press while the pointer still owns the scroll.
+    pub(super) fn note_drag_scroll(&mut self, key: Key) {
+        self.note_scroll_input(
+            key,
+            InputStamp {
+                frame: self.interaction.primary_press_frame,
+                key_repeat: false,
+            },
+        );
+    }
+
+    pub(super) fn note_scroll_input(&mut self, key: Key, input: InputStamp) {
+        if input.frame != 0 {
+            // A virtual row can correct an estimate after layout but
+            // before hover is resolved. Keep the last displayed baseline.
+            self.scrolling
+                .entry(key)
+                .and_modify(|(origin, _)| *origin = input)
+                .or_insert_with(|| (input, self.scroll.drawn(key)));
+        }
+    }
+
+    /// A new row under a stationary cursor can be the result of an old
+    /// swipe, even on the last frame of a wheel glide. Only attribute a
+    /// hover to a container that actually moved under that cursor.
+    pub(super) fn scroll_hover_input(&mut self, next: &[ScrollRegion]) -> InputStamp {
+        let mut input = InputStamp::default();
+        self.scrolling.retain(|&key, (origin, before)| {
+            if !self.scroll.laid_in(key, self.frame_no) {
+                return false;
+            }
+            let offset = self.scroll.drawn(key);
+            // A leave belongs to the old clip, an enter to the new one.
+            if *before != offset
+                && self.interaction.cursor().is_some_and(|p| {
+                    self.interaction
+                        .scroll_regions
+                        .iter()
+                        .chain(next)
+                        .any(|r| r.key == key && r.hit(p))
+                })
+            {
+                if input.frame == 0 || origin.frame < input.frame {
+                    input.frame = origin.frame;
+                }
+                input.key_repeat |= origin.key_repeat;
+            }
+            *before = offset;
+            // Post-layout corrections still owe a frame, as do glides.
+            self.scroll.gliding(key) || self.scroll.offset(key) != offset
+        });
+        input
+    }
+
     /// Moves `r` by `delta`: an event on a handler, the offset on a
     /// container — a notch's glides there (ADR 0050).
     fn scroll_into(
@@ -463,6 +518,7 @@ impl Core {
         } else {
             // Wheel up (positive y) reveals earlier content: offset
             // decreases.
+            self.note_scroll_input(r.key, self.active_input);
             let d = Vec2::new(-delta.x, -delta.y);
             match wheel {
                 Some(whole) if self.glides_wheel() => self.scroll.wheel_by(r.key, d, whole),

@@ -71,6 +71,24 @@ pub struct Ui<'a> {
 }
 
 impl<'a> Ui<'a> {
+    /// Build a subtree whose owner needs to know whether every component
+    /// could be drawn, even when diagnostics are off. A missing, recursive
+    /// or failing component propagates its diagnostic to the builder's caller.
+    /// Run the owner on subsequent frames too, since a replayed child
+    /// can independently fail. Nested memos still have their own caches.
+    pub fn try_components<R>(
+        &mut self,
+        build: impl FnOnce(&mut Self) -> Result<R, String>,
+    ) -> Result<R, String> {
+        self.core.taint_kept("it checks nested component results");
+        self.core.component_errors.push(None);
+        let result = build(self);
+        match self.core.component_errors.pop().flatten() {
+            Some(error) => Err(error),
+            None => result,
+        }
+    }
+
     /// Declare consecutive offscreen lines of a custom editor in reading
     /// order. Each entry occupies one line in selection events. Their
     /// characters and words can be navigated without laying out glyphs.
@@ -253,7 +271,11 @@ impl<'a> Ui<'a> {
         // A fill that loads an extension wants its next frame.
         self.core.taint_kept("it loaded an extension");
         match self.filler.as_deref_mut() {
-            Some(filler) => filler.add(namespace, ext),
+            Some(filler) => {
+                let id = filler.add(namespace, ext)?;
+                self.core.contributions_changed(filler);
+                Ok(id)
+            }
             None => Err(format!(
                 "cannot load `{namespace}`: this frame declares no slots to fill"
             )),
@@ -270,10 +292,13 @@ impl<'a> Ui<'a> {
         contributions: Vec<Contribution>,
     ) -> Result<OriginId, String> {
         self.core.taint_kept("it shared an extension");
-        self.filler
+        let filler = self
+            .filler
             .as_deref_mut()
-            .ok_or_else(|| format!("cannot share `{source}` without an extension list"))?
-            .share_extension(source, namespace, components, contributions)
+            .ok_or_else(|| format!("cannot share `{source}` without an extension list"))?;
+        let result = filler.share_extension(source, namespace, components, contributions)?;
+        self.core.contributions_changed(filler);
+        Ok(result)
     }
 
     /// Replace a loaded extension's slot contributions for subsequent
@@ -284,10 +309,13 @@ impl<'a> Ui<'a> {
         contributions: Vec<Contribution>,
     ) -> Result<(), String> {
         self.core.taint_kept("it set slot contributions");
-        self.filler
+        let filler = self
+            .filler
             .as_deref_mut()
-            .ok_or_else(|| format!("cannot update `{namespace}` without an extension list"))?
-            .set_contributions(namespace, contributions)
+            .ok_or_else(|| format!("cannot update `{namespace}` without an extension list"))?;
+        filler.set_contributions(namespace, contributions)?;
+        self.core.contributions_changed(filler);
+        Ok(())
     }
 
     /// Runs `f` as the fill of `slot` under `origin`: nodes it opens are
@@ -437,10 +465,12 @@ impl<'a> Ui<'a> {
         }
         // Memos and component instances share a keep store, not an identity
         // namespace: a component with the same label must not replay this body.
-        let key = key.str("kui:memo");
+        let key = self.core.memo_key(key);
         // Inside a component a kept fill placed, which is filled fresh and
         // not kept, nothing inside is kept either.
         let can_keep = self.core.keeping() || !self.core.recording_busy();
+        self.core
+            .check_memo_inputs(key, deps, can_keep, self.filler.as_deref());
         let found = if can_keep {
             self.core
                 .take_replayable_instance(key, deps, false, self.filler.as_deref())
@@ -499,8 +529,7 @@ impl<'a> Ui<'a> {
             .filler
             .as_deref()
             .map_or(0, |f| f.slot_contributors(name));
-        self.core
-            .note_read(|| crate::runtime::replay::Read::SlotContributors(name.into(), count));
+        self.core.note_slot_count(name, count);
         count
     }
 
@@ -556,24 +585,17 @@ impl<'a> Ui<'a> {
             });
             self.core.pause_keeping();
         }
-        let props = match props {
-            Value::Map(entries) if entries.iter().any(|(k, _)| k == "key") => Value::Map(
-                entries
-                    .iter()
-                    .filter(|(k, _)| k != "key")
-                    .cloned()
-                    .collect(),
-            ),
-            other => other.clone(),
-        };
+        let props = crate::slot::provider_props(props);
         let mut placed = 0;
         for full in &found {
             let (ns, short) = crate::slot::split_name(full);
             self.core.set_placing_slot(Some(name));
+            let provider = key.str(ns).str(short);
             if self
-                .place_at(Some(key.str(ns).str(short)), full, &props, None, None)
+                .place_at(Some(provider), full, &props, None, None)
                 .is_some()
             {
+                self.core.track_slot_provider(provider, name, full);
                 placed += 1;
             }
         }
@@ -1297,6 +1319,11 @@ impl<'a> Ui<'a> {
         self.core.request_paste();
     }
 
+    /// Like [`Self::request_paste`], with the accepted request's retry priority.
+    pub fn request_paste_with_priority(&mut self, priority: crate::RetryPriority) {
+        self.core.request_paste_with_priority(priority);
+    }
+
     /// Whether a paste asked for is still unanswered; see
     /// `Core::awaiting_paste`.
     pub fn awaiting_paste(&self) -> bool {
@@ -1309,6 +1336,16 @@ impl<'a> Ui<'a> {
     #[track_caller]
     pub fn request_files(&mut self, dialog: crate::dialog::FileDialog) -> bool {
         self.core.request_files(dialog)
+    }
+
+    /// Like [`Self::request_files`], with the accepted request's retry priority.
+    #[track_caller]
+    pub fn request_files_with_priority(
+        &mut self,
+        dialog: crate::dialog::FileDialog,
+        priority: crate::RetryPriority,
+    ) -> bool {
+        self.core.request_files_with_priority(dialog, priority)
     }
 
     /// `Core::awaiting_files`.
@@ -2242,13 +2279,15 @@ impl<'a> Ui<'a> {
     /// menu is drawn after both, which is what makes it the frame's modal
     /// scope and its topmost float.
     pub fn finish(self) {
-        let Ui { core, filler, .. } = self;
+        let Ui {
+            core, mut filler, ..
+        } = self;
         core.perf_build_done();
         core.check_unclosed();
         core.check_layout_misses();
         // Not in the devtools' own window: nothing the host or an
         // extension declares there is built.
-        if let Some(filler) = filler {
+        if let Some(filler) = filler.as_mut() {
             if !core.devtools_window() {
                 // A declared tab's extension fill first — a layer
                 // anchored to a body the panel builds below, so the
@@ -2270,6 +2309,12 @@ impl<'a> Ui<'a> {
         }
         Core::build_menu(&mut Ui::new(core));
         core.finish_frame();
+        if !core.provisional()
+            && !core.devtools_window()
+            && let Some(filler) = filler
+        {
+            filler.presented();
+        }
     }
 }
 

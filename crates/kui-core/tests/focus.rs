@@ -1480,3 +1480,331 @@ fn a_focus_ring_a_clip_would_cut_is_drawn_inside_the_node() {
         "inside, in the card"
     );
 }
+
+#[test]
+fn a_single_pass_host_contains_focus_even_if_a_lazy_retry_is_owed() {
+    let mut core = Core::new();
+    let frame = |core: &mut Core, w: f32, modal: bool| {
+        let mut ui = core.frame(Size::new(w, 300.), 1.);
+        ui.configure_root(NodeSpec::column().fill());
+        let note = ui.text_edit(
+            "note",
+            "hi",
+            &EditOptions::default(),
+            NodeSpec::row().size(100., H),
+        );
+        ui.lazy(kui_core::Needs::w(200.), |ui| {
+            ui.leaf(NodeSpec::row().size(10., 10.));
+        });
+        if modal {
+            ui.with_keyed(
+                "dialog",
+                NodeSpec::column().size(100., H).modal("dismiss"),
+                |ui| {
+                    ui.leaf_keyed("ok", NodeSpec::row().size(100., H).on_click("ok"));
+                },
+            );
+        }
+        ui.finish();
+        note
+    };
+    frame(&mut core, 300., false);
+    let note = frame(&mut core, 300., false);
+    core.set_focus(Some(note));
+    frame(&mut core, 150., true);
+    assert!(core.rerun_owed());
+    assert_eq!(core.focus(), Some(Key::ROOT.str("dialog").str("ok")));
+    core.handle_input(InputEvent::Text("x".into()));
+    assert_eq!(core.edit_text(note).as_deref(), Some("hi"));
+}
+
+#[test]
+fn an_explicit_focus_declaration_precedes_editor_autofocus() {
+    for settled in [false, true] {
+        let mut core = Core::new();
+        let mut pane = Key::ROOT;
+        let mut draw = |ui: &mut kui_core::Ui<'_>| {
+            ui.configure_root(NodeSpec::column().fill());
+            pane = ui.leaf_keyed("pane", NodeSpec::row().size(100., 20.).on_key("pane"));
+            ui.take_key_focus(pane);
+            ui.text_edit(
+                "name",
+                "hi",
+                &EditOptions {
+                    autofocus: true,
+                    ..Default::default()
+                },
+                NodeSpec::row().size(100., 20.).label("Name"),
+            );
+        };
+        if settled {
+            core.build_settled(Size::new(200., 300.), 1., None, draw);
+        } else {
+            let mut ui = core.frame(Size::new(200., 300.), 1.);
+            draw(&mut ui);
+            ui.finish();
+        }
+        assert_eq!(
+            core.focus(),
+            Some(pane),
+            "settled={settled:?} editor={:?}",
+            core.edit.focused()
+        );
+    }
+}
+
+#[test]
+fn a_text_input_draws_its_focused_border_in_the_declaring_build() {
+    for settled in [false, true] {
+        let mut core = Core::new();
+        let mut key = None;
+        let mut accent = None;
+        let mut draw = |ui: &mut kui_core::Ui<'_>| {
+            ui.configure_root(NodeSpec::column().fill());
+            let k = ui.child_key("name");
+            key = Some(k);
+            accent = Some(ui.theme().accent);
+            ui.take_key_focus(k);
+            assert!(ui.is_focused(k));
+            assert_eq!(ui.focused(), Some(k));
+            assert_eq!(ui.key_focus(), Some(k));
+            assert_eq!(k, kui_core::widgets::text_input(ui, "name", ""));
+        };
+        if settled {
+            core.build_settled(Size::new(400., 300.), 1., None, draw);
+        } else {
+            let mut ui = core.frame(Size::new(400., 300.), 1.);
+            draw(&mut ui);
+            ui.finish();
+        }
+        assert_eq!(core.focus(), key);
+        let border = core
+            .output()
+            .0
+            .quads
+            .iter()
+            .find(|q| q.border_w == 1.)
+            .unwrap()
+            .border_color;
+        assert_eq!(border, accent.unwrap(), "settled={settled}");
+    }
+}
+
+#[test]
+fn autofocus_is_visible_to_the_rest_of_the_build() {
+    for settled in [false, true] {
+        let mut core = Core::new();
+        let draw = |ui: &mut kui_core::Ui<'_>| {
+            ui.configure_root(NodeSpec::column().fill());
+            let k = ui.text_edit(
+                "name",
+                "hi",
+                &EditOptions {
+                    autofocus: true,
+                    ..Default::default()
+                },
+                NodeSpec::row().size(100., 30.),
+            );
+            assert_eq!(ui.focused(), Some(k));
+            assert_eq!(ui.key_focus(), Some(k));
+            assert!(
+                ui.is_focused(k),
+                "settled {settled} focused {:?} key {:?}",
+                ui.focused(),
+                k
+            );
+        };
+        if settled {
+            core.build_settled(Size::new(400., 300.), 1., None, draw);
+        } else {
+            let mut ui = core.frame(Size::new(400., 300.), 1.);
+            draw(&mut ui);
+            ui.finish();
+        }
+    }
+}
+
+#[test]
+fn a_menu_targets_the_editor_that_just_took_focus() {
+    use kui_core::{Menu, MenuItem, MenuRole};
+    for settled in [false, true] {
+        let mut c = Core::new();
+        let mut keys = [Key::ROOT; 2];
+        for open in [false, true] {
+            let mut draw = |ui: &mut kui_core::Ui<'_>| {
+                ui.configure_root(NodeSpec::column().fill());
+                for (i, k) in ["A", "B"].into_iter().enumerate() {
+                    keys[i] =
+                        ui.text_edit(k, k, &Default::default(), NodeSpec::row().size(100., 30.));
+                }
+                if open {
+                    ui.take_key_focus(keys[1]);
+                    assert_eq!(ui.focused(), Some(keys[1]));
+                    ui.core().open_menu(Menu::new(
+                        keys[1],
+                        Vec2::new(40., 30.),
+                        vec![MenuItem::role(MenuRole::SelectAll)],
+                    ));
+                } else {
+                    ui.take_key_focus(keys[0]);
+                }
+            };
+            if settled {
+                c.build_settled(Size::new(400., 300.), 1., None, draw);
+            } else {
+                let mut ui = c.frame(Size::new(400., 300.), 1.);
+                draw(&mut ui);
+                ui.finish();
+            }
+        }
+        c.activate_menu_item(0).unwrap();
+        c.handle_input(InputEvent::Text("X".into()));
+        assert_eq!(c.edit_text(keys[0]).as_deref(), Some("A"));
+        assert_eq!(c.edit_text(keys[1]).as_deref(), Some("X"));
+    }
+}
+#[test]
+fn clipboard_commands_read_the_new_secure_editor() {
+    for settled in [false, true] {
+        let mut c = Core::new();
+        let mut keys = [Key::ROOT; 2];
+        for step in 0..2 {
+            let mut draw = |ui: &mut kui_core::Ui<'_>| {
+                ui.configure_root(NodeSpec::column().fill());
+                for (i, k) in ["A", "B"].into_iter().enumerate() {
+                    keys[i] = ui.text_edit(
+                        k,
+                        k,
+                        &EditOptions {
+                            secure: i == 1,
+                            ..Default::default()
+                        },
+                        NodeSpec::row().size(100., 30.),
+                    );
+                }
+                ui.take_key_focus(keys[step]);
+                if step == 1 {
+                    assert_eq!(ui.focused(), Some(keys[1]));
+                    assert!(ui.core().secure_editor_focused());
+                    assert!(ui.core().copy_selection().is_none());
+                    assert!(ui.core().cut_selection().is_none());
+                }
+            };
+            if settled {
+                c.build_settled(Size::new(400., 300.), 1., None, draw);
+            } else {
+                let mut ui = c.frame(Size::new(400., 300.), 1.);
+                draw(&mut ui);
+                ui.finish();
+            }
+            if step == 0 {
+                c.handle_input(InputEvent::Key(EditKey::SelectAll, Default::default()));
+            }
+        }
+        assert_eq!(c.edit_text(keys[0]).as_deref(), Some("A"));
+    }
+}
+
+#[test]
+fn paste_requested_after_autofocus_reaches_the_new_editor() {
+    for settled in [false, true] {
+        let mut core = Core::new();
+        let view = |ui: &mut kui_core::Ui<'_>| {
+            ui.configure_root(NodeSpec::column().fill());
+            let k = ui.text_edit(
+                "name",
+                "hi",
+                &EditOptions {
+                    autofocus: true,
+                    ..Default::default()
+                },
+                NodeSpec::row().size(100., 30.),
+            );
+            assert_eq!(ui.focused(), Some(k));
+            ui.request_paste();
+        };
+        let size = Size::new(400., 300.);
+        if settled {
+            core.build_settled(size, 1., None, view);
+        } else {
+            let mut ui = core.frame(size, 1.);
+            view(&mut ui);
+            ui.finish();
+        }
+        assert!(core.awaiting_paste());
+        let k = core.focus().unwrap();
+        let _ = core.handle_input(InputEvent::Paste {
+            text: "PASTE".into(),
+            marks: Default::default(),
+        });
+
+        assert!(core.edit.text(k).unwrap().contains("PASTE"));
+    }
+}
+
+#[test]
+fn an_explicit_move_in_a_memo_applies_on_retry_and_never_on_later_replay() {
+    let a = Key::ROOT.str("a");
+    let b = Key::ROOT.str("b");
+    for target in [Some(b), None] {
+        let mut core = Core::new();
+        let mut calls = 0;
+        for first in [true, false] {
+            core.set_focus(Some(a));
+            let mut builds = 0;
+            core.build_settled(Size::new(300., 200.), 1., None, |ui| {
+                builds += 1;
+                ui.configure_root(NodeSpec::column().fill());
+                for label in ["a", "b"] {
+                    ui.leaf_keyed(label, NodeSpec::row().focusable().size(100., H));
+                }
+                ui.memo("move", &Value::Null, |ui| {
+                    calls += 1;
+                    if let Some(k) = target {
+                        ui.focus(k);
+                    } else {
+                        ui.blur();
+                    }
+                    ui.leaf(NodeSpec::row().size(20., 10.));
+                });
+                assert_eq!(ui.focused(), if first { target } else { Some(a) });
+                ui.lazy(kui_core::Needs::w(100.), |ui| {
+                    ui.leaf(NodeSpec::row().size(20., 10.));
+                });
+            });
+            assert_eq!(calls, 1);
+            assert_eq!(builds, if first { 2 } else { 1 });
+            assert_eq!(core.focus(), if first { target } else { Some(a) });
+        }
+    }
+}
+
+#[test]
+fn root_focus_requests_survive_the_retry_once() {
+    let a = Key::ROOT.str("a");
+    let b = Key::ROOT.str("b");
+    for step in [false, true] {
+        let mut core = Core::new();
+        core.set_focus(Some(a));
+        let mut builds = 0;
+        core.build_settled(Size::new(300., 200.), 1., None, |ui| {
+            builds += 1;
+            ui.configure_root(NodeSpec::column().fill());
+            for label in ["a", "b"] {
+                ui.leaf_keyed(label, NodeSpec::row().focusable().size(100., 20.));
+            }
+            if builds == 1 {
+                if step {
+                    ui.focus_next();
+                } else {
+                    ui.focus(b);
+                }
+            }
+            ui.lazy(kui_core::Needs::w(100.), |ui| {
+                ui.leaf(NodeSpec::row().size(20., 10.));
+            });
+        });
+        assert_eq!(builds, 2);
+        assert_eq!(core.focus(), Some(b));
+    }
+}

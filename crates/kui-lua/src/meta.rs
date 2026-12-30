@@ -1092,7 +1092,8 @@ fn events_meta() -> String {
          ---@field [string] any\n\n\
          ---`on_event`'s second argument: the envelope alone, whatever fields the message has.\n\
          ---The first argument's envelope fields give way to the message's own; these never do.\n\
-         ---@class kui.Envelope\n",
+         ---@class kui.Envelope\n\
+         ---@field key_repeat? boolean True for OS key repeats.\n",
     );
     let _ = writeln!(out, "---@field event {}", kinds.join("|"));
     out.push_str(

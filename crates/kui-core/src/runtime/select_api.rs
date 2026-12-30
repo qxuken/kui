@@ -7,7 +7,7 @@
 //! assembled in response to it.
 
 use crate::geom::{Rect, Vec2};
-use crate::input::{EditKey, Mods};
+use crate::input::{DeferredInput, EditKey, KeyCode, Mods};
 use crate::key::Key;
 use crate::runtime::Core;
 use crate::select::{
@@ -17,7 +17,583 @@ use crate::select::{
 use crate::tree::NodeContent;
 use crate::value::Value;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) struct ControlTarget {
+    pub key: Key,
+    owner: Option<super::fills::Placement>,
+}
+
+pub(super) struct PendingPicker {
+    pub requester: Option<super::Placement>,
+    pub input: DeferredInput,
+    pub tag_lifetime: Option<std::sync::Arc<()>>,
+}
+
+pub(super) struct PendingPaste {
+    // The component asking can be different from the editor's owner.
+    pub requester: Option<super::Placement>,
+    pub input: DeferredInput,
+    pub cancelled: bool,
+    pub target: Option<ControlTarget>,
+}
+
+/// How a provisional picker or paste competes during a bounded layout retry.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum RetryPriority {
+    /// Keep stable owners, resolving uncertain requests in settled draw order.
+    #[default]
+    Settled,
+    /// Reserve the slot for the first accepted request through the retry.
+    /// An omitted owner still cannot issue a command.
+    First,
+}
+
+pub(super) type RetryPaste = RetryRequest<(usize, PendingPaste)>;
+pub(super) type RetryPicker = RetryRequest<(crate::dialog::FileAsk, PendingPicker)>;
+
+// Picker and paste owners can each have read the other slot.
+// Only follow a dependency once on a given validation path.
+#[derive(Clone, Copy, Default)]
+pub(super) struct Checking {
+    picker: bool,
+    paste: bool,
+}
+
+#[derive(Clone, Copy)]
+enum RequestKind {
+    Picker,
+    Paste,
+}
+
+struct RequestSlot<'a, T> {
+    core: &'a Core,
+    kind: RequestKind,
+    active: bool,
+    parked: Option<&'a RetryRequest<T>>,
+}
+
+impl<T> RequestSlot<'_, T> {
+    fn busy(&self, mut checking: Checking) -> bool {
+        if self.active {
+            return true;
+        }
+        let Some(request) = self.parked else {
+            return false;
+        };
+        let mark = match self.kind {
+            RequestKind::Picker => &mut checking.picker,
+            RequestKind::Paste => &mut checking.paste,
+        };
+        let seen = std::mem::replace(mark, true);
+        request.blocks(self.core, seen, checking)
+    }
+
+    // Only an active request changes an earlier empty read. A busy
+    // read can also be the memo's own successful one-shot.
+    fn read_matches(&self, key: Key, value: bool, checking: Checking) -> bool {
+        if !value {
+            return !self.active;
+        }
+        self.busy(checking) || self.parked.is_some_and(|r| r.belongs_to(self.core, key))
+    }
+
+    fn visible(&self) -> bool {
+        use super::replay::Read;
+        self.active
+            || (self.busy(Checking::default())
+                && !self.parked.is_some_and(|r| {
+                    r.hidden_from_placer(self.core, |read| {
+                        matches!(
+                            (self.kind, read),
+                            (RequestKind::Picker, Read::AwaitingFiles(false, _))
+                                | (RequestKind::Paste, Read::AwaitingPaste(false, _))
+                        )
+                    })
+                }))
+    }
+}
+
+struct RequestOwner {
+    root: Key,
+    path: Key,
+    // Only an intermediary's props can change the decision to place
+    // this requester. Direct commands belong to their own key.
+    parent: Option<(Key, Value)>,
+    changed: bool,
+}
+
+pub(super) struct RetryRequest<T> {
+    // A direct child owns its command, but the memo placing it still
+    // determines whether it can reserve a slot across the retry.
+    source: Option<Key>,
+    components: Vec<RequestOwner>,
+    ancestors: Vec<Key>,
+    providers: Vec<(Box<str>, Box<str>)>,
+    withdrawn: bool,
+    conditions: usize,
+    node: usize,
+    site: Option<super::when::RetrySite>,
+    priority: RetryPriority,
+    reserved: bool,
+    held: Option<T>,
+}
+
+impl<T> RetryRequest<T> {
+    // A changed memo must never restore the old command. With first
+    // priority keep only its reservation until the end of the retry.
+    pub(super) fn discard_memo(&mut self, key: Key) -> bool {
+        if self.site.is_none_or(|s| s.memo != Some(key)) {
+            return false;
+        }
+        self.site = None;
+        self.priority != RetryPriority::First
+    }
+
+    fn should_park(&self) -> bool {
+        // A Rust host may place the requester directly, without the Lua
+        // declaration path. A first reservation still expires on omission.
+        self.source.is_some()
+            || !self.components.is_empty()
+            || !self.reserved
+            || (self.priority == RetryPriority::First
+                && self.site.is_some_and(|s| s.owner.is_some()))
+    }
+
+    fn blocks(&self, core: &Core, seen: bool, checking: Checking) -> bool {
+        if self.held.is_none() {
+            return false;
+        }
+        if self.priority == RetryPriority::First {
+            return true;
+        }
+        self.reserved
+            && !self.withdrawn
+            && !self.uncertain(core)
+            && (seen
+                || core.conditions_hold(&self.ancestors, self.conditions, checking)
+                    && self
+                        .source
+                        .is_none_or(|key| core.reservation_holds(key, checking)))
+    }
+
+    // Entering a fill doesn't tell us whether its children will be
+    // drawn. A remeasured parent can itself ask before returning its
+    // new tree. Leave priority to settled order until the site returns.
+    fn uncertain(&self, core: &Core) -> bool {
+        self.ancestors
+            .iter()
+            .any(|&key| !core.declaration_confirmed(key) && core.measurements_changed(key))
+            || self.components.iter().any(|o| {
+                o.changed
+                    && o.parent
+                        .as_ref()
+                        .is_some_and(|(k, _)| !core.declaration_confirmed(*k))
+            })
+    }
+
+    fn uses(&self, key: Key) -> bool {
+        self.site
+            .and_then(|site| site.owner)
+            .is_some_and(|p| p.key == key)
+            || self.ancestors.contains(&key)
+    }
+
+    fn track_provider(&mut self, key: Key, slot: &str, name: &str) {
+        if self.uses(key) {
+            self.providers.push((slot.into(), name.into()));
+        }
+    }
+
+    fn refresh_providers(&mut self, filler: &dyn crate::slot::Fill) {
+        self.withdrawn = self.providers.iter().any(|(slot, name)| {
+            !filler
+                .contributions(slot)
+                .iter()
+                .any(|actual| actual == name.as_ref())
+        });
+    }
+
+    fn enclose(
+        &mut self,
+        root: Key,
+        path: Key,
+        placements: &[super::Placement],
+        props: Option<&Value>,
+    ) {
+        let Some(props) = props else {
+            // A forwarded group is conditional on actual expansion.
+            self.reserved = false;
+            return;
+        };
+        // A contribution slot can place multiple providers. Use the
+        // provider that actually encloses this request.
+        let placement = placements.iter().map(|p| p.key).find(|&k| self.uses(k));
+        let parent = placement
+            .filter(|k| self.ancestors.contains(k))
+            .map(|k| (k, props.clone()));
+        self.components.push(RequestOwner {
+            root,
+            path,
+            parent,
+            changed: false,
+        });
+    }
+
+    fn inspect_declarations(&mut self, root: Key, inputs: &[(Key, Value)]) {
+        for owner in self.components.iter_mut().filter(|o| o.root == root) {
+            let Some((_, props)) = inputs.iter().find(|(path, _)| *path == owner.path) else {
+                self.reserved = false;
+                return;
+            };
+            owner.changed = owner.parent.as_ref().is_some_and(|(_, old)| old != props);
+        }
+    }
+
+    // A parent may place its child only when the slot is empty. Its
+    // own child's parked request must not cause it to omit that child.
+    fn hidden_from_placer(&self, core: &Core, slot: impl Fn(&super::replay::Read) -> bool) -> bool {
+        self.belongs_to(core, core.ns_key)
+            || (self.held.is_some()
+                && self.ancestors.contains(&core.ns_key)
+                && core.saw_empty_before(self.conditions, slot))
+    }
+
+    fn belongs_to(&self, core: &Core, key: Key) -> bool {
+        self.held.is_some()
+            && self
+                .source
+                .is_some_and(|child| core.retry_memos.contains(key, child))
+    }
+
+    fn new(core: &Core, priority: RetryPriority) -> Box<Self> {
+        let site = core.retry_site();
+        // A direct command belongs to its placement even if that fill
+        // remeasures. A memo inside the fill depends on its returned tree.
+        let ancestors = core
+            .fill_frames
+            .iter()
+            .map(|f| f.key())
+            .filter(|&k| {
+                site.path != core.ns_key
+                    || site.memo.is_some()
+                    || site.owner.is_none_or(|p| p.key != k)
+            })
+            .collect();
+        Box::new(Self {
+            ancestors,
+            providers: Vec::new(),
+            withdrawn: false,
+            conditions: core.condition_count(),
+            node: core.current() as usize,
+            source: core.building_memo,
+            components: Vec::new(),
+            site: Some(site),
+            priority,
+            reserved: true,
+            held: None,
+        })
+    }
+}
+
+impl crate::Ui<'_> {
+    /// Remember which declared components enclosed a request. A parent
+    /// can omit the whole component before the retry reaches its fill.
+    #[doc(hidden)]
+    pub fn with_component_declaration<R>(
+        &mut self,
+        root: Key,
+        path: Key,
+        props: Option<&Value>,
+        build: impl FnOnce(&mut Self) -> R,
+    ) -> R {
+        let start = self.core().placements.len();
+        let picker = self.core().retry_picker.is_none();
+        let paste = self.core().retry_paste.is_none();
+        let result = build(self);
+        let core = self.core();
+        let placements = &core.placements[start..];
+        if picker && let Some(request) = &mut core.retry_picker {
+            request.enclose(root, path, placements, props);
+        }
+        if paste && let Some(request) = &mut core.retry_paste {
+            request.enclose(root, path, placements, props);
+        }
+        result
+    }
+}
+
 impl Core {
+    pub(crate) fn track_slot_provider(&mut self, key: Key, slot: &str, name: &str) {
+        if self.build_pass != super::BuildPass::First {
+            return;
+        }
+        if let Some(r) = &mut self.retry_picker {
+            r.track_provider(key, slot, name);
+        }
+        if let Some(r) = &mut self.retry_paste {
+            r.track_provider(key, slot, name);
+        }
+    }
+
+    pub(crate) fn contributions_changed(&mut self, filler: &dyn crate::slot::Fill) {
+        self.refresh_slot_counts(filler);
+        if let Some(r) = &mut self.retry_picker {
+            r.refresh_providers(filler);
+        }
+        if let Some(r) = &mut self.retry_paste {
+            r.refresh_providers(filler);
+        }
+    }
+
+    pub(super) fn has_request_in(&self, root: Key) -> bool {
+        [
+            self.retry_picker.as_ref().map(|r| &r.components),
+            self.retry_paste.as_ref().map(|r| &r.components),
+        ]
+        .into_iter()
+        .flatten()
+        .any(|scopes| scopes.iter().any(|owner| owner.root == root))
+    }
+
+    pub(super) fn release_omitted_requests(&mut self, root: Key, inputs: &[(Key, crate::Value)]) {
+        if let Some(r) = &mut self.retry_picker {
+            r.inspect_declarations(root, inputs);
+        }
+        if let Some(r) = &mut self.retry_paste {
+            r.inspect_declarations(root, inputs);
+        }
+    }
+
+    fn picker_slot(&self) -> RequestSlot<'_, (crate::dialog::FileAsk, PendingPicker)> {
+        RequestSlot {
+            core: self,
+            kind: RequestKind::Picker,
+            active: self.file_ask.pending(),
+            parked: self.retry_picker.as_deref(),
+        }
+    }
+
+    fn paste_slot(&self) -> RequestSlot<'_, (usize, PendingPaste)> {
+        RequestSlot {
+            core: self,
+            kind: RequestKind::Paste,
+            active: self.pending_paste.is_some(),
+            parked: self.retry_paste.as_deref(),
+        }
+    }
+
+    pub(super) fn picker_read_matches(&self, key: Key, value: bool, checking: Checking) -> bool {
+        self.picker_slot().read_matches(key, value, checking)
+    }
+
+    pub(super) fn paste_read_matches(&self, key: Key, value: bool, checking: Checking) -> bool {
+        self.paste_slot().read_matches(key, value, checking)
+    }
+
+    pub(super) fn reservation_in(&self, key: Key) -> bool {
+        [
+            self.retry_picker.as_ref().and_then(|r| r.source),
+            self.retry_paste.as_ref().and_then(|r| r.source),
+        ]
+        .into_iter()
+        .flatten()
+        .any(|child| self.retry_memos.contains(key, child))
+    }
+
+    pub(super) fn release_memo_reservations(&mut self, key: Key) {
+        if self
+            .retry_picker
+            .as_ref()
+            .is_some_and(|r| r.belongs_to(self, key))
+            && let Some(r) = &mut self.retry_picker
+        {
+            r.reserved = false;
+        }
+        if self
+            .retry_paste
+            .as_ref()
+            .is_some_and(|r| r.belongs_to(self, key))
+            && let Some(r) = &mut self.retry_paste
+        {
+            r.reserved = false;
+        }
+    }
+
+    pub(super) fn finish_request_retry(&mut self) {
+        // Give blocked callers a chance to draw again when a first-pass
+        // reservation expired without being reclaimed by its owner.
+        let picker_expired = self
+            .retry_picker
+            .take()
+            .is_some_and(|r| r.priority == RetryPriority::First && r.held.is_some());
+        let paste_expired = self
+            .retry_paste
+            .take()
+            .is_some_and(|r| r.priority == RetryPriority::First && r.held.is_some());
+        if picker_expired || paste_expired {
+            self.owe_frame("expired request reservation");
+        }
+    }
+
+    // Preserve a stable fill's reservation. Hold a memo's request until
+    // it reenters, so the memo cannot see its own later command as an
+    // external input change. An omitted memo never reclaims its slot.
+    pub(super) fn hold_branch_requests(&mut self, branch: std::ops::Range<usize>) {
+        // A memo's own pending-state reads are checked against the
+        // unreserved slots. Competing requests still see the reservation.
+        if let Some(r) = &mut self.retry_picker {
+            r.reserved &= !branch.contains(&r.node);
+        }
+        if let Some(r) = &mut self.retry_paste {
+            r.reserved &= !branch.contains(&r.node);
+        }
+        if let Some(retry) = &mut self.retry_picker
+            && retry.should_park()
+            && matches!(self.file_ask, crate::dialog::FileAsk::Queued(..))
+            && let Some(input) = self.file_input.take()
+        {
+            retry.held = Some((std::mem::take(&mut self.file_ask), input));
+        }
+        if self
+            .retry_paste
+            .as_ref()
+            .is_some_and(|r| r.should_park() && r.held.is_none())
+            && let Some(index) = self.withdraw_paste()
+            && let Some(retry) = &mut self.retry_paste
+        {
+            retry.held = self.pending_paste.take().map(|paste| (index, paste));
+        }
+    }
+
+    pub(super) fn release_empty_renderer(&mut self) {
+        let site = self.retry_site();
+        if let Some(r) = &mut self.retry_picker
+            && r.site.is_some_and(|s| site.resumes(s))
+        {
+            r.reserved = false;
+        }
+        if let Some(r) = &mut self.retry_paste
+            && r.site.is_some_and(|s| site.resumes(s))
+        {
+            r.reserved = false;
+        }
+    }
+
+    pub(super) fn restore_requests(&mut self, site: super::when::RetrySite) {
+        if !self.file_ask.pending()
+            && let Some(retry) = &mut self.retry_picker
+            && retry.site.is_some_and(|prior| site.resumes(prior))
+            && let Some((ask, input)) = retry.held.take()
+        {
+            self.file_ask = ask;
+            self.file_input = Some(input);
+        }
+        if self.pending_paste.is_none()
+            && let Some(retry) = &mut self.retry_paste
+            && retry.site.is_some_and(|prior| site.resumes(prior))
+            && let Some((index, paste)) = retry.held.take()
+        {
+            self.pending_paste = Some(paste);
+            // A clipboard write after this paste must still happen after it
+            // when the host drains the settled frame.
+            self.menu_actions.insert(
+                index.min(self.menu_actions.len()),
+                crate::menu::MenuAction::Paste,
+            );
+        }
+    }
+
+    fn withdraw_paste(&mut self) -> Option<usize> {
+        let i = self
+            .menu_actions
+            .iter()
+            .rposition(|a| matches!(a, crate::menu::MenuAction::Paste))?;
+        self.menu_actions.remove(i);
+        Some(i)
+    }
+
+    fn invalid_paste_target(&self, request: &PendingPaste) -> bool {
+        request.target.map(|t| t.key) != self.focus
+            || request.target.is_some_and(|t| !self.control_is_live(t))
+    }
+
+    pub(super) fn settle_requests(&mut self) {
+        if let Some(owner) = self.file_input.as_ref().and_then(|p| p.requester)
+            && !self.placements.contains(&owner)
+        {
+            self.file_input = None;
+            // The host has nothing to present for a retired component.
+            // Keep an already taken request until its reply is drained.
+            if matches!(self.file_ask, crate::dialog::FileAsk::Queued(..)) {
+                self.file_ask = crate::dialog::FileAsk::None;
+                self.owe_frame("retired picker requester");
+            }
+        }
+        // A focused node may have kept its key across an owner change
+        // and even returned to the first owner before a paste arrives.
+        if self.pending_paste.is_some() {
+            let requester_gone = self
+                .pending_paste
+                .as_ref()
+                .and_then(|p| p.requester)
+                .is_some_and(|p| !self.placements.contains(&p));
+            // A discarded child can ask to paste into a surviving
+            // parent's editor. Withdraw the unissued command. If the
+            // host took it already, keep the lease to absorb the reply.
+            if requester_gone && self.withdraw_paste().is_some() {
+                self.pending_paste = None;
+                self.owe_frame("retired paste requester");
+            }
+            let invalid = requester_gone
+                || self
+                    .pending_paste
+                    .as_ref()
+                    .is_some_and(|p| self.invalid_paste_target(p));
+            if let Some(request) = &mut self.pending_paste {
+                request.cancelled |= invalid;
+            }
+        }
+    }
+
+    pub(super) fn control_target(&self, key: Key) -> ControlTarget {
+        // A replacement may have taken focus at the very same key.
+        // Consult the previous tree only until this frame draws the node.
+        let owner = match self.tree.index_of(key) {
+            Some(index) => self.placement_at(index),
+            None if self.building => self.previous_placements.owner(key),
+            None => None,
+        };
+        ControlTarget { key, owner }
+    }
+
+    pub(super) fn control_is_live(&self, target: ControlTarget) -> bool {
+        self.tree
+            .index_of(target.key)
+            .is_some_and(|i| self.placement_at(i) == target.owner)
+    }
+
+    /// The native driver sends a clipboard command as the second half
+    /// of a chord. Consume only its matching repeat, never a menu action
+    /// or a repeat left by navigation.
+    pub(super) fn clipboard_input(&mut self, letter: char) -> DeferredInput {
+        // A fill can delegate an older press to the clipboard. Only
+        // native shortcuts consume the second half of a key chord.
+        if self.current_placement().is_some() {
+            return self.fill_input();
+        }
+        let shortcut = self.pressed_mods.is_some_and(|m| m.ctrl || m.super_key);
+        let repeated = shortcut
+            && self
+                .repeated_key
+                .take_if(
+                    |code| matches!(code, KeyCode::Char(c) if c.to_ascii_lowercase() == letter),
+                )
+                .is_some();
+        let mut input = DeferredInput::at(self.frame_no);
+        input.source.key_repeat = repeated;
+        input
+    }
+
     /// The window's text selection outside an editor, if it has one.
     pub fn selection(&self) -> Option<Selection> {
         self.selection
@@ -602,6 +1178,7 @@ impl Core {
     /// calls this outside `handle_input` drains `take_pending_events`
     /// after it.
     pub fn request_copy(&mut self) -> CopyRequest {
+        let input = self.clipboard_input('c');
         if self.selection.is_none() && self.cell_selection.is_none() {
             return match self
                 .edit
@@ -633,13 +1210,15 @@ impl Core {
         let i = self.tree.keys.iter().position(|k| *k == sel.scope);
         let origin = i.map_or(crate::tree::OriginId::HOST, |i| self.tree.origins[i]);
         let message = i.and_then(|i| self.tree.specs[i].events().on_selection_range());
-        self.pending.push(crate::input::UiEvent::declared(
+        let mut event = crate::input::UiEvent::declared(
             crate::input::EventKind::SelectionRange,
             origin,
             sel.scope,
             message,
             Value::map([("from", from.to_value()), ("to", to.to_value())]),
-        ));
+        );
+        input.stamp(&mut event);
+        self.pending.push(event);
         self.awaiting_selection = true;
         CopyRequest::Asked
     }
@@ -763,15 +1342,24 @@ impl Core {
     /// view that asks on every frame until the answer lands asks once.
     /// The answer is the `Paste` (or `Commit`) the driver sends, an empty
     /// one when the clipboard held nothing, and [`Core::awaiting_paste`]
-    /// reads the state.
+    /// reads the state. A change of focus between request and answer
+    /// discards the response, including a move from no focus to an editor.
     pub fn request_paste(&mut self) {
-        self.queue_paste();
+        self.request_paste_with_priority(RetryPriority::Settled);
+    }
+
+    /// Like [`Self::request_paste`], with the accepted request's retry priority.
+    pub fn request_paste_with_priority(&mut self, priority: RetryPriority) {
+        let input = self.clipboard_input('v');
+        self.queue_paste_with_priority(input, priority);
     }
 
     /// Whether a paste ask is outstanding: asked and not yet answered
     /// with a `Paste` or a `Commit`.
     pub fn awaiting_paste(&self) -> bool {
-        self.awaiting_paste
+        let pending = self.paste_slot().visible();
+        self.note_condition(|| super::replay::Read::AwaitingPaste(pending, self.ns_key));
+        pending
     }
 
     /// Asks the host for a file dialog: an Open, a Save or
@@ -790,11 +1378,34 @@ impl Core {
     /// the ask to the host.
     #[track_caller]
     pub fn request_files(&mut self, dialog: crate::dialog::FileDialog) -> bool {
-        if self.file_ask.pending() {
+        self.request_files_with_priority(dialog, RetryPriority::Settled)
+    }
+
+    /// Like [`Self::request_files`], with the accepted request's retry priority.
+    #[track_caller]
+    pub fn request_files_with_priority(
+        &mut self,
+        dialog: crate::dialog::FileDialog,
+        priority: RetryPriority,
+    ) -> bool {
+        if self.picker_slot().busy(Checking::default()) {
+            // A memo blocked by a provisional sibling must retry when
+            // that branch goes away. A successful ask stays one-shot.
+            if self.retry_picker.is_some() {
+                self.note_condition(|| super::replay::Read::AwaitingFiles(true, self.ns_key));
+            }
             return false;
         }
         // Asked from a component instance's fill: the answer goes to it.
         let instance = self.fill_frames.last().map(|f| f.key());
+        if self.build_pass == super::BuildPass::First {
+            self.retry_picker = Some(RetryRequest::new(self, priority));
+        }
+        self.file_input = Some(PendingPicker {
+            input: self.fill_input(),
+            requester: self.current_placement(),
+            tag_lifetime: None,
+        });
         self.file_ask = crate::dialog::FileAsk::Queued(dialog, self.origin, instance);
         if !self.building {
             self.owe_frame("request_files");
@@ -804,7 +1415,19 @@ impl Core {
 
     /// Whether a file dialog asked for is still unanswered.
     pub fn awaiting_files(&self) -> bool {
-        self.file_ask.pending()
+        let pending = self.picker_slot().visible();
+        self.note_condition(|| super::replay::Read::AwaitingFiles(pending, self.ns_key));
+        pending
+    }
+
+    /// A callback binding can retain the answer while the picker is
+    /// open and while its response is queued for delivery.
+    #[doc(hidden)]
+    pub fn file_tag_lifetime(&mut self) -> Option<std::sync::Weak<()>> {
+        let input = self.file_input.as_mut()?;
+        Some(std::sync::Arc::downgrade(
+            input.tag_lifetime.get_or_insert_with(Default::default),
+        ))
     }
 
     /// The file dialog asked for and not yet taken — at most one — for the
@@ -824,11 +1447,26 @@ impl Core {
 
     /// The one place a `Paste` is queued — the app's ask and a menu's
     /// Paste row alike — so the gate is one.
-    pub(crate) fn queue_paste(&mut self) {
-        if self.awaiting_paste {
+    pub(crate) fn queue_paste(&mut self, input: DeferredInput) {
+        self.queue_paste_with_priority(input, RetryPriority::Settled);
+    }
+
+    fn queue_paste_with_priority(&mut self, input: DeferredInput, priority: RetryPriority) {
+        if self.paste_slot().busy(Checking::default()) {
+            if self.retry_paste.is_some() {
+                self.note_condition(|| super::replay::Read::AwaitingPaste(true, self.ns_key));
+            }
             return;
         }
-        self.awaiting_paste = true;
+        if self.build_pass == super::BuildPass::First {
+            self.retry_paste = Some(RetryRequest::new(self, priority));
+        }
+        self.pending_paste = Some(PendingPaste {
+            requester: self.current_placement(),
+            input,
+            target: self.key_focus().map(|key| self.control_target(key)),
+            cancelled: false,
+        });
         self.menu_actions.push(crate::menu::MenuAction::Paste);
     }
 

@@ -642,3 +642,37 @@ fn a_state_entry_recolours_the_texts_under_its_node() {
     assert_eq!(glyph_colors(&mut core), vec![rest], "and back");
     assert!(core.take_warnings().is_empty());
 }
+
+#[test]
+fn a_single_pass_host_reports_a_returning_control_after_a_presented_gap() {
+    for resized in [true, false] {
+        let mut c = Core::new();
+        for (i, show) in [true, true, false, true].into_iter().enumerate() {
+            let w = if !show && resized { 150. } else { 300. };
+            let mut ui = c.frame(Size::new(w, 300.), 1.);
+            ui.configure_root(NodeSpec::column().fill());
+            if show {
+                ui.leaf_keyed(
+                    "item",
+                    NodeSpec::row()
+                        .size(60., 30.)
+                        .when(Cond::width_below(100.), |p| p.gap(2.))
+                        .on_query(Value::str("q"))
+                        .on_layout("l"),
+                );
+            }
+            ui.lazy(kui_core::Needs::w(200.), |ui| {
+                ui.leaf(NodeSpec::row().size(10., 10.));
+            });
+            ui.finish();
+            let batch = c.take_pending_events();
+            if i == 3 {
+                assert_eq!(
+                    batch.iter().map(|x| x.event.name()).collect::<Vec<_>>(),
+                    ["query", "layout"],
+                    "resized={resized}"
+                );
+            }
+        }
+    }
+}
