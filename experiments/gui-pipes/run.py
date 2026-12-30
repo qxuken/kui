@@ -24,6 +24,8 @@ def stage(folder, role, entry, modules):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--kui", type=Path, default=ROOT/"target/release/kui")
+    parser.add_argument("--producer", type=Path, help="Local source module in place of Harbor")
+    parser.add_argument("--via", type=Path, action="append", default=[], help="Panel publishing a subset")
     parser.add_argument("--consumer", type=Path, default=HERE/"inspect.lua")
     parser.add_argument("--also", type=Path, action="append", default=[], help="Another panel on the same route")
     parser.add_argument("--input", choices=["selection", "source", "saved"], default="selection")
@@ -31,6 +33,10 @@ def main():
     parser.add_argument("--show-harbor", action="store_true")
     parser.add_argument("--shot-dir", type=Path)
     args = parser.parse_args()
+    if len(args.via)>4:
+        parser.error("At most four intermediate panels")
+    if args.producer and (args.show_harbor or args.input=="saved"):
+        parser.error("A provider cannot be combined with saved input or Harbor")
     with ExitStack() as stack:
         folder = Path(stack.enter_context(tempfile.TemporaryDirectory(prefix="kui-pipes-")))
         workspace = args.workspace.resolve()/".kui-gui-pipes" if args.workspace else folder
@@ -79,7 +85,11 @@ def main():
             raise SystemExit("No publication from " + str(path))
 
         windows = []
-        if args.input != "saved":
+        if args.producer:
+            src = stage(folder,"Provider",HERE/"producer.lua",{"provider":args.producer})
+            a = start(src,"640x480",[source,uid],True)
+            ready(a, source)
+        elif args.input != "saved":
             src = stage(folder,"Harbor",HERE/"source.lua",{"harbor": HARBOR/"main.lua","view":HARBOR/"view.lua"})
             a = start(src,"1060x790",[folder,uid,source,"18"],not args.show_harbor or args.shot_dir)
             ready(a, source)
@@ -89,9 +99,18 @@ def main():
             ready(b, selection)
             windows.append(b)
         path = {"selection":selection,"source":source,"saved":saved}[args.input]
+        route = args.input
+        for i, module in enumerate(args.via,1):
+            name = f"stage{i}"
+            host = stage(folder,"Via"+str(i),HERE/"host.lua",{"consumer":module})
+            out = folder/name
+            panel = start(host,"620x700",[path,route,out,uid+"."+name,name])
+            windows.append(panel)
+            ready(panel, out)
+            path, route = out, name
         for i, module in enumerate([args.consumer, *args.also]):
             host = stage(folder,"Destination"+(str(i) if i else ""),HERE/"host.lua",{"consumer":module})
-            windows.append(start(host,"620x700",[path,args.input]))
+            windows.append(start(host,"620x700",[path,route]))
         if args.shot_dir:
             if any(p.wait(15) for p in windows):
                 raise SystemExit("Screenshot failed")

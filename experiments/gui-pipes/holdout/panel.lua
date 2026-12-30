@@ -58,6 +58,12 @@ function C.receive(s, cut)
   focus(s, cut, 1)
 end
 
+function C.select(s, cut)
+  local keys = {}
+  for i,index in ipairs(s.picks) do keys[i] = pipe.key(cut, cut.rows[index]) end
+  return keys
+end
+
 function C.update(s, event, cut)
   if event.kind == "budget" then
     s.percent = event.percent

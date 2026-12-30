@@ -74,4 +74,24 @@ function P.key(c,r)
   return table.concat({c.issuer,c.dataset,c.epoch,r.id},"/")
 end
 
+-- Accept a dense array of scoped keys. The panel never supplies row contents.
+function P.subset(c,keys,name,revision)
+  P.validate(c)
+  local available,ids={},{}
+  for _,r in ipairs(c.rows) do available[P.key(c,r)]=r.id end
+  for i=1,count(keys) do
+    local id=available[keys[i]]
+    assert(id and not ids[id],"unknown or duplicate selection")
+    ids[id]=true
+  end
+  return P.project(c,ids,name,revision)
+end
+
+-- Called only for two projections of the very same immutable input.
+function P.same_members(a,b)
+  if #a.rows~=#b.rows then return false end
+  for i,r in ipairs(a.rows) do if r.id~=b.rows[i].id then return false end end
+  return true
+end
+
 return P

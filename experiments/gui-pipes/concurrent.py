@@ -23,7 +23,7 @@ end)
 READER = """
 require("host")
 local step=update
-local path=kui.args[3]
+local path=kui.args[1].."."..kui.args[2]
 function update(e)
   step(e)
   local c=model.cut
@@ -55,10 +55,10 @@ def main():
         run("Selector",d/"driver.lua",{"chart":HERE/"chart.lua","brush":HERE/"brush.lua"},
             raw,selected,saved,"test","session",cmd)
         (d/"tap.lua").write_text(READER)
-        taps = [d/"observer0", d/"observer1"]
+        taps = [d/"selected.reader0", d/"selected.reader1"]
         for i,module in enumerate(["inspect.lua","holdout/panel.lua"]):
             run("Reader"+str(i),d/"tap.lua",{"host":HERE/"host.lua","consumer":HERE/module},
-                selected,"selection",taps[i])
+                selected,"reader"+str(i))
 
         def both(predicate):
             end=time.monotonic()+9
