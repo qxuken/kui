@@ -277,6 +277,11 @@ pub(super) fn bench(path: &std::path::Path) -> Result<i32, String> {
         .globals()
         .get("traffic_probe")
         .map_err(|e| e.to_string())?;
+    let sync_probe: mlua::Function = ext
+        .lua()
+        .globals()
+        .get("sync_probe")
+        .map_err(|e| e.to_string())?;
     let mut d = Drive::new(kui_core::Core::new(), 660., 730.);
     d.extension("guest", ext)?;
     let mut page = Page;
@@ -298,6 +303,112 @@ pub(super) fn bench(path: &std::path::Path) -> Result<i32, String> {
         }
     };
     settle(&mut d, &mut page)?;
+    // Two headless native viewers, using the interactive broker and its
+    // actual Lane delays. Time through acceptance of the worker response.
+    if let Ok(role) = std::env::var("KUI_BENCH_SYNC") {
+        let mut last = Instant::now();
+        let mut wait =
+            |d: &mut Drive, page: &mut Page, count, delay: Duration| -> Result<f64, String> {
+                let begin = Instant::now();
+                loop {
+                    let now = Instant::now();
+                    d.advance(now.duration_since(last).as_secs_f64());
+                    last = now;
+                    d.frame(page);
+                    let (_, deliveries) = sync_probe
+                        .call::<(u32, u32)>(())
+                        .map_err(|e| e.to_string())?;
+                    if deliveries >= count && begin.elapsed() >= delay {
+                        return Ok(begin.elapsed().as_secs_f64() * 1000.);
+                    }
+                    if begin.elapsed() > Duration::from_secs(15) {
+                        return Err(format!("waiting for delivery {count}, got {deliveries}"));
+                    }
+                    sleep(Duration::from_millis(4));
+                }
+            };
+        let click = |d: &mut Drive, page: &mut Page, name: &str| -> Result<(), String> {
+            let key = d.key_of(name).ok_or_else(|| format!("missing {name}"))?;
+            d.click_key(page, key);
+            Ok(())
+        };
+        click(&mut d, &mut page, "grant")?;
+        let cold = wait(&mut d, &mut page, 1, Duration::ZERO)?;
+        let edit = d.key_of("surface-editor").ok_or("missing edit")?;
+        let initial = read()?.0;
+        if role == "writer" {
+            wait(&mut d, &mut page, 1, Duration::from_millis(600))?;
+            d.focus(&mut page, edit);
+            d.text(&mut page, "!");
+        }
+        let update = wait(&mut d, &mut page, 2, Duration::ZERO)?;
+        let value = read()?.0;
+        if value.len() != initial.len() + 1
+            || !value.contains('!')
+            || d.core.edit_text(edit).as_ref() != Some(&value)
+        {
+            return Err("sync failed to update native editor".into());
+        }
+        click(&mut d, &mut page, "cut")?;
+        wait(&mut d, &mut page, 2, Duration::from_millis(150))?;
+        click(&mut d, &mut page, "cut")?;
+        let resume = wait(&mut d, &mut page, 3, Duration::ZERO)?;
+        if read()?.0 != value
+            || sync_probe
+                .call::<(u32, u32)>(())
+                .map_err(|e| e.to_string())?
+                .0
+                != 2
+        {
+            return Err("resume changed accepted revision".into());
+        }
+        let mut offline_ms = None;
+        if std::env::var_os("KUI_BENCH_OFFLINE").is_some() {
+            use kui_core::{EditKey, InputEvent, Mods};
+            click(&mut d, &mut page, "cut")?;
+            wait(&mut d, &mut page, 3, Duration::from_millis(200))?;
+            d.focus(&mut page, edit);
+            d.input(
+                &mut page,
+                InputEvent::Key(EditKey::SelectAll, Mods::default()),
+            );
+            let local = if role == "writer" {
+                format!("α{value}")
+            } else {
+                format!("{value}界")
+            };
+            d.commit(&mut page, &local);
+            wait(&mut d, &mut page, 3, Duration::from_millis(500))?;
+            if read()?.0 != local || d.core.edit_text(edit).as_ref() != Some(&local) {
+                return Err("offline input mismatch".into());
+            }
+            click(&mut d, &mut page, "cut")?;
+            let begin = Instant::now();
+            let expected = format!("α{value}界");
+            loop {
+                wait(&mut d, &mut page, 4, Duration::from_millis(10))?;
+                let (rev, _) = sync_probe
+                    .call::<(u32, u32)>(())
+                    .map_err(|e| e.to_string())?;
+                if rev == 4
+                    && read()?.0 == expected
+                    && d.core.edit_text(edit).as_ref() == Some(&expected)
+                {
+                    offline_ms = Some(begin.elapsed().as_secs_f64() * 1000.);
+                    break;
+                }
+                if begin.elapsed() > Duration::from_secs(25) {
+                    return Err(format!("offline convergence timed out at {rev}"));
+                }
+            }
+        }
+        println!(
+            "{}",
+            serde_json::json!({"role":role,"cold_ms":cold,"update_ms":update,
+            "resume_ms":resume,"offline_ms":offline_ms})
+        );
+        return Ok(0);
+    }
     if let Ok(expected) = std::env::var("KUI_BENCH_RESTORE") {
         let key = d.key_of("surface-editor").ok_or("missing native edit")?;
         if d.core.edit_text(key).as_ref() != Some(&expected) || read()?.0 != expected {

@@ -57,6 +57,8 @@ local function legacy(data)
   assert(pos==#data+1 and values.value and #values.value<=131072)
   return values,wake,draft,state,out,rev
 end
+local delivered,last_up,last_down=0,0,0
+function sync_probe() return version,delivered end
 local function apply(data,ms)
   local view,wake,draft,state,out,rev=(host.receive or legacy)(data,checkpoint,edited)
   local values,r=view,nil
@@ -74,6 +76,11 @@ local function apply(data,ms)
     host.commit()
     document,refs=view,r
   end
+  -- Last accepted service frames, including their length prefixes. Worker
+  -- traffic and the enclosing document connection have separate counters.
+  if event=="O" then last_up,last_down=0,0 end
+  if event=="D" then delivered,last_down=delivered+1,#record+4 end
+  if #out>0 then last_up=#out+4 end
   fields,version,checkpoint,session,deadline=values,rev,draft,state,wake
   event,record,action,edited=nil,"","",nil
   duration,accepted=ms,accepted+1
@@ -244,8 +251,12 @@ local function surface(env,p)
       host.endpoint and button(allowed and "Revoke sync" or "Allow sync",allowed and "revoke" or "grant",
         allowed and "#864838" or "#116856") or row{}},
     row{width="grow",gap=8,pad={x=14,y=9},bg="#203946",cross_align="center",
-      text(host.endpoint and ("TLS  ·  "..host.endpoint) or "No service configured",
-        {size=12,color="#dbe8eb"}), row{width="grow"},
+      column{
+        text(host.endpoint and ("TLS  ·  "..host.endpoint) or "No service configured",
+             {size=12,color="#dbe8eb"}),
+        connected and text(("↑ %d B    ↓ %d B"):format(last_up,last_down),
+                           {size=12,color="#99ebce"}) or row{}},
+      row{width="grow"},
       host.retained and button(armed and "Crash armed" or restarts>0 and ("Kill on edit · "..restarts) or "Kill on edit","arm",armed and "#9e382f" or nil) or nil,
       button(profile,"profile"),
       allowed and button(offline and "Reconnect" or "Cut 12s","cut") or row{}},

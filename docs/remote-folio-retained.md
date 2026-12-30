@@ -4,7 +4,7 @@ Can the native viewer keep typing through a worker death while steady-state edit
 
 ## Try it
 
-Run `python3 scripts/folio.py --state target/folio-retained` from the repository root. It builds the release viewer with Wasm support and starts a local TLS notebook service. Alice runs Lua standalone and Bob runs Rust Wasm inside a remote page. The launcher requires Python 3, OpenSSL and the Rust wasm32-unknown-unknown target.
+See [incremental notebook sync](remote-folio-sync.md) for the new default. To reproduce this whole-note baseline, run `python3 scripts/folio.py --full-sync --state target/folio-retained` from the repository root. It builds the release viewer with Wasm support and starts a local TLS notebook service. Alice runs Lua standalone and Bob runs Rust Wasm inside a remote page. The launcher requires Python 3, OpenSSL and the Rust wasm32-unknown-unknown target.
 
 1. **Allow sync** on both clients and wait for the same revision. Each link starts at 350 ± 35 ms one way and 256 kbps. Click the profile to change it.
 2. Click **Kill on edit**, then type. The supervisor kills the child after it computes the next edited view and before the viewer receives the proposal. Keep typing. The number beside the button counts restarts. The native control stays mounted.

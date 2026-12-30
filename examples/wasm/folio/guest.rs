@@ -1,4 +1,4 @@
-//! Folio 1, ABI 2. No host imports. A tick is a proposed transition, never
+//! Folio prototype, ABI 2 and 3. No host imports. A tick is a proposed transition, never
 //! a side effect. Only the viewer can commit a draft or transmit a record.
 use std::str;
 
@@ -55,12 +55,114 @@ fn blob(v: &mut Vec<u8>, s: &[u8]) {
     v.extend((s.len() as u32).to_le_bytes());
     v.extend(s)
 }
+// FOLIO/02 prototype. Keep UTF-8 boundaries even when code points share bytes.
+const EDITS: bool = cfg!(incremental_sync);
+fn splice<'a>(a: &str, b: &'a str) -> (usize, usize, &'a str) {
+    let mut i = a.bytes().zip(b.bytes()).take_while(|(x, y)| x == y).count();
+    while !a.is_char_boundary(i) {
+        i -= 1;
+    }
+    let mut j = a[i..]
+        .bytes()
+        .rev()
+        .zip(b[i..].bytes().rev())
+        .take_while(|(x, y)| x == y)
+        .count();
+    while !a.is_char_boundary(a.len() - j) {
+        j -= 1;
+    }
+    (i, a.len() - j, &b[i..b.len() - j])
+}
+
+fn diff(out: &mut Vec<u8>, base: &str, mine: &str) {
+    let range = |out: &mut Vec<u8>, offset, (start, end, text): (usize, usize, &str)| {
+        out.extend(((offset + start) as u32).to_le_bytes());
+        out.extend(((offset + end) as u32).to_le_bytes());
+        blob(out, text.as_bytes());
+    };
+    let one = splice(base, mine);
+    let marker = out.len();
+    out.push(0);
+    // For distant edits, try a smaller set of ranges in base coordinates.
+    if one.2.len() >= 256 {
+        let (mut offset, mut lines) = (0, mine.split('\n'));
+        let mut aligned = true;
+        for old in base.split('\n') {
+            let Some(new) = lines.next() else {
+                aligned = false;
+                break;
+            };
+            if old != new {
+                if out[marker] == 32 {
+                    aligned = false;
+                    break;
+                }
+                range(out, offset, splice(old, new));
+                out[marker] += 1;
+            }
+            offset += old.len() + 1;
+        }
+        if aligned && lines.next().is_none() && out.len() - marker < 13 + one.2.len() {
+            return;
+        }
+    }
+    out.truncate(marker + 1);
+    out[marker] = 1;
+    range(out, 0, one);
+}
+
+fn replay(
+    record: &mut Read,
+    base: &mut String,
+    sent: Option<&str>,
+    user: &str,
+    rev: u32,
+    token: &[u8],
+    target: u32,
+) -> String {
+    let from = record.int();
+    assert!(from == rev && record.take(16) == token && target > rev && target - rev <= 32);
+    let mut other = base.clone();
+    for step in from + 1..=target {
+        let who = record.small();
+        let count = record.byte();
+        assert!((1..=32).contains(&count));
+        let mut next = String::with_capacity(other.len());
+        let mut cursor = 0;
+        for _ in 0..count {
+            let (start, end, text) = (record.int() as usize, record.int() as usize, record.text());
+            assert!(cursor <= start && start <= end && other.is_char_boundary(end));
+            next.push_str(&other[cursor..start]);
+            next.push_str(text);
+            cursor = end;
+        }
+        next.push_str(&other[cursor..]);
+        assert!(next.len() <= 60000);
+        other = next;
+        // Lost ACK followed by later commits. Preserve edits made since submit.
+        if step == from + 1 && who == user && sent == Some(&other) {
+            base.clone_from(&other);
+        }
+    }
+    other
+}
+
 fn merge(old: &str, a: &str, b: &str) -> Option<String> {
     if a == old || a == b {
         return Some(b.to_owned());
     }
     if b == old {
         return Some(a.to_owned());
+    }
+    if EDITS {
+        let (i, j, left) = splice(old, a);
+        let (k, l, right) = splice(old, b);
+        if j < k {
+            return Some([&old[..i], left, &old[j..k], right, &old[l..]].concat());
+        }
+        if l < i {
+            return Some([&old[..k], right, &old[l..i], left, &old[j..]].concat());
+        }
     }
     let (mut mine, mut theirs) = (a.split('\n'), b.split('\n'));
     let mut merged = String::new();
@@ -87,11 +189,12 @@ fn propose(mut input: Read) -> Vec<u8> {
     let value = input.text();
     let mut record = Read(input.blob());
     let (action, version) = (input.small(), input.int());
+    let mut token: &[u8] = &[0; 16];
     let (mut rev, mut base, mut mine, mut sent, mut conflict, mut author) =
-        (0u32, "", String::new(), None, false, "");
+        (0u32, String::new(), String::new(), None, false, "");
     if !saved.0.is_empty() {
         rev = saved.int();
-        base = saved.text();
+        base = saved.text().to_owned();
         mine = saved.text().to_owned();
         let submitted = saved.text();
         let flag = saved.byte();
@@ -100,6 +203,9 @@ fn propose(mut input: Read) -> Vec<u8> {
             sent = Some(submitted)
         }
         author = saved.small();
+        if EDITS {
+            token = saved.take(16);
+        }
     }
     let (mut ready, mut pending, mut due) = (false, false, 0.);
     if !session.0.is_empty() {
@@ -126,17 +232,45 @@ fn propose(mut input: Read) -> Vec<u8> {
     }
     let mut out = Vec::new();
     if event == b'O' {
-        out.extend(b"FOLIO/01");
-        small(&mut out, user)
+        out.extend(if EDITS { b"FOLIO/02" } else { b"FOLIO/01" });
+        small(&mut out, user);
+        if EDITS {
+            out.extend(rev.to_le_bytes());
+            out.extend(token);
+        }
     }
     if event == b'D' {
-        let (kind, r, writer, other) = (record.byte(), record.int(), record.small(), record.text());
-        if r >= rev && !(pending && kind == b'S') {
-            if kind == b'A' || (sent == Some(other) && r == rev + 1 && writer == user) {
+        let (kind, r) = (record.byte(), record.int());
+        // A stale submission gets an ordered rejection with all missing edits.
+        if (EDITS || r >= rev) && !(pending && kind == b'S') {
+            let id = if EDITS { record.take(16) } else { token };
+            let writer = record.small();
+            let other = if EDITS {
+                assert!(matches!(kind, b'A' | b'R' | b'S'));
+                let text = match record.byte() {
+                    b'=' if kind == b'A' => {
+                        assert!(pending && r == rev + 1);
+                        sent.unwrap().to_owned()
+                    }
+                    b'=' => {
+                        assert!(r == rev && token == id);
+                        base.clone()
+                    }
+                    b'F' => record.text().to_owned(),
+                    b'P' => replay(&mut record, &mut base, sent, user, rev, token, r),
+                    _ => unreachable!(),
+                };
+                assert!(record.0.is_empty() && text.len() <= 60000);
+                text
+            } else {
+                record.text().to_owned()
+            };
+            token = id;
+            if kind == b'A' || (sent == Some(&other) && r == rev + 1 && writer == user) {
                 conflict = false
             } else if conflict {
                 conflict = mine != other
-            } else if let Some(v) = merge(base, &mine, other) {
+            } else if let Some(v) = merge(&base, &mine, &other) {
                 mine = v
             } else {
                 conflict = true
@@ -156,7 +290,12 @@ fn propose(mut input: Read) -> Vec<u8> {
         } else {
             out.push(b'W');
             out.extend(rev.to_le_bytes());
-            blob(&mut out, mine.as_bytes());
+            if EDITS {
+                out.extend(token);
+                diff(&mut out, &base, &mine);
+            } else {
+                blob(&mut out, mine.as_bytes());
+            }
             sent = Some(&mine);
             pending = true;
         }
@@ -195,14 +334,17 @@ fn propose(mut input: Read) -> Vec<u8> {
     } else if base.is_empty() {
         "(empty)"
     } else {
-        base
+        base.as_str()
     };
     let mut draft = rev.to_le_bytes().to_vec();
-    for s in [base, &mine, sent.unwrap_or("")] {
+    for s in [base.as_str(), &mine, sent.unwrap_or("")] {
         blob(&mut draft, s.as_bytes())
     }
     draft.push(if sent.is_some() { 2 } else { conflict as u8 });
     small(&mut draft, author);
+    if EDITS {
+        draft.extend(token);
+    }
     let mut state = vec![ready as u8, pending as u8];
     state.extend(due.to_le_bytes());
     let mut reply = wake.to_le_bytes().to_vec();

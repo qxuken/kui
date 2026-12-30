@@ -1,31 +1,120 @@
--- Folio 1. One shared note. The editor owns the protocol and reconciliation.
+-- Folio prototype. One shared note. The editor owns the protocol and reconciliation.
 local pack,unpack=string.pack,string.unpack
 local rev,base,mine,sent,conflict,user=0,"","",nil,false
 local ready,pending,author,due=false,false,"",0
+local token
 local function init(data,name)
+  token=string.rep("\0",16)
   user=name
   rev,base,mine,sent,conflict,author=0,"","",nil,false,""
   if data then
-    local flag
-    rev,base,mine,sent,flag,author=unpack("<I4s4s4s4Bs1",data)
+    local flag,pos
+    rev,base,mine,sent,flag,author,pos=unpack("<I4s4s4s4Bs1",data)
+    if incremental_sync then token=unpack("c16",data,pos) end
     conflict=flag==1
     if flag<2 then sent=nil end
   end
 end
 local function draft()
-  return pack("<I4s4s4s4Bs1",rev,base,mine,sent or "",sent and 2 or conflict and 1 or 0,author)
+  return pack("<I4s4s4s4Bs1",rev,base,mine,sent or "",sent and 2 or conflict and 1 or 0,author)..(incremental_sync and token or "")
 end
 
--- Conservative three-way merge. If line positions changed or both authors
--- touched one line, keep the entire draft for a human decision.
+-- The app owns this protocol. Offsets count UTF-8 bytes, starting at zero.
+local function continuation(s,i)
+  local c=s:byte(i+1)
+  return c and c>=128 and c<192
+end
+local function splice(a,b)
+  local i,j,n=0,0,math.min(#a,#b)
+  while i+256<=n and a:sub(i+1,i+256)==b:sub(i+1,i+256) do i=i+256 end
+  while i<n and a:byte(i+1)==b:byte(i+1) do i=i+1 end
+  while continuation(a,i) do i=i-1 end
+  while i+j+256<=n and a:sub(#a-j-255,#a-j)==b:sub(#b-j-255,#b-j) do j=j+256 end
+  while i+j<n and a:byte(#a-j)==b:byte(#b-j) do j=j+1 end
+  while continuation(a,#a-j) do j=j-1 end
+  return i,#a-j,b:sub(i+1,#b-j)
+end
+
 local function lines(s)
   local t={}
   for line in (s.."\n"):gmatch("(.-)\n") do t[#t+1]=line end
   return t
 end
+
+-- Avoid sending the untouched middle of a note after distant offline edits.
+-- Each range refers to the same immutable base.
+local function diff(a,b)
+  local i,j,text=splice(a,b)
+  local one=pack("<BI4I4s4",1,i,j,text)
+  if #text<256 then return one end
+  local x,y=lines(a),lines(b)
+  if #x~=#y then return one end
+  local runs,offset={},0
+  for n,old in ipairs(x) do
+    if old~=y[n] then
+      if #runs==32 then return one end
+      local p,q,t=splice(old,y[n])
+      runs[#runs+1]=pack("<I4I4s4",offset+p,offset+q,t)
+    end
+    offset=offset+#old+1
+  end
+  local many=pack("B",#runs)..table.concat(runs)
+  return #many<#one and many or one
+end
+
+local function replay(record)
+  local kind,r,id,writer,mode,pos=unpack("<c1I4c16s1c1",record)
+  assert(kind=="A" or kind=="R" or kind=="S")
+  if pending and kind=="S" then return end
+  local other=base
+  if mode=="=" then
+    if kind=="A" then
+      assert(pending and sent and r==rev+1)
+      other=sent
+    else
+      assert(r==rev and id==token)
+    end
+  elseif mode=="F" then
+    other,pos=unpack("<s4",record,pos)
+  else
+    local from,parent
+    from,parent,pos=unpack("<I4c16",record,pos)
+    assert(mode=="P" and from==rev and parent==token and r>rev and r-rev<=32)
+    for step=from+1,r do
+      local who,count
+      who,count,pos=unpack("<s1B",record,pos)
+      assert(count>=1 and count<=32)
+      local pieces,cursor={},0
+      for _=1,count do
+        local i,j,text
+        i,j,text,pos=unpack("<I4I4s4",record,pos)
+        assert(cursor<=i and i<=j and j<=#other and not continuation(other,i) and not continuation(other,j))
+        assert(utf8.len(text))
+        pieces[#pieces+1]=other:sub(cursor+1,i)..text
+        cursor=j
+      end
+      other=table.concat(pieces)..other:sub(cursor+1)
+      assert(#other<=60000)
+      -- Lost ACK followed by more remote edits. Merge from our commit.
+      if step==from+1 and who==user and other==sent then base=other end
+    end
+  end
+  assert(pos==#record+1 and #other<=60000 and utf8.len(other))
+  token=id
+  return kind,r,writer,other
+end
+
+-- Try two strictly separated ranges, then the original line merge.
+-- Overlapping replacements and ambiguous insertions stay reviewable.
 local function merge(old,a,b)
   if a==old or a==b then return b end
   if b==old then return a end
+  if incremental_sync then
+    local i,j,left=splice(old,a)
+    local k,l,right=splice(old,b)
+    if j<k then return old:sub(1,i)..left..old:sub(j+1,k)..right..old:sub(l+1) end
+    if l<i then return old:sub(1,k)..right..old:sub(l+1,i)..left..old:sub(j+1) end
+  end
   local x,y,z=lines(old),lines(a),lines(b)
   if #x~=#y or #x~=#z then return nil end
   for i=1,#x do
@@ -35,9 +124,14 @@ local function merge(old,a,b)
   return table.concat(y,"\n")
 end
 local function receive(record)
-  local kind,nextrev,writer,other=unpack("<c1I4s1s4",record)
-  if kind=="S" and pending then return end -- the ordered A/R will cover it
-  if nextrev<rev then return end
+  local kind,nextrev,writer,other
+  if incremental_sync then
+    kind,nextrev,writer,other=replay(record)
+    if not kind then return end
+  else
+    kind,nextrev,writer,other=unpack("<c1I4s1s4",record)
+    if nextrev<rev or (kind=="S" and pending) then return end
+  end
   if kind=="A" or (sent and other==sent and nextrev==rev+1 and writer==user) then
     -- Commit may have succeeded before a cut. Preserve typing since submission.
     conflict=false
@@ -53,7 +147,10 @@ end
 local function flush(now,send)
   if ready and not pending and not conflict and mine~=base and #mine<=60000 then
     if now<due then return false,due end
-    if send(pack("<c1I4s4","W",rev,mine)) then sent,pending=mine,true return true end
+    local record
+    if incremental_sync then record=pack("<c1I4c16","W",rev,token)..diff(base,mine)
+    else record=pack("<c1I4s4","W",rev,mine) end
+    if send(record) then sent,pending=mine,true return true end
     return false,now+.25
   end
 end
@@ -83,7 +180,8 @@ return function(bytes)
   if flags&4~=0 then update({note="edit",change={text=value}},now) end
   if #action>0 then update({note=action,version=version},now) end
   local out=""
-  if event=="O" then out="FOLIO/01"..pack("s1",user)
+  if event=="O" then
+    out=incremental_sync and ("FOLIO/02"..pack("<s1I4c16",user,rev,token)) or ("FOLIO/01"..pack("s1",user))
   elseif event=="D" then receive(record) end
   local _,wake=flush(now,function(b) out=b return true end)
   local status=#mine>60000 and "Too large to share" or conflict and "Review changes" or
