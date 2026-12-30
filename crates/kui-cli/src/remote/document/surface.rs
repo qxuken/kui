@@ -38,10 +38,13 @@ impl Manifest {
         }
         if !(self.runtime == "lua-source"
             || self.runtime == "lua-components"
+            || self.runtime == "lua-document"
             || cfg!(feature = "surface-wasm")
                 && matches!(self.runtime.as_str(), "wasm32" | "wasm-components"))
             || self.abi.major
-                != if self.runtime.ends_with("-components") {
+                != if self.runtime == "lua-document" {
+                    3
+                } else if self.runtime.ends_with("-components") {
                     2
                 } else {
                     1
@@ -97,6 +100,11 @@ impl Source {
         }
         m.check(&m.id).map_err(mlua::Error::runtime)?;
         Ok((m.id, m.runtime))
+    }
+    pub(super) fn wants_storage(&self) -> mlua::Result<bool> {
+        let manifest: Manifest = serde_json::from_slice(&self.member("surface.json", 8192)?)
+            .map_err(mlua::Error::external)?;
+        Ok(manifest.optional.iter().any(|s| s == "storage.private"))
     }
     pub(super) fn member(&self, name: &str, limit: usize) -> io::Result<Vec<u8>> {
         if !is_safe_name(name) {
@@ -171,6 +179,11 @@ fn prepare(lua: &Lua, path: &Path, id: &str, isolated: bool) -> mlua::Result<()>
             let manifest: Manifest = serde_json::from_slice(&source.member("surface.json", 8192)?)
                 .map_err(mlua::Error::external)?;
             manifest.check(id).map_err(mlua::Error::runtime)?;
+            if manifest.runtime == "lua-document" {
+                return Err(mlua::Error::runtime(
+                    "document pack needs the document viewer",
+                ));
+            }
             if manifest.runtime.ends_with("-components") {
                 return super::components::install(
                     lua,

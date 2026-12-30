@@ -167,10 +167,18 @@ struct Intent {
     data: Value,
 }
 fn bridge() -> mlua::Result<(LuaExtension, Receiver<Intent>)> {
+    bridge_for(false)
+}
+fn bridge_for(embedded: bool) -> mlua::Result<(LuaExtension, Receiver<Intent>)> {
     let (tx, rx) = mpsc::channel();
     // The collection renderer ships with this binary. Only its props and
     // operation results arrive from the server.
-    let ext = LuaExtension::from_source("document", include_str!("collection.lua"))?;
+    let source = include_str!("collection.lua");
+    let ext = if embedded {
+        LuaExtension::from_source("guest", &format!("{source}\ncomponents={{surface=view}}"))?
+    } else {
+        LuaExtension::from_source("document", source)?
+    };
     let lua = ext.lua();
     let g = lua.globals();
     g.set(
@@ -241,7 +249,27 @@ fn install_outbox(lua: &Lua, dir: std::path::PathBuf, port: u16) -> mlua::Result
     )
 }
 
+type Pack = std::sync::Arc<[u8]>;
+fn pinned(source: super::surface::Source) -> Result<Pack, String> {
+    match source {
+        super::surface::Source::Pack(_, bytes) => Ok(bytes),
+        _ => Err("document workers require a .kui pack".into()),
+    }
+}
+fn local_options() -> Options {
+    Options {
+        mode: crate::remote::Mode::Document,
+        binary: true,
+        ..Default::default()
+    }
+}
+pub(super) fn standalone(source: super::surface::Source) -> Result<i32, String> {
+    run(local_options(), Some(pinned(source)?))
+}
 pub(in crate::remote) fn connect(options: Options) -> Result<i32, String> {
+    run(options, None)
+}
+fn run(options: Options, pack: Option<Pack>) -> Result<i32, String> {
     let (ext, intents) = bridge().map_err(|e| e.to_string())?;
     let lua = ext.lua().clone();
     if let Some(dir) = &options.outbox_dir {
@@ -261,27 +289,61 @@ pub(in crate::remote) fn connect(options: Options) -> Result<i32, String> {
         crate::kit::NAMESPACE,
         Box::new(crate::kit::extension().map_err(|e| e.to_string())?),
     )?;
-    let mut early_input = None;
-    let mut surface_vm = None;
-    if let Some((id, dir)) = &options.surface {
-        let guest = super::surface::extension(id, dir, options.stats).map_err(|e| e.to_string())?;
-        surface_vm = Some(guest.lua().clone());
-        if std::env::var_os("KUI_DEMO_POLLED").is_none() {
-            early_input = super::worker::input_hook(guest.lua());
-        }
+    let (w, h) = options.size;
+    let mut app = viewer(options, kit, lua, intents);
+    app.pack = pack;
+    if let Some((id, dir)) = &app.options.surface {
+        // Incompatible packs still use the installed-surface fallback.
+        let document = super::surface::Source::open(dir).ok().filter(|s| {
+            matches!(s, super::surface::Source::Pack(..))
+                && s.identity()
+                    .is_ok_and(|(name, runtime)| name == *id && runtime == "lua-document")
+        });
+        let guest = if let Some(source) = document {
+            let (ext, rx) = bridge_for(true).map_err(|e| e.to_string())?;
+            let mut inner = viewer(local_options(), kit, ext.lua().clone(), rx);
+            inner.pack = Some(pinned(source)?);
+            app.embedded = Some(Box::new(inner));
+            ext
+        } else {
+            let guest =
+                super::surface::extension(id, dir, app.options.stats).map_err(|e| e.to_string())?;
+            app.surface_vm = Some(guest.lua().clone());
+            if std::env::var_os("KUI_DEMO_POLLED").is_none() {
+                app.early_input = super::worker::input_hook(guest.lua());
+            }
+            guest
+        };
         extensions.add("guest", Box::new(guest))?;
     }
+    if app.pack.is_none() {
+        eprintln!(
+            "kui connect: document mode, F1/F2 latency, F3 link profile, F4 disconnect, F5 optimistic controls, F6 drop next shared receipt (or Ctrl+1..6)"
+        );
+    }
+    kui_native::app("Kui document")
+        .size(w as f64, h as f64)
+        .with_extensions(extensions)
+        .run(app)
+        .map_err(|e| e.to_string())?;
+    Ok(0)
+}
+
+fn viewer(options: Options, kit: OriginId, lua: Lua, intents: Receiver<Intent>) -> Viewer {
     let (tx, rx) = mpsc::sync_channel(WINDOW as usize + 2);
     let now = Instant::now();
-    let (w, h) = options.size;
+
     let assets = resources::Client::new(
         options.resource_lock.as_deref(),
         options.resource_cache.clone(),
         options.layout_major,
     );
-    let app = Viewer {
-        surface_vm,
-        early_input,
+    Viewer {
+        embedded: None,
+        pack: None,
+        worker: None,
+        surface_vm: None,
+        early_input: None,
         gate: std::env::var_os("KUI_DEMO_UDP"),
         pulse: None,
         restart: std::env::var_os("KUI_DEMO_RESTART"),
@@ -313,18 +375,8 @@ pub(in crate::remote) fn connect(options: Options) -> Result<i32, String> {
         inflight: 0,
         feedback: None,
         bytes: 0,
-    };
-    eprintln!(
-        "kui connect: document mode, F1/F2 latency, F3 link profile, F4 disconnect, F5 optimistic controls, F6 drop next shared receipt (or Ctrl+1..6)"
-    );
-    kui_native::app("Kui document")
-        .size(w as f64, h as f64)
-        .with_extensions(extensions)
-        .run(app)
-        .map_err(|e| e.to_string())?;
-    Ok(0)
+    }
 }
-
 struct Pulse {
     next: Instant,
     progress: Instant,
@@ -334,6 +386,9 @@ struct Pulse {
 }
 
 struct Viewer {
+    embedded: Option<Box<Viewer>>,
+    pack: Option<Pack>,
+    worker: Option<super::worker::Document>,
     surface_vm: Option<Lua>,
     early_input: Option<mlua::Function>,
     gate: Option<std::ffi::OsString>,
@@ -393,6 +448,7 @@ impl Viewer {
     fn detach(&mut self, delay: Duration) {
         self.generation += 1;
         self.net = None;
+        self.worker = None;
         self.pulse = None;
         self.online = false;
         self.pending.clear();
@@ -442,8 +498,16 @@ impl Viewer {
         Ok(())
     }
     fn send(&mut self, r: Request) -> io::Result<()> {
+        if let Some(worker) = &mut self.worker {
+            return worker.send(r);
+        }
         let net = self.net.as_mut().ok_or_else(|| invalid("offline"))?;
-        net.send_packet(r.encode()?, self.options.profile)
+        let packet = if self.options.binary {
+            super::packet(&super::packed(&r)?, super::MAX_INPUT)?
+        } else {
+            r.encode()?
+        };
+        net.send_packet(packet, self.options.profile)
     }
     fn invoke(&mut self, id: ActionId, seq: u64, data: Value) -> io::Result<()> {
         let stamp = self.started.elapsed().as_micros() as u64;
@@ -596,21 +660,34 @@ impl Viewer {
         }
         if self.retry.is_some_and(|t| t <= now) {
             self.retry = None;
-            let wake = self.wake.clone().unwrap();
-            let tx = self.tx.clone();
-            link::open_with(
-                self.options.addr,
-                self.generation,
-                VERSION,
-                resources::decoder(),
-                move |e| {
-                    if tx.send(e).is_err() {
-                        return false;
-                    }
-                    wake.wake();
-                    true
-                },
-            );
+            if let Some(pack) = &self.pack {
+                self.worker = Some(super::worker::Document::launch(
+                    pack.clone(),
+                    self.wake.clone(),
+                ));
+                self.send(Request::FollowSlots)?;
+            } else {
+                let wake = self.wake.clone().unwrap();
+                let tx = self.tx.clone();
+                link::open_with(
+                    self.options.addr,
+                    self.generation,
+                    VERSION,
+                    resources::decoder(),
+                    move |e| {
+                        if tx.send(e).is_err() {
+                            return false;
+                        }
+                        wake.wake();
+                        true
+                    },
+                );
+            }
+        }
+        if let Some(worker) = &mut self.worker
+            && let Some((len, frame)) = worker.poll()?
+        {
+            self.pending.push_back((now, len, Box::new(frame)));
         }
         while let Ok(event) = self.rx.try_recv() {
             match event {
@@ -630,6 +707,7 @@ impl Viewer {
                             });
                             Request::FollowLeased
                         }
+                        None if self.options.binary => Request::FollowSlots,
                         None => Request::Follow,
                     };
                     self.send(join)?;
@@ -815,9 +893,15 @@ impl App for Viewer {
         if let Some(vm) = &self.surface_vm {
             vm.set_app_data(waker.clone());
         }
+        if let Some(inner) = &mut self.embedded {
+            inner.setup(waker.clone());
+        }
         self.wake = Some(waker)
     }
     fn on_input(&mut self, event: &InputEvent) -> bool {
+        if self.pack.is_some() {
+            return false;
+        }
         if let InputEvent::KeyDown(k) | InputEvent::KeyUp(k) = event {
             let n = match k.code {
                 KeyCode::F(8) if self.gate.is_some() => 8,
@@ -863,6 +947,14 @@ impl App for Viewer {
         if let Err(e) = self.advance(core) {
             eprintln!("kui connect: {e}, retrying");
             self.detach(Duration::from_secs(1))
+        }
+        // Only an actual placement starts the installed worker. A page cut
+        // leaves the mount intact, including its independent action table.
+        if let Some(inner) = &mut self.embedded
+            && self.snapshot.is_some()
+            && self.mount.surface.is_none()
+        {
+            inner.before_frame(core);
         }
     }
     fn view(&mut self, ui: &mut Ui<'_>) {
@@ -938,20 +1030,41 @@ impl App for Viewer {
         } else {
             "Confirmed"
         };
-        let title = if self.collection() {
+        let title = if self.embedded.is_some() {
+            "Kui  /  Embedded worker".to_owned()
+        } else if self.collection() {
             self.options.client.as_ref().map_or_else(
                 || "Kui collection".to_owned(),
                 |name| format!("Kui · {name}"),
             )
         } else {
-            format!("Kui document  /  F5 {mode}")
+            format!("Kui  /  Server  /  F5 {mode}")
         };
         let path = self
             .net
             .as_ref()
             .and_then(|net| net.path)
             .map_or(String::new(), |label| format!(" · {label}"));
-        ui.window_title(&format!("{title}  /  {status}{path}{pending}  ·  {} ± {} ms each way  ·  {rate}{feedback}  ·  F3 profile  F4 cut",p.latency,p.jitter));
+        if self.worker.as_ref().is_some_and(|w| w.busy())
+            || self.embedded.as_ref().is_some_and(|v| {
+                v.worker.as_ref().is_some_and(|w| w.busy())
+                    || (v.retry.is_some()
+                        && self.snapshot.is_some()
+                        && self.mount.surface.is_none())
+            })
+        {
+            // Fallback for a child killed by the watchdog before its normal wake.
+            ui.request_frame_at(ui.now() + 0.5);
+        }
+        if self.pack.is_some() {
+            ui.window_title(if self.online {
+                "Kui  /  Local worker"
+            } else {
+                "Kui  /  Starting local worker…"
+            });
+        } else {
+            ui.window_title(&format!("{title}  /  {status}{path}{pending}  ·  {} ± {} ms each way  ·  {rate}{feedback}  ·  F3 profile  F4 cut",p.latency,p.jitter));
+        }
         if self.draft_warning.is_some_and(|t| t <= Instant::now()) {
             self.draft_warning = None;
         }

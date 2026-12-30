@@ -1,3 +1,4 @@
+pub(super) mod local;
 use super::super::{WINDOW, invalid, server::Transport};
 use super::{Request, Snapshot, VERSION, patch::Body, resources, supported};
 use kui_document::{Action, ActionId, Binding, Kind, Node};
@@ -380,11 +381,27 @@ impl Publisher {
             if peers.is_empty() || (peers.len() < 8 && self.state.borrow().shared()) {
                 match listener.accept() {
                     Ok((s, _)) => {
+                        // Pin the response encoding to the first request on this connection.
+                        let binary = std::sync::Arc::new(std::sync::OnceLock::new());
+                        let choice = binary.clone();
                         let io = Transport::start(
                             s,
                             VERSION,
-                            |b| serde_json::from_slice(b).map_err(invalid),
-                            resources::Frame::encode,
+                            move |b| {
+                                let packed = b.starts_with(super::PACKED);
+                                if *choice.get_or_init(|| packed) != packed {
+                                    return Err(invalid("document codec changed"));
+                                }
+                                Request::decode(b)
+                            },
+                            move |frame: &resources::Frame<Body>| {
+                                if let resources::Frame::View(s) = frame
+                                    && binary.get() == Some(&true)
+                                {
+                                    return s.binary(true);
+                                }
+                                frame.encode()
+                            },
                         )
                         .map_err(|e| e.to_string())?;
                         peers.push(Peer {
@@ -404,6 +421,7 @@ impl Publisher {
                             stamp: 0,
                             published: None,
                             follow: false,
+                            slots: false,
                             previous: None,
                         });
                     }
@@ -450,6 +468,7 @@ struct Peer<'a> {
     checked: u64,
     io: Transport<Request, resources::Frame<Body>>,
     follow: bool,
+    slots: bool,
     previous: Option<Node>,
     session: u64,
     lease: Option<Instant>,
@@ -489,9 +508,12 @@ impl Peer<'_> {
                         .try_send(resources::Frame::Echo(seq))
                         .map_err(invalid)?;
                 }
-                Ok(req @ (Request::Attach | Request::Follow)) if !self.attached => {
+                Ok(req @ (Request::Attach | Request::Follow | Request::FollowSlots))
+                    if !self.attached =>
+                {
                     self.attached = true;
-                    self.follow = matches!(req, Request::Follow);
+                    self.slots = matches!(req, Request::FollowSlots);
+                    self.follow = self.slots || matches!(req, Request::Follow);
                 }
                 Ok(Request::Join { client }) if !self.attached && super::valid_client(&client) => {
                     self.attached = true;
@@ -622,7 +644,7 @@ impl Peer<'_> {
         if self.sent == self.applied {
             self.last = Instant::now()
         }
-        let body = Body::next(self.previous.as_ref(), root, self.sent);
+        let body = Body::next(self.previous.as_ref(), root, self.sent, self.slots);
         if self.follow {
             self.previous = Some(root.clone());
         }

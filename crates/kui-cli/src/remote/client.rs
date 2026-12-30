@@ -20,6 +20,7 @@ use winit::{
 };
 
 pub(super) struct Options {
+    pub binary: bool,
     pub mode: super::Mode,
     pub addr: SocketAddr,
     pub size: (u32, u32),
@@ -35,23 +36,30 @@ pub(super) struct Options {
     pub client: Option<String>,
     pub outbox_dir: Option<std::path::PathBuf>,
 }
+impl Default for Options {
+    fn default() -> Self {
+        Self {
+            binary: false,
+            mode: super::Mode::Quads,
+            addr: DEFAULT_ADDR,
+            size: (1040, 760),
+            profile: Profile::default(),
+            offline: Duration::from_secs(3),
+            disconnect_after: None,
+            stats: false,
+            resource_lock: None,
+            resource_cache: None,
+            layout_major: 2,
+            surface: None,
+            local_app: None,
+            client: None,
+            outbox_dir: None,
+        }
+    }
+}
+
 fn parse(args: &[String]) -> Result<Options, String> {
-    let mut options = Options {
-        mode: super::Mode::Quads,
-        addr: DEFAULT_ADDR,
-        size: (1040, 760),
-        profile: Profile::default(),
-        offline: Duration::from_secs(3),
-        disconnect_after: None,
-        stats: false,
-        resource_lock: None,
-        resource_cache: None,
-        layout_major: 2,
-        surface: None,
-        local_app: None,
-        client: None,
-        outbox_dir: None,
-    };
+    let mut options = Options::default();
     let mut has_addr = false;
     let mut iter = args.iter();
     while let Some(flag) = iter.next() {
@@ -121,6 +129,7 @@ fn parse(args: &[String]) -> Result<Options, String> {
             "--resource-lock" => options.resource_lock = Some(value()?.into()),
             "--resource-cache" => options.resource_cache = Some(value()?.into()),
             "--layout-major" => options.layout_major = number(2)? as u32,
+            "--binary" => options.binary = true,
             "--stats" => options.stats = true,
             "--outbox-dir" => options.outbox_dir = Some(value()?.into()),
             s if !s.starts_with('-') && !has_addr => {
@@ -132,6 +141,9 @@ fn parse(args: &[String]) -> Result<Options, String> {
             }
             _ => return Err(format!("unexpected argument {flag}\n{HELP}")),
         }
+    }
+    if options.binary && options.mode != super::Mode::Document {
+        return Err("--binary requires --mode document".into());
     }
     Ok(options)
 }

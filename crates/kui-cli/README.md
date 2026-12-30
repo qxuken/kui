@@ -130,6 +130,13 @@ Open `config/monitor.toml` and change a setting. F5 switches between
 immediate local feedback and waiting for confirmation. Try a batch
 size of 8 for a rejection or press F4 to edit offline for 12 seconds.
 
+### Compare document placements
+
+Run `python3 scripts/preferences.py` to open the same Preferences app on a
+server, in a local worker and embedded in a remote page. Ctrl+4 cuts the
+focused page's link for 12 seconds. See the [placement experiment](../../docs/remote-unified.md)
+for the binary wire option and measured patch sizes.
+
 ### Compare document and quads
 
 From the repository root, run the [comparison launcher](../../scripts/compare-remote.py).

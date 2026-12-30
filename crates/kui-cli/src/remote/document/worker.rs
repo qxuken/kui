@@ -36,16 +36,24 @@ impl Drop for Worker {
     }
 }
 impl Worker {
-    fn launch(pack: Arc<[u8]>, wake: Option<kui_native::Waker>, limit: usize) -> Self {
+    fn launch(
+        pack: Arc<[u8]>,
+        wake: Option<kui_native::Waker>,
+        limit: usize,
+        config: Option<std::ffi::OsString>,
+    ) -> Self {
         let (tx, inputs) = mpsc::sync_channel::<(Instant, Vec<u8>, bool, bool)>(1);
         let (outputs, rx) = mpsc::sync_channel(1);
         let (watch, events) = mpsc::channel();
         let timer = watch.clone();
         thread::spawn(move || {
             let run = || -> io::Result<()> {
-                let mut child = Command::new(std::env::current_exe()?)
-                    .arg("__surface-worker")
-                    .env_clear()
+                let mut command = Command::new(std::env::current_exe()?);
+                command.arg("__surface-worker").env_clear();
+                if let Some(path) = config {
+                    command.env("KUI_DOCUMENT_CONFIG", path);
+                }
+                let mut child = command
                     .stdin(Stdio::piped())
                     .stdout(Stdio::piped())
                     .spawn()?;
@@ -151,6 +159,7 @@ pub(super) fn install(lua: &Lua, pack: Arc<[u8]>) -> mlua::Result<()> {
                 pack.clone(),
                 lua.app_data_ref::<kui_native::Waker>().map(|v| v.clone()),
                 TICK,
+                None,
             ))
         })?,
     )?;
@@ -165,16 +174,20 @@ pub(super) fn semantic(lua: &Lua, pack: Arc<[u8]>) -> mlua::Result<Function> {
             pack.clone(),
             lua.app_data_ref::<kui_native::Waker>().map(|w| w.clone()),
             SEMANTIC,
+            None,
         ))
     })
 }
 
-// The child receives the exact inspected bytes. No save filename or server socket.
+// The child receives the exact inspected bytes. Only document workers may be granted a private settings file.
 pub(crate) fn child() -> mlua::Result<()> {
     let mut input = io::stdin().lock();
     let mut output = io::stdout().lock();
     let pack = Source::pack(read_packet(&mut input, PACK)?)?;
     let (_, runtime) = pack.identity()?;
+    if runtime == "lua-document" {
+        return super::host::local::run(pack, input, output);
+    }
     if runtime.starts_with("wasm") {
         #[cfg(feature = "surface-wasm")]
         return super::wasm::run(pack, input, output, runtime == "wasm-components")
@@ -444,10 +457,11 @@ pub(crate) fn standalone(path: &Path) -> Result<i32, String> {
             );
         }
     }
-    let (id, _) = Source::open(path)
-        .map_err(|e| e.to_string())?
-        .identity()
-        .map_err(|e| e.to_string())?;
+    let source = Source::open(path).map_err(|e| e.to_string())?;
+    let (id, runtime) = source.identity().map_err(|e| e.to_string())?;
+    if runtime == "lua-document" {
+        return super::viewer::standalone(source);
+    }
     let ext = surface::configured(&id, path, true, true).map_err(|e| e.to_string())?;
     let semantic = ext
         .lua()
@@ -464,4 +478,67 @@ pub(crate) fn standalone(path: &Path) -> Result<i32, String> {
         .run(Local { id, vm, hook })
         .map_err(|e| e.to_string())?;
     Ok(0)
+}
+
+// Follow and Invoke each consume one credit. The response itself returns it,
+// so a synchronous pipe needs neither Applied messages nor a socket heartbeat.
+type Decode = Box<dyn FnMut(&[u8]) -> io::Result<super::resources::Frame>>;
+pub(super) struct Document {
+    worker: Worker,
+    queued: std::collections::VecDeque<Vec<u8>>,
+    busy: bool,
+    decode: Decode,
+}
+impl Document {
+    pub fn launch(pack: Arc<[u8]>, wake: Option<kui_native::Waker>) -> Self {
+        Self {
+            worker: Worker::launch(
+                pack,
+                wake,
+                super::MAX_INPUT,
+                std::env::var_os("KUI_DOCUMENT_CONFIG"),
+            ),
+            queued: Default::default(),
+            busy: false,
+            decode: Box::new(super::resources::decoder()),
+        }
+    }
+    pub fn busy(&self) -> bool {
+        self.busy
+    }
+    fn pump(&mut self) -> io::Result<()> {
+        if !self.busy
+            && let Some(bytes) = self.queued.pop_front()
+        {
+            self.worker
+                .tx
+                .try_send((Instant::now(), bytes, true, false))
+                .map_err(invalid)?;
+            self.busy = true;
+        }
+        Ok(())
+    }
+    pub fn send(&mut self, r: super::Request) -> io::Result<()> {
+        if matches!(r, super::Request::Applied(_)) {
+            return Ok(());
+        }
+        let bytes = super::packed(&r)?;
+        if bytes.len() > super::MAX_INPUT || self.queued.len() >= 64 {
+            return Err(invalid("worker request budget exceeded"));
+        }
+        self.queued.push_back(bytes);
+        self.pump()
+    }
+    pub fn poll(&mut self) -> io::Result<Option<(usize, super::resources::Frame)>> {
+        match self.worker.rx.try_recv() {
+            Ok((bytes, _)) => {
+                let frame = (self.decode)(&bytes)?;
+                self.busy = false;
+                self.pump()?;
+                Ok(Some((bytes.len() + 4, frame)))
+            }
+            Err(mpsc::TryRecvError::Empty) => Ok(None),
+            Err(mpsc::TryRecvError::Disconnected) => Err(invalid("document worker stopped")),
+        }
+    }
 }

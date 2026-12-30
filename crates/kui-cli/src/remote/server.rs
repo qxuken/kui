@@ -38,8 +38,8 @@ impl<I: Send + 'static, O: Send + 'static> Transport<I, O> {
     pub fn start(
         socket: TcpStream,
         version: &'static [u8; 8],
-        decode: fn(&[u8]) -> io::Result<I>,
-        encode: fn(&O) -> io::Result<Vec<u8>>,
+        decode: impl Fn(&[u8]) -> io::Result<I> + Send + 'static,
+        encode: impl Fn(&O) -> io::Result<Vec<u8>> + Send + 'static,
     ) -> io::Result<Self> {
         // macOS can inherit O_NONBLOCK from the listener. The two socket
         // threads use blocking read_exact/write_all.

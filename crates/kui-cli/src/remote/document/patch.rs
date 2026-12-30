@@ -18,12 +18,13 @@ pub(super) enum Edit {
     Replace(Node),
     Properties(std::collections::BTreeMap<String, serde_json::Value>),
     Children(Vec<(usize, Edit)>),
+    Slots(Vec<(String, usize, Edit)>),
     // A rolling log adds one row at the front and may expire its oldest.
     Prepend { row: Node, trim: bool },
 }
 
 impl Edit {
-    fn between(old: &Node, new: &Node) -> Self {
+    fn between(old: &Node, new: &Node, slots: bool) -> Self {
         // A collection reply usually changes only one property. Keep its
         // card template, immutable descriptors and action IDs on the peer.
         if old.kind == new.kind
@@ -63,10 +64,33 @@ impl Edit {
                         .zip(b)
                         .enumerate()
                         .filter(|(_, (before, after))| before != after)
-                        .map(|(i, (before, after))| (i, Self::between(before, after)))
+                        .map(|(i, (before, after))| (i, Self::between(before, after, slots)))
                         .collect(),
                 );
             }
+        }
+        // Named slots (e.g. both panes of a split) used to force a
+        // replacement of the entire component on every text edit.
+        if slots
+            && old.kind == new.kind
+            && old.props == new.props
+            && old.events == new.events
+            && !old.groups.is_empty()
+            && old.groups.keys().eq(new.groups.keys())
+        {
+            let mut changes = Vec::new();
+            for (name, a) in &old.groups {
+                let b = &new.groups[name];
+                if a.len() != b.len() {
+                    return Self::Replace(new.clone());
+                }
+                for (index, (before, after)) in a.iter().zip(b).enumerate() {
+                    if before != after {
+                        changes.push((name.clone(), index, Self::between(before, after, slots)));
+                    }
+                }
+            }
+            return Self::Slots(changes);
         }
         Self::Replace(new.clone())
     }
@@ -80,6 +104,16 @@ impl Edit {
                         .props
                         .get_mut(&key)
                         .ok_or_else(|| invalid("missing property"))? = value;
+                }
+            }
+            Self::Slots(changes) => {
+                for (slot, index, edit) in changes {
+                    let child = target
+                        .groups
+                        .get_mut(&slot)
+                        .and_then(|rows| rows.get_mut(index))
+                        .ok_or_else(|| invalid("missing slot child"))?;
+                    edit.apply(child)?;
                 }
             }
             Self::Children(changes) => {
@@ -110,12 +144,12 @@ impl Edit {
 }
 
 impl Body {
-    pub(super) fn next(previous: Option<&Node>, root: &Node, base: u64) -> Self {
+    pub(super) fn next(previous: Option<&Node>, root: &Node, base: u64, slots: bool) -> Self {
         match previous {
             None => Self::Full(root.clone()),
             Some(old) => Self::Delta {
                 base,
-                edit: Edit::between(old, root),
+                edit: Edit::between(old, root, slots),
             },
         }
     }
@@ -165,6 +199,48 @@ mod tests {
     use serde_json::json;
 
     #[test]
+    fn nested_slot_edits_round_trip_over_socket_and_worker() {
+        let tree = |name: &str| -> Node {
+            serde_json::from_value(json!({
+                "kind":{"Component":"kit/split"},
+                "groups":{"first":[{"kind":"Text","props":{"text":"unchanged"}}],
+                    "second":[{"kind":{"Component":"kit/text_field"},
+                        "events":{"change":{"id":5,"binding":{"property":"value","field":"text","draft":true}}},
+                        "props":{"value":name}}]}
+            })).unwrap()
+        };
+        let first = tree("Home");
+        let last = tree("Voyage 🌊");
+        assert!(matches!(
+            Edit::between(&first, &last, false),
+            Edit::Replace(_)
+        ));
+        assert!(matches!(Edit::between(&first, &last, true), Edit::Slots(_)));
+        for compress in [false, true] {
+            let mut read = decoder();
+            for (base, node, old) in [(0, &first, None), (1, &last, Some(&first))] {
+                let wire = Snapshot {
+                    session: u64::MAX,
+                    id: base + 1,
+                    ack: base,
+                    stamp: 0,
+                    offer: None,
+                    root: Body::next(old, node, base, true),
+                }
+                .binary(compress)
+                .unwrap();
+                let data = &wire[4..];
+                if base == 1 {
+                    assert!(decoder()(data).is_err());
+                }
+                assert_eq!(read(data).unwrap().root, *node);
+            }
+        }
+        let invalid = Edit::Slots(vec![("missing".to_owned(), 0, Edit::Replace(last))]);
+        assert!(invalid.apply(&mut first.clone()).is_err());
+    }
+
+    #[test]
     fn changing_a_reply_keeps_the_item_template() {
         let mut before: Node = serde_json::from_value(json!({
             "kind":{"Component":"kui/collection"},
@@ -174,7 +250,7 @@ mod tests {
         .unwrap();
         let mut after = before.clone();
         after.props.insert("reply".into(), json!({"count":6}));
-        let edit = Edit::between(&before, &after);
+        let edit = Edit::between(&before, &after, false);
         assert_eq!(
             serde_json::to_value(&edit).unwrap(),
             json!({"Properties":{"reply":{"count":6}}})
@@ -202,7 +278,7 @@ mod tests {
             (4, vec![]),
         ] {
             let root = log(&rows);
-            let body = Body::next(previous.as_ref(), &root, base);
+            let body = Body::next(previous.as_ref(), &root, base, false);
             if base == 1 || base == 2 {
                 assert!(matches!(
                     body,

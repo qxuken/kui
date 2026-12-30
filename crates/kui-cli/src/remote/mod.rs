@@ -46,6 +46,7 @@ Viewer options:
   --disconnect-after MS  cut the first live connection once after MS
   --offline MS           simulated outage duration (default 3000)
   --client NAME          document demo identity (letters, digits, dash, underscore)
+  --binary               MessagePack documents (requires a compatible server)
   --stats                log frames, bytes and input feedback time
   --surface ID=PATH      embed a trusted local .kui pack or directory
   --local-app ID=DIR     offer a trusted installed app in a separate window (document)

@@ -27,6 +27,7 @@ const MAX_DOCUMENT: usize = 4 << 20;
 enum Request {
     Attach,
     Follow,
+    FollowSlots,
     FollowLeased,
     Probe(u64),
     Join {
@@ -60,7 +61,30 @@ pub(super) fn valid_client(name: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
 }
 
+const PACKED: &[u8] = b"KMB1";
+const DEFLATED: &[u8] = b"KMZ1";
+
+fn packed<T: Serialize>(value: &T) -> io::Result<Vec<u8>> {
+    let mut bytes = PACKED.to_vec();
+    rmp_serde::encode::write_named(&mut bytes, value).map_err(invalid)?;
+    Ok(bytes)
+}
+
+fn unpack<T: serde::de::DeserializeOwned>(mut data: &[u8]) -> io::Result<T> {
+    let value = T::deserialize(&mut rmp_serde::Deserializer::new(&mut data)).map_err(invalid)?;
+    if !data.is_empty() {
+        return Err(invalid("trailing document bytes"));
+    }
+    Ok(value)
+}
+
 impl Request {
+    fn decode(bytes: &[u8]) -> io::Result<Self> {
+        match bytes.strip_prefix(PACKED) {
+            Some(data) => unpack(data),
+            None => serde_json::from_slice(bytes).map_err(invalid),
+        }
+    }
     fn encode(&self) -> io::Result<Vec<u8>> {
         packet(&serde_json::to_vec(self).map_err(invalid)?, MAX_INPUT)
     }
@@ -69,20 +93,41 @@ impl Request {
 impl<T: Serialize + serde::de::DeserializeOwned> Snapshot<T> {
     fn encode(&self) -> io::Result<Vec<u8>> {
         let raw = serde_json::to_vec(self).map_err(invalid)?;
+        Self::compress(&raw, &[])
+    }
+    fn binary(&self, compress: bool) -> io::Result<Vec<u8>> {
+        let bytes = packed(self)?;
+        if compress {
+            Self::compress(&bytes[PACKED.len()..], DEFLATED)
+        } else {
+            packet(&bytes, MAX_FRAME)
+        }
+    }
+    fn compress(raw: &[u8], prefix: &[u8]) -> io::Result<Vec<u8>> {
         if raw.len() > MAX_DOCUMENT {
             return Err(invalid("document too large"));
         }
-        let mut z = ZlibEncoder::new(Vec::new(), Compression::fast());
-        z.write_all(&raw)?;
+        let mut z = ZlibEncoder::new(prefix.to_vec(), Compression::fast());
+        z.write_all(raw)?;
         packet(&z.finish()?, MAX_FRAME)
     }
     fn decode(bytes: &[u8]) -> io::Result<Self> {
         let mut raw = Vec::new();
-        ZlibDecoder::new(bytes)
+        if let Some(data) = bytes.strip_prefix(PACKED) {
+            if data.len() > MAX_DOCUMENT {
+                return Err(invalid("document too large"));
+            }
+            return unpack(data);
+        }
+        let packed = bytes.strip_prefix(DEFLATED);
+        ZlibDecoder::new(packed.unwrap_or(bytes))
             .take((MAX_DOCUMENT + 1) as u64)
             .read_to_end(&mut raw)?;
         if raw.len() > MAX_DOCUMENT {
             return Err(invalid("document too large"));
+        }
+        if packed.is_some() {
+            return unpack(&raw);
         }
         serde_json::from_slice(&raw).map_err(invalid)
     }
