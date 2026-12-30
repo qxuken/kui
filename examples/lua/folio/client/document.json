@@ -1,0 +1,41 @@
+{
+  "editor": 1,
+  "commands": {"2":"keep", "3":"use", "4":"both"},
+  "root": {
+    "kind":"Column","props":{"width":"grow","gap":13,"pad":18,"bg":"#f9f9f3"},
+    "groups":{"":[
+      {"kind":"Row","props":{"width":"grow","cross_align":"center"},"groups":{"":[
+        {"kind":"Text","props":{"value":"FOLIO    /    01","size":12,"bold":true,"color":"#106955"}},
+        {"kind":"Row","props":{"width":"grow"}},
+        {"kind":"Text","props":{"$bind":"status","size":13,"bold":true,"color":"#106955"}}
+      ]}},
+      {"kind":"Text","props":{"value":"Field notes","size":26,"bold":true,"color":"#213d41"}},
+      {"kind":"Column","props":{"$show":"conflict","width":"grow","bg":"#f5dfbf","pad":10,"gap":8,"reserve":153},"groups":{"":[
+        {"kind":"Text","props":{"$bind":"conflict","size":13,"bold":true,"color":"#733a21"}},
+        {"kind":"Column","props":{"height":54,"width":"grow","clip":true,"scroll_y":true},"groups":{"":[
+          {"kind":"Text","props":{"$bind":"shared","size":14,"color":"#213d41"}}
+        ]}},
+        {"kind":"Row","props":{"width":"grow","gap":8,"cross_align":"center"},"groups":{"":[
+          {"kind":"Row","props":{"key":"guest-keep","radius":5,"pad":{"x":10,"y":7},"cursor":"pointer","bg":"#fcf5e6","hover_bg":"#fffdfa","role":"button","label":"Keep mine"},"events":{"click":{"id":2}},"groups":{"":[
+            {"kind":"Text","props":{"value":"Keep mine","size":13,"color":"#733a21","bold":true}}
+          ]}},
+          {"kind":"Row","props":{"key":"guest-use","radius":5,"pad":{"x":10,"y":7},"cursor":"pointer","bg":"#fcf5e6","hover_bg":"#fffdfa","role":"button","label":"Use shared"},"events":{"click":{"id":3}},"groups":{"":[
+            {"kind":"Text","props":{"value":"Use shared","size":13,"color":"#733a21","bold":true}}
+          ]}},
+          {"kind":"Row","props":{"key":"guest-both","radius":5,"pad":{"x":10,"y":7},"cursor":"pointer","bg":"#fcf5e6","hover_bg":"#fffdfa","role":"button","label":"Keep both"},"events":{"click":{"id":4}},"groups":{"":[
+            {"kind":"Text","props":{"value":"Keep both","size":13,"color":"#733a21","bold":true}}
+          ]}}
+        ]}}
+      ]}},
+      {"kind":"Column","props":{"width":"grow","fit_editor":true,"scroll_y":true,"clip":true,"bg":"#ffffff","radius":7,"border":{"w":1,"color":"#cddbd6"}},"groups":{"":[
+        {"kind":"Edit","props":{"$bind":"value","key":"surface-editor","label":"Field notes","multiline":true,"tab_moves_focus":true,"width":"grow","pad":15,"size":16,"line_height":24,"color":"#213d41","cursor":"text","placeholder":"Write something here…"},
+          "events":{"change":{"id":1,"binding":{"property":"value","field":"text","draft":true}}}}
+      ]}},
+      {"kind":"Row","props":{"width":"grow","cross_align":"center"},"groups":{"":[
+        {"kind":"Text","props":{"save_status":true,"value":"","color":"#59706e","size":13}},
+        {"kind":"Row","props":{"width":"grow"}},
+        {"kind":"Text","props":{"$bind":"detail","probe":true,"color":"#59706e","size":13}}
+      ]}}
+    ]}
+  }
+}

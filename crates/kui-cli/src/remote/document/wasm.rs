@@ -10,6 +10,7 @@ pub(super) fn run(
     mut input: impl Read,
     mut output: impl Write,
     semantic: bool,
+    mut reducer: Option<super::reducer::Adapter>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let mut config = Config::default();
     config.consume_fuel(true);
@@ -50,6 +51,11 @@ pub(super) fn run(
         },
     ) {
         store.set_fuel(if semantic { 40_000_000 } else { 2_000_000 })?;
+        let bytes = if let Some(r) = &mut reducer {
+            r.input(&bytes)?
+        } else {
+            bytes
+        };
         memory.write(&mut store, inbox, &bytes)?;
         let len = tick.call(&mut store, bytes.len() as u32)? as usize;
         if len > 2 << 20 {
@@ -57,6 +63,9 @@ pub(super) fn run(
         }
         let mut frame = vec![0; len];
         memory.read(&store, outbox, &mut frame)?;
+        if let Some(r) = &mut reducer {
+            frame = r.output(&frame)?;
+        }
         output.write_all(&packet(&frame, 2 << 20)?)?;
         output.flush()?;
     }

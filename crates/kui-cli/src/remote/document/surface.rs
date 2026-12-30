@@ -38,11 +38,15 @@ impl Manifest {
         }
         if !(self.runtime == "lua-source"
             || self.runtime == "lua-components"
+            || self.runtime == "lua-reducer"
             || self.runtime == "lua-document"
             || cfg!(feature = "surface-wasm")
-                && matches!(self.runtime.as_str(), "wasm32" | "wasm-components"))
+                && matches!(
+                    self.runtime.as_str(),
+                    "wasm32" | "wasm-components" | "wasm-reducer"
+                ))
             || self.abi.major
-                != if self.runtime == "lua-document" {
+                != if self.runtime == "lua-document" || self.runtime.ends_with("-reducer") {
                     3
                 } else if self.runtime.ends_with("-components") {
                     2
@@ -184,7 +188,7 @@ fn prepare(lua: &Lua, path: &Path, id: &str, isolated: bool) -> mlua::Result<()>
                     "document pack needs the document viewer",
                 ));
             }
-            if manifest.runtime.ends_with("-components") {
+            if manifest.runtime.ends_with("-components") || manifest.runtime.ends_with("-reducer") {
                 return super::components::install(
                     lua,
                     &source,

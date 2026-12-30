@@ -156,7 +156,7 @@ impl Body {
 }
 
 impl Snapshot<Body> {
-    fn expand(self, previous: Option<Snapshot>) -> io::Result<Snapshot> {
+    pub(super) fn expand(self, previous: Option<Snapshot>) -> io::Result<Snapshot> {
         let root = match self.root {
             Body::Full(root) => root,
             Body::Delta { base, edit } => {

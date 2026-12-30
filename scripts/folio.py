@@ -18,11 +18,15 @@ CLI = TARGET / "release/kui"
 SRC = ROOT / "examples/lua/folio"
 
 
-def package(runtime):
+def package(runtime, abi=2):
     client = SRC / "client"
-    output = TARGET / f"folio-{runtime}.kui"
+    output = TARGET / (f"folio-{runtime}.kui" if abi == 2 else f"folio-{runtime}-document.kui")
     manifest = json.loads((client / "surface.json").read_text())
-    manifest["runtime"] = runtime + "-components"
+    manifest["runtime"] = runtime + ("-reducer" if abi == 3 else "-components")
+    manifest["abi"]["major"] = abi
+    if abi == 3:
+        manifest["optional"].append("storage.private")
+    ui = "document.json" if abi == 3 else "controls.json"
     if runtime == "wasm":
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "guest.wasm"
@@ -34,7 +38,7 @@ def package(runtime):
         name, code = "main.lua", (client / "main.lua").read_bytes()
     with zipfile.ZipFile(output, "w") as pack:
         for member, data in [("surface.json", json.dumps(manifest).encode()),
-                             ("controls.json", (client / "controls.json").read_bytes()), (name, code)]:
+                             (ui, (client / ui).read_bytes()), (name, code)]:
             pack.writestr(zipfile.ZipInfo("app/" + member), data, compress_type=zipfile.ZIP_DEFLATED)
     return output
 
@@ -138,10 +142,10 @@ async def launch(args, folder):
                 if runtime in ("mixed", "swap"):
                     runtime = "lua" if (user == "Alice") == (runtime == "mixed") else "wasm"
                 if runtime not in packs:
-                    packs[runtime] = package(runtime)
+                    packs[runtime] = package(runtime, args.abi)
                 pack = packs[runtime]
                 print(user, placement, runtime, pack, flush=True)
-                env = {**os.environ, "KUI_DEMO_CA": str(root), "KUI_WINDOW_AT": pos, "KUI_DEMO_USER": user,
+                env = {**os.environ, "KUI_DOCUMENT_CODEC": args.codec, "KUI_DEMO_CA": str(root), "KUI_WINDOW_AT": pos, "KUI_DEMO_USER": user,
                        "KUI_DEMO_SERVICE": address, "KUI_DEMO_DRAFTS": str(args.state / user)}
                 cmd = [CLI, "surface", pack]
                 if placement == "embedded":
@@ -179,10 +183,17 @@ async def launch(args, folder):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--state", type=Path, default=TARGET / "folio-workers")
+    parser.add_argument("--abi", type=int, choices=[2, 3], default=3)
+    parser.add_argument("--codec", choices=["msgpack","compact","protobuf","minimal"], default="msgpack")
+    parser.add_argument("--state", type=Path)
     parser.add_argument("--only", choices=["standalone", "embedded"])
     parser.add_argument("--runtime", default="mixed", choices=["mixed", "swap", "lua", "wasm"])
     args = parser.parse_args()
+    if args.abi == 2 and args.codec != "msgpack":
+        parser.error("--codec only applies to ABI 3")
+    if not args.state:
+        args.state = TARGET / ("folio-workers" if args.abi == 2 else "folio-documents")
+    print("ABI", args.abi, args.codec if args.abi == 3 else "legacy", flush=True)
     subprocess.run(["cargo", "build", "--locked", "--release", "-p", "kui-cli", "--features", "surface-wasm"],
                    cwd=ROOT, check=True)
     try:

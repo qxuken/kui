@@ -25,7 +25,7 @@ use std::{
 /// Materialize an allow-listed document using the same local builders as
 /// native apps. No received bytes are loaded as a Lua chunk.
 #[derive(Default)]
-struct Mount {
+pub(super) struct Mount {
     surface: Option<String>,
     route: Option<&'static str>,
     selector: Option<ActionId>,
@@ -34,7 +34,7 @@ struct Mount {
     targets: BTreeMap<ActionId, Table>,
 }
 impl Mount {
-    fn node(&mut self, lua: &Lua, n: &Node, online: bool) -> mlua::Result<Table> {
+    pub(super) fn node(&mut self, lua: &Lua, n: &Node, online: bool) -> mlua::Result<Table> {
         // Project only an empty placement. Never forward remote props,
         // callbacks or children to the installed guest. One instance per page.
         if let Some(id) = self.surface.as_deref()
@@ -60,6 +60,7 @@ impl Mount {
             Kind::Column => "column",
             Kind::Row => "row",
             Kind::Text => "text",
+            Kind::Edit => "edit",
             Kind::MenuBar => "menu_bar",
             Kind::Component(s) if supported(s) => {
                 t.set("name", s.as_str())?;

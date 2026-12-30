@@ -2,6 +2,7 @@
 # dependencies = ["psutil"]
 # ///
 """uv run scripts/bench-folio.py 3. Uses the release CLI, no document server."""
+import argparse
 import json
 import os
 import statistics
@@ -21,9 +22,9 @@ def usage(process):
     return cpu.user + cpu.system, process.memory_info().rss / 1048576
 
 
-def trial(runtime, pack, slow):
+def trial(runtime, pack, slow, codec):
     with tempfile.TemporaryDirectory() as drafts:
-        env = {**os.environ, "KUI_DEMO_DRAFTS": drafts}
+        env = {**os.environ, "KUI_DEMO_DRAFTS": drafts, "KUI_DOCUMENT_CODEC": codec}
         env.pop("KUI_DEMO_SERVICE", None)
         env.pop("KUI_BENCH_SLOW", None)
         if slow:
@@ -51,14 +52,25 @@ def trial(runtime, pack, slow):
                 cpu = samples[-1][i][0] - samples[0][i][0]
                 row[name + "_core_pct"] = round(100 * cpu / elapsed, 3)
                 row[name + "_rss_MiB"] = round(statistics.median(s[i][1] for s in samples), 2)
-            row.update(runtime=runtime, pack_B=pack.stat().st_size)
+            row.update(runtime=runtime, codec=codec, pack_B=pack.stat().st_size)
             print(json.dumps(row), flush=True)
             return row
 
 
 if __name__ == "__main__":
-    packs = {name: folio.package(name) for name in ["lua", "wasm"]}
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("repeats", type=int, nargs="?", default=3)
+    parser.add_argument("--compare", action="store_true", help="Include all ABI 3 reply codecs")
+    parser.add_argument("--pace", choices=["both","normal","slow"], default="both")
+    args = parser.parse_args()
+    packs = {(name, abi): folio.package(name, abi) for name in ["lua","wasm"]
+             for abi in ([2, 3] if args.compare else [2])}
     for slow in [False, True]:
-        for i in range(int(sys.argv[1]) if len(sys.argv) > 1 else 3):
-            for runtime in (reversed(packs) if i % 2 else packs):
-                trial(runtime, packs[runtime], slow)
+        if args.pace != "both" and slow != (args.pace == "slow"):
+            continue
+        cases = [(name, abi, codec) for (name, abi) in packs
+                 for codec in (["legacy"] if abi == 2 else
+                               ["msgpack"] if slow else ["msgpack","compact","protobuf","minimal"])]
+        for i in range(args.repeats):
+            for name, abi, codec in (reversed(cases) if i % 2 else cases):
+                trial(name, packs[name, abi], slow, codec)

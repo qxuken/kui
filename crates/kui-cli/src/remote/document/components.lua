@@ -29,7 +29,21 @@ local function close()
   -- An old grant's reply, including its proposed network effect, is unusable.
   serial,event,record,session=serial+1,"C","",""
 end
-local function apply(data,ms)
+local sent_bytes,received_bytes=0,0
+function traffic_probe() return sent_bytes,received_bytes end
+
+-- The document has already passed the common Mount checks. Keep references
+-- to local state so keystrokes and resizes do not wait for a new snapshot.
+local document,refs
+local function targets(n,r)
+  if n.fit_editor then r.container=n end
+  if n.type=="edit" then r.editor=n end
+  if n.save_status then r.save=n end
+  if n.probe then r.detail=n.value end
+  if n.reserve then r.reserve=n.reserve end
+  for _,child in ipairs(n) do targets(child,r) end
+end
+local function legacy(data)
   local wake,draft,state,out,rev,pos=unpack("<ds4s4s4I4",data)
   assert(#data<=524288 and #draft<=262144 and #state<=32768 and #out<=65536)
   local values={}
@@ -40,10 +54,25 @@ local function apply(data,ms)
     values[key],pos=v,nextpos
   end
   assert(pos==#data+1 and values.value and #values.value<=131072)
+  return values,wake,draft,state,out,rev
+end
+local function apply(data,ms)
+  local view,wake,draft,state,out,rev=(host.receive or legacy)(data)
+  local values,r=view,nil
+  if host.receive then
+    r={}
+    targets(view,r)
+    values={value=assert(r.editor.value),detail=r.detail}
+    assert(r.container and r.save and #values.value<=131072)
+  end
   if #out>0 and not (allowed and connected and host.send(out)) then
     close() retry=now+1 return
   end
   if checkpoint~=draft or edited then persist(draft,nil) end
+  if host.receive then
+    host.commit()
+    document,refs=view,r
+  end
   fields,version,checkpoint,session,deadline=values,rev,draft,state,wake
   event,record,action,edited=nil,"","",nil
   duration,accepted=ms,accepted+1
@@ -55,6 +84,7 @@ local function step(env)
   if pending then
     local data,ms=proc:poll()
     if data then
+      received_bytes=received_bytes+#data+4
       if pending==serial then apply(data,ms) else stale=stale+1 end
       pending=nil
     else
@@ -78,8 +108,16 @@ local function step(env)
   if not event and not edited and action=="" and (deadline==0 or deadline>now) then return end
   if edited and #edited>131072 then return end
   local flags=(allowed and 1 or 0)+(connected and 2 or 0)+(edited and 4 or 0)
-  proc:send(pack("<c1dBs1s4s4s4s4s1I4",event or "T",now,flags,host.user,checkpoint,session,
-                 edited or "",record,action,action_version),true,slow)
+  local bytes
+  if host.turn then
+    bytes=host.turn(event or "T",now,flags,host.user,checkpoint,session,
+                    edited,record,tonumber(action),action_version)
+  else
+    bytes=pack("<c1dBs1s4s4s4s4s1I4",event or "T",now,flags,host.user,checkpoint,session,
+               edited or "",record,action,action_version)
+  end
+  sent_bytes=sent_bytes+#bytes+4
+  proc:send(bytes,true,slow)
   pending=serial
   env.request_frame_at(now+.25)
 end
@@ -102,6 +140,8 @@ function on_event(m)
   elseif m.change then
     serial,edited,action=serial+1,m.change.text,""
     persist(checkpoint,edited)
+  elseif m.action_id then
+    serial,action,action_version=serial+1,m.action_id,version
   elseif m.action then
     serial,action,action_version=serial+1,m.action,m.version
   end
@@ -113,6 +153,11 @@ local function button(label,k,bg)
     text(label,{bold=true,size=13,color="#ffffff"})}
 end
 -- A small allowlist. No guest callbacks, host event names, or raw props.
+local function save_status()
+  if edited and #edited>131072 then return "Draft too large" end
+  if saved then return edited and "Draft saved" or "Saved locally" end
+  return save_id and "Saving…" or "In memory only"
+end
 local function draw(n,h,depth)
   assert(depth<12)
   if n.show and (fields[n.show] or "")=="" then return row{height=0} end
@@ -121,8 +166,7 @@ local function draw(n,h,depth)
   if k=="label" then
     local value=n.text or fields[n.bind] or ""
     if n.bind=="$save" then
-      value=edited and (#edited>131072 and "Draft too large" or saved and "Draft saved" or save_id and "Saving…" or "In memory only") or
-            saved and "Saved locally" or save_id and "Saving…" or "In memory only"
+      value=save_status()
     end
     return text(value,{size=n.size or 13,bold=n.bold,color=n.color or "#213d41"})
   end
@@ -158,8 +202,20 @@ local function surface(env,p)
   local state=failure and "Worker stopped" or not allowed and "Sync off" or offline and ("Offline  ·  %ds"):format(math.ceil(cut-now))
     or connected and "Connected" or "Reconnecting"
   local h=math.max(135,math.min(470,env.viewport_h-(p.standalone and 285 or 365)))
-  for _,n in ipairs(host.template.children) do
-    if n.show and (fields[n.show] or "")~="" then h=math.max(135,h-153) end
+  local body
+  if host.receive then
+    body=document or row{height=h}
+    if refs then
+      h=math.max(135,h-(refs.reserve or 0))
+      refs.container.height,refs.editor.min_height=h,h-2
+      refs.editor.value=edited or fields.value
+      refs.save.value=save_status()
+    end
+  else
+    for _,n in ipairs(host.template.children) do
+      if n.show and (fields[n.show] or "")~="" then h=math.max(135,h-153) end
+    end
+    body=draw(host.template,h,1)
   end
   return column{width="grow",radius=12,clip=true,bg="#172e38",
     row{width="grow",cross_align="center",gap=9,pad={x=14,y=12},
@@ -177,7 +233,7 @@ local function surface(env,p)
         {size=12,color="#dbe8eb"}), row{width="grow"},
       button(profile,"profile"),
       allowed and button(offline and "Reconnect" or "Cut 12s","cut") or row{}},
-    draw(host.template,h,1)}
+    body}
 end
 function semantic_probe()
   return edited or fields.value or "",accepted,duration,stale,pending~=nil or edited~=nil,fields.detail or "",saved

@@ -1,3 +1,6 @@
+# /// script
+# dependencies = ["msgpack>=1,<2"]
+# ///
 """Replay identical app events through both production-shaped child pipes."""
 from contextlib import ExitStack
 import struct
@@ -30,12 +33,31 @@ def response(child):
     return data
 
 
-def replay(children):
+def apply(node, edit):
+    if "Replace" in edit:
+        node.clear()
+        node.update(edit["Replace"])
+    elif "Properties" in edit:
+        node["props"].update(edit["Properties"])
+    else:
+        for index, change in edit["Children"]:
+            apply(node["groups"][""][index], change)
+
+
+def walk(node):
+    yield node
+    for group in node.get("groups", {}).values():
+        for child in group:
+            yield from walk(child)
+
+
+def replay(children, documents):
     draft = session = b""
     turns = 0
+    root = None
 
     def step(event=b"T", value=None, record=b"", action=b"", version=0, flags=3):
-        nonlocal turns, draft, session
+        nonlocal turns, draft, session, root
         turns += 1
         request = (struct.pack("<cdB", event, float(turns), flags | (4 if value is not None else 0))
                    + string(b"Alice") + blob(draft) + blob(session) + blob(value or b"")
@@ -45,6 +67,29 @@ def replay(children):
             child.stdin.flush()
         a, b = map(response, children)
         assert a == b, f"runtime divergence at turn {turns}"
+        if documents:
+            import msgpack
+            req = "FollowSlots" if event == b"I" else None
+            if value is not None or action:
+                key = {b"":1,b"keep":2,b"use":3,b"both":4}[action]
+                req = {"Invoke":dict(id=key, data=None if action else {"text":value.decode()},
+                                      seq=turns, stamp=0)}
+            turn = dict(codec=0, seq=turns, base=turns-1, request=req, event=event[0],
+                        time=float(turns), flags=flags, user="Alice", draft=draft, session=session,
+                        record=record, version=version)
+            for child in documents:
+                child.stdin.write(blob(b"KMB1" + msgpack.packb(turn)))
+                child.stdin.flush()
+            left, right = map(response, documents)
+            assert left == right and left[:4] == b"KMB1"
+            reply = msgpack.unpackb(left[4:])
+            view, effects = reply["view"], reply["effects"]
+            assert view["id"] == view["ack"] == turns
+            if root is None:
+                root = view["root"]
+            else:
+                assert view["root"]["base"] == turns-1
+                apply(root, view["root"]["edit"])
         offset = 8
 
         def read():
@@ -62,6 +107,14 @@ def replay(children):
             key = a[offset:offset+n].decode()
             offset += n
             fields[key] = read()
+        if documents:
+            assert effects == dict(save=draft,session=session,send=out,wake=struct.unpack_from("<d",a)[0],
+                                   version=struct.unpack_from("<I",a,20+len(draft)+len(session)+len(out))[0])
+            props = [n.get("props",{}).get("value") for n in walk(root)]
+            for key, data in fields.items():
+                if data or key == "value":
+                    assert data.decode() in props, (turns,key)
+            assert next(n for n in walk(root) if n["kind"]=="Edit")["props"]["value"] == fields["value"].decode()
         return fields, out
 
     step(b"I", flags=0)
@@ -96,24 +149,25 @@ def replay(children):
 
 if __name__ == "__main__":
     with ExitStack() as stack:
-        workers = []
-        for runtime in ["lua", "wasm"]:
-            child = stack.enter_context(subprocess.Popen(
-                [folio.CLI, "__surface-worker"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, env={}))
-            child.stdin.write(blob(folio.package(runtime).read_bytes()))
-            child.stdin.flush()
-            workers.append(child)
-        replay(workers)
+        workers, documents = [], []
+        for abi in ([2,3] if "--document" in sys.argv else [2]):
+            for runtime in ["lua", "wasm"]:
+                child = stack.enter_context(subprocess.Popen(
+                    [folio.CLI, "__surface-worker"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, env={}))
+                child.stdin.write(blob(folio.package(runtime,abi).read_bytes()))
+                child.stdin.flush()
+                (workers if abi==2 else documents).append(child)
+        replay(workers, documents)
 
 
-def recovery(runtime):
+def recovery(runtime, abi):
     import os
     import tempfile
     import time
     from pathlib import Path
 
     with tempfile.TemporaryDirectory() as folder:
-        cmd = [folio.CLI, "__surface-bench", folio.package(runtime)]
+        cmd = [folio.CLI, "__surface-bench", folio.package(runtime,abi)]
         env = {**os.environ, "KUI_DEMO_DRAFTS": folder}
         with subprocess.Popen(cmd, stderr=subprocess.PIPE, env={**env, "KUI_BENCH_SLOW": "1"}) as child:
             while True:
@@ -141,4 +195,4 @@ def recovery(runtime):
 
 if __name__ == "__main__":
     for name in ["lua", "wasm"]:
-        recovery(name)
+        recovery(name,3 if "--document" in sys.argv else 2)

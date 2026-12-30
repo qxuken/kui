@@ -188,17 +188,28 @@ pub(crate) fn child() -> mlua::Result<()> {
     if runtime == "lua-document" {
         return super::host::local::run(pack, input, output);
     }
+    let mut reducer = if runtime.ends_with("-reducer") {
+        Some(super::reducer::Adapter::new(&pack)?)
+    } else {
+        None
+    };
     if runtime.starts_with("wasm") {
         #[cfg(feature = "surface-wasm")]
-        return super::wasm::run(pack, input, output, runtime == "wasm-components")
-            .map_err(|e| mlua::Error::runtime(e.to_string()));
+        return super::wasm::run(
+            pack,
+            input,
+            output,
+            runtime == "wasm-components" || reducer.is_some(),
+            reducer,
+        )
+        .map_err(|e| mlua::Error::runtime(e.to_string()));
         #[cfg(not(feature = "surface-wasm"))]
         return Err(mlua::Error::runtime("Wasm support disabled"));
     }
 
     let lua = Lua::new();
     lua.set_memory_limit(24 << 20)?;
-    let (tick, limit): (Function, usize) = if runtime == "lua-components" {
+    let (tick, limit): (Function, usize) = if runtime == "lua-components" || reducer.is_some() {
         // No host modules, filesystem, network, require or debug library.
         let env = lua.create_table()?;
         for k in [
@@ -225,8 +236,17 @@ pub(crate) fn child() -> mlua::Result<()> {
         )
     };
     while let Ok(bytes) = read_packet(&mut input, limit) {
-        let reply: LuaString = tick.call(lua.create_string(bytes)?)?;
-        output.write_all(&packet(&reply.as_bytes(), FRAME)?)?;
+        let input = if let Some(r) = &mut reducer {
+            r.input(&bytes)?
+        } else {
+            bytes
+        };
+        let reply: LuaString = tick.call(lua.create_string(input)?)?;
+        if let Some(r) = &mut reducer {
+            output.write_all(&packet(&r.output(&reply.as_bytes())?, FRAME)?)?;
+        } else {
+            output.write_all(&packet(&reply.as_bytes(), FRAME)?)?;
+        }
         output.flush()?;
     }
     Ok(())
@@ -278,7 +298,7 @@ pub(crate) fn bench(path: &Path) -> Result<i32, String> {
         .map_err(|e| e.to_string())?
         .identity()
         .map_err(|e| e.to_string())?;
-    if runtime.ends_with("-components") {
+    if runtime.ends_with("-components") || runtime.ends_with("-reducer") {
         return super::components::bench(path);
     }
     for (hz, mode) in [

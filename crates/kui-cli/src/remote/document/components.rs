@@ -121,7 +121,9 @@ pub(super) fn install(
             Ok(l.send(&bytes.as_bytes(), p))
         })?,
     )?;
-    if let Some(root) = std::env::var_os("KUI_DEMO_DRAFTS") {
+    if (!runtime.ends_with("-reducer") || source.wants_storage()?)
+        && let Some(root) = std::env::var_os("KUI_DEMO_DRAFTS")
+    {
         let path = PathBuf::from(root).join(digest);
         std::fs::create_dir_all(path.parent().unwrap())?;
         match std::fs::read(&path) {
@@ -189,18 +191,21 @@ pub(super) fn install(
     let Source::Pack(_, bytes) = source else {
         return Err(mlua::Error::runtime("worker needs a pack"));
     };
-    let template: serde_json::Value =
-        serde_json::from_slice(&source.member("controls.json", 32 << 10)?)
-            .map_err(mlua::Error::external)?;
-    host.set("template", lua.to_value(&template)?)?;
-    host.set(
-        "runtime",
-        if runtime == "lua-components" {
-            "Lua"
-        } else {
-            "Wasm"
-        },
-    )?;
+    let label = if runtime.starts_with("lua") {
+        "Lua"
+    } else {
+        "Wasm"
+    };
+    if runtime.ends_with("-reducer") {
+        super::reducer::install(lua, &host, source)?;
+        host.set("runtime", format!("{label} · IR"))?;
+    } else {
+        let template: serde_json::Value =
+            serde_json::from_slice(&source.member("controls.json", 32 << 10)?)
+                .map_err(mlua::Error::external)?;
+        host.set("template", lua.to_value(&template)?)?;
+        host.set("runtime", label)?;
+    }
     host.set("worker", super::worker::semantic(lua, bytes.clone())?)?;
     lua.load(include_str!("components.lua"))
         .set_name("@viewer/components")
@@ -248,6 +253,11 @@ pub(super) fn bench(path: &std::path::Path) -> Result<i32, String> {
             .call::<(String, u32, f64, u32, bool, String, bool)>(())
             .map_err(|e| e.to_string())
     };
+    let traffic: mlua::Function = ext
+        .lua()
+        .globals()
+        .get("traffic_probe")
+        .map_err(|e| e.to_string())?;
     let mut d = Drive::new(kui_core::Core::new(), 660., 730.);
     d.extension("guest", ext)?;
     let mut page = Page;
@@ -290,6 +300,7 @@ pub(super) fn bench(path: &std::path::Path) -> Result<i32, String> {
     settle(&mut d, &mut page)?;
     let mut last = read()?.1;
     let before = last;
+    let (up0, down0) = traffic.call::<(usize, usize)>(()).unwrap();
     let mut input = Vec::new();
     let mut frames = Vec::new();
     let mut ipc = Vec::new();
@@ -334,9 +345,10 @@ pub(super) fn bench(path: &std::path::Path) -> Result<i32, String> {
     {
         return Err(format!("worker mismatch {detail}"));
     }
+    let (up, down) = traffic.call::<(usize, usize)>(()).unwrap();
     println!(
         "{}",
-        serde_json::json!({"slow":slow,"startup":startup,"input":summary(input),"frame":summary(frames),"ipc":summary(ipc),"edits":90,"accepted":n-before,"discarded":stale,"bytes":text.len(),"detail":detail})
+        serde_json::json!({"up":up-up0,"down":down-down0,"slow":slow,"startup":startup,"input":summary(input),"frame":summary(frames),"ipc":summary(ipc),"edits":90,"accepted":n-before,"discarded":stale,"bytes":text.len(),"detail":detail})
     );
     Ok(0)
 }

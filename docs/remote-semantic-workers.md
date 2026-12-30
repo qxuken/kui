@@ -1,5 +1,7 @@
 # Folio in a worker
 
+This describes the earlier ABI 2 experiment. The launcher now defaults to the [shared document experiment](remote-folio-document.md).
+
 **Decision for the next prototype.** Keep the native text buffer, selection, focus, scrolling and IME integration in the viewer. Let either a Lua or a Rust Wasm guest propose state changes behind the same interface. A slow guest can delay the word count, merge and outgoing writes. The next keystroke should still reach the native editor immediately.
 
 ## Run the pair
@@ -7,7 +9,7 @@
 From the repository root, use a Rust toolchain with the wasm32-unknown-unknown target, Python 3 and OpenSSL. The launcher generates a fresh local certificate and ephemeral ports. No system trust, network settings or URL handlers change.
 
 ```sh
-python3 scripts/folio.py
+python3 scripts/folio.py --abi 2
 ```
 
 Alice runs a standalone Lua worker. Bob runs a Rust Wasm worker inside the Fieldwork page. Both load the same [control tree](../examples/lua/folio/client/controls.json). Use `--runtime swap` to exchange them, `--runtime lua` or `--runtime wasm` to run matching workers, and `--only standalone` to run without a document server. Local storage defaults to `target/folio-workers`, separate from the [previous in-process demo](remote-folio.md). Each user and pack digest has a separate draft. Switching runtimes or modifying a pack changes that digest. Use a fresh `--state PATH` for a new shared workspace.

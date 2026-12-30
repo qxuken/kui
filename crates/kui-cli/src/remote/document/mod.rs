@@ -4,6 +4,7 @@ mod components;
 mod host;
 mod patch;
 mod presentation;
+mod reducer;
 mod resources;
 mod service;
 mod surface;

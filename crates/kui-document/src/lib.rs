@@ -8,6 +8,7 @@ pub enum Kind {
     Row,
     Column,
     Text,
+    Edit,
     MenuBar,
     Component(String),
 }
