@@ -56,6 +56,8 @@ def main():
     if "--help" in flags or "-h" in flags:
         print(__doc__)
         print("--shared sqlite|wal|weekend uses an independent mailbox and per-client observation stores.")
+        print("Add --prefetch to shared chat, or --confirm-publication to shared shop.")
+        print("Use --drop-publication-ack with --confirm-publication to lose the first acknowledgement.")
         print("Shop --handoff with --shared and --restore-pair opens Bob on a stale host after Alice closes.")
         print("Pass kui connect options to the viewer(s). Preferences defaults:", *DEFAULTS)
         print("Chat/shop --rollback switches F7 between a stale backup and the current database.")
@@ -88,6 +90,16 @@ def main():
             raise SystemExit("Use --chat or --shop with --shared sqlite|wal|weekend")
         engine = flags[i + 1]
         del flags[i:i+2]
+    prefetch = "--prefetch" in flags
+    confirm = "--confirm-publication" in flags
+    lose_ack = "--drop-publication-ack" in flags
+    if prefetch and not (engine and sample == "--chat"):
+        raise SystemExit("--prefetch requires --chat --shared ENGINE")
+    if confirm and not (engine and sample == "--shop"):
+        raise SystemExit("--confirm-publication requires --shop --shared ENGINE")
+    if lose_ack and not confirm:
+        raise SystemExit("--drop-publication-ack needs --confirm-publication")
+    flags = [f for f in flags if f not in ("--prefetch", "--confirm-publication", "--drop-publication-ack")]
     handoff = "--handoff" in flags
     if handoff:
         if not (engine and sample == "--shop" and "--restore-pair" in flags and "--client" not in flags):
@@ -159,6 +171,8 @@ def main():
             env.update(shared)
             env["KUI_DEMO_RESTART"] = str(restart)
         if sample == "--shop" and args[0] == "serve":
+            if confirm:
+                env["KUI_CONFIRM_RELAY"] = shared["KUI_DOC_RELAY"]
             env["KUI_RESOURCE_DIR"] = str(SAMPLES / "shop/resources")
         if sample == "--shop" and args[0] == "connect":
             if polled:
@@ -217,6 +231,12 @@ def main():
                 if engine:
                     import observations
                     shared = observations.start(engine, ledger, children, "KUI_DOC_RELAY")
+                    if prefetch:
+                        shared["KUI_PREFETCH"] = "1"
+                    if confirm:
+                        shared["KUI_CONFIRMED_ONLY"] = "1"
+                    if lose_ack:
+                        Path(str(ledger) + ".relay.drop-ack").touch()
                 server, addr = listen(start, app, mode, args)
                 servers.append(server)
                 if rollback:

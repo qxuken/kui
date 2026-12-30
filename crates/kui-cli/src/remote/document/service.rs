@@ -29,7 +29,8 @@ pub(super) trait Channel {
     fn send(&mut self, data: &[u8], profile: Profile) -> bool;
 }
 pub(super) trait Transport {
-    fn open(&self, wake: Option<kui_native::Waker>) -> Box<dyn Channel>;
+    fn open(&self, wake: Option<kui_native::Waker>, prefetch: shared::Prefetch)
+    -> Box<dyn Channel>;
 }
 pub(super) struct TlsTcp {
     addr: SocketAddr,
@@ -120,7 +121,11 @@ impl Channel for Pipe {
     }
 }
 impl Transport for TlsTcp {
-    fn open(&self, wake: Option<kui_native::Waker>) -> Box<dyn Channel> {
+    fn open(
+        &self,
+        wake: Option<kui_native::Waker>,
+        prefetch: shared::Prefetch,
+    ) -> Box<dyn Channel> {
         let (events, rx) = mpsc::sync_channel(16);
         let (tx, requests) = mpsc::sync_channel::<(Instant, Vec<u8>)>(16);
         let addr = self.addr;
@@ -146,7 +151,7 @@ impl Transport for TlsTcp {
                 while tls.is_handshaking() {
                     tls.complete_io(&mut tcp)?;
                 }
-                if let Some(point) = shared::fetch(shared::SERVICE)? {
+                if let Some(point) = prefetch.read(shared::SERVICE)? {
                     let mut frame = b"KOBS".to_vec();
                     frame.extend_from_slice(&point);
                     tls.writer().write_all(&packet(&frame, LIMIT)?)?;

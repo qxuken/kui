@@ -9,6 +9,7 @@ use std::{cell::RefCell, io::Write, path::PathBuf, rc::Rc};
 
 #[derive(Default)]
 struct Broker {
+    prefetch: Option<super::shared::Prefetch>,
     session: Option<Box<dyn Channel>>,
     profile: Profile,
 }
@@ -47,6 +48,7 @@ pub(super) fn install(
         })
         .transpose()?;
     let state = Rc::new(RefCell::new(Broker {
+        prefetch: None,
         session: None,
         profile: Profile {
             latency: 350,
@@ -59,14 +61,24 @@ pub(super) fn install(
         "connect",
         lua.create_function(move |lua, ()| {
             let wake = lua.app_data_ref::<kui_native::Waker>().map(|v| v.clone());
-            b.borrow_mut().session = transport.as_ref().map(|t| t.open(wake));
+            let mut broker = b.borrow_mut();
+            broker.session = transport.as_ref().map(|t| {
+                let prefetch = broker
+                    .prefetch
+                    .get_or_insert_with(|| super::shared::Prefetch::start(super::shared::SERVICE))
+                    .clone();
+                t.open(wake, prefetch)
+            });
             Ok(())
         })?,
     )?;
     let b = state.clone();
     host.set(
         "close",
-        lua.create_function(move |_, ()| {
+        lua.create_function(move |_, allowed: bool| {
+            if !allowed {
+                b.borrow_mut().prefetch = None;
+            }
             // Drop the real socket, scheduled inbound frames, and the old receiver.
             // An unfinished dial cannot publish a connection to a new grant.
             b.borrow_mut().session = None;
@@ -129,6 +141,7 @@ pub(super) fn install(
         let path = PathBuf::from(root).join(digest);
         std::fs::create_dir_all(path.parent().unwrap())?;
         let mut journal = super::checkpoint::Journal::default();
+        let delta = std::env::var("KUI_STORE_ENGINE").is_ok_and(|e| e.ends_with("-delta"));
         let mut store = super::shared::Store::open(&path)?;
         let initial = match &mut store {
             Some(db) => db
@@ -172,6 +185,9 @@ pub(super) fn install(
                 };
                 let mut save = || -> std::io::Result<usize> {
                     if let Some(db) = &mut store {
+                        if delta {
+                            return journal.append(&data, |index, bytes| db.segment(index, bytes));
+                        }
                         return db.save(&data);
                     }
                     if retained {

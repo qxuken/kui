@@ -123,6 +123,8 @@ async def editor(folder, env):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--fast", action="store_true", help="prefetch chat/Folio and confirm checkout on the server")
+    parser.add_argument("--incremental-store", action="store_true")
     parser.add_argument("--engine", choices=observations.ENGINES, default="wal")
     parser.add_argument("apps", nargs="*", default=["chat", "shop", "folio", "relay"])
     args = parser.parse_args()
@@ -131,15 +133,33 @@ if __name__ == "__main__":
         with tempfile.TemporaryDirectory() as tmp:
             folder = Path(tmp)
             if app == "relay":
-                check_relay(folder, args.engine)
+                (folder / "conflict").mkdir()
+                check_relay(folder / "conflict", args.engine)
+                if args.fast:
+                    with mailbox(folder, args.engine, "KUI_DOC_RELAY") as env:
+                        env.update(KUI_PREFETCH="1", KUI_LINK_DIR=str(folder))
+                        subprocess.run(["cargo", "test", *cargo, "--test", "document",
+                                        "observation_gap", "--", "--ignored", "--nocapture"],
+                                       env=dict(os.environ, **env), cwd=folio.ROOT, check=True)
             elif app == "folio":
                 subprocess.run(["cargo", "build", *cargo], cwd=folio.ROOT, check=True)
                 with mailbox(folder, args.engine, "KUI_SERVICE_RELAY") as env:
+                    if args.fast:
+                        env["KUI_PREFETCH"] = "1"
+                    if args.incremental_store:
+                        env["KUI_STORE_ENGINE"] += "-delta"
                     asyncio.run(editor(folder, env))
             elif app in ("chat", "shop"):
                 with mailbox(folder, args.engine, "KUI_DOC_RELAY") as env:
+                    case = "shared_witness_handoff"
+                    if args.fast and app == "shop":
+                        case = "confirmed_checkout"
+                        env.update(KUI_CONFIRM_RELAY=env["KUI_DOC_RELAY"], KUI_CONFIRMED_ONLY="1",
+                                   KUI_ACK_MARKER=str(folder / "service.relay.drop-ack"))
+                    if args.fast and app == "chat":
+                        env["KUI_PREFETCH"] = "1"
                     subprocess.run(["cargo", "test", *cargo, "--test", "document",
-                                    "shared_witness_handoff", "--", "--ignored", "--nocapture"],
+                                    case, "--", "--ignored", "--nocapture"],
                                    env=dict(os.environ, **env, KUI_PROBE_APP=app), cwd=folio.ROOT, check=True)
             else:
                 parser.error("Select chat, shop, folio or relay")

@@ -1,5 +1,6 @@
 """Measure acknowledged saves, process death and offline compaction, on disposable files."""
 import json
+import os
 from pathlib import Path
 from random import Random
 from statistics import median
@@ -10,7 +11,7 @@ from tempfile import TemporaryDirectory
 from time import perf_counter_ns
 
 sys.dont_write_bytecode = True
-from observations import build, ENGINES
+from observations import build, ENGINES, ROOT
 
 
 def transact(proc, value=b""):
@@ -63,6 +64,16 @@ def trial(binary, engine, records):
 
 if __name__ == "__main__":
     binary = build(True)
+    if "--incremental" in sys.argv:
+        result = subprocess.run(["cargo", "test", "--release", "--locked", "-p", "kui-cli",
+                                "--features", "surface-wasm", "--bin", "kui",
+                                "checkpoint_storage_probe", "--", "--ignored", "--nocapture"],
+                                cwd=ROOT, env=dict(os.environ, KUI_STORE_HELPER=str(binary)),
+                                stdout=subprocess.PIPE, text=True, check=True)
+        rows = [line for line in result.stdout.splitlines() if line.startswith("{")]
+        assert len(rows) == 24, result.stdout
+        print("\n".join(rows))
+        sys.exit()
     rng = Random(103)
     for draft in (0, 2048, 59000):
         records = []

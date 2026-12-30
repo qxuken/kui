@@ -15,6 +15,17 @@ mod witness;
 pub(crate) mod worker;
 
 pub(crate) use host::Publisher;
+
+// The shop asks the host to publish its own committed tip. No address,
+// credentials or app data come from the guest.
+pub(crate) fn confirm_publication(path: &std::path::Path) -> io::Result<()> {
+    let point = witness::tip(path)?.encode()?;
+    let ack = shared::exchange("KUI_CONFIRM_RELAY", point)?;
+    if point != ack {
+        return Err(invalid("mailbox did not confirm this history"));
+    }
+    Ok(())
+}
 pub(super) use viewer::connect;
 
 use super::{MAX_FRAME, MAX_INPUT, invalid, packet};

@@ -13,6 +13,9 @@ old quote. A receipt on Alice's screen and a confirmed publication to the
 mailbox are separate events. The demo logs `witness shared, mailbox position N`
 after the second event.
 
+See the [prefetch and confirmed checkout experiment](remote-prefetch.md)
+for the next round of measurements and incremental checkpoint storage.
+
 ## Try it
 
 From the Kui checkout, use one of these release launchers. Each starts its

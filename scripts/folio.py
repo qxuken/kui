@@ -513,6 +513,10 @@ async def launch(args, folder):
             if args.shared:
                 import observations
                 shared = observations.start(args.shared, args.state / "shared", relays, "KUI_SERVICE_RELAY")
+                if args.prefetch:
+                    shared["KUI_PREFETCH"] = "1"
+                if args.incremental_store:
+                    shared["KUI_STORE_ENGINE"] += "-delta"
             for user, placement, pos in [("Alice", "standalone", "10,48"), ("Bob", "embedded", "690,48")]:
                 if args.only and args.only != placement:
                     continue
@@ -567,6 +571,8 @@ async def launch(args, folder):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--prefetch", action="store_true", help="subscribe during a granted app-link outage")
+    parser.add_argument("--incremental-store", action="store_true", help="store revisioned Folio checkpoints")
     parser.add_argument("--shared", choices=["sqlite","wal","weekend"])
     parser.add_argument("--fault", choices=["rollback","unseen","restore-pair"], help="on first reconnect proposal, restore a stale snapshot or cut before delivery")
     parser.add_argument("--drop-resume-ack", action="store_true", help="cut once after committing a reconnect edit, before replying")
@@ -579,11 +585,15 @@ if __name__ == "__main__":
     parser.add_argument("--only", choices=["standalone", "embedded"])
     parser.add_argument("--runtime", default="mixed", choices=["mixed", "swap", "lua", "wasm"])
     args = parser.parse_args()
+    if (args.prefetch or args.incremental_store) and not args.shared:
+        parser.error("--prefetch and --incremental-store require --shared ENGINE")
     if (args.drop_resume_ack or args.fault or args.shared) and (args.abi != 3 or args.full_sync or args.cursor_only):
         parser.error("This option requires the FOLIO/06 demo")
     if args.abi == 2 and args.codec != "msgpack":
         parser.error("--codec only applies to ABI 3")
     args.retained = args.abi == 3 and args.codec == "msgpack" and not args.stateless
+    if args.incremental_store and not args.retained:
+        parser.error("incremental storage requires retained MessagePack workers")
     if not args.state:
         args.state = TARGET / (f"folio-shared-{args.shared}" if args.shared else "folio-workers" if args.abi == 2 else
                                "folio-documents" if args.full_sync else

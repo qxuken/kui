@@ -162,6 +162,10 @@ return function(m, lots, q)
   elseif m.phase == "rollback" then
     page = column { gap = 14, title("Order status unknown", 30),
       t("Database rollback detected. Checkout is paused. Verify the order before retrying.", 16) }
+  elseif m.phase == "unconfirmed" then
+    page = column { gap = 14, title("Waiting for independent confirmation", 30),
+      t("The order is saved. Check its status before placing another order.", 16),
+      button("Check status", "check") }
   elseif m.phase == "unavailable" then
     page = column { gap = 14, title("Order status unknown", 30),
       t("Could not read the ledger. Check again before placing an order.", 16), button("Check again", "check") }

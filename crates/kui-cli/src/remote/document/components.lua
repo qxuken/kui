@@ -26,7 +26,7 @@ end
 
 local function close()
   deferred=nil
-  host.close()
+  host.close(allowed)
   connected,connecting=false,false
   -- An old grant's reply, including its proposed network effect, is unusable.
   serial,event,record,session=serial+1,"C","",""

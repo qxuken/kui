@@ -353,8 +353,13 @@ fn run(options: Options, pack: Option<Pack>) -> Result<i32, String> {
 }
 
 // Runs on the dial thread. No user intent reaches the wire before this check.
-fn send_shared_point(net: &mut link::Link, binary: bool, profile: link::Profile) -> io::Result<()> {
-    if let Some(raw) = super::shared::fetch(super::shared::DOC)?
+fn send_shared_point(
+    prefetch: &super::shared::Prefetch,
+    net: &mut link::Link,
+    binary: bool,
+    profile: link::Profile,
+) -> io::Result<()> {
+    if let Some(raw) = prefetch.read(super::shared::DOC)?
         && raw != [0; 24]
     {
         let r = Request::Witness(super::witness::Point::decode(&raw)?);
@@ -381,6 +386,7 @@ fn viewer(options: Options, kit: OriginId, lua: Lua, intents: Receiver<Intent>) 
         options.layout_major,
     );
     Viewer {
+        prefetch: super::shared::Prefetch::start(super::shared::DOC),
         pin: Default::default(),
         embedded: None,
         pack: None,
@@ -429,6 +435,7 @@ struct Pulse {
 }
 
 struct Viewer {
+    prefetch: super::shared::Prefetch,
     pin: super::witness::Pin,
     embedded: Option<Box<Viewer>>,
     pack: Option<Pack>,
@@ -709,6 +716,7 @@ impl Viewer {
             } else {
                 let wake = self.wake.clone().unwrap();
                 let tx = self.tx.clone();
+                let prefetch = self.prefetch.clone();
                 let binary = self.options.binary;
                 let profile = self.options.profile;
                 link::open_with(
@@ -718,7 +726,7 @@ impl Viewer {
                     resources::decoder(),
                     move |mut e| {
                         if let Event::Connected(g, net) = &mut e
-                            && let Err(error) = send_shared_point(net, binary, profile)
+                            && let Err(error) = send_shared_point(&prefetch, net, binary, profile)
                         {
                             let _ = tx.send(Event::Closed(*g, error.to_string()));
                             wake.wake();

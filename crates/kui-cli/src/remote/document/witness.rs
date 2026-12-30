@@ -26,7 +26,7 @@ impl Point {
         let stamp = format!("{:032x}", u128::from_be_bytes(raw[8..].try_into().unwrap()));
         Ok(Self { position, stamp })
     }
-    fn encode(&self) -> io::Result<shared::Observation> {
+    pub(super) fn encode(&self) -> io::Result<shared::Observation> {
         let mut raw = [0; 24];
         raw[..8].copy_from_slice(&self.position.to_le_bytes());
         let stamp = u128::from_str_radix(&self.stamp, 16).map_err(invalid)?;

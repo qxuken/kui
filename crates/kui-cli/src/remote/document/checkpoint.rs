@@ -155,6 +155,28 @@ impl Journal {
         raw
     }
     pub fn write(&mut self, path: &Path, data: &[u8]) -> io::Result<usize> {
+        let offset = self.offset;
+        self.append(data, |index, bytes| {
+            if index == 0 {
+                let mut tmp = tempfile::NamedTempFile::new_in(path.parent().unwrap())?;
+                tmp.write_all(bytes)?;
+                tmp.persist(path)?;
+            } else {
+                let mut f = fs::OpenOptions::new().append(true).open(path)?;
+                if f.metadata()?.len() < offset as u64 {
+                    return Err(invalid("journal truncated"));
+                }
+                f.set_len(offset as u64)?;
+                f.write_all(bytes)?;
+            }
+            Ok(())
+        })
+    }
+    pub fn append(
+        &mut self,
+        data: &[u8],
+        commit: impl FnOnce(u32, &[u8]) -> io::Result<()>,
+    ) -> io::Result<usize> {
         let mut data = data
             .strip_prefix(b"KED2")
             .ok_or_else(|| invalid("missing recovery state"))?;
@@ -176,18 +198,7 @@ impl Journal {
         let mut bytes = if reset { MAGIC.to_vec() } else { Vec::new() };
         bytes.extend((record.len() as u32).to_le_bytes());
         bytes.extend(record);
-        if reset {
-            let mut tmp = tempfile::NamedTempFile::new_in(path.parent().unwrap())?;
-            tmp.write_all(&bytes)?;
-            tmp.persist(path)?;
-        } else {
-            let mut f = fs::OpenOptions::new().append(true).open(path)?;
-            if f.metadata()?.len() < self.offset as u64 {
-                return Err(invalid("journal truncated"));
-            }
-            f.set_len(self.offset as u64)?;
-            f.write_all(&bytes)?;
-        }
+        commit(old.count as u32, &bytes)?;
         *self = Self {
             count: old.count + 1,
             offset: old.offset + bytes.len(),
@@ -196,6 +207,14 @@ impl Journal {
             text: text.to_vec(),
         };
         Ok(bytes.len())
+    }
+}
+
+impl super::shared::Store {
+    pub fn segment(&mut self, index: u32, record: &[u8]) -> io::Result<()> {
+        let mut data = index.to_le_bytes().to_vec();
+        data.extend_from_slice(record);
+        self.save(&data).map(|_| ())
     }
 }
 
@@ -225,4 +244,101 @@ mod tests {
             assert_eq!(journal.count, (i % 128 + 1) as u64);
         }
     }
+}
+
+// Throwaway comparison. Use actual journal encoding, commit barrier and recovery.
+#[test]
+#[ignore = "run scripts/bench-shared-store.py --incremental"]
+fn checkpoint_storage_probe() -> io::Result<()> {
+    use super::shared::Store;
+    use std::time::Instant;
+    let helper = std::env::var_os("KUI_STORE_HELPER").unwrap();
+    let mut engines = ["weekend", "wal", "weekend-delta", "wal-delta"];
+    for size in [2048, 59000] {
+        for trial in 1..=3 {
+            for engine in engines {
+                let incremental = engine.ends_with("-delta");
+                let dir = tempfile::tempdir()?;
+                let path = dir.path().join("state");
+                let spawn = || Store::spawn(&helper, engine, &path);
+                let mut store = spawn()?;
+                assert!(store.read()?.is_none());
+                let mut journal = Journal::default();
+                let mut text = vec![b'x'; size];
+                let mut saves = Vec::new();
+                let mut reopened = Vec::new();
+                let mut payload = 0;
+                let mut crash_size = 0;
+                for step in 1..=160 {
+                    // One insert into an offline overlay. The reducer checkpoint remains stable.
+                    text.insert(size / 2, b'A' + (step % 26) as u8);
+                    let raw = Journal {
+                        draft: vec![b'x'; size],
+                        text: text.clone(),
+                        pending: true,
+                        ..Default::default()
+                    }
+                    .recovery();
+                    let t = Instant::now();
+                    payload += if incremental {
+                        journal.append(&raw, |i, v| store.segment(i, v))? + 4
+                    } else {
+                        store.save(&raw)?
+                    };
+                    saves.push(t.elapsed().as_micros());
+                    if [128, 129, 160].contains(&step) {
+                        store.0.kill()?;
+                        drop(store);
+                        crash_size = fs::read_dir(dir.path())?
+                            .map(|p| p.unwrap().metadata().unwrap().len())
+                            .sum::<u64>();
+                        let t = Instant::now();
+                        store = spawn()?;
+                        let saved = store.read()?.unwrap();
+                        if incremental {
+                            journal = Journal::open(&saved)?;
+                            assert_eq!(journal.recovery(), raw);
+                        } else {
+                            assert_eq!(saved, raw)
+                        }
+                        reopened.push(t.elapsed().as_micros());
+                    }
+                }
+                drop(store);
+                let closed = fs::metadata(&path)?.len();
+                assert!(
+                    std::process::Command::new(&helper)
+                        .arg(engine)
+                        .arg(&path)
+                        .arg("compact")
+                        .status()?
+                        .success()
+                );
+                let compact = fs::metadata(&path)?.len();
+                let saved = spawn()?.read()?.unwrap();
+                let bytes = if incremental {
+                    Journal::open(&saved)?.recovery()
+                } else {
+                    saved
+                };
+                assert_eq!(
+                    bytes,
+                    Journal {
+                        draft: vec![b'x'; size],
+                        text,
+                        pending: true,
+                        ..Default::default()
+                    }
+                    .recovery()
+                );
+                saves.sort_unstable();
+                println!(
+                    "{}",
+                    serde_json::json!({"engine":engine,"draft_bytes":size,"trial":trial,"saves":160,"payload":payload,"p50_us":saves[80],"p95_us":saves[152],"crash_bytes":crash_size,"closed_bytes":closed,"compact_bytes":compact,"restart_us":reopened,"recovered":true})
+                );
+            }
+            engines.rotate_left(1);
+        }
+    }
+    Ok(())
 }

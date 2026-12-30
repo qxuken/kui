@@ -35,6 +35,19 @@ end
 local function run(label, fn)
   kui.spawn(function()
     local ok, state = pcall(fn)
+    -- This also covers opening a committed order after a server crash.
+    if ok and state.receipt and kui.operations.publish then
+      local poll = kui.operations.publish()
+      local confirmed = poll()
+      while confirmed == nil do
+        kui.sleep(10)
+        confirmed = poll()
+      end
+      if not confirmed then
+        kui.dispatch({ kind = "unconfirmed" })
+        return
+      end
+    end
     if not ok then
       print("Shop ledger error", tostring(state))
       kui.dispatch({ kind = "unavailable" })
@@ -66,7 +79,9 @@ end
 
 function update(msg)
   local m = model
-  if msg.kind == "unavailable" then
+  if msg.kind == "unconfirmed" then
+    m.busy, m.phase, m.reply = nil, "unconfirmed", nil
+  elseif msg.kind == "unavailable" then
     m.busy, m.phase = nil, "unavailable"
   elseif msg.kind == "loaded" then
     local s = msg.state
@@ -88,7 +103,7 @@ function update(msg)
     end
   elseif m.busy then
     return
-  elseif m.phase == "unavailable" then
+  elseif m.phase == "unavailable" or m.phase == "unconfirmed" then
     if msg.kind == "check" then
       m.busy = "Checking saved orders…"
       restore()

@@ -20,6 +20,35 @@ pub(super) fn install(lua: &Lua, kui: &Table) -> mlua::Result<()> {
         "id",
         lua.create_function(|_, ()| id().map_err(Error::external))?,
     )?;
+    if std::env::var_os("KUI_CONFIRM_RELAY").is_some() {
+        let path = std::path::PathBuf::from(
+            std::env::var_os("KUI_DEMO_HISTORY")
+                .ok_or_else(|| Error::runtime("missing history for confirmed publication"))?,
+        );
+        ops.set(
+            "publish",
+            lua.create_function(move |lua, ()| {
+                let path = path.clone();
+                let (tx, rx) = std::sync::mpsc::channel();
+                std::thread::spawn(move || {
+                    let result = crate::remote::document::confirm_publication(&path);
+                    let _ = tx.send(result);
+                });
+                lua.create_function(move |_, ()| {
+                    use std::sync::mpsc::TryRecvError;
+                    match rx.try_recv() {
+                        Ok(Ok(())) => Ok(Some(true)),
+                        Ok(Err(e)) => {
+                            eprintln!("independent publication pending: {e}");
+                            Ok(Some(false))
+                        }
+                        Err(TryRecvError::Empty) => Ok(None),
+                        Err(TryRecvError::Disconnected) => Ok(Some(false)),
+                    }
+                })
+            })?,
+        )?;
+    }
     let mut statements = SQL.split(';');
     let schema = statements.next().unwrap();
     let insert = statements.next().unwrap();
