@@ -1,5 +1,7 @@
 # Durable operations across three Kui prototypes
 
+This is the original unbounded experiment on `prototype/operations`. See [bounded retention and rollback](remote-receipts.md) for the current protocol.
+
 **Can the viewer recover a write without knowing what it does?** Yes. Keep the
 original decision separate from the current view. Alice can receive an accepted
 receipt for her edit at r1 while the card already shows Bob’s r2.

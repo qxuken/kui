@@ -7,11 +7,16 @@ use serde_json::Value;
 use std::{thread::sleep, time::Instant};
 
 fn launch(app: &str, dir: &Path) -> (Server, SocketAddr) {
+    with_limit(app, dir, 64)
+}
+
+fn with_limit(app: &str, dir: &Path, limit: usize) -> (Server, SocketAddr) {
     let sample = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../../addons/kit/samples")
         .join(app);
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_kui"));
-    cmd.arg("serve")
+    cmd.env("KUI_RECEIPT_LIMIT", limit.to_string())
+        .arg("serve")
         .arg(sample)
         .args(["--mode", "document", "--listen", "127.0.0.1:0"]);
     let db = dir.join("app.sqlite");
@@ -264,4 +269,131 @@ fn durable_shop_resume_and_restart() {
     let done = p.until("retry");
     assert_eq!(done.root.props["reply"]["receipt"]["id"], 2);
     assert_eq!(count(), (2, 2));
+}
+
+fn receipt_count(dir: &Path) -> i64 {
+    rusqlite::Connection::open(dir.join("app.sqlite"))
+        .unwrap()
+        .query_row("SELECT count(*) FROM operation_receipts", [], |r| r.get(0))
+        .unwrap()
+}
+
+#[test]
+fn durable_chat_pruning_and_rollback() {
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
+    let db = dir.join("app.sqlite");
+    let backup = dir.join("backup");
+    let (host, addr) = with_limit("chat", dir, 1);
+    let mut p = Peer::new(addr);
+    p.send(json!({"Join":{"client":"Alice"}}));
+    let first = p.read();
+    let epoch = &first.root.props["journal"];
+    drop(p);
+    let resume = |addr, pending: Value| {
+        let mut p = Peer::new(addr);
+        let now = Instant::now();
+        p.send(
+            json!({"Resume":{"client":"Alice","epoch":epoch,"pending":pending,
+          "watch":{"kind":"watch","source":"print","op":"watch","since":0,"starts":[1]}}}),
+        );
+        let r = p.read().root.props["reply"].clone();
+        eprintln!(
+            "chat {:?} missing={} unknown={} head={} floor={}",
+            now.elapsed(),
+            r["missing"],
+            r["unknown"],
+            r["head"],
+            r["floor"]
+        );
+        r
+    };
+    let query = |op: &str| json!({"kind":"recover","source":"print","op":op});
+    let write =
+        json!({"kind":"append","source":"print","op":"0.original","values":{"body":"once"}});
+    let one = resume(addr, write.clone());
+    assert_eq!(one["receipt"]["id"], 13);
+    // Sequence 1 is safe until decision 2 itself has been discarded.
+    assert_eq!(resume(addr, query("1.never"))["status"], "unseen");
+    drop(host);
+    std::fs::copy(&db, &backup).unwrap();
+    let (host, addr) = with_limit("chat", dir, 1);
+    let changed = resume(
+        addr,
+        json!({"kind":"set","source":"print","op":"1.vote","id":13,"field":"heart","value":true}),
+    );
+    assert_eq!(changed["floor"], 1);
+    assert_eq!(receipt_count(dir), 1);
+    drop(host);
+    // Increasing the cap cannot recreate lost information.
+    let (host, addr) = with_limit("chat", dir, 64);
+    let expired = resume(addr, query("0.original"));
+    assert_eq!(expired["unknown"], "expired");
+    assert_eq!(expired["catchup"]["changes"][0]["fields"]["body"], "once");
+    assert_eq!(expired["catchup"]["changes"][0]["fields"]["heart"], true);
+    assert_eq!(resume(addr, query("0.never"))["unknown"], "expired");
+    assert_eq!(resume(addr, query("1.never"))["status"], "unseen");
+    assert_eq!(resume(addr, write)["unknown"], "expired");
+    assert_eq!(resume(addr, query("1.vote"))["receipt"], changed["receipt"]);
+    drop(host);
+    std::fs::copy(backup, &db).unwrap();
+    let (_host, addr) = with_limit("chat", dir, 1);
+    assert_eq!(resume(addr, query("1.vote"))["unknown"], "rollback");
+    let held = resume(
+        addr,
+        json!({"kind":"append","source":"print","op":"1.new","values":{"body":"stop"}}),
+    );
+    assert_eq!(held["unknown"], "rollback");
+    assert_eq!(held["head"], 1);
+    assert_eq!(held["catchup"]["counts"]["print"], 13);
+}
+
+#[test]
+fn durable_checkout_expiry_and_rollback() {
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
+    let db = dir.join("app.sqlite");
+    let backup = dir.join("quote");
+    let (host, addr) = with_limit("shop", dir, 0);
+    let mut p = Peer::new(addr);
+    p.send(json!("Attach"));
+    let s = p.until("qty-wake");
+    p.click(&s, "qty-wake", json!({"value":"1"}));
+    let s = p.until("review");
+    p.click(&s, "review", Value::Null);
+    let s = p.until("confirm");
+    assert_eq!(s.root.props["reply"]["status"], "unseen");
+    std::fs::copy(&db, &backup).unwrap();
+    p.click(&s, "confirm", Value::Null);
+    let s = p.until("retry");
+    drop(host);
+    assert_eq!(receipt_count(dir), 0);
+    let (host, addr) = with_limit("shop", dir, 0);
+    let mut p = Peer::new(addr);
+    let now = Instant::now();
+    p.send(json!("Attach"));
+    let rebuilt = p.until("retry");
+    eprintln!("checkout rebuilt {:?}", now.elapsed());
+    assert_eq!(rebuilt.root.props["reply"]["status"], "rebuilt");
+    assert_eq!(
+        rebuilt.root.props["reply"]["receipt"],
+        s.root.props["reply"]["receipt"]
+    );
+    p.click(&rebuilt, "retry", Value::Null);
+    assert_eq!(p.until("retry").root.props["reply"]["receipt"]["id"], 1);
+    drop(host);
+    std::fs::copy(backup, db).unwrap();
+    let (_host, addr) = with_limit("shop", dir, 0);
+    let mut p = Peer::new(addr);
+    let now = Instant::now();
+    p.send(json!("Attach"));
+    loop {
+        let s = p.read();
+        assert!(find(&s.root, "confirm").is_none());
+        assert!(find(&s.root, "check").is_none());
+        if s.root.props["reply"]["unknown"] == "rollback" {
+            break;
+        }
+    }
+    eprintln!("checkout paused {:?}", now.elapsed());
 }

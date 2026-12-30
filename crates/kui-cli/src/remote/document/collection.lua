@@ -107,6 +107,7 @@ local function receive(p, reply)
     end
   end
   local r = reply or p.reply
+  if r.head then d.head,d.rollback=r.head,r.rollback end
   local v = assert(d.views[r.source or p.key], "Unknown reply source")
   if r.clock then
     if d.watch ~= r.op then return end
@@ -126,14 +127,15 @@ local function receive(p, reply)
   end
   if old_count < v.count and v.follow and not v.target then v.target = v.count end
   if r.missing and r.op == d.recover then
-    -- This session retains all outcomes. No record means the original
-    -- request never committed. Retry the same operation ID.
+    -- Only an authoritative negative lookup permits replay of the same ID.
     d.waiting, d.recover = nil, nil
     return
   end
   local head = d.queue[1]
   if head and head.source == v.key and r.op == head.op then
-    if p.shared and not r.receipt then return end
+    if r.rollback then return end
+    if p.shared and not r.receipt and r.unknown~="expired" then return end
+    if r.unknown=="expired" then v.result=r.error end
     if r.receipt and r.receipt.op and r.receipt.op ~= head.op then return end
     if r.receipt then
       local recovered = d.recover == r.op
@@ -195,7 +197,7 @@ local function subscribe(env, p)
 end
 
 local function request(env, p, need)
-  if not connected or d.waiting then return end
+  if not connected or d.waiting or d.rollback then return end
   local function read(v, start)
     return { kind = "page", source = v.key, op = token(), start = start }
   end
@@ -235,6 +237,11 @@ local function assigned(item, field)
   return item.fields[field], false
 end
 
+local function operation_id()
+  local random=(new_operation or token)()
+  return d.head and (d.head.."."..random) or random
+end
+
 local function assign(item, field, desired, base)
   if not item or type(item.fields[field]) ~= type(desired) then return end
   for i = #d.queue, 1, -1 do
@@ -246,7 +253,7 @@ local function assign(item, field, desired, base)
   end
   if assigned(item, field) ~= desired then
     if #d.queue >= 256 then s.hint = "Outbox full" return end
-    table.insert(d.queue, { kind = "set", source = s.key, op = (new_operation or token)(), id = item.id,
+    table.insert(d.queue, { kind = "set", source = s.key, op = operation_id(), id = item.id,
       field = field, value = desired, base = base })
   end
   s.measured[item], s.result = nil, nil
@@ -277,7 +284,7 @@ local function submit()
     if rules.max_bytes and #v > rules.max_bytes then s.hint = "Limit exceeded (" .. rules.max_bytes .. " bytes)" return end
     values[field] = v
   end
-  local op = (new_operation or token)()
+  local op = operation_id()
   table.insert(s.inserts, { origin = op, values = values })
   table.insert(d.queue, { kind = "append", op = op, source = s.key, values = values })
   checkpoint()
@@ -629,6 +636,7 @@ function view(env)
   elseif not status and s.loading then
     status = "Loading…"
   end
+  if d.rollback then status = "Database rollback · Writes paused · Outbox saved" end
   if d.disk_error then status = "Outbox storage unavailable · Keep this window open" end
   return render(document.children.layout[1], {
     state = connected and "online" or "offline", count = number(s.count), queued = #d.queue,

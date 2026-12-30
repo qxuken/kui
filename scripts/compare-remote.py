@@ -1,9 +1,11 @@
 #!/usr/bin/env python3
 """Compare remote Preferences or run --console, --chat, --chat --pair, --shop or --checklist."""
 
+from contextlib import closing
 import os
 from pathlib import Path
 import signal
+import shutil
 import sqlite3
 import subprocess
 import sys
@@ -32,11 +34,30 @@ def listen(start, app, mode, args, address="127.0.0.1:0"):
     raise SystemExit(f"{mode} server exited before listening")
 
 
+def snapshot(ledger, dest):
+    # Take the baseline after the app has opened its journal and before
+    # attaching viewers. Never restore over a user's database.
+    witness = Path(str(ledger)+".witness")
+    for _ in range(100):
+        # Opening another connection during the switch from WAL to DELETE
+        # would keep a shared lock on the old journal.
+        if witness.exists() and witness.stat().st_size and not Path(str(ledger)+"-wal").exists():
+            with closing(sqlite3.connect(ledger)) as db:
+                if db.execute("SELECT 1 FROM sqlite_master WHERE name='receipt_head'").fetchone():
+                    with closing(sqlite3.connect(dest)) as stale:
+                        db.backup(stale)
+                    return
+        time.sleep(.05)
+    raise SystemExit("Timed out waiting for receipt history")
+
+
 def main():
     flags = sys.argv[1:]
     if "--help" in flags or "-h" in flags:
         print(__doc__)
         print("Pass kui connect options to the viewer(s). Preferences defaults:", *DEFAULTS)
+        print("Chat/shop --rollback switches F7 between a stale backup and the current database.")
+        print("Set KUI_RECEIPT_LIMIT to the number of decisions retained. Default 64, zero expires immediately.")
         print("Chat --ledger PATH keeps the journal and viewer outboxes across launches.")
         print("Shop: --cold uses a private empty cache, --basic skips resources and local play, --layout-major 1 simulates a mismatch.")
         print("Shop: --ledger PATH keeps orders across runs. Review offers two host crash points.")
@@ -86,6 +107,9 @@ def main():
             raise SystemExit("--ledger requires a database path")
         ledger = Path(flags[i + 1]).resolve()
         del flags[i:i + 2]
+    rollback = sample in ("--chat", "--shop") and "--rollback" in flags
+    if rollback:
+        flags.remove("--rollback")
     if "--cold" in flags and cold:
         flags.remove("--cold")
     if basic:
@@ -167,6 +191,10 @@ def main():
                     print(f"Shop ledger {ledger}", flush=True)
                 server, addr = listen(start, app, mode, args)
                 servers.append(server)
+                if rollback:
+                    original = ledger
+                    stale = Path(directory) / "stale.sqlite"
+                    snapshot(original, stale)
                 viewer_addr = addr
                 if transport:
                     udp_gate = Path(directory) / "block-udp"
@@ -196,6 +224,8 @@ def main():
                 controls += " F5 toggles prediction in document mode."
             if sample == "--shop":
                 controls += " F6 drops the next receipt. F7 or Ctrl+7 kills and restarts the shop host."
+            if rollback:
+                controls += " In rollback mode F7 toggles stale and current databases."
             if transport:
                 controls += " F8 or Ctrl+8 blocks or restores UDP."
             print(controls, "Close all viewers or press Ctrl+C to stop.", flush=True)
@@ -227,6 +257,20 @@ def main():
                     print(f"[{sample[2:]}] killed pid {server.pid} {point}, {summary}. "
                           f"Restarting on {addr}…", flush=True)
                     time.sleep(2)
+                    if rollback and point == "manually":
+                        if ledger == original:
+                            with closing(sqlite3.connect(stale)) as backup, closing(sqlite3.connect(original)) as live:
+                                stamp = "SELECT stamp FROM receipt_head"
+                                if backup.execute(stamp).fetchone() != live.execute(stamp).fetchone():
+                                    shutil.copyfile(str(original)+".witness", str(stale)+".witness")
+                                    ledger = stale
+                                else:
+                                    print("No decisions since snapshot. Keeping current database.", flush=True)
+                        else:
+                            ledger = original
+                        if sample == "--shop":
+                            args = ["--db", ledger, "--fault", fault]
+                        print(f"Switching to {ledger}", flush=True)
                     children.remove(server)
                     server, _ = listen(start, app, mode, args, addr)
                     servers[0] = server

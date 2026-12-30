@@ -191,6 +191,9 @@ fn propose(mut input: Read) -> Vec<u8> {
     let mut record = Read(input.blob());
     let (action, version) = (input.small(), input.int());
     let candidate: &[u8] = if RESUME { input.take(32) } else { &[] };
+    let mut expired = false;
+    let mut rollback = false;
+    let mut head: &[u8] = &[0; 8];
     let mut operation: &[u8] = &[];
     let mut token: &[u8] = &[0; 16];
     let (mut rev, mut base, mut mine, mut sent, mut conflict, mut author) =
@@ -201,7 +204,8 @@ fn propose(mut input: Read) -> Vec<u8> {
         mine = saved.text().to_owned();
         let submitted = saved.text();
         let flag = saved.byte();
-        conflict = flag == 1;
+        expired = flag == 3;
+        conflict = flag == 1 || expired;
         if flag == 2 {
             sent = Some(submitted)
         }
@@ -211,11 +215,16 @@ fn propose(mut input: Read) -> Vec<u8> {
             if RESUME && sent.is_some() {
                 operation = saved.take(32);
             }
+            if RESUME && !saved.0.is_empty() {
+                head = saved.take(8);
+            }
         }
     }
     let (mut ready, mut pending, mut due) = (false, false, 0.);
     if !session.0.is_empty() {
-        ready = session.byte() != 0;
+        let state = session.byte();
+        rollback = state == 2;
+        ready = state == 1;
         pending = session.byte() != 0;
         due = session.number();
     }
@@ -234,12 +243,13 @@ fn propose(mut input: Read) -> Vec<u8> {
             _ => (),
         }
         conflict = false;
+        expired = false;
         due = now;
     }
     let mut out = Vec::new();
     if event == b'O' {
         out.extend(if RESUME {
-            b"FOLIO/04"
+            b"FOLIO/05"
         } else if EDITS {
             b"FOLIO/02"
         } else {
@@ -254,17 +264,28 @@ fn propose(mut input: Read) -> Vec<u8> {
             if sent.is_some() {
                 out.push(b'?');
                 out.extend(operation);
+                if RESUME {
+                    out.extend(head);
+                }
             } else if rev > 0 && !conflict && mine != base && mine.len() <= 60000 {
                 out.push(b'+');
                 operation = candidate;
                 out.extend(operation);
+                if RESUME {
+                    out.extend(head);
+                }
                 diff(&mut out, &base, &mine);
                 sent = Some(&mine);
                 pending = true;
             }
         }
     }
-    if event == b'D' {
+    if event == b'D' && RESUME && record.0 == b"B" {
+        rollback = true;
+        ready = false;
+        pending = false;
+    } else if event == b'D' {
+        rollback = false;
         let (kind, r) = (record.byte(), record.int());
         // A stale submission gets an ordered rejection with all missing edits.
         if (EDITS || r >= rev) && !(pending && kind == b'S') {
@@ -272,7 +293,8 @@ fn propose(mut input: Read) -> Vec<u8> {
             let writer = record.small();
             let other = if EDITS {
                 assert!(
-                    matches!(kind, b'A' | b'R' | b'S') || (RESUME && matches!(kind, b'K' | b'U'))
+                    matches!(kind, b'A' | b'R' | b'S')
+                        || (RESUME && matches!(kind, b'K' | b'U' | b'E' | b'N'))
                 );
                 let text = match record.byte() {
                     b'=' if kind == b'A' => {
@@ -290,6 +312,9 @@ fn propose(mut input: Read) -> Vec<u8> {
                 if RESUME && kind != b'S' {
                     assert!(sent.is_some() && record.take(32) == operation && record.int() <= r);
                 }
+                if RESUME {
+                    head = record.take(8);
+                }
                 assert!(record.0.is_empty() && text.len() <= 60000);
                 text
             } else {
@@ -301,7 +326,10 @@ fn propose(mut input: Read) -> Vec<u8> {
             if kind == b'K' {
                 base = sent.unwrap().to_owned();
             }
-            if kind == b'U' {
+            if kind == b'E' || expired {
+                expired = true;
+                conflict = true;
+            } else if kind == b'U' {
                 conflict = mine != other;
             } else if kind == b'A'
                 || (!RESUME && sent == Some(&other) && r == rev + 1 && writer == user)
@@ -333,6 +361,9 @@ fn propose(mut input: Read) -> Vec<u8> {
                 out.extend(token);
                 operation = candidate;
                 out.extend(operation);
+                if RESUME {
+                    out.extend(head);
+                }
                 diff(&mut out, &base, &mine);
             } else {
                 blob(&mut out, mine.as_bytes());
@@ -341,7 +372,11 @@ fn propose(mut input: Read) -> Vec<u8> {
             pending = true;
         }
     }
-    let status = if mine.len() > 60000 {
+    let status = if rollback {
+        "Database rollback · Draft held"
+    } else if expired {
+        "Receipt expired · Review"
+    } else if mine.len() > 60000 {
         "Too large to share"
     } else if conflict {
         "Review changes"
@@ -365,7 +400,13 @@ fn propose(mut input: Read) -> Vec<u8> {
         detail.push_str("  /  ");
         detail.push_str(author)
     }
-    let heading = if conflict {
+    if rollback || expired {
+        detail.push_str("  /  ");
+        detail.push_str(status);
+    }
+    let heading = if expired {
+        "Outcome unknown. Compare before sending again.".to_owned()
+    } else if conflict {
         format!("Also edited by {author}  ·  Shared version {rev}")
     } else {
         String::new()
@@ -381,7 +422,13 @@ fn propose(mut input: Read) -> Vec<u8> {
     for s in [base.as_str(), &mine, sent.unwrap_or("")] {
         blob(&mut draft, s.as_bytes())
     }
-    draft.push(if sent.is_some() { 2 } else { conflict as u8 });
+    draft.push(if sent.is_some() {
+        2
+    } else if expired {
+        3
+    } else {
+        conflict as u8
+    });
     small(&mut draft, author);
     if EDITS {
         draft.extend(token);
@@ -389,7 +436,10 @@ fn propose(mut input: Read) -> Vec<u8> {
             draft.extend(operation);
         }
     }
-    let mut state = vec![ready as u8, pending as u8];
+    if RESUME {
+        draft.extend(head);
+    }
+    let mut state = vec![if rollback { 2 } else { ready as u8 }, pending as u8];
     state.extend(due.to_le_bytes());
     let mut reply = wake.to_le_bytes().to_vec();
     for bytes in [&draft, &state, &out] {

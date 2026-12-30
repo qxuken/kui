@@ -166,7 +166,7 @@ local function watch(m, actor, req)
     local changed = {}
     for seq = req.since + 1, m.clock do
       local id = m.history[seq % retention]
-      if wanted[start_of(id)] then changed[id] = true end
+      if id and wanted[start_of(id)] then changed[id] = true end
     end
     local ids = {}
     for id in pairs(changed) do table.insert(ids, id) end
@@ -201,24 +201,49 @@ local function outcome(m, actor, req, replay)
   local ledger = m.receipts[actor] or {}
   m.receipts[actor] = ledger
   local prior = ledger[req.op]
+  local scope = "chat/" .. m.spec.key
+  if journal and not replay then
+    local head,floor,rollback = journal.position()
+    if rollback then return {unknown="rollback"} end
+    local intent,decision = journal.find(scope,actor,req.op)
+    if decision then
+      prior = {intent=kui.json.decode(intent),receipt=kui.json.decode(decision)}
+    else
+      -- An ID is stamped once, before first send. Legacy IDs predate pruning.
+      local issued = tonumber(req.op:match("^(%d+)%.") or "0")
+      if issued < floor or issued > head then
+        return {unknown="expired",error="Receipt expired. Check before resending."}
+      end
+    end
+  end
   local receipt = prior and prior.receipt
   local changed = false
   if prior and req.kind ~= "recover" and not equivalent(prior.intent, req) then
     return {error="Operation ID reused with different input", mismatch=true, receipt=prior.receipt}
   end
   if not receipt then
-    if req.kind == "recover" then return { missing = true } end
+    if req.kind == "recover" then return { missing = true, status="unseen" } end
     local staged = draft(m,actor,req)
     local id, err = write(staged, actor, req)
-    local scope = "chat/" .. m.spec.key
     receipt = replay or { op=req.op, actor=actor, scope=scope, at=os.time(), id=id,
       decision=err and "rejected" or "accepted", error=err, clock=m.clock+(err and 0 or 1),
       revision=id and staged.edits[id] and staged.edits[id].revision or 0 }
     if replay then
       assert(receipt.id == id and receipt.error == err and receipt.clock == m.clock+(err and 0 or 1),
         "journal replay diverged")
-    elseif journal then
-      journal.append(scope,actor,req.op,kui.json.encode(req),kui.json.encode(receipt))
+    end
+    if journal then
+      -- Persist the resulting row separately from the short-lived decision.
+      local row
+      if not err then
+        if staged.posts[id] then staged.posts[id].at = receipt.at end
+        row = kui.json.encode({ source=m.spec.key, id=id, clock=receipt.clock,
+          post=staged.posts[id] or m.posts[id], edit=staged.edits[id],
+          reactions=staged.reactions[id] or m.reactions[id] })
+      end
+      local decision
+      if not replay then decision=kui.json.encode(receipt) end
+      journal.append(scope,actor,req.op,kui.json.encode(req),decision,id,row)
     end
     if not err then
       changed = true
@@ -230,7 +255,7 @@ local function outcome(m, actor, req, replay)
       m.clock = receipt.clock
       m.history[m.clock % retention] = id
     end
-    ledger[req.op] = {intent=req,receipt=receipt}
+    if not journal then ledger[req.op] = {intent=req,receipt=receipt} end
   end
   return {receipt=receipt, changed=changed, error=receipt.error,
     row=receipt.id and message(m,receipt.id,actor)}
@@ -245,6 +270,25 @@ restore = function(m)
       local req = kui.json.decode(event.intent)
       assert(req.op == event.op)
       outcome(assert(m.rooms[source]),event.actor,req,kui.json.decode(event.receipt))
+    end
+  end
+  journal.events = nil
+  for _,room in pairs(m.rooms) do room.history={} end
+  for _,data in ipairs(journal.start()) do
+    local row=kui.json.decode(data)
+    local room=assert(m.rooms[row.source])
+    local id=row.id
+    room.posts[id],room.edits[id],room.reactions[id]=row.post,row.edit,row.reactions
+    room.count,room.clock=math.max(room.count,id),math.max(room.clock,row.clock)
+    -- Only the last change per row matters when refreshing a page.
+    local index=row.clock % retention
+    if not room.history[index] or room.history[index].clock<row.clock then
+      room.history[index]={clock=row.clock,id=id}
+    end
+  end
+  for _,room in pairs(m.rooms) do
+    for index,entry in pairs(room.history) do
+      room.history[index]=entry.clock>room.clock-retention and entry.id or nil
     end
   end
 end
@@ -266,6 +310,9 @@ function collection_exchange(actor, req)
     else r = { error = "Unknown page" } end
   else
     r = outcome(m, actor, req)
+  end
+  if journal then
+    r.head,r.floor,r.rollback=journal.position()
   end
   r.op, r.source, r.client, r.count, r.counts = req.op, key, actor, model.rooms.studio.count, {}
   for k, room in pairs(model.rooms) do r.counts[k] = room.count end

@@ -27,19 +27,38 @@ pub(super) fn install(lua: &Lua, kui: &Table) -> mlua::Result<()> {
     ops.set("insert", insert)?;
     ops.set("lookup", statements.next().unwrap())?;
 
-    // The synchronous collection handler cannot yield to kui.sqlite. This
-    // opt-in journal is its entire state, replayed in commit order at startup.
-    // The launcher owns the path. No path or SQL supplied by the peer.
+    let limit = std::env::var("KUI_RECEIPT_LIMIT")
+        .map(|v| v.parse::<u32>().map_err(Error::external))
+        .unwrap_or(Ok(64))?;
+    let window = include_str!("receipt_window.sql").replace("@LIMIT@", &limit.to_string());
+    ops.set("window", window.as_str())?;
+
     if let Some(path) = std::env::var_os("KUI_DEMO_JOURNAL") {
-        let db = Connection::open(path).map_err(Error::external)?;
+        let db = Connection::open(&path).map_err(Error::external)?;
+        let mut witness = path;
+        witness.push(".witness");
+        db.execute(
+            "ATTACH DATABASE ?1 AS witness",
+            [std::path::PathBuf::from(witness).to_string_lossy()],
+        )
+        .map_err(Error::external)?;
         db.execute_batch(schema).map_err(Error::external)?;
-        db.execute_batch("CREATE TABLE IF NOT EXISTS journal_epoch(id TEXT PRIMARY KEY);
-            INSERT INTO journal_epoch SELECT lower(hex(randomblob(16))) WHERE NOT EXISTS (SELECT 1 FROM journal_epoch);").map_err(Error::external)?;
+        db.execute_batch("PRAGMA main.journal_mode=DELETE; PRAGMA witness.journal_mode=DELETE;
+            CREATE TABLE IF NOT EXISTS journal_epoch(id TEXT PRIMARY KEY);
+            INSERT INTO journal_epoch SELECT lower(hex(randomblob(16))) WHERE NOT EXISTS (SELECT 1 FROM journal_epoch);
+            CREATE TABLE IF NOT EXISTS collection_rows (
+              scope TEXT, item INTEGER, data TEXT NOT NULL, PRIMARY KEY(scope,item)
+            );").map_err(Error::external)?;
         let epoch: String = db
             .query_row("SELECT id FROM journal_epoch", [], |r| r.get(0))
             .map_err(Error::external)?;
         ops.set("epoch", epoch)?;
-        let events = lua.create_table()?;
+        // An older journal used the receipt table itself as its event log.
+        // Let the Lua adapter materialize it before enabling bounded retention.
+        let legacy = lua.create_table()?;
+        if !db
+            .table_exists(None, "receipt_head")
+            .map_err(Error::external)?
         {
             let mut stmt = db
                 .prepare(
@@ -52,24 +71,95 @@ pub(super) fn install(lua: &Lua, kui: &Table) -> mlua::Result<()> {
                 for key in ["scope", "actor", "op", "intent", "receipt"] {
                     event.set(key, row.get::<_, String>(key).map_err(Error::external)?)?;
                 }
-                events.push(event)?;
+                legacy.push(event)?;
             }
         }
-        ops.set("events", events)?;
-        type Event = (String, String, String, String, String);
+        ops.set("events", legacy)?;
+        let db = std::rc::Rc::new(db);
+        let init = db.clone();
+        ops.set(
+            "start",
+            lua.create_function(move |lua, ()| {
+                init.execute_batch(&window).map_err(Error::external)?;
+                let rows = lua.create_table()?;
+                let mut stmt = init
+                    .prepare("SELECT data FROM collection_rows")
+                    .map_err(Error::external)?;
+                for data in stmt
+                    .query_map([], |r| r.get::<_, String>(0))
+                    .map_err(Error::external)?
+                {
+                    rows.push(data.map_err(Error::external)?)?;
+                }
+                Ok(rows)
+            })?,
+        )?;
+        let reader = db.clone();
+        ops.set(
+            "position",
+            lua.create_function(move |_, ()| {
+                reader
+                    .query_row("SELECT head,floor,rollback FROM receipt_window", [], |r| {
+                        Ok((
+                            r.get::<_, i64>(0)?,
+                            r.get::<_, i64>(1)?,
+                            r.get::<_, bool>(2)?,
+                        ))
+                    })
+                    .map_err(Error::external)
+            })?,
+        )?;
+        let reader = db.clone();
+        let lookup = SQL.split(';').nth(2).unwrap();
+        ops.set(
+            "find",
+            lua.create_function(move |_, (scope, actor, op): (String, String, String)| {
+                use rusqlite::OptionalExtension;
+                reader
+                    .query_row(
+                        lookup,
+                        named_params! {":scope":scope,":actor":actor,":op":op},
+                        |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
+                    )
+                    .optional()
+                    .map(|v| v.unzip())
+                    .map_err(Error::external)
+            })?,
+        )?;
+        type Event = (
+            String,
+            String,
+            String,
+            String,
+            Option<String>,
+            Option<u32>,
+            Option<String>,
+        );
         ops.set(
             "append",
-            lua.create_function(move |_, (scope, actor, op, intent, receipt): Event| {
-                db.execute(
-                    insert,
-                    named_params! {
-                        ":scope": scope, ":actor": actor, ":op": op,
-                        ":intent": intent, ":receipt": receipt
-                    },
-                )
-                .map_err(Error::external)?;
-                Ok(())
-            })?,
+            lua.create_function(
+                move |_, (scope, actor, op, intent, receipt, item, row): Event| {
+                    let tx = db.unchecked_transaction().map_err(Error::external)?;
+                    if let Some(receipt) = receipt {
+                        tx.execute(
+                            insert,
+                            named_params! {
+                              ":scope": scope, ":actor": actor, ":op": op,
+                              ":intent": intent, ":receipt": receipt
+                            },
+                        )
+                        .map_err(Error::external)?;
+                    }
+                    if let Some(data) = row {
+                        tx.execute(
+                            "INSERT OR REPLACE INTO collection_rows VALUES(?,?,?)",
+                            rusqlite::params![scope, item, data],
+                        )
+                        .map_err(Error::external)?;
+                    }
+                    tx.commit().map_err(Error::external)
+                },
+            )?,
         )?;
     }
     kui.set("operations", ops)

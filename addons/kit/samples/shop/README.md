@@ -1,5 +1,7 @@
 # Port Roast
 
+The [bounded receipt demo](../../../../docs/remote-receipts.md) retains 64 decisions by default. Use `KUI_RECEIPT_LIMIT=0` for immediate expiry and `--rollback` to toggle a stale database with Ctrl+7. Keep the ledger’s `.witness` file with the live service.
+
 Can a shop change its visual identity and pricing rules without changing the
 native viewer? This prototype takes [Terminal Shop's](https://www.terminal.shop/)
 idea of buying coffee through a command and tries it with Kui. All names,

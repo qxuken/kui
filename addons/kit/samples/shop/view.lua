@@ -123,6 +123,7 @@ local function checkout(m, q)
   local note = "Demo only. Nothing will be charged or shipped."
   if done then
     note = (m.duplicate and "Retry matched the original receipt." or
+      m.rebuilt and "Receipt expired. Verified from the order." or
       m.recovered and "Receipt recovered after restart." or "Order saved.") ..
       "   ·   " .. m.saved .. " saved in total   ·   " .. m.placed .. " UTC"
   elseif m.recovered then
@@ -158,6 +159,9 @@ return function(m, lots, q)
     page = checkout(m, q)
   elseif m.busy then
     page = title(m.busy, 26)
+  elseif m.phase == "rollback" then
+    page = column { gap = 14, title("Order status unknown", 30),
+      t("Database rollback detected. Checkout is paused. Verify the order before retrying.", 16) }
   elseif m.phase == "unavailable" then
     page = column { gap = 14, title("Order status unknown", 30),
       t("Could not read the ledger. Check again before placing an order.", 16), button("Check again", "check") }

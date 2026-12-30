@@ -6,6 +6,7 @@ import contextlib
 import hashlib
 import json
 import sqlite3
+import shutil
 import os
 from pathlib import Path
 import ssl
@@ -95,6 +96,7 @@ class Notebook:
         self.clients = {}
         self.trace = None
         self.drop_resume_ack = 0
+        self.fault = None
         data = json.loads(path.read_text()) if path.exists() else (
             1, "Studio", "Morning light at the inlet\nTwo boats by the pier\nWind from the south")
         self.rev, self.author, self.body = data[:3]
@@ -154,8 +156,15 @@ class Notebook:
             hello = await record(reader)
             if self.trace and len(hello) >= 9:
                 self.trace(hello[9:9+hello[8]].decode(), True, hello)
+            proposal = len(hello) >= 30 and hello.startswith(b"FOLIO/05") and hello[29+hello[8]:30+hello[8]] == b"+"
+            if proposal and self.fault == "unseen":
+                self.fault = None
+                print("Cut before delivery", flush=True)
+                return
             revision = self.rev
             user, kind, cursor = self.resume(hello)
+            if kind == b"cut":
+                return
             print(user, "connected at revision", self.rev, flush=True)
             if self.drop_resume_ack and self.rev != revision:
                 self.drop_resume_ack -= 1
@@ -263,20 +272,42 @@ class EditNotebook(Notebook):
 
 
 class ResumeNotebook(EditNotebook):
-    """FOLIO/04. Receipts survive independently of the small replay window."""
+    """FOLIO/05. Receipts survive independently of the small replay window."""
 
-    def __init__(self, path):
+    def __init__(self, path, limit=None):
         Notebook.__init__(self, path)
         self.db = sqlite3.connect(path.with_suffix(".sqlite"))
         sql = (ROOT / "crates/kui-cli/src/modules/operations.sql").read_text()
         schema, self.insert, self.lookup, _ = sql.split(";")
         self.db.execute(schema)
+        self.db.execute("ATTACH DATABASE ? AS witness", (str(path.with_suffix(".sqlite.witness")),))
+        for name in ("main","witness"):
+            if self.db.execute(f"PRAGMA {name}.journal_mode=DELETE").fetchone()[0] != "delete":
+                raise RuntimeError("receipt database needs a rollback journal")
+        modules = ROOT / "crates/kui-cli/src/modules"
+        if limit is None:
+            limit = int(os.environ.get("KUI_RECEIPT_LIMIT", "64"))
+        if not 0 <= limit <= 2**32 - 1:
+            raise ValueError("invalid receipt limit")
+        self.db.executescript((modules / "receipt_window.sql").read_text().replace("@LIMIT@", str(limit)))
+        self.head, self.floor, self.rollback = self.position()
         self.db.execute("CREATE TABLE IF NOT EXISTS notebook (slot INTEGER PRIMARY KEY, state TEXT NOT NULL)")
         row = self.db.execute("SELECT state FROM notebook WHERE slot=1").fetchone()
         if row:
             self.rev, self.author, self.body, self.token, self.history = json.loads(row[0])
         else:
             self.persist([self.rev, self.author, self.body, self.token, self.history])
+
+    def position(self):
+        return self.db.execute("SELECT head,floor,rollback FROM receipt_window").fetchone()
+
+    def publish(self, writer, kind, rev, token):
+        if self.rollback:
+            if self.trace:
+                self.trace(self.clients[writer], False, b"B")
+            writer.write(struct.pack("<Ic", 1, b"B"))
+            return
+        super().publish(writer, kind + struct.pack("<Q", self.head), rev, token)
 
     def persist(self, updated, receipt=None):
         with self.db:
@@ -286,10 +317,15 @@ class ResumeNotebook(EditNotebook):
 
     def resolve(self, actor, cursor, data, *, reconnect):
         rev, token = cursor
-        op, payload = data[:32], data[32:]
+        if self.rollback:
+            return b"B"
+        op, payload = data[:32], data[40:]
+        issued, = struct.unpack_from("<Q", data, 32)
         if len(op) != 32 or any(c not in b"0123456789abcdef" for c in op):
             raise ValueError("invalid operation ID")
-        key = dict(scope="folio/note", actor=actor, op=op.decode())
+        # Old checkpoints have no issue point. Treat them as issued at zero.
+        identity = f"{issued}.{op.decode()}" if issued else op.decode()
+        key = dict(scope="folio/note", actor=actor, op=identity)
         prior = self.db.execute(self.lookup, key).fetchone()
         intent = hashlib.sha256(struct.pack("<I16s", *cursor) + payload).hexdigest() if payload else ""
         if prior:
@@ -298,6 +334,9 @@ class ResumeNotebook(EditNotebook):
             if payload and prior[0] and intent != prior[0]:
                 kind = b"U"
             return kind + op + struct.pack("<I", receipt["revision"])
+
+        if not self.floor <= issued <= self.head:
+            return b"E" + op + struct.pack("<I", self.rev)
 
         # The absence check and decision are serialized on this event loop.
         # Fence an unseen query with a terminal rejection so a late original
@@ -324,12 +363,13 @@ class ResumeNotebook(EditNotebook):
         else:
             with self.db:
                 self.db.execute(self.insert, entry)
-            kind = b"R"
+            kind = b"R" if payload else b"N"
+        self.head, self.floor, self.rollback = self.position()
         return kind + op + struct.pack("<I", revision)
 
     def write(self, user, change):
         kind, rev, token = struct.unpack_from("<cI16s", change)
-        if kind != b"W" or len(change) <= 53:
+        if kind != b"W" or len(change) <= 61:
             raise ValueError("bad write")
         return self.resolve(user, (rev, token), change[21:], reconnect=False), (rev, token)
 
@@ -349,21 +389,41 @@ class ResumeNotebook(EditNotebook):
         return result
 
     def resume(self, hello):
-        if hello[:8] != b"FOLIO/04" or len(hello) < 30 or not hello[8]:
+        if hello[:8] != b"FOLIO/05" or len(hello) < 30 or not hello[8]:
             raise ValueError("bad hello")
         stop = 9 + hello[8]
         user = hello[9:stop].decode()
         rev, token = struct.unpack_from("<I16s", hello, stop)
         extra = hello[stop+20:]
         cursor = rev, token
+        if self.rollback:
+            return user, b"B", cursor
         if not extra:
             return user, b"S", cursor
 
-        if not ((extra[:1] == b"?" and len(extra) == 33) or
-                (extra[:1] == b"+" and len(extra) > 33)):
+        if not ((extra[:1] == b"?" and len(extra) == 41) or
+                (extra[:1] == b"+" and len(extra) > 41)):
             raise ValueError("bad intent")
         parent = self.rev, bytes.fromhex(self.token)
+        restore = self.fault == "rollback" and extra[:1] == b"+"
+        if restore:
+            # Only switch the simulation to disposable copies. The live,
+            # committed database and its matching witness remain untouched.
+            stale = self.scratch / "stale.json"
+            with contextlib.closing(sqlite3.connect(stale.with_suffix(".sqlite"))) as snapshot:
+                self.db.backup(snapshot)
         kind = self.resolve(user, cursor, extra[1:], reconnect=True)
+        if restore and self.rev != parent[0]:
+            shutil.copyfile(self.path.with_suffix(".sqlite.witness"), stale.with_suffix(".sqlite.witness"))
+            self.db.close()
+            clients, trace = self.clients, self.trace
+            self.__init__(stale)
+            self.clients, self.trace = clients, trace
+            assert self.rollback
+            for peer in list(clients):
+                peer.close()
+            print("Switched to pre-commit backup, witness mismatched", flush=True)
+            return user, b"cut", cursor
         if self.rev != parent[0]:
             for peer in list(self.clients):
                 if not peer.is_closing():
@@ -378,6 +438,7 @@ async def launch(args, folder):
     backend = ResumeNotebook if resume else EditNotebook if incremental else Notebook
     book = backend(args.state / "shared.json")
     book.drop_resume_ack = int(args.drop_resume_ack)
+    book.fault, book.scratch = args.fault, folder
     context, root = local_tls(folder)
     service = await asyncio.start_server(book.session, "127.0.0.1", 0, ssl=context)
     address = "127.0.0.1:%d" % service.sockets[0].getsockname()[1]
@@ -437,6 +498,7 @@ async def launch(args, folder):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--fault", choices=["rollback","unseen"], help="on first reconnect proposal, restore a stale snapshot or cut before delivery")
     parser.add_argument("--drop-resume-ack", action="store_true", help="cut once after committing a reconnect edit, before replying")
     parser.add_argument("--cursor-only", action="store_true", help="compare FOLIO/02 reconnect before sending edits")
     parser.add_argument("--full-sync", action="store_true", help="compare the original whole-note protocol")
@@ -447,15 +509,15 @@ if __name__ == "__main__":
     parser.add_argument("--only", choices=["standalone", "embedded"])
     parser.add_argument("--runtime", default="mixed", choices=["mixed", "swap", "lua", "wasm"])
     args = parser.parse_args()
-    if args.drop_resume_ack and (args.abi != 3 or args.full_sync or args.cursor_only):
-        parser.error("--drop-resume-ack requires the FOLIO/04 demo")
+    if (args.drop_resume_ack or args.fault) and (args.abi != 3 or args.full_sync or args.cursor_only):
+        parser.error("--drop-resume-ack requires the FOLIO/05 demo")
     if args.abi == 2 and args.codec != "msgpack":
         parser.error("--codec only applies to ABI 3")
     args.retained = args.abi == 3 and args.codec == "msgpack" and not args.stateless
     if not args.state:
         args.state = TARGET / ("folio-workers" if args.abi == 2 else
                                "folio-documents" if args.full_sync else
-                               "folio-incremental" if args.cursor_only else "folio-operations")
+                               "folio-incremental" if args.cursor_only else "folio-bounded")
     print("ABI", args.abi, args.codec if args.abi == 3 else "legacy", "retained" if args.retained else "stateless", flush=True)
     subprocess.run(["cargo", "build", "--locked", "--release", "-p", "kui-cli", "--features", "surface-wasm"],
                    cwd=ROOT, check=True)

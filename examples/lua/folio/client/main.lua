@@ -2,9 +2,9 @@
 local pack,unpack=string.pack,string.unpack
 local rev,base,mine,sent,conflict,user=0,"","",nil,false
 local ready,pending,author,due=false,false,"",0
-local token,operation,candidate
+local token,operation,candidate,head,expired,rollback
 local function init(data,name)
-  operation=""
+  operation,head,expired,rollback="",string.rep("\0",8),false,false
   token=string.rep("\0",16)
   user=name
   rev,base,mine,sent,conflict,author=0,"","",nil,false,""
@@ -12,12 +12,14 @@ local function init(data,name)
     local flag,pos
     rev,base,mine,sent,flag,author,pos=unpack("<I4s4s4s4Bs1",data)
     if incremental_sync then token=unpack("c16",data,pos) end
-    conflict=flag==1
-    if flag<2 then sent=nil elseif resume_sync then operation=unpack("c32",data,pos+16) end
+    expired=flag==3
+    conflict=flag==1 or expired
+    if flag~=2 then sent=nil elseif resume_sync then operation=unpack("c32",data,pos+16) end
+    if resume_sync and #data==pos+15+#operation+8 then head=data:sub(-8) end
   end
 end
 local function draft()
-  return pack("<I4s4s4s4Bs1",rev,base,mine,sent or "",sent and 2 or conflict and 1 or 0,author)..(incremental_sync and token or "")..(sent and operation or "")
+  return pack("<I4s4s4s4Bs1",rev,base,mine,sent or "",sent and 2 or expired and 3 or conflict and 1 or 0,author)..(incremental_sync and token or "")..(sent and operation or "")..(resume_sync and head or "")
 end
 
 -- The app owns this protocol. Offsets count UTF-8 bytes, starting at zero.
@@ -65,8 +67,9 @@ end
 
 local function replay(record)
   local kind,r,id,writer,mode,pos=unpack("<c1I4c16s1c1",record)
-  assert(kind=="A" or kind=="R" or kind=="S" or (resume_sync and (kind=="K" or kind=="U")))
+  assert(kind=="A" or kind=="R" or kind=="S" or (resume_sync and (kind=="K" or kind=="U" or kind=="E" or kind=="N")))
   if pending and kind=="S" then return end
+  if resume_sync then head,record=record:sub(-8),record:sub(1,-9) end
   if resume_sync and kind~="S" then
     local op,revision=unpack("<c32I4",record,#record-35)
     assert(sent and op==operation and revision<=r)
@@ -141,7 +144,9 @@ local function receive(record)
   -- K proves the submitted text was integrated, possibly after rebasing.
   -- Only changes since submission remain local. U needs explicit review.
   if kind=="K" then base=assert(sent) end
-  if kind=="U" then
+  if kind=="E" or expired then
+    expired,conflict=true,true
+  elseif kind=="U" then
     conflict=mine~=other
   elseif kind=="A" or (not resume_sync and sent and other==sent and nextrev==rev+1 and writer==user) then
     -- Commit may have succeeded before a cut. Preserve typing since submission.
@@ -160,7 +165,7 @@ local function flush(now,send)
     if now<due then return false,due end
     local record
     if resume_sync then operation=candidate end
-    if incremental_sync then record=pack("<c1I4c16","W",rev,token)..operation..diff(base,mine)
+    if incremental_sync then record=pack("<c1I4c16","W",rev,token)..operation..(resume_sync and head or "")..diff(base,mine)
     else record=pack("<c1I4s4","W",rev,mine) end
     if send(record) then sent,pending=mine,true return true end
     return false,now+.25
@@ -172,7 +177,7 @@ local function update(m,now)
     if m.note=="use" then mine=base
     elseif m.note=="both" then mine=base.."\n\n"..mine
     elseif m.note~="keep" then return end
-    conflict,due=false,now
+    conflict,due,expired=false,now,false
   end
 end
 
@@ -187,7 +192,7 @@ return function(bytes)
   if #session>0 then
     local r,p
     r,p,due=unpack("<BBd",session)
-    ready,pending=r==1,p==1
+    ready,pending,rollback=r==1,p==1,r==2
   end
   if flags&2==0 or event=="O" then ready,pending=false,false end
   if flags&4~=0 then update({note="edit",change={text=value}},now) end
@@ -195,27 +200,31 @@ return function(bytes)
   local out=""
   if event=="O" then
     if resume_sync then
-      out="FOLIO/04"..pack("<s1I4c16",user,rev,token)
+      out="FOLIO/05"..pack("<s1I4c16",user,rev,token)
       if sent then
-        out=out.."?"..operation -- Ask about the in-flight write before sending newer text.
+        out=out.."?"..operation..head -- Ask about the in-flight write before sending newer text.
       elseif rev>0 and not conflict and mine~=base and #mine<=60000 then
         operation=candidate
-        out=out.."+"..operation..diff(base,mine)
+        out=out.."+"..operation..(resume_sync and head or "")..diff(base,mine)
         sent,pending=mine,true
       end
     elseif incremental_sync then out="FOLIO/02"..pack("<s1I4c16",user,rev,token)
     else out="FOLIO/01"..pack("s1",user) end
-  elseif event=="D" then receive(record) end
+  elseif event=="D" then
+    rollback=resume_sync and record=="B"
+    if rollback then ready,pending=false,false else receive(record) end
+  end
   local _,wake=flush(now,function(b) out=b return true end)
-  local status=#mine>60000 and "Too large to share" or conflict and "Review changes" or
+  local status=rollback and "Database rollback · Draft held" or expired and "Receipt expired · Review" or #mine>60000 and "Too large to share" or conflict and "Review changes" or
     flags&1==0 and "Private draft" or not ready and "Waiting to reconnect" or
     pending and "Sending…" or mine~=base and "Pending changes" or "In sync"
   local n=0
   for _ in mine:gmatch("%S+") do n=n+1 end
   local detail=("%d words   ·   v%d%s"):format(n,rev,author~="" and ("  /  "..author) or "")
-  local heading=conflict and ("Also edited by "..author.."  ·  Shared version "..rev) or ""
+  if rollback or expired then detail=detail.."  /  "..status end
+  local heading=expired and "Outcome unknown. Compare before sending again." or conflict and ("Also edited by "..author.."  ·  Shared version "..rev) or ""
   local function field(key,v) return pack("<s1s4",key,v) end
-  return pack("<ds4s4s4I4",wake or 0,draft(),pack("<BBd",ready and 1 or 0,pending and 1 or 0,due),out,rev)
+  return pack("<ds4s4s4I4",wake or 0,draft(),pack("<BBd",rollback and 2 or ready and 1 or 0,pending and 1 or 0,due),out,rev)
     ..field("value",mine)..field("status",status)..field("detail",detail)
     ..field("conflict",heading)..field("shared",conflict and (base=="" and "(empty)" or base) or "")
 end

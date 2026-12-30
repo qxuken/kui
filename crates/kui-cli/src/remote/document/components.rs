@@ -385,12 +385,27 @@ pub(super) fn bench(path: &std::path::Path) -> Result<i32, String> {
             click(&mut d, &mut page, "cut")?;
             let begin = Instant::now();
             let expected = format!("α{value}界");
+            let hold = std::env::var("KUI_BENCH_HOLD").ok();
             loop {
                 wait(&mut d, &mut page, 4, Duration::from_millis(10))?;
                 let (rev, _) = sync_probe
                     .call::<(u32, u32)>(())
                     .map_err(|e| e.to_string())?;
-                if rev == 4
+                if let Some(marker) = &hold {
+                    let (text, _, _, _, busy, detail, saved) = read()?;
+                    if !busy && saved && detail.contains(marker) {
+                        if text != local || d.core.edit_text(edit).as_ref() != Some(&local) {
+                            return Err("uncertain edit replaced the local draft".into());
+                        }
+                        offline_ms = Some(begin.elapsed().as_secs_f64() * 1000.);
+                        // Include another debounce interval to catch accidental replay.
+                        wait(&mut d, &mut page, 4, Duration::from_millis(500))?;
+                        if read()?.0 != local {
+                            return Err("draft changed while awaiting review".into());
+                        }
+                        break;
+                    }
+                } else if rev == 4
                     && read()?.0 == expected
                     && d.core.edit_text(edit).as_ref() == Some(&expected)
                 {

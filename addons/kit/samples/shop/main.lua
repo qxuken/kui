@@ -70,10 +70,16 @@ function update(msg)
     m.busy, m.phase = nil, "unavailable"
   elseif msg.kind == "loaded" then
     local s = msg.state
+    if s.rollback then
+      m.busy,m.phase,m.reply=nil,"rollback",{unknown="rollback"}
+      return
+    end
+    m.rebuilt=s.rebuilt
     m.busy, m.error, m.quote, m.receipt = nil, nil, s.quote, s.receipt
     m.saved, m.placed, m.duplicate = s.saved, s.placed, s.duplicate
     m.recovered = msg.source == "restore"
     m.reply = s.quote and {op=s.quote.op, receipt=s.decision,
+      status=s.rebuilt and "rebuilt" or s.decision and "retained" or "unseen",
       changed=s.decision ~= nil and not s.duplicate and not m.recovered} or nil
     m.phase = s.receipt and "receipt" or s.quote and "review" or "cart"
     if s.quote then m.cart = s.quote.cart end

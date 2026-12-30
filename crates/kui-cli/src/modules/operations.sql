@@ -12,7 +12,7 @@ CREATE TABLE IF NOT EXISTS operation_receipts (
     CHECK(coalesce(json_extract(receipt, '$.decision'), '') IN ('accepted','rejected')),
     UNIQUE(scope, actor, op)
 );
-INSERT INTO operation_receipts(scope, actor, op, intent, receipt)
-VALUES (:scope, :actor, :op, :intent, :receipt);
+INSERT INTO operation_receipts(seq,scope, actor, op, intent, receipt)
+VALUES ((SELECT head+1 FROM receipt_head),:scope, :actor, :op, :intent, :receipt);
 SELECT intent, receipt FROM operation_receipts
 WHERE scope = :scope AND actor = :actor AND op = :op;

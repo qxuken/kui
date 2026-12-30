@@ -1,5 +1,7 @@
 # Nightshift · chat prototype
 
+The [bounded receipt demo](../../../../docs/remote-receipts.md) retains 64 decisions by default. Use `KUI_RECEIPT_LIMIT=0` for immediate expiry and `--rollback` to toggle a stale database with Ctrl+7. Keep the ledger’s `.witness` file with the live service.
+
 ## Two writers on one server
 
 From the repository root, launch two release viewers with independent links.
