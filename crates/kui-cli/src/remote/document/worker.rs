@@ -70,6 +70,13 @@ impl Worker {
                             timer.send(Watch::Running).map_err(invalid)?;
                             input.write_all(&packet(&bytes, limit)?)?;
                             let reply = read_packet(&mut output, FRAME)?;
+                            if limit == SEMANTIC && reply == super::reducer::retained::FAULT {
+                                eprintln!("kui worker: injecting crash before edit reply");
+                                timer.send(Watch::Stop).map_err(invalid)?;
+                                // Keep the pipe open until the supervisor has killed the child.
+                                let _ = read_packet(&mut output, FRAME);
+                                break;
+                            }
                             timer.send(Watch::Idle).map_err(invalid)?;
                             outputs
                                 .try_send((reply, start.elapsed().as_secs_f64() * 1000.))
@@ -84,6 +91,10 @@ impl Worker {
                         eprintln!("kui worker: pipe closed ({e})");
                     }
                     let _ = timer.send(Watch::Stop);
+                    drop(outputs);
+                    if let Some(w) = wake {
+                        w.wake();
+                    }
                 });
                 let mut active = false;
                 loop {

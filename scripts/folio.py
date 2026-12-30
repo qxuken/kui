@@ -147,6 +147,9 @@ async def launch(args, folder):
                 print(user, placement, runtime, pack, flush=True)
                 env = {**os.environ, "KUI_DOCUMENT_CODEC": args.codec, "KUI_DEMO_CA": str(root), "KUI_WINDOW_AT": pos, "KUI_DEMO_USER": user,
                        "KUI_DEMO_SERVICE": address, "KUI_DEMO_DRAFTS": str(args.state / user)}
+                env.pop("KUI_FOLIO_RETAIN", None)
+                if args.retained:
+                    env["KUI_FOLIO_RETAIN"] = "1"
                 cmd = [CLI, "surface", pack]
                 if placement == "embedded":
                     host = await asyncio.create_subprocess_exec(
@@ -183,6 +186,7 @@ async def launch(args, folder):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--stateless", action="store_true", help="send full checkpoints and text as in the first ABI 3 experiment")
     parser.add_argument("--abi", type=int, choices=[2, 3], default=3)
     parser.add_argument("--codec", choices=["msgpack","compact","protobuf","minimal"], default="msgpack")
     parser.add_argument("--state", type=Path)
@@ -191,9 +195,10 @@ if __name__ == "__main__":
     args = parser.parse_args()
     if args.abi == 2 and args.codec != "msgpack":
         parser.error("--codec only applies to ABI 3")
+    args.retained = args.abi == 3 and args.codec == "msgpack" and not args.stateless
     if not args.state:
         args.state = TARGET / ("folio-workers" if args.abi == 2 else "folio-documents")
-    print("ABI", args.abi, args.codec if args.abi == 3 else "legacy", flush=True)
+    print("ABI", args.abi, args.codec if args.abi == 3 else "legacy", "retained" if args.retained else "stateless", flush=True)
     subprocess.run(["cargo", "build", "--locked", "--release", "-p", "kui-cli", "--features", "surface-wasm"],
                    cwd=ROOT, check=True)
     try:

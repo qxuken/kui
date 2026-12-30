@@ -1,6 +1,7 @@
 //! Prototype ABI 3 for a pure reducer packaged with a declarative Node tree.
 //! The adapter lives in the child. Only the broker can commit its effects.
 mod codec;
+pub(super) mod retained;
 use super::{
     Request, Snapshot, invalid, packed, patch::Body, surface::Source, unpack, viewer::Mount,
 };
@@ -10,8 +11,13 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{cell::RefCell, collections::BTreeMap, io, rc::Rc};
 
+fn stateless(mode: &u8) -> bool {
+    *mode == 0
+}
 #[derive(Serialize, Deserialize)]
 struct Turn {
+    #[serde(default, skip_serializing_if = "stateless")]
+    retain: u8,
     codec: u8,
     seq: u64,
     base: u64,
@@ -58,11 +64,12 @@ struct Template {
 }
 pub(super) struct Adapter {
     template: Template,
+    state: Option<retained::WorkerState>,
     last: Option<(u64, Node)>,
     seq: u64,
     codec: u8,
 }
-fn take<'a>(bytes: &mut &'a [u8], n: usize) -> io::Result<&'a [u8]> {
+pub(super) fn take<'a>(bytes: &mut &'a [u8], n: usize) -> io::Result<&'a [u8]> {
     let (a, b) = bytes
         .split_at_checked(n)
         .ok_or_else(|| invalid("short reducer result"))?;
@@ -72,7 +79,7 @@ fn take<'a>(bytes: &mut &'a [u8], n: usize) -> io::Result<&'a [u8]> {
 fn number(bytes: &mut &[u8]) -> io::Result<u32> {
     Ok(u32::from_le_bytes(take(bytes, 4)?.try_into().unwrap()))
 }
-fn blob<'a>(bytes: &mut &'a [u8], limit: usize) -> io::Result<&'a [u8]> {
+pub(super) fn blob<'a>(bytes: &mut &'a [u8], limit: usize) -> io::Result<&'a [u8]> {
     let n = number(bytes)? as usize;
     if n > limit {
         return Err(invalid("effect budget exceeded"));
@@ -101,6 +108,7 @@ fn bind(node: &mut Node, fields: &BTreeMap<&str, &str>) -> io::Result<()> {
 impl Adapter {
     pub fn new(pack: &Source) -> io::Result<Self> {
         Ok(Self {
+            state: None,
             template: serde_json::from_slice(&pack.member("document.json", 32 << 10)?)
                 .map_err(invalid)?,
             last: None,
@@ -111,12 +119,22 @@ impl Adapter {
     // Both reducers retain their small, language-independent tick interface.
     // This translation never enters the viewer or its Lua environment.
     pub fn input(&mut self, data: &[u8]) -> io::Result<Vec<u8>> {
-        let t: Turn = unpack(
+        let mut t: Turn = unpack(
             data.strip_prefix(super::PACKED)
                 .ok_or_else(|| invalid("unknown turn version"))?,
         )?;
         if t.seq <= self.seq || t.user.len() > 255 {
             return Err(invalid("invalid reducer turn"));
+        }
+        if t.retain != 0 {
+            if t.codec != 0 || t.retain > 2 {
+                return Err(invalid("retained turns need MessagePack"));
+            }
+            self.state
+                .get_or_insert_default()
+                .prepare(&mut t, self.template.editor)?;
+        } else if self.state.is_some() {
+            return Err(invalid("retained mode switched"));
         }
         self.codec = t.codec;
         self.seq = t.seq;
@@ -187,6 +205,9 @@ impl Adapter {
         let mut root = self.template.root.clone();
         bind(&mut root, &fields)?;
         let id = self.seq;
+        if let Some(state) = &mut self.state {
+            return state.propose(id, root, effects);
+        }
         let body = Body::next(
             self.last.as_ref().map(|(_, n)| n),
             &root,
@@ -209,10 +230,11 @@ impl Adapter {
 #[derive(Default)]
 struct Stream {
     seq: u64,
+    base: u64,
     accepted: Option<Snapshot>,
     proposed: Option<Snapshot>,
 }
-pub(super) fn install(lua: &Lua, host: &Table, source: &Source) -> mlua::Result<()> {
+pub(super) fn install(lua: &Lua, host: &Table, source: &Source, retain: bool) -> mlua::Result<()> {
     let codec = match std::env::var("KUI_DOCUMENT_CODEC").as_deref() {
         Ok("protobuf") => 1,
         Ok("minimal") => 2,
@@ -220,10 +242,27 @@ pub(super) fn install(lua: &Lua, host: &Table, source: &Source) -> mlua::Result<
         Ok("msgpack") | Err(_) => 0,
         _ => return Err(mlua::Error::runtime("unknown document codec")),
     };
+    if retain && codec != 0 {
+        return Err(mlua::Error::runtime("retained mode needs MessagePack"));
+    }
     let template: Template = serde_json::from_slice(&source.member("document.json", 32 << 10)?)
         .map_err(mlua::Error::external)?;
     let editor = template.editor;
     let stream = Rc::new(RefCell::new(Stream::default()));
+    if retain {
+        let reset = stream.clone();
+        host.set(
+            "reset_base",
+            lua.create_function(move |_, ()| {
+                // A grant change can supersede the initial recovery turn. The
+                // next action still has to start with a seed in that case.
+                let mut state = reset.borrow_mut();
+                state.accepted = None;
+                state.proposed = None;
+                Ok(())
+            })?,
+        )?;
+    }
     let turn = stream.clone();
     type Input = (
         String,
@@ -236,16 +275,28 @@ pub(super) fn install(lua: &Lua, host: &Table, source: &Source) -> mlua::Result<
         LuaString,
         Option<u32>,
         u32,
+        bool,
     );
     let make_turn = lua.create_function(move |lua, input: Input| {
-        let (event, time, flags, user, draft, session, text, record, action, version) = input;
+        let (event, time, flags, user, draft, session, text, record, action, version, fault) =
+            input;
         let mut s = turn.borrow_mut();
         s.seq += 1;
         let seq = s.seq;
+        let warm = retain && s.accepted.is_some();
+        s.base = if retain && !warm {
+            0
+        } else {
+            s.accepted.as_ref().map_or(0, |v| v.id)
+        };
         let request = if let Some(text) = text {
             Some(Request::Invoke {
                 id: editor,
-                data: serde_json::json!({"text":text}),
+                data: if warm {
+                    retained::edit(&s.accepted.as_ref().unwrap().root, &text)?
+                } else {
+                    serde_json::json!({"text":text})
+                },
                 seq,
                 stamp: 0,
             })
@@ -264,14 +315,23 @@ pub(super) fn install(lua: &Lua, host: &Table, source: &Source) -> mlua::Result<
         let bytes = packed(&Turn {
             codec,
             seq,
-            base: s.accepted.as_ref().map_or(0, |v| v.id),
+            base: s.base,
+            retain: if retain { 1 + u8::from(fault) } else { 0 },
             request,
             event: event.as_bytes()[0],
             time,
             flags,
             user,
-            draft: draft.as_bytes().to_vec(),
-            session: session.as_bytes().to_vec(),
+            draft: if warm {
+                Vec::new()
+            } else {
+                draft.as_bytes().to_vec()
+            },
+            session: if warm {
+                Vec::new()
+            } else {
+                session.as_bytes().to_vec()
+            },
             record: record.as_bytes().to_vec(),
             version,
         })?;
@@ -281,30 +341,44 @@ pub(super) fn install(lua: &Lua, host: &Table, source: &Source) -> mlua::Result<
     let receive = stream.clone();
     host.set(
         "receive",
-        lua.create_function(move |lua, bytes: LuaString| {
-            let mut s = receive.borrow_mut();
-            let Reply { view, effects } = codec::decode(&bytes.as_bytes(), codec)?;
-            if view.id != s.seq
-                || view.ack != s.seq
-                || effects.save.len() > 262144
-                || effects.session.len() > 32768
-                || effects.send.len() > 65536
-                || !effects.wake.is_finite()
-            {
-                return Err(mlua::Error::runtime("invalid effect batch"));
-            }
-            let proposal = view.expand(s.accepted.clone())?;
-            let root = Mount::default().node(lua, &proposal.root, true)?;
-            s.proposed = Some(proposal);
-            Ok((
-                root,
-                effects.wake,
-                lua.create_string(effects.save)?,
-                lua.create_string(effects.session)?,
-                lua.create_string(effects.send)?,
-                effects.version,
-            ))
-        })?,
+        lua.create_function(
+            move |lua, (bytes, draft, edited): (LuaString, LuaString, Option<LuaString>)| {
+                let mut s = receive.borrow_mut();
+                let mut old = s.accepted.clone();
+                let Reply { view, effects } = if retain {
+                    let text = edited.as_ref().map(|v| v.to_str()).transpose()?;
+                    retained::receive(
+                        &bytes.as_bytes(),
+                        s.base,
+                        &draft.as_bytes(),
+                        &mut old,
+                        text.as_deref(),
+                    )?
+                } else {
+                    codec::decode(&bytes.as_bytes(), codec)?
+                };
+                if view.id != s.seq
+                    || view.ack != s.seq
+                    || effects.save.len() > 262144
+                    || effects.session.len() > 32768
+                    || effects.send.len() > 65536
+                    || !effects.wake.is_finite()
+                {
+                    return Err(mlua::Error::runtime("invalid effect batch"));
+                }
+                let proposal = view.expand(old)?;
+                let root = Mount::default().node(lua, &proposal.root, true)?;
+                s.proposed = Some(proposal);
+                Ok((
+                    root,
+                    effects.wake,
+                    lua.create_string(effects.save)?,
+                    lua.create_string(effects.session)?,
+                    lua.create_string(effects.send)?,
+                    effects.version,
+                ))
+            },
+        )?,
     )?;
     host.set(
         "commit",

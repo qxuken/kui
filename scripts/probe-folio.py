@@ -4,6 +4,7 @@
 """Replay identical app events through both production-shaped child pipes."""
 from contextlib import ExitStack
 import struct
+import json
 import subprocess
 import sys
 
@@ -51,6 +52,38 @@ def walk(node):
             yield from walk(child)
 
 
+def patch_bytes(base, changes):
+    for c in reversed(changes):
+        base = base[:c["at"]] + c["data"] + base[c["end"]:]
+    return base
+
+
+def pending(data):
+    if data.startswith(b"KED2") and data[4] == 1:
+        n, = struct.unpack_from("<I", data, 5)
+        return data[13+n:].decode()
+    if not data.startswith(b"KED3"):
+        return None
+    import msgpack
+    data, value, ready, seq = data[4:], b"", False, 0
+    while len(data) >= 4:
+        n, = struct.unpack_from("<I", data)
+        if len(data) < n + 4:
+            break
+        assert data[4:8] == b"KMB1"
+        entry = msgpack.unpackb(data[8:4+n])
+        assert entry["base"] == seq
+        value = patch_bytes(value, entry["text"])
+        ready = entry["pending"]
+        data = data[4+n:]
+        seq += 1
+    return value.decode() if ready else None
+
+
+retained = "--retained" in sys.argv
+document = retained or "--document" in sys.argv
+
+
 def replay(children, documents):
     draft = session = b""
     turns = 0
@@ -77,13 +110,25 @@ def replay(children, documents):
             turn = dict(codec=0, seq=turns, base=turns-1, request=req, event=event[0],
                         time=float(turns), flags=flags, user="Alice", draft=draft, session=session,
                         record=record, version=version)
+            if retained:
+                turn.update(retain=1, draft=b"", session=b"")
+                if value is not None:
+                    edit = next(n for n in walk(root) if n["kind"] == "Edit")["props"]
+                    req["Invoke"]["data"] = dict(start=0, end=len(edit["value"].encode()), insert=value.decode())
+                    edit["value"] = value.decode()
             for child in documents:
                 child.stdin.write(blob(b"KMB1" + msgpack.packb(turn)))
                 child.stdin.flush()
             left, right = map(response, documents)
             assert left == right and left[:4] == b"KMB1"
             reply = msgpack.unpackb(left[4:])
-            view, effects = reply["view"], reply["effects"]
+            view = reply.pop("view")
+            if retained:
+                assert reply.pop("base") == turns-1
+                effects = reply
+                effects["save"] = patch_bytes(draft, effects.pop("changes"))
+            else:
+                effects = reply["effects"]
             assert view["id"] == view["ack"] == turns
             if root is None:
                 root = view["root"]
@@ -108,8 +153,11 @@ def replay(children, documents):
             offset += n
             fields[key] = read()
         if documents:
-            assert effects == dict(save=draft,session=session,send=out,wake=struct.unpack_from("<d",a)[0],
-                                   version=struct.unpack_from("<I",a,20+len(draft)+len(session)+len(out))[0])
+            expected = dict(save=draft, send=out, wake=struct.unpack_from("<d",a)[0],
+                            version=struct.unpack_from("<I",a,20+len(draft)+len(session)+len(out))[0])
+            if not retained:
+                expected["session"] = session
+            assert effects == expected, turns
             props = [n.get("props",{}).get("value") for n in walk(root)]
             for key, data in fields.items():
                 if data or key == "value":
@@ -150,7 +198,7 @@ def replay(children, documents):
 if __name__ == "__main__":
     with ExitStack() as stack:
         workers, documents = [], []
-        for abi in ([2,3] if "--document" in sys.argv else [2]):
+        for abi in ([2,3] if document else [2]):
             for runtime in ["lua", "wasm"]:
                 child = stack.enter_context(subprocess.Popen(
                     [folio.CLI, "__surface-worker"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, env={}))
@@ -169,6 +217,8 @@ def recovery(runtime, abi):
     with tempfile.TemporaryDirectory() as folder:
         cmd = [folio.CLI, "__surface-bench", folio.package(runtime,abi)]
         env = {**os.environ, "KUI_DEMO_DRAFTS": folder}
+        if retained:
+            env["KUI_FOLIO_RETAIN"] = "1"
         with subprocess.Popen(cmd, stderr=subprocess.PIPE, env={**env, "KUI_BENCH_SLOW": "1"}) as child:
             while True:
                 line = child.stderr.readline()
@@ -179,20 +229,38 @@ def recovery(runtime, abi):
             end = time.monotonic() + 1.5
             while time.monotonic() < end:
                 files = [p for p in Path(folder).iterdir() if not p.name.startswith(".")]
-                if files and files[0].read_bytes()[:5] == b"KED2\x01":
+                if files and pending(files[0].read_bytes()):
                     child.kill()  # only this test's headless viewer
                     break
                 time.sleep(.003)
             else:
                 raise RuntimeError("no pending draft saved")
         data = files[0].read_bytes()
-        assert data[:5] == b"KED2\x01"
-        n, = struct.unpack_from("<I", data, 5)
-        text = data[13+n:].decode()
+        text = pending(data)
+        if retained:
+            # Simulate a torn append after a complete pending edit.
+            with files[0].open("ab") as f:
+                f.write(blob(b"KMB1incomplete")[:-4])
         assert text.startswith("Folio draft") and len(text) > 64 * len("Folio draft with native input.\n")
         subprocess.run(cmd, check=True, env={**env, "KUI_BENCH_RESTORE": text})
 
 
 if __name__ == "__main__":
     for name in ["lua", "wasm"]:
-        recovery(name,3 if "--document" in sys.argv else 2)
+        recovery(name,3 if document else 2)
+        if retained:
+            import tempfile
+            import os
+            with tempfile.TemporaryDirectory() as folder:
+                run = subprocess.run([folio.CLI,"__surface-bench",folio.package(name,3)],
+                    env={**os.environ,"KUI_FOLIO_RETAIN":"1","KUI_BENCH_CRASH":"1","KUI_DEMO_DRAFTS":folder},
+                    check=True,capture_output=True,text=True,timeout=15)
+                stats=json.loads(run.stdout.splitlines()[-1])
+                assert stats["restarts"]==1 and stats["bytes"]==2107
+                assert "injecting crash" in run.stderr and run.stderr.count("started pid")==2
+                expected = "Folio draft with native input.\n"*64 + "".join("ab écd界 "[i % 8] for i in range(90))
+                subprocess.run([folio.CLI,"__surface-bench",folio.package(name,3)], check=True,
+                               env={**os.environ,"KUI_FOLIO_RETAIN":"1","KUI_DEMO_DRAFTS":folder,
+                                    "KUI_BENCH_RESTORE":expected})
+                print(name, "worker restarted once, 90 edits intact,", stats["bytes"], "bytes, first accepted frame",
+                      round(stats["recovery_ms"],1), "ms")

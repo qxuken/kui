@@ -1,5 +1,7 @@
 # Folio on the document ABI
 
+The launcher now defaults to [retained workers](remote-folio-retained.md). Pass `--stateless` to reproduce this earlier experiment.
+
 **Can a Lua reducer and a Rust Wasm reducer use the same native UI, draft storage and sync grant?** Yes for this editor. One child-side adapter produces the same document types as [Preferences](remote-unified.md). Both runtimes use the same viewer broker to authorize and commit effects. The app still owns its collaboration protocol and merge policy.
 
 ## Try the pair

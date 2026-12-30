@@ -21,6 +21,8 @@ pub(super) fn install(
 ) -> mlua::Result<()> {
     let g = lua.globals();
     let host = lua.create_table()?;
+    let retained = runtime.ends_with("-reducer") && std::env::var_os("KUI_FOLIO_RETAIN").is_some();
+    host.set("retained", retained)?;
     // Route viewer controls separately from action names chosen by the pack.
     let mut tag = [0u8; 16];
     ring::rand::SecureRandom::fill(&ring::rand::SystemRandom::new(), &mut tag)
@@ -126,7 +128,12 @@ pub(super) fn install(
     {
         let path = PathBuf::from(root).join(digest);
         std::fs::create_dir_all(path.parent().unwrap())?;
+        let mut journal = super::checkpoint::Journal::default();
         match std::fs::read(&path) {
+            Ok(data) if data.starts_with(b"KED3") => {
+                journal = super::checkpoint::Journal::open(&data)?;
+                host.set("initial", lua.create_string(journal.recovery())?)?;
+            }
             Ok(data) => host.set("initial", lua.create_string(data)?)?,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
             Err(e) => return Err(e.into()),
@@ -140,6 +147,12 @@ pub(super) fn install(
         // can be superseded, while a reported save always names an exact version.
         let finished = Arc::new(AtomicI64::new(0));
         let done = finished.clone();
+        let writes = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let written = writes.clone();
+        host.set(
+            "written",
+            lua.create_function(move |_, ()| Ok(writes.load(Ordering::Relaxed)))?,
+        )?;
         // Take ownership before I/O. The latest pending edit supersedes its predecessor.
         type Save = (i64, Vec<u8>, Option<kui_native::Waker>);
         let latest = Arc::new(std::sync::Mutex::new(None::<Save>));
@@ -150,14 +163,20 @@ pub(super) fn install(
                 let Some((id, data, wake)) = reader.lock().unwrap().take() else {
                     continue;
                 };
-                let save = || -> std::io::Result<()> {
+                let mut save = || -> std::io::Result<usize> {
+                    if retained {
+                        return journal.write(&path, &data);
+                    }
                     let mut f = tempfile::NamedTempFile::new_in(path.parent().unwrap())?;
                     f.write_all(&data)?;
                     f.persist(&path)?;
-                    Ok(())
+                    Ok(data.len())
                 };
                 let status = match save() {
-                    Ok(()) => id,
+                    Ok(n) => {
+                        written.fetch_add(n as u64, Ordering::Relaxed);
+                        id
+                    }
                     Err(e) => {
                         eprintln!("kui draft: {e}");
                         -id
@@ -197,7 +216,7 @@ pub(super) fn install(
         "Wasm"
     };
     if runtime.ends_with("-reducer") {
-        super::reducer::install(lua, &host, source)?;
+        super::reducer::install(lua, &host, source, retained)?;
         host.set("runtime", format!("{label} · IR"))?;
     } else {
         let template: serde_json::Value =
@@ -298,9 +317,17 @@ pub(super) fn bench(path: &std::path::Path) -> Result<i32, String> {
     let mut expected = "Folio draft with native input.\n".repeat(64);
     d.commit(&mut page, &expected);
     settle(&mut d, &mut page)?;
+    let crash = std::env::var_os("KUI_BENCH_CRASH").is_some();
+    let mut recovery_ms = None;
+    if crash {
+        let kill = d.key_of("arm").ok_or("missing crash button")?;
+        d.click_key(&mut page, kill);
+        d.frame(&mut page);
+        d.focus(&mut page, key);
+    }
     let mut last = read()?.1;
     let before = last;
-    let (up0, down0) = traffic.call::<(usize, usize)>(()).unwrap();
+    let (up0, down0, disk0, _) = traffic.call::<(usize, usize, usize, usize)>(()).unwrap();
     let mut input = Vec::new();
     let mut frames = Vec::new();
     let mut ipc = Vec::new();
@@ -331,6 +358,9 @@ pub(super) fn bench(path: &std::path::Path) -> Result<i32, String> {
             return Err(format!("viewer binding mismatch at {i}"));
         }
         if n > last {
+            if crash && recovery_ms.is_none() {
+                recovery_ms = Some(end.duration_since(begin).as_secs_f64() * 1000.);
+            }
             ipc.push(ms);
             last = n;
         }
@@ -345,10 +375,10 @@ pub(super) fn bench(path: &std::path::Path) -> Result<i32, String> {
     {
         return Err(format!("worker mismatch {detail}"));
     }
-    let (up, down) = traffic.call::<(usize, usize)>(()).unwrap();
+    let (up, down, disk, restarts) = traffic.call::<(usize, usize, usize, usize)>(()).unwrap();
     println!(
         "{}",
-        serde_json::json!({"up":up-up0,"down":down-down0,"slow":slow,"startup":startup,"input":summary(input),"frame":summary(frames),"ipc":summary(ipc),"edits":90,"accepted":n-before,"discarded":stale,"bytes":text.len(),"detail":detail})
+        serde_json::json!({"recovery_ms":recovery_ms,"written":disk-disk0,"restarts":restarts,"up":up-up0,"down":down-down0,"slow":slow,"startup":startup,"input":summary(input),"frame":summary(frames),"ipc":summary(ipc),"edits":90,"accepted":n-before,"discarded":stale,"bytes":text.len(),"detail":detail})
     );
     Ok(0)
 }

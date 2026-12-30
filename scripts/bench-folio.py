@@ -25,6 +25,9 @@ def usage(process):
 def trial(runtime, pack, slow, codec):
     with tempfile.TemporaryDirectory() as drafts:
         env = {**os.environ, "KUI_DEMO_DRAFTS": drafts, "KUI_DOCUMENT_CODEC": codec}
+        env.pop("KUI_FOLIO_RETAIN", None)
+        if codec == "retained":
+            env.update(KUI_DOCUMENT_CODEC="msgpack", KUI_FOLIO_RETAIN="1")
         env.pop("KUI_DEMO_SERVICE", None)
         env.pop("KUI_BENCH_SLOW", None)
         if slow:
@@ -60,16 +63,17 @@ def trial(runtime, pack, slow, codec):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("repeats", type=int, nargs="?", default=3)
+    parser.add_argument("--retained", action="store_true", help="compare stateless and retained ABI 3 with MessagePack")
     parser.add_argument("--compare", action="store_true", help="Include all ABI 3 reply codecs")
     parser.add_argument("--pace", choices=["both","normal","slow"], default="both")
     args = parser.parse_args()
     packs = {(name, abi): folio.package(name, abi) for name in ["lua","wasm"]
-             for abi in ([2, 3] if args.compare else [2])}
+             for abi in ([3] if args.retained else [2, 3] if args.compare else [2])}
     for slow in [False, True]:
         if args.pace != "both" and slow != (args.pace == "slow"):
             continue
         cases = [(name, abi, codec) for (name, abi) in packs
-                 for codec in (["legacy"] if abi == 2 else
+                 for codec in (["msgpack", "retained"] if args.retained else ["legacy"] if abi == 2 else
                                ["msgpack"] if slow else ["msgpack","compact","protobuf","minimal"])]
         for i in range(args.repeats):
             for name, abi, codec in (reversed(cases) if i % 2 else cases):

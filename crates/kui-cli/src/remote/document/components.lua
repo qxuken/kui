@@ -1,4 +1,4 @@
--- Local semantic ABI 2. The pack supplies a data-only template. The worker
+-- Local semantic controls for ABI 2 and the document worker. The worker
 -- proposes bindings, a checkpoint and effects. Native input stays in this VM.
 local host=...
 local pack,unpack=string.pack,string.unpack
@@ -10,16 +10,17 @@ local saved,save_id=host.initial~=nil,nil
 local serial,event,record,action,action_version=1,"I","","",0
 local edited,deadline=nil,0
 local duration,accepted,stale=0,0,0
+local armed,restarts,retrying=false,0,false
 -- Save the checkpoint and latest unsent value together, even while offline.
 if checkpoint:sub(1,4)=="KED2" then
   local has,value
   has,checkpoint,value=unpack("<Bs4s4",checkpoint,5)
   if has==1 then edited=value end
 end
-local function persist(draft,overlay)
+local function persist(draft,overlay,confirmed)
   saved,save_id=false,nil
   if host.save and #(overlay or "")<=131072 then
-    save_id=host.save("KED2"..pack("<Bs4s4",overlay and 1 or 0,draft,overlay or ""))
+    save_id=host.save("KED2"..pack("<Bs4s4",overlay and 1 or 0,draft,overlay or (host.retained and confirmed) or ""))
   end
 end
 
@@ -30,7 +31,7 @@ local function close()
   serial,event,record,session=serial+1,"C","",""
 end
 local sent_bytes,received_bytes=0,0
-function traffic_probe() return sent_bytes,received_bytes end
+function traffic_probe() return sent_bytes,received_bytes,host.written and host.written() or 0,restarts end
 
 -- The document has already passed the common Mount checks. Keep references
 -- to local state so keystrokes and resizes do not wait for a new snapshot.
@@ -57,7 +58,7 @@ local function legacy(data)
   return values,wake,draft,state,out,rev
 end
 local function apply(data,ms)
-  local view,wake,draft,state,out,rev=(host.receive or legacy)(data)
+  local view,wake,draft,state,out,rev=(host.receive or legacy)(data,checkpoint,edited)
   local values,r=view,nil
   if host.receive then
     r={}
@@ -68,7 +69,7 @@ local function apply(data,ms)
   if #out>0 and not (allowed and connected and host.send(out)) then
     close() retry=now+1 return
   end
-  if checkpoint~=draft or edited then persist(draft,nil) end
+  if checkpoint~=draft or edited then persist(draft,nil,values.value) end
   if host.receive then
     host.commit()
     document,refs=view,r
@@ -76,10 +77,14 @@ local function apply(data,ms)
   fields,version,checkpoint,session,deadline=values,rev,draft,state,wake
   event,record,action,edited=nil,"","",nil
   duration,accepted=ms,accepted+1
+  retrying=false
 end
 local function step(env)
   now=env.now
-  if not proc then proc=host.worker() end
+  if not proc then
+    if host.reset_base then host.reset_base() end
+    proc=host.worker()
+  end
 
   if pending then
     local data,ms=proc:poll()
@@ -111,7 +116,8 @@ local function step(env)
   local bytes
   if host.turn then
     bytes=host.turn(event or "T",now,flags,host.user,checkpoint,session,
-                    edited,record,tonumber(action),action_version)
+                    edited,record,tonumber(action),action_version,armed and edited~=nil)
+    if edited then armed=false end
   else
     bytes=pack("<c1dBs1s4s4s4s4s1I4",event or "T",now,flags,host.user,checkpoint,session,
                edited or "",record,action,action_version)
@@ -135,8 +141,9 @@ function on_event(m)
     retry=0
     close()
   elseif m.host=="profile" then profile=host.profile(true)
+  elseif m.host=="arm" then armed=not armed
   elseif m.host=="slow" then slow=not slow
-  elseif m.host=="restart" then failure=nil event="I"
+  elseif m.host=="restart" then failure=nil retrying=false event="I"
   elseif m.change then
     serial,edited,action=serial+1,m.change.text,""
     persist(checkpoint,edited)
@@ -193,13 +200,21 @@ local function surface(env,p)
     local ok,err=pcall(step,env)
     if not ok then
       if proc then proc:stop() end
-      failure,proc,pending,allowed=true,nil,nil,false
+      proc,pending=nil,nil
       close()
+      if host.retained and not retrying then
+        -- Rebuild the same installed pack from the accepted checkpoint.
+        -- A dead connection loses its session. The grant belongs to this viewer.
+        restarts,retrying,event=restarts+1,true,"I"
+        env.request_frame_at(now+.001)
+      else
+        failure,allowed=true,false
+      end
       print("component worker: "..tostring(err))
     end
   end
   local offline=now<cut
-  local state=failure and "Worker stopped" or not allowed and "Sync off" or offline and ("Offline  ·  %ds"):format(math.ceil(cut-now))
+  local state=failure and "Worker stopped" or retrying and "Restoring…" or not allowed and "Sync off" or offline and ("Offline  ·  %ds"):format(math.ceil(cut-now))
     or connected and "Connected" or "Reconnecting"
   local h=math.max(135,math.min(470,env.viewport_h-(p.standalone and 285 or 365)))
   local body
@@ -231,11 +246,12 @@ local function surface(env,p)
     row{width="grow",gap=8,pad={x=14,y=9},bg="#203946",cross_align="center",
       text(host.endpoint and ("TLS  ·  "..host.endpoint) or "No service configured",
         {size=12,color="#dbe8eb"}), row{width="grow"},
+      host.retained and button(armed and "Crash armed" or restarts>0 and ("Kill on edit · "..restarts) or "Kill on edit","arm",armed and "#9e382f" or nil) or nil,
       button(profile,"profile"),
       allowed and button(offline and "Reconnect" or "Cut 12s","cut") or row{}},
     body}
 end
 function semantic_probe()
-  return edited or fields.value or "",accepted,duration,stale,pending~=nil or edited~=nil,fields.detail or "",saved
+  return edited or fields.value or "",accepted,duration,stale,pending~=nil or edited~=nil or retrying,fields.detail or "",saved
 end
 components={surface=surface}
