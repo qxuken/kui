@@ -118,6 +118,12 @@ calls. Prefer explicit steps when other parts of the app must inspect,
 jump to or restore a step. Keep the API experimental while we learn
 whether other extensions need additional ways to wait.
 
+Before promoting a helper, look for a second workflow that can reuse
+it unchanged. Check whether both workflows are easier to follow.
+Include routing and cleanup when estimating the cost of maintaining
+the library. When comparing the two controllers, count only the code
+an extension author writes.
+
 ## A routing fix independent of coroutines
 
 The launcher reached its owner, but the first answer arrived with a
@@ -194,10 +200,23 @@ one specific opportunity to advance.
 
 Keep the registry in the extension's interpreter, scoped to one
 extension list. Two windows can use the same key. Several namespaces
-can share an interpreter. Read the [envelope](../0047-an-event-arrives-as-the-message-its-handler-declared.md)
-from the receiving placement because payload fields can shadow it.
-`at.from` can name a child that raised an event. It cannot identify the
-owner. A replacement can happen while its provider is building a parent.
+can share an interpreter.
+
+In a custom Lua handler `on_event(ev, at)`, read the
+[envelope](../0047-an-event-arrives-as-the-message-its-handler-declared.md)
+from `at`. A message can supply its own `ev.window`, for example.
+For a placed component, `at.window`, `at.instance` and `at.component`
+identify the receiver. When a child emits an event, `at.from` names
+the emitting extension's namespace.
+
+To make Escape and the Cancel button answer the same wait, create
+one message with `local cancel = reply("cancel")`. For `kit/dialog`,
+set `on_dismiss = cancel` and pass `on_press = cancel` to the Kit
+button, as [Kit's dialog helper](../../../addons/kit/host/lua/kit/ask.lua)
+does. For a plain Lua modal, set `modal = cancel` on the container
+and `on_click = cancel` on the button.
+
+A replacement can happen while its provider is building a parent.
 The router retires the old instance through a reentrant handle before
 drawing its replacement. This includes a different component at the same
 key during a bounded layout retry. Use distinct keys for alternatives.
