@@ -129,7 +129,14 @@ pub(super) fn install(
         let path = PathBuf::from(root).join(digest);
         std::fs::create_dir_all(path.parent().unwrap())?;
         let mut journal = super::checkpoint::Journal::default();
-        match std::fs::read(&path) {
+        let mut store = super::shared::Store::open(&path)?;
+        let initial = match &mut store {
+            Some(db) => db
+                .read()?
+                .ok_or_else(|| std::io::Error::from(std::io::ErrorKind::NotFound)),
+            None => std::fs::read(&path),
+        };
+        match initial {
             Ok(data) if data.starts_with(b"KED3") => {
                 journal = super::checkpoint::Journal::open(&data)?;
                 host.set("initial", lua.create_string(journal.recovery())?)?;
@@ -164,6 +171,9 @@ pub(super) fn install(
                     continue;
                 };
                 let mut save = || -> std::io::Result<usize> {
+                    if let Some(db) = &mut store {
+                        return db.save(&data);
+                    }
                     if retained {
                         return journal.write(&path, &data);
                     }
@@ -336,6 +346,43 @@ pub(super) fn bench(path: &std::path::Path) -> Result<i32, String> {
         let cold = wait(&mut d, &mut page, 1, Duration::ZERO)?;
         let edit = d.key_of("surface-editor").ok_or("missing edit")?;
         let initial = read()?.0;
+        if role == "witness-reader" {
+            let gate = PathBuf::from(std::env::var_os("KUI_BENCH_GATE").unwrap());
+            click(&mut d, &mut page, "cut")?;
+            wait(&mut d, &mut page, 1, Duration::from_millis(150))?;
+            d.focus(&mut page, edit);
+            d.text(&mut page, "?");
+            wait(&mut d, &mut page, 1, Duration::from_millis(500))?;
+            let local = read()?.0;
+            if !local.contains('?') || local.contains('!') {
+                return Err("bad offline draft".into());
+            }
+            std::fs::write(gate.join("draft"), &local).map_err(|e| e.to_string())?;
+            let begin = Instant::now();
+            while !gate.join("resume").exists() {
+                wait(&mut d, &mut page, 1, Duration::from_millis(20))?;
+                if begin.elapsed() > Duration::from_secs(30) {
+                    return Err("Alice timed out".into());
+                }
+            }
+            click(&mut d, &mut page, "cut")?;
+            let elapsed = wait(&mut d, &mut page, 2, Duration::ZERO)?;
+            wait(&mut d, &mut page, 2, Duration::from_millis(500))?;
+            let (text, _, _, _, busy, detail, saved) = read()?;
+            if busy
+                || !saved
+                || text != local
+                || !detail.contains("Client saw")
+                || d.core.edit_text(edit).as_ref() != Some(&local)
+            {
+                return Err(format!("expected saved, paused draft, got {detail}"));
+            }
+            println!(
+                "{}",
+                serde_json::json!({"app":"folio","cold_ms":cold,"blocked_ms":elapsed,"draft":true})
+            );
+            return Ok(0);
+        }
         if role == "writer" {
             wait(&mut d, &mut page, 1, Duration::from_millis(600))?;
             d.focus(&mut page, edit);

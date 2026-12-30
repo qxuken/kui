@@ -6,6 +6,9 @@ without its witness. This experiment restores a consistent pair. The two
 server files agree. A returning viewer can still know that the service
 once got further, or that it is now on a different branch.
 
+See the [shared observation follow-up](remote-shared-witness.md) for offline Alice,
+Bob’s reconnect checks and the SQLite versus weekend-db storage comparison.
+
 ## Try the three release apps
 
 Run these commands in separate terminals. The simulators use disposable

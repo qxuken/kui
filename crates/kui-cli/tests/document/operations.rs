@@ -423,25 +423,30 @@ fn copy_pair(from: &Path, to: &Path) {
 }
 
 fn observed(addr: SocketAddr, point: &Value, join: Value) -> Snapshot {
+    observed_points(addr, std::slice::from_ref(point), join)
+}
+
+fn observed_points(addr: SocketAddr, points: &[Value], join: Value) -> Snapshot {
     let mut p = Peer::new(addr);
     let start = Instant::now();
-    let witness = json!({"Witness":point});
-    // Schedule both records at the same instant, as in the interactive viewer.
+    // The viewer queues all evidence and the intent in one flight.
     let mut profile = Profile::default();
     profile.adjust(3);
     profile.adjust(3);
     profile.latency = 350;
-    let first = p.up.due(
-        start,
-        4 + serde_json::to_vec(&witness).unwrap().len(),
-        profile,
-    );
-    let second =
-        p.up.due(start, 4 + serde_json::to_vec(&join).unwrap().len(), profile);
-    sleep(first - start);
-    send(&mut p.socket, witness);
-    sleep(second.saturating_duration_since(Instant::now()));
-    send(&mut p.socket, join);
+    for frame in points
+        .iter()
+        .map(|point| json!({"Witness":point}))
+        .chain([join])
+    {
+        let due = p.up.due(
+            start,
+            4 + serde_json::to_vec(&frame).unwrap().len(),
+            profile,
+        );
+        sleep(due.saturating_duration_since(Instant::now()));
+        send(&mut p.socket, frame);
+    }
     let s = p.read();
     eprintln!(
         "client witness {:?} {:?}",
@@ -517,3 +522,6 @@ fn client_witness_shop_blocks_restored_quote() {
     assert_eq!(blocked.root.props["witness_error"], "rollback");
     assert_eq!(receipt_count(stale.path()), 0);
 }
+
+#[path = "sharing.rs"]
+mod sharing;

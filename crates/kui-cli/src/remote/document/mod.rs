@@ -8,6 +8,7 @@ mod presentation;
 mod reducer;
 mod resources;
 mod service;
+mod shared;
 mod surface;
 mod viewer;
 mod witness;

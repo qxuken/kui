@@ -1,6 +1,6 @@
 //! Client-held observations for the loopback document prototype.
-//! A peer can stop its own resume. Its claim never disables another peer.
-use super::invalid;
+//! With sharing enabled, trusted viewers volunteer the same checks on each other’s observations.
+use super::{invalid, shared};
 use rusqlite::{Connection, OpenFlags};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -12,6 +12,27 @@ use std::{
 pub(super) struct Point {
     position: i64,
     stamp: String,
+}
+
+impl Point {
+    pub fn decode(raw: &[u8]) -> io::Result<Self> {
+        if raw.len() != 24 {
+            return Err(invalid("invalid observation"));
+        }
+        let position = i64::from_le_bytes(raw[..8].try_into().unwrap());
+        if position <= 0 {
+            return Err(invalid("invalid position"));
+        }
+        let stamp = format!("{:032x}", u128::from_be_bytes(raw[8..].try_into().unwrap()));
+        Ok(Self { position, stamp })
+    }
+    fn encode(&self) -> io::Result<shared::Observation> {
+        let mut raw = [0; 24];
+        raw[..8].copy_from_slice(&self.position.to_le_bytes());
+        let stamp = u128::from_str_radix(&self.stamp, 16).map_err(invalid)?;
+        raw[8..].copy_from_slice(&stamp.to_be_bytes());
+        Ok(raw)
+    }
 }
 
 fn history(path: &Path) -> io::Result<Connection> {
@@ -56,12 +77,21 @@ pub(super) fn check(path: &Path, point: &Point) -> io::Result<Option<&'static st
 #[derive(Default)]
 pub(super) struct Pin {
     path: Option<PathBuf>,
+    store: Option<shared::Store>,
     seen: Option<Point>,
     pub blocked: Option<&'static str>,
 }
 impl Pin {
     pub fn open(dir: &Path) -> io::Result<Self> {
         let path = dir.join("witness.json");
+        if let Some(mut store) = shared::Store::open(&dir.join("witness"))? {
+            let seen = store.read()?.as_deref().map(Point::decode).transpose()?;
+            return Ok(Self {
+                store: Some(store),
+                seen,
+                ..Self::default()
+            });
+        }
         let seen = match std::fs::read(&path) {
             Ok(bytes) => Some(serde_json::from_slice(&bytes).map_err(invalid)?),
             Err(e) if e.kind() == io::ErrorKind::NotFound => None,
@@ -69,6 +99,7 @@ impl Pin {
         };
         Ok(Self {
             path: Some(path),
+            store: None,
             seen,
             blocked: None,
         })
@@ -110,12 +141,16 @@ impl Pin {
                 return Err(invalid("witness regression"));
             }
         }
-        if let Some(path) = &self.path {
+        let raw = point.encode()?;
+        if let Some(store) = &mut self.store {
+            store.save(&raw)?;
+        } else if let Some(path) = &self.path {
             let mut tmp = tempfile::NamedTempFile::new_in(path.parent().unwrap())?;
             tmp.write_all(&serde_json::to_vec(&point).map_err(invalid)?)?;
             tmp.as_file().sync_all()?;
             tmp.persist(path).map_err(|e| e.error)?;
         }
+        shared::publish(shared::DOC, raw);
         self.seen = Some(point);
         self.blocked = None;
         Ok(())

@@ -5,6 +5,7 @@ use super::super::{
     link::{Lane, Profile},
     packet,
 };
+use super::shared;
 use rustls::{
     ClientConfig, ClientConnection, RootCertStore, StreamOwned, pki_types::CertificateDer,
 };
@@ -104,7 +105,15 @@ impl Channel for Pipe {
         };
         let wait = due.saturating_duration_since(Instant::now());
         if wait.is_zero() {
-            Event::Data(self.waiting.pop_front().unwrap().1)
+            let data = self.waiting.pop_front().unwrap().1;
+            if std::env::var_os(shared::SERVICE).is_some()
+                && data.len() == 28
+                && data.starts_with(b"KOBS")
+            {
+                shared::publish(shared::SERVICE, data[4..].try_into().unwrap());
+                return Event::Idle(Some(0.0));
+            }
+            Event::Data(data)
         } else {
             Event::Idle(Some(wait.as_secs_f64()))
         }
@@ -136,6 +145,14 @@ impl Transport for TlsTcp {
                 let mut tls = ClientConnection::new(cfg, addr.ip().into()).map_err(invalid)?;
                 while tls.is_handshaking() {
                     tls.complete_io(&mut tcp)?;
+                }
+                if let Some(point) = shared::fetch(shared::SERVICE)? {
+                    let mut frame = b"KOBS".to_vec();
+                    frame.extend_from_slice(&point);
+                    tls.writer().write_all(&packet(&frame, LIMIT)?)?;
+                    while tls.wants_write() {
+                        tls.write_tls(&mut tcp)?;
+                    }
                 }
                 tcp.set_read_timeout(Some(Duration::from_millis(8)))?;
                 publish(Incoming::Ready(tcp.try_clone()?))?;

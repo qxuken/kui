@@ -55,6 +55,8 @@ def main():
     flags = sys.argv[1:]
     if "--help" in flags or "-h" in flags:
         print(__doc__)
+        print("--shared sqlite|wal|weekend uses an independent mailbox and per-client observation stores.")
+        print("Shop --handoff with --shared and --restore-pair opens Bob on a stale host after Alice closes.")
         print("Pass kui connect options to the viewer(s). Preferences defaults:", *DEFAULTS)
         print("Chat/shop --rollback switches F7 between a stale backup and the current database.")
         print("Chat/shop --restore-pair restores both server files together. F7 again returns to the original.")
@@ -78,6 +80,19 @@ def main():
     if len(selected) > 1 or "--mode" in flags:
         raise SystemExit("The launcher chooses the mode. Pick one of --console, --chat, --shop or --checklist.")
     sample = selected[0] if selected else None
+    shared = {}
+    engine = None
+    if "--shared" in flags:
+        i = flags.index("--shared")
+        if sample not in ("--chat", "--shop") or i + 1 == len(flags):
+            raise SystemExit("Use --chat or --shop with --shared sqlite|wal|weekend")
+        engine = flags[i + 1]
+        del flags[i:i+2]
+    handoff = "--handoff" in flags
+    if handoff:
+        if not (engine and sample == "--shop" and "--restore-pair" in flags and "--client" not in flags):
+            raise SystemExit("--handoff requires --shop --restore-pair --shared ENGINE")
+        flags.remove("--handoff")
     cold = sample == "--shop" and "--cold" in flags
     basic = sample == "--shop" and "--basic" in flags
     transport = sample == "--shop" and "--transport" in flags
@@ -141,6 +156,7 @@ def main():
         if sample == "--chat" and args[0] == "serve":
             env["KUI_DEMO_JOURNAL"] = str(ledger)
         if sample in ("--chat", "--shop") and args[0] == "connect":
+            env.update(shared)
             env["KUI_DEMO_RESTART"] = str(restart)
         if sample == "--shop" and args[0] == "serve":
             env["KUI_RESOURCE_DIR"] = str(SAMPLES / "shop/resources")
@@ -198,6 +214,9 @@ def main():
                     if "--outbox-dir" not in flags:
                         flags += ["--outbox-dir", str(ledger)+".outbox"]
                     print(f"Shop ledger {ledger}", flush=True)
+                if engine:
+                    import observations
+                    shared = observations.start(engine, ledger, children, "KUI_DOC_RELAY")
                 server, addr = listen(start, app, mode, args)
                 servers.append(server)
                 if rollback:
@@ -240,7 +259,11 @@ def main():
             if transport:
                 controls += " F8 or Ctrl+8 blocks or restores UDP."
             print(controls, "Close all viewers or press Ctrl+C to stop.", flush=True)
-            while any(v.poll() is None for v in viewers):
+            while handoff or any(v.poll() is None for v in viewers):
+                switching = handoff and viewer.poll() == 0
+                if switching:
+                    restart.touch()
+                    handoff = False
                 if any(s.poll() is not None for s in servers) or any(v.poll() for v in viewers):
                     raise SystemExit("A comparison process exited unexpectedly.")
                 if sample in ("--chat", "--shop") and (fault.exists() or restart.exists()):
@@ -286,6 +309,12 @@ def main():
                     children.remove(server)
                     server, _ = listen(start, app, mode, args, addr)
                     servers[0] = server
+                    if switching:
+                        i = flags.index("--outbox-dir") + 1
+                        flags[i] = flags[i] + ".Bob"
+                        viewer = start("connect", viewer_addr, "--mode", mode, *DEFAULTS, *flags)
+                        viewers.append(viewer)
+                        threading.Thread(target=log, args=("Bob", viewer.stderr), daemon=True).start()
                     print(f"[{sample[2:]}] new pid {server.pid}", flush=True)
                 time.sleep(0.1)
         finally:

@@ -352,6 +352,25 @@ fn run(options: Options, pack: Option<Pack>) -> Result<i32, String> {
     Ok(0)
 }
 
+// Runs on the dial thread. No user intent reaches the wire before this check.
+fn send_shared_point(net: &mut link::Link, binary: bool, profile: link::Profile) -> io::Result<()> {
+    if let Some(raw) = super::shared::fetch(super::shared::DOC)?
+        && raw != [0; 24]
+    {
+        let r = Request::Witness(super::witness::Point::decode(&raw)?);
+        net.send_packet(request_packet(&r, binary)?, profile)?;
+    }
+    Ok(())
+}
+
+fn request_packet(r: &Request, binary: bool) -> io::Result<Vec<u8>> {
+    if binary {
+        super::packet(&super::packed(r)?, super::MAX_INPUT)
+    } else {
+        r.encode()
+    }
+}
+
 fn viewer(options: Options, kit: OriginId, lua: Lua, intents: Receiver<Intent>) -> Viewer {
     let (tx, rx) = mpsc::sync_channel(WINDOW as usize + 2);
     let now = Instant::now();
@@ -527,11 +546,7 @@ impl Viewer {
             return worker.send(r);
         }
         let net = self.net.as_mut().ok_or_else(|| invalid("offline"))?;
-        let packet = if self.options.binary {
-            super::packet(&super::packed(&r)?, super::MAX_INPUT)?
-        } else {
-            r.encode()?
-        };
+        let packet = request_packet(&r, self.options.binary)?;
         net.send_packet(packet, self.options.profile)
     }
     fn invoke(&mut self, id: ActionId, seq: u64, data: Value) -> io::Result<()> {
@@ -694,12 +709,21 @@ impl Viewer {
             } else {
                 let wake = self.wake.clone().unwrap();
                 let tx = self.tx.clone();
+                let binary = self.options.binary;
+                let profile = self.options.profile;
                 link::open_with(
                     self.options.addr,
                     self.generation,
                     VERSION,
                     resources::decoder(),
-                    move |e| {
+                    move |mut e| {
+                        if let Event::Connected(g, net) = &mut e
+                            && let Err(error) = send_shared_point(net, binary, profile)
+                        {
+                            let _ = tx.send(Event::Closed(*g, error.to_string()));
+                            wake.wake();
+                            return false;
+                        }
                         if tx.send(e).is_err() {
                             return false;
                         }
@@ -769,7 +793,12 @@ impl Viewer {
                     }
                     self.send(join)?;
                 }
-                Event::Closed(g, e) if g == self.generation => return Err(invalid(e)),
+                Event::Closed(g, e) if g == self.generation => {
+                    if e.starts_with("shared history unavailable") {
+                        self.pin.blocked = Some("Shared history unavailable · Writes paused");
+                    }
+                    return Err(invalid(e));
+                }
                 Event::Frame(g, time, len, snap) if g == self.generation => {
                     if self.pending.len()
                         > WINDOW as usize + if self.pulse.is_some() { 10 } else { 0 }
