@@ -3,7 +3,9 @@
 import argparse
 import asyncio
 import contextlib
+import hashlib
 import json
+import sqlite3
 import os
 from pathlib import Path
 import ssl
@@ -45,9 +47,12 @@ def package(runtime, abi=2, incremental=False, resume=False):
             code = b"local incremental_sync=true\n" + code
         if resume:
             code = b"local resume_sync=true\n" + code
+    template = (client / ui).read_bytes()
+    if resume:
+        template = json.dumps(dict(json.loads(template), operation_ids=True)).encode()
     with zipfile.ZipFile(output, "w") as pack:
         for member, data in [("surface.json", json.dumps(manifest).encode()),
-                             (ui, (client / ui).read_bytes()), (name, code)]:
+                             (ui, template), (name, code)]:
             pack.writestr(zipfile.ZipInfo("app/" + member), data, compress_type=zipfile.ZIP_DEFLATED)
     return output
 
@@ -95,19 +100,18 @@ class Notebook:
         self.rev, self.author, self.body = data[:3]
         self.token, self.history = data[3:] or (os.urandom(16).hex(), [])
 
-    def persist(self, updated):
+    def persist(self, updated, receipt=None):
+        assert receipt is None
         tmp = self.path.with_suffix(".tmp")
         tmp.write_text(json.dumps(updated, ensure_ascii=False))
         tmp.replace(self.path)
 
-    def commit(self, user, text, patch=None, origin=None):
+    def commit(self, user, text, patch=None, receipt=None):
         updated = [self.rev + 1, user, text]
         if patch is not None:
             # Each entry records the identity of its parent. The snapshot and
             # the retained tail always change together, including on restart.
             entry = [self.token, user, patch]
-            if origin and origin != self.token:
-                entry.append(origin)
             history = self.history + [entry]
             def cost(entry):
                 return sum(len(text.encode()) for _, _, text in entry[2])
@@ -115,7 +119,7 @@ class Notebook:
             while len(history) > 32 or total > 131072:
                 total -= cost(history.pop(0))
             updated.extend([os.urandom(16).hex(), history])
-        self.persist(updated)
+        self.persist(updated, receipt)
         self.rev, self.author, self.body = updated[:3]
         if patch is not None:
             self.token, self.history = updated[3:]
@@ -136,9 +140,9 @@ class Notebook:
         if kind != b"W" or length > 60000 or length != len(change) - 9:
             raise ValueError("bad write")
         if rev != self.rev:
-            return False, ()
+            return b"R", ()
         self.commit(user, change[9:].decode())
-        return True, ()
+        return b"A", ()
 
     def resume(self, hello):
         user, cursor = self.join(hello)
@@ -164,13 +168,13 @@ class Notebook:
                 change = await record(reader)
                 if self.trace:
                     self.trace(user, True, change)
-                accepted, cursor = self.write(user, change)
-                if accepted:
+                kind, cursor = self.write(user, change)
+                if kind[:1] == b"A":
                     for client in list(self.clients):
                         if not client.is_closing():
-                            self.publish(client, b"A" if client == writer else b"S", *cursor)
+                            self.publish(client, kind if client == writer else b"S", *cursor)
                 else:
-                    self.publish(writer, b"R", *cursor)
+                    self.publish(writer, kind, *cursor)
                 await writer.drain()
         except (asyncio.IncompleteReadError, ConnectionError, ValueError, struct.error):
             pass
@@ -223,19 +227,19 @@ class EditNotebook(Notebook):
         if kind != b"W":
             raise ValueError("bad write")
         if (rev, token.hex()) != (self.rev, self.token):
-            return False, (rev, token)
+            return b"R", (rev, token)
         ranges = self.decode_ranges(change[21:])
         text = self.apply_ranges(ranges)
         if len(text.encode()) > 60000:
             raise ValueError("bad write size")
         self.commit(user, text, ranges)
-        return True, (rev, token)
+        return b"A", (rev, token)
 
     def publish(self, writer, kind, rev, token):
         author = self.author.encode()
-        header = struct.pack("<cI16sB", kind, self.rev, bytes.fromhex(self.token), len(author)) + author
+        header = struct.pack("<cI16sB", kind[:1], self.rev, bytes.fromhex(self.token), len(author)) + author
         missing = self.rev - rev
-        if kind == b"A" or (missing == 0 and token.hex() == self.token):
+        if kind[:1] == b"A" or (missing == 0 and token.hex() == self.token):
             payload = b"="
         elif 0 < missing <= len(self.history) and self.history[-missing][0] == token.hex():
             edits = bytearray(struct.pack("<cI16s", b"P", rev, token))
@@ -245,21 +249,89 @@ class EditNotebook(Notebook):
                 for start, end, text in ranges:
                     data = text.encode()
                     edits += struct.pack("<III", start, end, len(data)) + data
-            payload = edits if len(header) + len(edits) <= 65536 else None
+            payload = edits if len(header) + len(edits) + len(kind) - 1 <= 65536 else None
         else:
             payload = None
         if payload is None:
             data = self.body.encode()
             payload = b"F" + struct.pack("<I", len(data)) + data
-        frame = header + payload
+        frame = header + payload + kind[1:]
         if self.trace:
             self.trace(self.clients[writer], False, frame)
-        print(kind.decode(), chr(payload[0]), rev, "->", self.rev, len(frame) + 4, "bytes", flush=True)
+        print(kind[:1].decode(), chr(payload[0]), rev, "->", self.rev, len(frame) + 4, "bytes", flush=True)
         writer.write(struct.pack("<I", len(frame)) + frame)
 
 
 class ResumeNotebook(EditNotebook):
-    """FOLIO/03. A reconnect may propose a write or ask for its receipt."""
+    """FOLIO/04. Receipts survive independently of the small replay window."""
+
+    def __init__(self, path):
+        Notebook.__init__(self, path)
+        self.db = sqlite3.connect(path.with_suffix(".sqlite"))
+        sql = (ROOT / "crates/kui-cli/src/modules/operations.sql").read_text()
+        schema, self.insert, self.lookup, _ = sql.split(";")
+        self.db.execute(schema)
+        self.db.execute("CREATE TABLE IF NOT EXISTS notebook (slot INTEGER PRIMARY KEY, state TEXT NOT NULL)")
+        row = self.db.execute("SELECT state FROM notebook WHERE slot=1").fetchone()
+        if row:
+            self.rev, self.author, self.body, self.token, self.history = json.loads(row[0])
+        else:
+            self.persist([self.rev, self.author, self.body, self.token, self.history])
+
+    def persist(self, updated, receipt=None):
+        with self.db:
+            self.db.execute("INSERT OR REPLACE INTO notebook VALUES (1,?)", (json.dumps(updated),))
+            if receipt:
+                self.db.execute(self.insert, receipt)
+
+    def resolve(self, actor, cursor, data, *, reconnect):
+        rev, token = cursor
+        op, payload = data[:32], data[32:]
+        if len(op) != 32 or any(c not in b"0123456789abcdef" for c in op):
+            raise ValueError("invalid operation ID")
+        key = dict(scope="folio/note", actor=actor, op=op.decode())
+        prior = self.db.execute(self.lookup, key).fetchone()
+        intent = hashlib.sha256(struct.pack("<I16s", *cursor) + payload).hexdigest() if payload else ""
+        if prior:
+            receipt = json.loads(prior[1])
+            kind = b"K" if receipt["decision"] == "accepted" else b"R"
+            if payload and prior[0] and intent != prior[0]:
+                kind = b"U"
+            return kind + op + struct.pack("<I", receipt["revision"])
+
+        # The absence check and decision are serialized on this event loop.
+        # Fence an unseen query with a terminal rejection so a late original
+        # cannot commit after the client has proposed a replacement.
+        missing = self.rev - rev
+        known = ((missing == 0 and self.token == token.hex()) or
+                 (0 < missing <= len(self.history) and self.history[-missing][0] == token.hex()))
+        local = self.decode_ranges(payload) if payload and known and (reconnect or not missing) else None
+        if local:
+            for _, _, ranges, *_ in self.history[len(self.history)-missing:]:
+                local = self.transform(local, ranges)
+                if not local:
+                    break
+        if local:
+            text = self.apply_ranges(local)
+            if len(text.encode()) > 60000:
+                local = None
+        revision = self.rev + int(bool(local))
+        decision = "accepted" if local else "rejected"
+        entry = dict(**key, intent=intent, receipt=json.dumps(dict(**key, decision=decision, revision=revision)))
+        if local:
+            self.commit(actor, text, local, receipt=entry)
+            kind = b"K" if missing else b"A"
+        else:
+            with self.db:
+                self.db.execute(self.insert, entry)
+            kind = b"R"
+        return kind + op + struct.pack("<I", revision)
+
+    def write(self, user, change):
+        kind, rev, token = struct.unpack_from("<cI16s", change)
+        if kind != b"W" or len(change) <= 53:
+            raise ValueError("bad write")
+        return self.resolve(user, (rev, token), change[21:], reconnect=False), (rev, token)
 
     @staticmethod
     def transform(local, committed):
@@ -277,7 +349,7 @@ class ResumeNotebook(EditNotebook):
         return result
 
     def resume(self, hello):
-        if hello[:8] != b"FOLIO/03" or len(hello) < 30 or not hello[8]:
+        if hello[:8] != b"FOLIO/04" or len(hello) < 30 or not hello[8]:
             raise ValueError("bad hello")
         stop = 9 + hello[8]
         user = hello[9:stop].decode()
@@ -287,39 +359,16 @@ class ResumeNotebook(EditNotebook):
         if not extra:
             return user, b"S", cursor
 
-        # A Folio demo actor has one outstanding proposal per base ID.
-        # The origin may differ from the parent of a transformed commit.
-        missing = self.rev - rev
-        known = ((missing == 0 and self.token == token.hex()) or
-                 (0 < missing <= len(self.history) and self.history[-missing][0] == token.hex()))
-        query = extra == b"?"
-        if not query and extra[:1] != b"+":
+        if not ((extra[:1] == b"?" and len(extra) == 33) or
+                (extra[:1] == b"+" and len(extra) > 33)):
             raise ValueError("bad intent")
-        if not known:
-            return user, b"U" if query else b"R", cursor
-        local = None if query else self.decode_ranges(extra[1:])
-        for parent, actor, ranges, *origin in self.history[len(self.history)-missing:]:
-            source = origin[0] if origin else parent
-            if actor == user and source == token.hex():
-                if query or local == ranges:
-                    return user, b"K", cursor
-                return user, b"U", cursor
-            if local is not None:
-                local = self.transform(local, ranges)
-        if local is None:
-            return user, b"R", cursor
-
-        # There is no await between checking the history, persisting the
-        # transformed commit and enqueuing its push to existing subscribers.
         parent = self.rev, bytes.fromhex(self.token)
-        text = self.apply_ranges(local)
-        if len(text.encode()) > 60000:
-            return user, b"R", cursor
-        self.commit(user, text, local, origin=token.hex())
-        for peer in list(self.clients):
-            if not peer.is_closing():
-                self.publish(peer, b"S", *parent)
-        return user, b"K" if missing else b"A", cursor
+        kind = self.resolve(user, cursor, extra[1:], reconnect=True)
+        if self.rev != parent[0]:
+            for peer in list(self.clients):
+                if not peer.is_closing():
+                    self.publish(peer, b"S", *parent)
+        return user, kind, cursor
 
 
 async def launch(args, folder):
@@ -399,14 +448,14 @@ if __name__ == "__main__":
     parser.add_argument("--runtime", default="mixed", choices=["mixed", "swap", "lua", "wasm"])
     args = parser.parse_args()
     if args.drop_resume_ack and (args.abi != 3 or args.full_sync or args.cursor_only):
-        parser.error("--drop-resume-ack requires the FOLIO/03 demo")
+        parser.error("--drop-resume-ack requires the FOLIO/04 demo")
     if args.abi == 2 and args.codec != "msgpack":
         parser.error("--codec only applies to ABI 3")
     args.retained = args.abi == 3 and args.codec == "msgpack" and not args.stateless
     if not args.state:
         args.state = TARGET / ("folio-workers" if args.abi == 2 else
                                "folio-documents" if args.full_sync else
-                               "folio-incremental" if args.cursor_only else "folio-resume")
+                               "folio-incremental" if args.cursor_only else "folio-operations")
     print("ABI", args.abi, args.codec if args.abi == 3 else "legacy", "retained" if args.retained else "stateless", flush=True)
     subprocess.run(["cargo", "build", "--locked", "--release", "-p", "kui-cli", "--features", "surface-wasm"],
                    cwd=ROOT, check=True)

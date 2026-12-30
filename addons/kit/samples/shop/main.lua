@@ -73,6 +73,8 @@ function update(msg)
     m.busy, m.error, m.quote, m.receipt = nil, nil, s.quote, s.receipt
     m.saved, m.placed, m.duplicate = s.saved, s.placed, s.duplicate
     m.recovered = msg.source == "restore"
+    m.reply = s.quote and {op=s.quote.op, receipt=s.decision,
+      changed=s.decision ~= nil and not s.duplicate and not m.recovered} or nil
     m.phase = s.receipt and "receipt" or s.quote and "review" or "cart"
     if s.quote then m.cart = s.quote.cart end
     if msg.source == "reset" then
@@ -103,7 +105,7 @@ function update(msg)
       m.busy = "Saving quote…"
       run("review", function() return ledger.review(q) end)
     end
-  elseif m.quote and msg.quote == m.quote.id then
+  elseif m.quote and msg.quote == m.quote.id and msg.op == m.quote.op then
     local id, kind = m.quote.id, msg.kind
     local review = m.phase == "review"
     if (review and kind == "back") or (not review and (kind == "again" or kind == "reset")) then
@@ -113,7 +115,7 @@ function update(msg)
         or (not review and kind == "retry") then
       m.busy = "Checking order " .. id .. "…"
       run(kind, function()
-        local duplicate = ledger.confirm(id, kind == "before" and function() stop_at("before") end)
+        local duplicate = ledger.confirm(id, msg.op, kind == "before" and function() stop_at("before") end)
         if kind == "after" then stop_at("after") end
         local state = ledger.current()
         state.duplicate = duplicate

@@ -515,6 +515,62 @@ impl Peer<'_> {
                     self.slots = matches!(req, Request::FollowSlots);
                     self.follow = self.slots || matches!(req, Request::Follow);
                 }
+                Ok(Request::Resume {
+                    client,
+                    epoch,
+                    pending,
+                    watch,
+                }) if !self.attached
+                    && super::valid_client(&client)
+                    && host.state.borrow().shared() =>
+                {
+                    self.attached = true;
+                    self.follow = true;
+                    self.client = client;
+                    if host
+                        .state
+                        .borrow()
+                        .root
+                        .as_ref()
+                        .and_then(|r| r.props.get("journal"))
+                        .and_then(Value::as_str)
+                        != Some(&epoch)
+                    {
+                        // New authority. Send an ordinary initial view, never
+                        // apply work queued for the other journal.
+                        continue;
+                    }
+                    let operation: CollectionRequest =
+                        serde_json::from_value(pending).map_err(invalid)?;
+                    let interest: CollectionRequest =
+                        serde_json::from_value(watch).map_err(invalid)?;
+                    if !matches!(
+                        operation,
+                        CollectionRequest::Recover { .. }
+                            | CollectionRequest::Append { .. }
+                            | CollectionRequest::Set { .. }
+                    ) || !matches!(interest, CollectionRequest::Watch { .. })
+                    {
+                        return Err(invalid("bad collection resume"));
+                    }
+                    let mut reply = self.exchange(
+                        &host.lua,
+                        &serde_json::to_value(operation).map_err(invalid)?,
+                    )?;
+                    if reply["changed"] == true {
+                        host.state.borrow_mut().revision += 1;
+                    }
+                    let mut interest = serde_json::to_value(interest).map_err(invalid)?;
+                    let delta = self.exchange(&host.lua, &interest)?;
+                    if delta["clock"].is_u64() {
+                        interest["since"] = delta["clock"].clone();
+                        self.watch = Some(interest);
+                        reply["catchup"] = delta;
+                    }
+                    self.checked = host.state.borrow().revision;
+                    self.replies.push_back((0, 0, reply));
+                    return Ok(false);
+                }
                 Ok(Request::Join { client }) if !self.attached && super::valid_client(&client) => {
                     self.attached = true;
                     self.follow = true;
@@ -603,7 +659,7 @@ impl Peer<'_> {
         let mut stamp = std::mem::take(&mut self.stamp);
         let personal;
         let root = if state.shared() {
-            let mut reply = if self.sent == 0 {
+            let mut reply = if self.sent == 0 && self.replies.is_empty() {
                 self.checked = state.revision;
                 self.exchange(lua, &serde_json::json!({"kind":"initial"}))?
             } else if let Some((seq, time, reply)) = self.replies.pop_front() {

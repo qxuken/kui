@@ -1,5 +1,7 @@
 # What belongs in a remote Kui viewer?
 
+The [durable operation experiment](remote-operations.md) extends this design across host restarts and includes the pending write in the reconnect request.
+
 **The useful boundary is who can decide the result.** A viewer already knows
 the user's selection, draft and cached rows. It can paint that view immediately.
 The host knows who can change a row, which rows belong in a query and whether

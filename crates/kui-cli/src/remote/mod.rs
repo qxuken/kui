@@ -53,7 +53,7 @@ Viewer options:
   --resource-lock FILE   trusted local publisher and digest pins (document)
   --resource-cache DIR   cache verified resource bytes by digest
   --layout-major N       supported layout package major (2 default, 1 legacy, 0 off)
-  --outbox-dir DIR       keep unsent collection operations for this host session
+  --outbox-dir DIR       keep unsent operations for this session or journal
 
 F1/F2 lower/raise one-way latency by 25 ms, F3 cycles link profiles,
 F4 cuts the socket and reconnects. Ctrl+1 through Ctrl+4 also work.

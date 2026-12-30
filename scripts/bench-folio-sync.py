@@ -201,7 +201,7 @@ async def wire(folder, packs, size, edits, tls, ca, resume=False):
         report = dict(cold_bytes=cold, upload=upload, ack=ack, push=push, edit_bytes=upload+ack+push,
                       current_bytes=current, ten_missing_bytes=missing)
 
-        # Resume disjoint drafts sequentially. With FOLIO/03 the first
+        # Resume disjoint drafts sequentially. With FOLIO/04 the first
         # reply to each hello already covers that user's offline change.
         await a.close()
         await b.close()
@@ -370,9 +370,19 @@ async def receipt_checks(a, b, book, server, ctx, tls, stack):
         writer.close()
         await writer.wait_closed()
 
+        reader, writer = await asyncio.open_connection("127.0.0.1", port, ssl=ctx)
+        stack.callback(writer.close)
+        writer.write(blob(original[:-4] + "🌱".encode()))
+        mismatch = await asyncio.wait_for(folio.record(reader), 3)
+        assert mismatch[:1] == b"U" and book.rev == rev + 4
+        writer.close()
+        await writer.wait_closed()
+
         await peer.connect(port, ctx)
         await client.connect(port, ctx, b"K")
-        assert client.hello[29+client.hello[8]:] == b"?"
+        assert client.hello[29+client.hello[8]:] == b"?" + original[30+original[8]:62+original[8]]
+        assert repeated[-36:-4] == original[30+original[8]:62+original[8]]
+        assert struct.unpack("<I",repeated[-4:])[0] == rev+3
         await client.receive(b"A")
         await peer.receive(b"S")
         assert client.value == peer.value == book.body == "Pé🌲" + before + "🌊!"
@@ -411,14 +421,14 @@ async def receipt_checks(a, b, book, server, ctx, tls, stack):
     b.edit(book.body + "X")
     b.reader, b.writer = await asyncio.open_connection("127.0.0.1", port, ssl=ctx)
     stack.callback(b.writer.close)
-    assert b.turn("O").startswith(b"FOLIO/03")
+    assert b.turn("O").startswith(b"FOLIO/04")
     await b.close(cut=True)
     await b.connect(port, ctx, b"R")
     await b.receive(b"A")
     await a.receive(b"S")
     assert book.rev == rev + 1 and book.body == a.value == b.value
 
-    # A receipt outside retained history is ambiguous. No automatic retry.
+    # A decision survives expiry of the text replay history.
     await a.close()
     a.edit("?" + book.body)
     book.drop_resume_ack = 1
@@ -429,9 +439,9 @@ async def receipt_checks(a, b, book, server, ctx, tls, stack):
     for _ in range(32):
         b.edit(book.body + "z")
         await b.receive(b"A")
-    await a.connect(port, ctx, b"U")
-    assert a.state == 1 and a.mode == b"F" and book.rev == rev + 32
-    assert not a.turn(action=3) and a.value == b.value == book.body
+    await a.connect(port, ctx, b"K")
+    assert a.state == 0 and a.mode == b"F" and book.rev == rev + 32
+    assert a.value == b.value == book.body
 
 
 async def main():
@@ -440,8 +450,8 @@ async def main():
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp)
         tls, ca = folio.local_tls(root)
-        for protocol in ((3, 2) if "--resume" in sys.argv else (2, 1)):
-            edits, resume = protocol >= 2, protocol == 3
+        for protocol in ((4, 2) if "--resume" in sys.argv else (2, 1)):
+            edits, resume = protocol >= 2, protocol == 4
             packs = [folio.package(runtime, 3, edits, resume) for runtime in ("lua", "wasm")]
             for size in (2048, 59000):
                 report = dict(protocol=protocol, note_bytes=size)

@@ -53,8 +53,15 @@ window with a 12-second outage. Add `--stats` for timing and wire sizes.
 
 ## Recover after quitting the viewer
 
-The default queue lives in memory. To test a viewer restart, run the server
-separately after building the release CLI.
+The launcher creates a temporary journal and per-client outboxes. Add
+`--ledger target/operations-chat.sqlite` to keep them across launches.
+Press **Ctrl+6** before sending, then **Ctrl+7** after Bob sees the post.
+The host restarts on the same journal. Alice should recover the receipt
+with one copy of her post. Try the same with a pending offline append.
+See [shared operation IDs](../../../../docs/remote-operations.md).
+
+For the older in-memory host and a manually configured outbox, run the
+server separately after building the release CLI.
 
 ```sh
 target/release/kui serve addons/kit/samples/chat --mode document --listen 127.0.0.1:7891
@@ -76,7 +83,7 @@ Unsubmitted composer text stays in memory.
 ## What crosses the socket
 
 * The [server](main.lua) generates the original million messages by ID
-  and holds new posts, edits, reactions and write receipts in memory. The
+  and replays posts, edits, reactions and receipts from the journal. The
   [view](view.lua) describes the whole window and the item template.
 * The [installed collection viewer](../../../../crates/kui-cli/src/remote/document/collection.lua)
   measures wrapped text locally. It retains up to six pages of 64 messages
@@ -97,7 +104,6 @@ the recovery tests, local switching probe and research links.
 The two workspaces share one trusted loopback process. The demo allows
 editing anyone's message. A card keeps its original author and shows the
 last editor with its revision. Client names are self-declared. The connection
-has no authentication or encryption. The archive is synthetic. The host
-keeps all changes and receipts in memory until the session ends. Cached
-pages and drafts live in the viewer. Only the optional outbox survives a
-viewer restart against the same running host.
+has no authentication or encryption. The archive is synthetic. Cached pages and composer drafts live in the viewer.
+The launcher stores pending writes and failed cards in plaintext by
+journal ID and client name. A new journal has a different ID.

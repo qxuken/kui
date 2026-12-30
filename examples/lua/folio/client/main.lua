@@ -2,8 +2,9 @@
 local pack,unpack=string.pack,string.unpack
 local rev,base,mine,sent,conflict,user=0,"","",nil,false
 local ready,pending,author,due=false,false,"",0
-local token
+local token,operation,candidate
 local function init(data,name)
+  operation=""
   token=string.rep("\0",16)
   user=name
   rev,base,mine,sent,conflict,author=0,"","",nil,false,""
@@ -12,11 +13,11 @@ local function init(data,name)
     rev,base,mine,sent,flag,author,pos=unpack("<I4s4s4s4Bs1",data)
     if incremental_sync then token=unpack("c16",data,pos) end
     conflict=flag==1
-    if flag<2 then sent=nil end
+    if flag<2 then sent=nil elseif resume_sync then operation=unpack("c32",data,pos+16) end
   end
 end
 local function draft()
-  return pack("<I4s4s4s4Bs1",rev,base,mine,sent or "",sent and 2 or conflict and 1 or 0,author)..(incremental_sync and token or "")
+  return pack("<I4s4s4s4Bs1",rev,base,mine,sent or "",sent and 2 or conflict and 1 or 0,author)..(incremental_sync and token or "")..(sent and operation or "")
 end
 
 -- The app owns this protocol. Offsets count UTF-8 bytes, starting at zero.
@@ -66,6 +67,11 @@ local function replay(record)
   local kind,r,id,writer,mode,pos=unpack("<c1I4c16s1c1",record)
   assert(kind=="A" or kind=="R" or kind=="S" or (resume_sync and (kind=="K" or kind=="U")))
   if pending and kind=="S" then return end
+  if resume_sync and kind~="S" then
+    local op,revision=unpack("<c32I4",record,#record-35)
+    assert(sent and op==operation and revision<=r)
+    record=record:sub(1,-37)
+  end
   local other=base
   if mode=="=" then
     if kind=="A" then
@@ -153,7 +159,8 @@ local function flush(now,send)
   if ready and not pending and not conflict and mine~=base and #mine<=60000 then
     if now<due then return false,due end
     local record
-    if incremental_sync then record=pack("<c1I4c16","W",rev,token)..diff(base,mine)
+    if resume_sync then operation=candidate end
+    if incremental_sync then record=pack("<c1I4c16","W",rev,token)..operation..diff(base,mine)
     else record=pack("<c1I4s4","W",rev,mine) end
     if send(record) then sent,pending=mine,true return true end
     return false,now+.25
@@ -175,6 +182,7 @@ return function(bytes)
   local event,now,flags,name,data,session,value,record,action,version=
     unpack("<c1dBs1s4s4s4s4s1I4",bytes)
   init(#data>0 and data or nil,name)
+  if resume_sync then candidate=bytes:sub(-32) end
   ready,pending,due=false,false,0
   if #session>0 then
     local r,p
@@ -187,11 +195,12 @@ return function(bytes)
   local out=""
   if event=="O" then
     if resume_sync then
-      out="FOLIO/03"..pack("<s1I4c16",user,rev,token)
+      out="FOLIO/04"..pack("<s1I4c16",user,rev,token)
       if sent then
-        out=out.."?" -- Ask about the in-flight write before sending newer text.
+        out=out.."?"..operation -- Ask about the in-flight write before sending newer text.
       elseif rev>0 and not conflict and mine~=base and #mine<=60000 then
-        out=out.."+"..diff(base,mine)
+        operation=candidate
+        out=out.."+"..operation..diff(base,mine)
         sent,pending=mine,true
       end
     elseif incremental_sync then out="FOLIO/02"..pack("<s1I4c16",user,rev,token)

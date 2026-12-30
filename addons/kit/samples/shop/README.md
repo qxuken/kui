@@ -45,6 +45,14 @@ the shared-stream comparison and the measurements.
    **Order again** restores the quantities for another review. **New basket**
    clears them.
 
+## Recover a lost confirmation
+
+Add `--ledger target/operations-shop.sqlite` to keep orders across launches.
+Each new quote has a [durable operation ID](../../../../docs/remote-operations.md).
+Press **Ctrl+6** just before **Place demo order** to drop the confirmation
+and cut the link. On reconnect, compare the receipt with **Retry same operation**.
+**Ctrl+7** restarts the host independently of the link.
+
 ## Kill the host during checkout
 
 **Review order** saves an immutable quote. Both buttons under **Kill host**

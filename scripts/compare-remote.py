@@ -37,6 +37,7 @@ def main():
     if "--help" in flags or "-h" in flags:
         print(__doc__)
         print("Pass kui connect options to the viewer(s). Preferences defaults:", *DEFAULTS)
+        print("Chat --ledger PATH keeps the journal and viewer outboxes across launches.")
         print("Shop: --cold uses a private empty cache, --basic skips resources and local play, --layout-major 1 simulates a mismatch.")
         print("Shop: --ledger PATH keeps orders across runs. Review offers two host crash points.")
         print("Shop: Solar Shift runs in a worker. --inline-guest compares the original trusted Lua VM. F7 restarts the host.")
@@ -79,7 +80,7 @@ def main():
     transport = transport or lab
     cold = cold or loss
     ledger = None
-    if sample == "--shop" and "--ledger" in flags:
+    if sample in ("--shop", "--chat") and "--ledger" in flags:
         i = flags.index("--ledger")
         if i + 1 == len(flags) or flags[i + 1].startswith("-"):
             raise SystemExit("--ledger requires a database path")
@@ -106,6 +107,10 @@ def main():
         env = os.environ.copy()
         if position:
             env["KUI_WINDOW_AT"] = position
+        if sample == "--chat" and args[0] == "serve":
+            env["KUI_DEMO_JOURNAL"] = str(ledger)
+        if sample in ("--chat", "--shop") and args[0] == "connect":
+            env["KUI_DEMO_RESTART"] = str(restart)
         if sample == "--shop" and args[0] == "serve":
             env["KUI_RESOURCE_DIR"] = str(SAMPLES / "shop/resources")
         if sample == "--shop" and args[0] == "connect":
@@ -113,7 +118,6 @@ def main():
                 env["KUI_DEMO_POLLED"] = "1"
             if inline:
                 env["KUI_DEMO_INLINE"] = "1"
-            env["KUI_DEMO_RESTART"] = str(restart)
             env["KUI_DEMO_SAVES"] = str(target / "shop-saves")
             if transport:
                 env["KUI_DEMO_UDP"] = str(udp_gate)
@@ -148,6 +152,13 @@ def main():
                     config = Path(directory) / mode / "tidewater.toml"
                     config.parent.mkdir()
                     app, args = SAMPLES / "preferences", ["--config", config]
+                if sample == "--chat":
+                    ledger = ledger or Path(directory) / "chat-prototype.sqlite"
+                    restart = Path(directory) / "restart-host"
+                    fault = Path(directory) / "kill-host"
+                    if "--outbox-dir" not in flags:
+                        flags += ["--outbox-dir", str(ledger)+".outbox"]
+                    print(f"Chat journal {ledger}", flush=True)
                 if sample == "--shop":
                     ledger = ledger or Path(directory) / "shop-prototype.sqlite"
                     restart = Path(directory) / "restart-host"
@@ -180,18 +191,18 @@ def main():
                     threading.Thread(target=log, args=(name or mode, viewer.stderr), daemon=True).start()
             controls = "F3 cycles profiles. F4 cuts the socket."
             if sample == "--chat":
-                controls += " F6 drops the next committed receipt and disconnects."
+                controls += " F6 drops the next committed receipt and disconnects. F7 restarts the host."
             if sample in (None, "--console", "--shop"):
                 controls += " F5 toggles prediction in document mode."
             if sample == "--shop":
-                controls += " F7 or Ctrl+7 kills and restarts the shop host."
+                controls += " F6 drops the next receipt. F7 or Ctrl+7 kills and restarts the shop host."
             if transport:
                 controls += " F8 or Ctrl+8 blocks or restores UDP."
             print(controls, "Close all viewers or press Ctrl+C to stop.", flush=True)
             while any(v.poll() is None for v in viewers):
                 if any(s.poll() is not None for s in servers) or any(v.poll() for v in viewers):
                     raise SystemExit("A comparison process exited unexpectedly.")
-                if sample == "--shop" and (fault.exists() or restart.exists()):
+                if sample in ("--chat", "--shop") and (fault.exists() or restart.exists()):
                     # The checkout fault suspends a transaction. F7 works independently.
                     # Only kill the child we launched. Leave the real viewer connected.
                     server.kill()
@@ -204,19 +215,22 @@ def main():
                     try:
                         db = sqlite3.connect(ledger)
                         try:
-                            count, last = db.execute("SELECT count(*), max(receipt) FROM orders").fetchone()
-                            summary = f"{count} orders, last receipt {last}"
+                            if sample == "--chat":
+                                count, last = db.execute("SELECT count(*), max(seq) FROM operation_receipts").fetchone()
+                            else:
+                                count, last = db.execute("SELECT count(*), max(receipt) FROM orders").fetchone()
+                            summary = f"{count} records, last receipt {last}"
                         finally:
                             db.close()
                     except sqlite3.Error as error:
                         summary = f"ledger unavailable ({error})"
-                    print(f"[shop] killed pid {server.pid} {point}, {summary}. "
+                    print(f"[{sample[2:]}] killed pid {server.pid} {point}, {summary}. "
                           f"Restarting on {addr}…", flush=True)
                     time.sleep(2)
                     children.remove(server)
                     server, _ = listen(start, app, mode, args, addr)
                     servers[0] = server
-                    print(f"[shop] new pid {server.pid}", flush=True)
+                    print(f"[{sample[2:]}] new pid {server.pid}", flush=True)
                 time.sleep(0.1)
         finally:
             for child in reversed(children):

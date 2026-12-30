@@ -4,7 +4,7 @@ local host=...
 local pack,unpack=string.pack,string.unpack
 local allowed,connected,connecting,slow=false,false,false,false
 local profile,now,cut,retry=host.profile(false),0,0,0
-local proc,pending,failure
+local proc,pending,failure,deferred
 local fields,version,session,checkpoint={},0,"",host.initial or ""
 local saved,save_id=host.initial~=nil,nil
 local serial,event,record,action,action_version=1,"I","","",0
@@ -25,6 +25,7 @@ local function persist(draft,overlay,confirmed)
 end
 
 local function close()
+  deferred=nil
   host.close()
   connected,connecting=false,false
   -- An old grant's reply, including its proposed network effect, is unusable.
@@ -68,10 +69,13 @@ local function apply(data,ms)
     values={value=assert(r.editor.value),detail=r.detail}
     assert(r.container and r.save and #values.value<=131072)
   end
-  if #out>0 and not (allowed and connected and host.send(out)) then
-    close() retry=now+1 return
-  end
   if checkpoint~=draft or edited then persist(draft,nil,values.value) end
+  -- The grant owns this opaque effect. A cut can cancel it while its
+  -- operation ID is being checkpointed. Input remains editable meanwhile.
+  if #out>0 then
+    local barrier=host.operation_ids and host.save and (save_id or (not saved and -1))
+    deferred={bytes=out, barrier=barrier}
+  end
   if host.receive then
     host.commit()
     document,refs=view,r
@@ -80,7 +84,6 @@ local function apply(data,ms)
   -- traffic and the enclosing document connection have separate counters.
   if event=="O" then last_up,last_down=0,0 end
   if event=="D" then delivered,last_down=delivered+1,#record+4 end
-  if #out>0 then last_up=#out+4 end
   fields,version,checkpoint,session,deadline=values,rev,draft,state,wake
   event,record,action,edited=nil,"","",nil
   duration,accepted=ms,accepted+1
@@ -104,6 +107,18 @@ local function step(env)
       env.request_frame_at(now+.25)
       return
     end
+  end
+  if deferred then
+    if deferred.barrier==-1 then allowed=false close() return end
+    if deferred.barrier then
+      local written=host.saved()
+      if math.abs(written)<deferred.barrier then env.request_frame_at(now+.01) return end
+      if written<0 then allowed=false close() return end
+    end
+    if not (allowed and connected and host.send(deferred.bytes)) then
+      close() retry=now+1 return
+    end
+    last_up,deferred=#deferred.bytes+4,nil
   end
   if allowed and not event then
     if now<cut or now<retry then env.request_frame_at(now+.15)

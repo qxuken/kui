@@ -17,6 +17,7 @@ pub mod fs;
 pub mod http;
 pub mod input;
 pub mod log;
+pub(crate) mod operations;
 pub mod process;
 pub mod secrets;
 pub mod sqlite;
@@ -473,6 +474,7 @@ pub fn install(lua: &Lua, shared: Arc<Shared>) -> mlua::Result<()> {
     audio::install(lua, &kui)?;
     crate::testing::ui::install(lua, &kui)?;
     sqlite::install(lua, &kui)?;
+    operations::install(lua, &kui)?;
     worker::install(lua, &kui)?;
     // `kui.trace` (ADR 0075): a recording as channels; a watched file's
     // move hands `update` the message `open` was given, or rings the loop.

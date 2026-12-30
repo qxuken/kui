@@ -35,6 +35,12 @@ enum Request {
     Join {
         client: String,
     },
+    Resume {
+        client: String,
+        epoch: String,
+        pending: Value,
+        watch: Value,
+    },
     Applied(u64),
     Fetch(resources::Fetch),
     Invoke {

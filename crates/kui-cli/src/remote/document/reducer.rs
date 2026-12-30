@@ -58,6 +58,8 @@ struct Reply {
 
 #[derive(Deserialize)]
 struct Template {
+    #[serde(default)]
+    operation_ids: bool,
     editor: u32,
     commands: BTreeMap<u32, String>,
     root: Node,
@@ -180,6 +182,11 @@ impl Adapter {
         raw.push(command.len().try_into().map_err(invalid)?);
         raw.extend(command.as_bytes());
         raw.extend(t.version.to_le_bytes());
+        // An opt-in reducer may consume this candidate when proposing a new
+        // write. A retry must use the ID in its accepted checkpoint.
+        if self.template.operation_ids {
+            raw.extend(crate::modules::operations::id()?.as_bytes());
+        }
         if raw.len() > super::worker::SEMANTIC {
             return Err(invalid("reducer input limit"));
         }
@@ -247,6 +254,7 @@ pub(super) fn install(lua: &Lua, host: &Table, source: &Source, retain: bool) ->
     }
     let template: Template = serde_json::from_slice(&source.member("document.json", 32 << 10)?)
         .map_err(mlua::Error::external)?;
+    host.set("operation_ids", template.operation_ids)?;
     let editor = template.editor;
     let stream = Rc::new(RefCell::new(Stream::default()));
     if retain {

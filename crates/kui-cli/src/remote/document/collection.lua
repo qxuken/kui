@@ -48,12 +48,12 @@ local function checkpoint()
   if #d.queue > 0 or next(saved) then
     data = { key = d.key, queue = d.queue, views = saved, sent = d.sent }
   end
-  d.disk_error = not pcall(save_outbox, tonumber(d.session), data)
+  d.disk_error = not pcall(save_outbox, d.session, data)
 end
 
 local function open(p)
   local old = d
-  d = { session = host_session, key = p.key, queue = {}, views = {} }
+  d = { session = p.journal or host_session, key = p.key, queue = {}, views = {} }
   for _, src in ipairs(p.sources or { {key = p.key} }) do
     local count = p.counts and p.counts[src.key] or p.count
     local v = { key = src.key, size = p.page_size, count = count, used = {}, pages = {}, tick = 0,
@@ -69,7 +69,7 @@ local function open(p)
   end
   s = assert(d.views[p.initial or p.key], "Missing selection")
   if not old and load_outbox then
-    local ok, data = pcall(load_outbox, tonumber(d.session))
+    local ok, data = pcall(load_outbox, d.session)
     if ok and data and data.key == p.key and data.views then
       for key, saved in pairs(data.views) do
         local v = d.views[key]
@@ -93,15 +93,20 @@ local function install(v, item)
   end
 end
 
-local function receive(p)
+local function receive(p, reply)
   assert(type(p.key) == "string" and math.type(p.page_size) == "integer" and p.page_size > 0
     and p.page_size <= 256, "Invalid collection bounds")
-  if not d or d.session ~= host_session or d.key ~= p.key then open(p) end
+  if not d or d.session ~= (p.journal or host_session) or d.key ~= p.key then open(p) end
   if d.stream ~= stream_id then
     d.stream, d.waiting, d.watch, d.interest, d.subscribing = stream_id, nil, nil, nil, nil
     d.recover = p.shared and d.sent
+    if d.resuming then
+      d.watch, d.interest = d.resuming.watch.op, d.resuming.signature
+      if d.resuming.fresh then d.recover = nil end
+      d.resuming = nil
+    end
   end
-  local r = p.reply
+  local r = reply or p.reply
   local v = assert(d.views[r.source or p.key], "Unknown reply source")
   if r.clock then
     if d.watch ~= r.op then return end
@@ -129,10 +134,12 @@ local function receive(p)
   local head = d.queue[1]
   if head and head.source == v.key and r.op == head.op then
     if p.shared and not r.receipt then return end
+    if r.receipt and r.receipt.op and r.receipt.op ~= head.op then return end
     if r.receipt then
       local recovered = d.recover == r.op
       v.result = (recovered and "Recovered · " or "Last receipt · ") .. r.receipt.decision ..
         (r.receipt.id and (" #" .. r.receipt.id .. " · r" .. r.receipt.revision) or "")
+      if r.mismatch then v.result = r.error end
     end
     d.sent, d.recover = nil, nil
     table.remove(d.queue, 1)
@@ -155,6 +162,25 @@ end
 
 -- Interest is replaceable. Its ID is a generation, separate from the
 -- serialized outbox. Coalesce rapid selections while a watch is pending.
+-- Send at most the head write together with the current subscription.
+-- A sent entry is uncertain, so look up its immutable decision first.
+function collection_resume()
+  if not d or not d.props or not d.props.journal or not d.queue[1] then return end
+  local req, starts = d.queue[1], {}
+  for start in pairs(s.pages) do starts[#starts+1] = start end
+  table.sort(starts)
+  local watch = { kind = "watch", source = s.key, starts = starts, since = s.clock or 0, op = token() }
+  if #starts == 0 then watch.starts = { page(s, s.count) } end
+  d.resuming = { watch = watch, signature = s.key .. ":" .. table.concat(starts, ","), fresh = not d.sent }
+  if d.sent then req = { kind = "recover", source = req.source, op = req.op }
+  else
+    d.sent = req.op
+    checkpoint()
+    if d.disk_error then d.sent, d.resuming = nil, nil return end
+  end
+  return {epoch = d.session, pending = req, watch = watch}
+end
+
 local function subscribe(env, p)
   if not connected or not p.shared or d.subscribing or not next(s.pages) then return end
   local starts = {}
@@ -191,6 +217,7 @@ local function request(env, p, need)
   if req.kind ~= "page" and req.op ~= d.sent then
     d.sent = req.op
     checkpoint()
+    if d.disk_error then d.sent, d.waiting = nil, nil return end
   end
   forward({ action_id = p.on_collection.action_id, event_slot = "collection", collection = req })
   env.request_frame_for("collection request")
@@ -219,7 +246,7 @@ local function assign(item, field, desired, base)
   end
   if assigned(item, field) ~= desired then
     if #d.queue >= 256 then s.hint = "Outbox full" return end
-    table.insert(d.queue, { kind = "set", source = s.key, op = token(), id = item.id,
+    table.insert(d.queue, { kind = "set", source = s.key, op = (new_operation or token)(), id = item.id,
       field = field, value = desired, base = base })
   end
   s.measured[item], s.result = nil, nil
@@ -250,7 +277,7 @@ local function submit()
     if rules.max_bytes and #v > rules.max_bytes then s.hint = "Limit exceeded (" .. rules.max_bytes .. " bytes)" return end
     values[field] = v
   end
-  local op = token()
+  local op = (new_operation or token)()
   table.insert(s.inserts, { origin = op, values = values })
   table.insert(d.queue, { kind = "append", op = op, source = s.key, values = values })
   checkpoint()
@@ -571,6 +598,7 @@ function collection_apply()
   if not connected and d then d.waiting = nil end
   if connected and (not d or d.props ~= p) then
     receive(p)
+    if p.reply.catchup then receive(p, p.reply.catchup) end
     d.props = p
     for _, v in pairs(d.views) do
       v.template, v.spacing = document.children.item[1], p.spacing or 0

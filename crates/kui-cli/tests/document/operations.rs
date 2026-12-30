@@ -1,0 +1,267 @@
+//! Drive the real demo hosts with the same record simulator as kui connect.
+use super::{
+    simulator::{Lane, Profile},
+    *,
+};
+use serde_json::Value;
+use std::{thread::sleep, time::Instant};
+
+fn launch(app: &str, dir: &Path) -> (Server, SocketAddr) {
+    let sample = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../addons/kit/samples")
+        .join(app);
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_kui"));
+    cmd.arg("serve")
+        .arg(sample)
+        .args(["--mode", "document", "--listen", "127.0.0.1:0"]);
+    let db = dir.join("app.sqlite");
+    if app == "chat" {
+        cmd.env("KUI_DEMO_JOURNAL", db);
+    } else {
+        cmd.args(["--", "--db"])
+            .arg(db)
+            .arg("--fault")
+            .arg(dir.join("fault"));
+    }
+    let mut host = Server(cmd.stderr(Stdio::piped()).spawn().unwrap());
+    let mut lines = BufReader::new(host.0.stderr.take().unwrap())
+        .lines()
+        .map(Result::unwrap);
+    let addr = lines
+        .find_map(|line| {
+            eprintln!("{line}");
+            line.split_once("kui connect ")?
+                .1
+                .split_whitespace()
+                .next()?
+                .parse()
+                .ok()
+        })
+        .unwrap();
+    std::thread::spawn(move || {
+        for line in lines {
+            eprintln!("{line}")
+        }
+    });
+    (host, addr)
+}
+
+struct Peer {
+    socket: TcpStream,
+    up: Lane,
+    down: Lane,
+}
+impl Peer {
+    fn new(addr: SocketAddr) -> Self {
+        let mut socket = TcpStream::connect(addr).unwrap();
+        socket
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        socket.write_all(b"KUI-DOC1").unwrap();
+        Self {
+            socket,
+            up: Lane::default(),
+            down: Lane::default(),
+        }
+    }
+    fn delay(lane: &mut Lane, n: usize) {
+        let mut profile = Profile::default();
+        profile.adjust(3);
+        profile.adjust(3);
+        profile.latency = 350;
+        let now = Instant::now();
+        sleep(lane.due(now, n, profile) - now);
+    }
+    fn send(&mut self, req: Value) {
+        Self::delay(&mut self.up, 4 + serde_json::to_vec(&req).unwrap().len());
+        send(&mut self.socket, req)
+    }
+    fn read(&mut self) -> Snapshot {
+        let mut n = [0; 4];
+        self.socket.read_exact(&mut n).unwrap();
+        let mut raw = vec![0; u32::from_le_bytes(n) as usize];
+        self.socket.read_exact(&mut raw).unwrap();
+        Self::delay(&mut self.down, raw.len() + 4);
+        let frame: Snapshot =
+            serde_json::from_reader(flate2::read::ZlibDecoder::new(raw.as_slice())).unwrap();
+        send(&mut self.socket, json!({"Applied":frame.id}));
+        frame
+    }
+    fn until(&mut self, key: &str) -> Snapshot {
+        loop {
+            let s = self.read();
+            assert!(find(&s.root, "check").is_none(), "ledger unavailable");
+            if find(&s.root, key).is_some() {
+                return s;
+            }
+        }
+    }
+    fn click(&mut self, s: &Snapshot, key: &str, data: Value) {
+        let node = find(&s.root, key).unwrap();
+        let id = node.events.values().next().unwrap().id;
+        self.send(json!({"Invoke":{"seq":s.ack+1,"stamp":0,"id":id,"data":data}}));
+    }
+}
+
+#[test]
+fn durable_chat_resume_and_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let (host, addr) = launch("chat", dir.path());
+    let mut peer = Peer::new(addr);
+    peer.send(json!({"Join":{"client":"Alice"}}));
+    let first = peer.read();
+    let epoch = first.root.props["journal"].as_str().unwrap();
+    drop(peer);
+    let op = "d767a5132a16403daabfb4c923cedeca";
+    let write = json!({"kind":"append","source":"print","op":op,"values":{"body":"one copy"}});
+    let resume = |addr, actor: &str, pending: Value| {
+        let mut peer = Peer::new(addr);
+        let now = Instant::now();
+        peer.send(
+            json!({"Resume":{"client":actor,"epoch":epoch,"pending":pending,
+            "watch":{"kind":"watch","source":"print","op":"interest","since":0,"starts":[1]}}}),
+        );
+        let response = peer.read();
+        eprintln!(
+            "resume {:?} {}",
+            now.elapsed(),
+            response.root.props["reply"]["receipt"]
+        );
+        response.root.props["reply"].clone()
+    };
+    let mut lost = Peer::new(addr);
+    lost.send(
+        json!({"Resume":{"client":"Alice","epoch":epoch,"pending":write,
+        "watch":{"kind":"watch","source":"print","op":"watch","since":0,"starts":[1]}}}),
+    );
+    lost.socket.read_exact(&mut [0; 4]).unwrap();
+    drop(lost);
+    drop(host);
+    let (host, addr) = launch("chat", dir.path());
+    let query = json!({"kind":"recover","source":"print","op":op});
+    let restored = resume(addr, "Alice", query.clone());
+    assert_eq!(restored["receipt"]["op"], op);
+    assert_eq!(restored["receipt"]["id"], 13);
+    assert_eq!(
+        restored["catchup"]["changes"][0]["fields"]["body"],
+        "one copy"
+    );
+    assert_eq!(resume(addr, "Bob", query)["missing"], true);
+    let replay = resume(addr, "Alice", write);
+    assert_eq!(replay["receipt"], restored["receipt"]);
+    assert_eq!(replay["changed"], false);
+    assert_eq!(replay["catchup"]["clock"], 1);
+    let clash = resume(
+        addr,
+        "Alice",
+        json!({"kind":"append","source":"print","op":op,"values":{"body":"different"}}),
+    );
+    assert_eq!(clash["mismatch"], true);
+    assert_eq!(clash["receipt"], restored["receipt"]);
+    let edit = |op: &str, body: &str| json!({"kind":"set","field":"body","id":13,"source":"print","op":op,"value":body,"base":0});
+    let newer = resume(addr, "Bob", edit("change", "updated"));
+    assert_eq!(newer["receipt"]["revision"], 1);
+    let rejected = resume(addr, "Alice", edit("stale", "mine"));
+    assert_eq!(rejected["receipt"]["decision"], "rejected");
+    let invalid = resume(
+        addr,
+        "Alice",
+        json!({"kind":"append","source":"print","op":"bad","values":{"body":"/reject"}}),
+    );
+    assert_eq!(invalid["receipt"]["decision"], "rejected");
+    assert_eq!(invalid["receipt"]["revision"], 0);
+    assert_eq!(invalid["catchup"]["clock"], 2);
+    drop(host);
+    let (_host, addr) = launch("chat", dir.path());
+    let old = resume(
+        addr,
+        "Alice",
+        json!({"kind":"recover","source":"print","op":op}),
+    );
+    assert_eq!(old["receipt"], restored["receipt"]);
+    assert_eq!(old["row"]["fields"]["body"], "updated");
+    let again = resume(
+        addr,
+        "Alice",
+        json!({"kind":"recover","source":"print","op":"stale"}),
+    );
+    assert_eq!(again["receipt"], rejected["receipt"]);
+}
+
+#[test]
+fn durable_shop_resume_and_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let fault = dir.path().join("fault");
+    let db = dir.path().join("app.sqlite");
+    let count = || {
+        rusqlite::Connection::open(&db)
+            .unwrap()
+            .query_row(
+                "SELECT (SELECT count(*) FROM orders), count(*) FROM operation_receipts",
+                [],
+                |r| Ok((r.get::<_, i32>(0)?, r.get::<_, i32>(1)?)),
+            )
+            .unwrap()
+    };
+    let mut op = Value::Null;
+    for (point, after) in [("before", 0), ("after", 1)] {
+        let (host, addr) = launch("shop", dir.path());
+        let mut p = Peer::new(addr);
+        p.send(json!("Attach"));
+        if point == "before" {
+            let s = p.until("qty-wake");
+            p.click(&s, "qty-wake", json!({"value":"1"}));
+            let s = p.until("review");
+            p.click(&s, "review", Value::Null);
+        }
+        let s = p.until("confirm");
+        let id = &s.root.props["reply"]["op"];
+        assert_eq!(id.as_str().unwrap().len(), 32);
+        if op.is_null() {
+            op = id.clone();
+        } else {
+            assert_eq!(op, *id);
+        }
+        p.click(&s, point, Value::Null);
+        let start = Instant::now();
+        while !fault.exists() {
+            assert!(
+                start.elapsed() < Duration::from_secs(5),
+                "missing {point} marker"
+            );
+            sleep(Duration::from_millis(10));
+        }
+        drop(host);
+        std::fs::remove_file(&fault).unwrap();
+        assert_eq!(count(), (after, after));
+    }
+    let (_host, addr) = launch("shop", dir.path());
+    let mut p = Peer::new(addr);
+    let now = Instant::now();
+    p.send(json!("Attach"));
+    let s = p.until("retry");
+    eprintln!("checkout recovery {:?}", now.elapsed());
+    assert_eq!(s.root.props["reply"]["receipt"]["op"], op);
+    assert_eq!(s.root.props["reply"]["receipt"]["decision"], "accepted");
+    p.click(&s, "retry", Value::Null);
+    let receipt = p.until("retry");
+    assert!(
+        serde_json::to_string(&receipt.root)
+            .unwrap()
+            .contains("Retry matched")
+    );
+    assert_eq!(
+        receipt.root.props["reply"]["receipt"],
+        s.root.props["reply"]["receipt"]
+    );
+    assert_eq!(count(), (1, 1));
+    p.click(&receipt, "again", Value::Null);
+    let next = p.until("review");
+    p.click(&next, "review", Value::Null);
+    let second = p.until("confirm");
+    assert_ne!(second.root.props["reply"]["op"], op);
+    p.click(&second, "confirm", Value::Null);
+    let done = p.until("retry");
+    assert_eq!(done.root.props["reply"]["receipt"]["id"], 2);
+    assert_eq!(count(), (2, 2));
+}

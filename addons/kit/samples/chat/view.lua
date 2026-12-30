@@ -151,7 +151,7 @@ return function(m, me, flags, archive, page_size)
   for _, name in ipairs(flags) do toggles[name] = { tally = name .. "s" } end
   for key, room in pairs(m.rooms) do counts[key] = room.count end
   return component("kui/collection", {
-    shared = true, key = "nightshift", initial = "studio", sources = m.sources, counts = counts,
+    shared = true, journal = m.journal, key = "nightshift", initial = "studio", sources = m.sources, counts = counts,
     count = counts.studio, page_size = page_size, spacing = 8, editable = { body = true },
     flags = toggles, append = { inputs = { body = { required = true, max_bytes = 2000 } },
       defaults = { author = me.name, initials = me.avatar, tint = me.color, time = "Now", surface = "#2a2841" } },

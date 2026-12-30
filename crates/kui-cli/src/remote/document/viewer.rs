@@ -183,6 +183,12 @@ fn bridge_for(embedded: bool) -> mlua::Result<(LuaExtension, Receiver<Intent>)> 
     let lua = ext.lua();
     let g = lua.globals();
     g.set(
+        "new_operation",
+        lua.create_function(|_, ()| {
+            crate::modules::operations::id().map_err(mlua::Error::external)
+        })?,
+    )?;
+    g.set(
         "viewer_id",
         std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -210,16 +216,23 @@ fn bridge_for(embedded: bool) -> mlua::Result<(LuaExtension, Receiver<Intent>)> 
 }
 
 // Only an explicit local option enables persistence. The peer supplies
-// neither a path nor a filename. A new server session cannot inherit work.
+// neither a path nor a filename. A persistent journal can span restarts.
 fn install_outbox(lua: &Lua, dir: std::path::PathBuf, port: u16) -> mlua::Result<()> {
     use mlua::Error;
     use std::fs;
     fs::create_dir_all(&dir).map_err(Error::external)?;
-    let path = move |session: u64| dir.join(format!("collection-{port}-{session}.json"));
+    let path = move |session: String| -> mlua::Result<std::path::PathBuf> {
+        if session.len() == 32 && session.bytes().all(|b| b.is_ascii_hexdigit()) {
+            Ok(dir.join(format!("journal-{session}.json")))
+        } else {
+            let id = session.parse::<u64>().map_err(Error::external)?;
+            Ok(dir.join(format!("collection-{port}-{id}.json")))
+        }
+    };
     let read = path.clone();
     lua.globals().set(
         "load_outbox",
-        lua.create_function(move |lua, session: u64| match fs::read(read(session)) {
+        lua.create_function(move |lua, session: String| match fs::read(read(session)?) {
             Ok(bytes) => {
                 lua.to_value(&serde_json::from_slice::<Value>(&bytes).map_err(Error::external)?)
             }
@@ -229,8 +242,8 @@ fn install_outbox(lua: &Lua, dir: std::path::PathBuf, port: u16) -> mlua::Result
     )?;
     lua.globals().set(
         "save_outbox",
-        lua.create_function(move |lua, (session, value): (u64, Option<Table>)| {
-            let file = path(session);
+        lua.create_function(move |lua, (session, value): (String, Option<Table>)| {
+            let file = path(session)?;
             if let Some(value) = value {
                 let mut tmp = tempfile::NamedTempFile::new_in(file.parent().unwrap())
                     .map_err(Error::external)?;
@@ -239,6 +252,7 @@ fn install_outbox(lua: &Lua, dir: std::path::PathBuf, port: u16) -> mlua::Result
                     &lua.from_value::<Value>(mlua::Value::Table(value))?,
                 )
                 .map_err(Error::external)?;
+                tmp.as_file().sync_all().map_err(Error::external)?;
                 tmp.persist(file).map_err(Error::external)?;
             } else if let Err(e) = fs::remove_file(file)
                 && e.kind() != io::ErrorKind::NotFound
@@ -694,22 +708,51 @@ impl Viewer {
             match event {
                 Event::Connected(g, net) if g == self.generation => {
                     self.net = Some(net);
-                    let join = match &self.options.client {
-                        Some(name) => Request::Join {
-                            client: name.clone(),
-                        },
-                        None if self.gate.is_some() => {
-                            self.pulse = Some(Pulse {
-                                next: now,
-                                progress: now,
-                                sent: 0,
-                                echoed: 0,
-                                waiting: false,
-                            });
-                            Request::FollowLeased
+                    let resume = self
+                        .lua
+                        .globals()
+                        .get::<Option<mlua::Function>>("collection_resume")
+                        .map_err(invalid)?
+                        .map(|f| f.call::<Option<Table>>(()))
+                        .transpose()
+                        .map_err(invalid)?
+                        .flatten();
+                    let join = if let Some(resume) = resume {
+                        let data: Value = self
+                            .lua
+                            .from_value(mlua::Value::Table(resume))
+                            .map_err(invalid)?;
+                        Request::Resume {
+                            client: self
+                                .options
+                                .client
+                                .clone()
+                                .unwrap_or_else(|| "Local".into()),
+                            epoch: data["epoch"]
+                                .as_str()
+                                .ok_or_else(|| invalid("bad journal"))?
+                                .into(),
+                            pending: data["pending"].clone(),
+                            watch: data["watch"].clone(),
                         }
-                        None if self.options.binary => Request::FollowSlots,
-                        None => Request::Follow,
+                    } else {
+                        match &self.options.client {
+                            Some(name) => Request::Join {
+                                client: name.clone(),
+                            },
+                            None if self.gate.is_some() => {
+                                self.pulse = Some(Pulse {
+                                    next: now,
+                                    progress: now,
+                                    sent: 0,
+                                    echoed: 0,
+                                    waiting: false,
+                                });
+                                Request::FollowLeased
+                            }
+                            None if self.options.binary => Request::FollowSlots,
+                            None => Request::Follow,
+                        }
                     };
                     self.send(join)?;
                 }
@@ -816,11 +859,11 @@ impl Viewer {
                 });
             }
         } else if n == 6 {
-            if self
-                .snapshot
-                .as_ref()
-                .is_some_and(|s| s.root.props.get("shared") == Some(&Value::Bool(true)))
-            {
+            if self.snapshot.as_ref().is_some_and(|s| {
+                ["shared", "receipts"]
+                    .iter()
+                    .any(|key| s.root.props.get(*key) == Some(&Value::Bool(true)))
+            }) {
                 self.drop_receipt = !self.drop_receipt;
                 eprintln!(
                     "kui connect: drop next write receipt = {}",
@@ -1127,6 +1170,62 @@ mod tests {
         d.frame(&mut Screen(true, 0, false));
         assert!(d.key_of(key).is_none());
         assert!(d.warnings().is_empty());
+    }
+    #[test]
+    fn durable_outbox_reopens_as_a_query_and_clears_on_matching_receipt() {
+        let tmp = tempfile::tempdir().unwrap();
+        let start = |port| {
+            let (ext, _) = bridge().unwrap();
+            let lua = ext.lua();
+            install_outbox(lua, tmp.path().to_owned(), port).unwrap();
+            lua.load(r#"
+            connected,stream_id,host_session=true,1,"123"
+            function install(reply)
+              document={name="kui/collection",props={key="list",journal=string.rep("b",32),
+                shared=true,count=1,page_size=16,reply=reply,append={inputs={title={required=true}}}},
+                children={item={row{}}}}
+              collection_apply()
+            end
+            install({start=1,rows={{id=1,fields={title="old"}}}})
+            "#).exec().unwrap();
+            ext
+        };
+        let first = start(101);
+        let id: String = first
+            .lua()
+            .load(
+                r#"
+            connected=false
+            on_event({intent={kind="input",field="title"},change={text="saved"}})
+            on_event({intent={kind="append"}})
+            local r=collection_resume()
+            assert(r.pending.kind=="append" and r.pending.values.title=="saved")
+            return r.pending.op
+        "#,
+            )
+            .eval()
+            .unwrap();
+        assert_eq!(id.len(), 32);
+        drop(first);
+        let second = start(202);
+        second.lua().globals().set("expected", id).unwrap();
+        second
+            .lua()
+            .load(
+                r#"
+            local r=collection_resume()
+            assert(r.pending.kind=="recover" and r.pending.op==expected and not r.pending.values)
+            stream_id=2
+            install({op=expected,receipt={op="unrelated",decision="accepted"}})
+            assert(collection_resume().pending.op==expected)
+            stream_id=3
+            install({op=expected,receipt={op=expected,decision="accepted"}})
+            assert(collection_resume()==nil)
+        "#,
+            )
+            .exec()
+            .unwrap();
+        assert_eq!(std::fs::read_dir(tmp.path()).unwrap().count(), 0);
     }
     #[test]
     fn collection_binds_literals_and_reconciles_assignments() {

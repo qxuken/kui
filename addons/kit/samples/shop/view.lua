@@ -96,7 +96,7 @@ end
 
 local function button(label, kind, q, secondary)
   return kit.button({ key = kind, label = label, variant = secondary and "ghost" or "primary",
-    on_press = { kind = kind, quote = q and q.id } })
+    on_press = { kind = kind, quote = q and q.id, op = q and q.op } })
 end
 
 local function summary(m, q)
@@ -139,6 +139,7 @@ local function checkout(m, q)
     rule(), column { width = "grow", gap = 12, table.unpack(rows) }, rule(),
     line("Total", amount(q.total) .. " USD", true),
     status,
+    q.op and code("OP  " .. q.op, dim, 12) or row {},
     not m.busy and row { gap = 16, when = collapse,
       button(done and "Order again" or "Place demo order", done and "again" or "confirm", q),
       button(done and "New basket" or "Edit basket", done and "reset" or "back", q, true),
@@ -172,6 +173,7 @@ return function(m, lots, q)
     end
   end
   return column { width = "grow", height = "grow", bg = cream, window_title = "Port Roast",
+    receipts = remote_document, reply = remote_document and m.reply or nil,
     local_presentation = remote_document, local_app = remote_document and "Solar-Shift",
     kit.settings({ skin = "neutral", appearance = "light", radius = 5, font_title = faces,
       resource_font = remote_document and "print/mono",

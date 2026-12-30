@@ -190,6 +190,8 @@ fn propose(mut input: Read) -> Vec<u8> {
     let value = input.text();
     let mut record = Read(input.blob());
     let (action, version) = (input.small(), input.int());
+    let candidate: &[u8] = if RESUME { input.take(32) } else { &[] };
+    let mut operation: &[u8] = &[];
     let mut token: &[u8] = &[0; 16];
     let (mut rev, mut base, mut mine, mut sent, mut conflict, mut author) =
         (0u32, String::new(), String::new(), None, false, "");
@@ -206,6 +208,9 @@ fn propose(mut input: Read) -> Vec<u8> {
         author = saved.small();
         if EDITS {
             token = saved.take(16);
+            if RESUME && sent.is_some() {
+                operation = saved.take(32);
+            }
         }
     }
     let (mut ready, mut pending, mut due) = (false, false, 0.);
@@ -234,7 +239,7 @@ fn propose(mut input: Read) -> Vec<u8> {
     let mut out = Vec::new();
     if event == b'O' {
         out.extend(if RESUME {
-            b"FOLIO/03"
+            b"FOLIO/04"
         } else if EDITS {
             b"FOLIO/02"
         } else {
@@ -248,8 +253,11 @@ fn propose(mut input: Read) -> Vec<u8> {
         if RESUME {
             if sent.is_some() {
                 out.push(b'?');
+                out.extend(operation);
             } else if rev > 0 && !conflict && mine != base && mine.len() <= 60000 {
                 out.push(b'+');
+                operation = candidate;
+                out.extend(operation);
                 diff(&mut out, &base, &mine);
                 sent = Some(&mine);
                 pending = true;
@@ -279,6 +287,9 @@ fn propose(mut input: Read) -> Vec<u8> {
                     b'P' => replay(&mut record, &mut base, sent, user, rev, token, r),
                     _ => unreachable!(),
                 };
+                if RESUME && kind != b'S' {
+                    assert!(sent.is_some() && record.take(32) == operation && record.int() <= r);
+                }
                 assert!(record.0.is_empty() && text.len() <= 60000);
                 text
             } else {
@@ -320,6 +331,8 @@ fn propose(mut input: Read) -> Vec<u8> {
             out.extend(rev.to_le_bytes());
             if EDITS {
                 out.extend(token);
+                operation = candidate;
+                out.extend(operation);
                 diff(&mut out, &base, &mine);
             } else {
                 blob(&mut out, mine.as_bytes());
@@ -372,6 +385,9 @@ fn propose(mut input: Read) -> Vec<u8> {
     small(&mut draft, author);
     if EDITS {
         draft.extend(token);
+        if sent.is_some() {
+            draft.extend(operation);
+        }
     }
     let mut state = vec![ready as u8, pending as u8];
     state.extend(due.to_le_bytes());

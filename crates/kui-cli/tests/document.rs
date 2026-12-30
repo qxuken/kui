@@ -364,3 +364,8 @@ fn subscription_and_receipt_survive_a_lost_reply_and_a_later_writer() {
     assert_eq!(saved["receipt"], rejected["receipt"]);
     assert_eq!(saved["row"]["revision"], 3);
 }
+
+#[path = "document/operations.rs"]
+mod operations;
+#[path = "../src/remote/link/simulator.rs"]
+mod simulator;

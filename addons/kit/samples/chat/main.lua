@@ -90,6 +90,8 @@ local function page(m, start, actor)
   return { start = start, rows = rows, version = m.clock }
 end
 
+local journal = kui and kui.operations and kui.operations.epoch and kui.operations
+local restore
 function init()
   local m = { rooms = {}, sources = {} }
   for _, room in ipairs(directory) do
@@ -102,7 +104,8 @@ function init()
         topic = room.topic or ("Thread in " .. parent.spec.title .. "   ·   #" .. room.root),
         placeholder = "Message " .. room.title } })
   end
-  m.reply = page(m.rooms.studio, archive - page_size + 1, "Local")
+  restore(m)
+  m.reply = page(m.rooms.studio, (m.rooms.studio.count-1)//page_size*page_size+1, "Local")
   m.reply.source = "studio"
   return m
 end
@@ -174,27 +177,76 @@ local function watch(m, actor, req)
   return r
 end
 
--- The decision is immutable. The row next to it always reflects the latest
--- authority, even if another writer committed since the original decision.
-local function outcome(m, actor, req)
+-- The journal is authoritative. Compute the decision against a small overlay
+-- first, so a failed append cannot leak an uncommitted row or reaction.
+local function draft(m, actor, req)
+  local votes = {}
+  if req.id then
+    local choices = {}
+    for who, old in pairs(m.reactions[req.id] or {}) do
+      choices[who] = who == actor and {table.unpack(old)} or old
+    end
+    votes[req.id] = choices
+  end
+  return { count = m.count, posts = {}, reactions = votes,
+    edits = setmetatable({}, {__index=m.edits}) }
+end
+
+local function equivalent(a,b)
+  return a.kind == b.kind and a.id == b.id and a.field == b.field and a.value == b.value
+    and a.base == b.base and (a.values or {}).body == (b.values or {}).body
+end
+
+local function outcome(m, actor, req, replay)
   local ledger = m.receipts[actor] or {}
   m.receipts[actor] = ledger
-  local receipt = ledger[req.op]
+  local prior = ledger[req.op]
+  local receipt = prior and prior.receipt
   local changed = false
+  if prior and req.kind ~= "recover" and not equivalent(prior.intent, req) then
+    return {error="Operation ID reused with different input", mismatch=true, receipt=prior.receipt}
+  end
   if not receipt then
     if req.kind == "recover" then return { missing = true } end
-    local id, err = write(m, actor, req)
+    local staged = draft(m,actor,req)
+    local id, err = write(staged, actor, req)
+    local scope = "chat/" .. m.spec.key
+    receipt = replay or { op=req.op, actor=actor, scope=scope, at=os.time(), id=id,
+      decision=err and "rejected" or "accepted", error=err, clock=m.clock+(err and 0 or 1),
+      revision=id and staged.edits[id] and staged.edits[id].revision or 0 }
+    if replay then
+      assert(receipt.id == id and receipt.error == err and receipt.clock == m.clock+(err and 0 or 1),
+        "journal replay diverged")
+    elseif journal then
+      journal.append(scope,actor,req.op,kui.json.encode(req),kui.json.encode(receipt))
+    end
     if not err then
       changed = true
-      m.clock = m.clock + 1
+      if req.kind == "append" then
+        staged.posts[id].at = receipt.at
+        m.posts[id],m.count = staged.posts[id],id
+      elseif req.field == "body" then m.edits[id] = staged.edits[id]
+      else m.reactions[id] = staged.reactions[id] end
+      m.clock = receipt.clock
       m.history[m.clock % retention] = id
     end
-    receipt = { id = id, decision = err and "rejected" or "accepted", error = err, clock = m.clock,
-      revision = id and (m.edits[id] and m.edits[id].revision or 0) }
-    ledger[req.op] = receipt
+    ledger[req.op] = {intent=req,receipt=receipt}
   end
-  return { receipt = receipt, changed = changed, error = receipt.error,
-    row = receipt.id and message(m, receipt.id, actor) }
+  return {receipt=receipt, changed=changed, error=receipt.error,
+    row=receipt.id and message(m,receipt.id,actor)}
+end
+
+restore = function(m)
+  if not journal then return end
+  m.journal = journal.epoch
+  for _,event in ipairs(journal.events) do
+    local source = event.scope:match("^chat/(.+)$")
+    if source then
+      local req = kui.json.decode(event.intent)
+      assert(req.op == event.op)
+      outcome(assert(m.rooms[source]),event.actor,req,kui.json.decode(event.receipt))
+    end
+  end
 end
 
 -- Called on the runner thread. The adapter supplies the connection's demo
