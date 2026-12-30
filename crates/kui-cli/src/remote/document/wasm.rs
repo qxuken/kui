@@ -9,6 +9,7 @@ pub(super) fn run(
     pack: Source,
     mut input: impl Read,
     mut output: impl Write,
+    semantic: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let mut config = Config::default();
     config.consume_fuel(true);
@@ -16,7 +17,7 @@ pub(super) fn run(
     let module = Module::new(&engine, pack.member("guest.wasm", 1 << 20)?)?;
     let limits = StoreLimitsBuilder::new()
         .memories(1)
-        .memory_size(4 << 20)
+        .memory_size(if semantic { 8 << 20 } else { 4 << 20 })
         .table_elements(1024)
         .instances(1)
         .build();
@@ -30,7 +31,7 @@ pub(super) fn run(
     let abi = instance
         .get_typed_func::<(), i32>(&store, "surface_abi")?
         .call(&mut store, ())?;
-    if abi != 0x10000 {
+    if abi != if semantic { 0x20000 } else { 0x10000 } {
         return Err(invalid("unsupported Wasm surface ABI").into());
     }
     let inbox = instance
@@ -40,8 +41,15 @@ pub(super) fn run(
         .get_typed_func::<(), u32>(&store, "outbox")?
         .call(&mut store, ())? as usize;
     let tick = instance.get_typed_func::<u32, u32>(&store, "tick")?;
-    while let Ok(bytes) = read_packet(&mut input, 4096) {
-        store.set_fuel(2_000_000)?;
+    while let Ok(bytes) = read_packet(
+        &mut input,
+        if semantic {
+            super::worker::SEMANTIC
+        } else {
+            4096
+        },
+    ) {
+        store.set_fuel(if semantic { 40_000_000 } else { 2_000_000 })?;
         memory.write(&mut store, inbox, &bytes)?;
         let len = tick.call(&mut store, bytes.len() as u32)? as usize;
         if len > 2 << 20 {

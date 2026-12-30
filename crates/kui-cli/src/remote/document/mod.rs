@@ -5,6 +5,7 @@ mod host;
 mod patch;
 mod presentation;
 mod resources;
+mod service;
 mod surface;
 mod viewer;
 pub(crate) mod worker;

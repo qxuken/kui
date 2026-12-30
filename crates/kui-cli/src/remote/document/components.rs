@@ -1,87 +1,24 @@
-//! Trusted local semantic surface prototype. The viewer owns the grant,
-//! endpoint, simulator, and one private autosave. The app owns record bytes.
-use super::super::{
-    address, invalid,
-    link::{self, Event, Lane, Link, Profile},
-    packet,
+//! Worker-backed local controls. The viewer owns the grant and draft files.
+use super::super::{address, link::Profile};
+use super::{
+    service::{Channel, Event, TlsTcp, Transport},
+    surface::Source,
 };
-use super::surface::Source;
-use mlua::{Lua, LuaString, Table};
-use std::{
-    cell::RefCell, collections::VecDeque, io::Write, net::SocketAddr, path::PathBuf, rc::Rc,
-    sync::mpsc, time::Instant,
-};
+use mlua::{Lua, LuaSerdeExt, LuaString};
+use std::{cell::RefCell, io::Write, path::PathBuf, rc::Rc};
 
-const LIMIT: usize = 64 << 10;
-struct Session {
-    rx: mpsc::Receiver<Event<Vec<u8>>>,
-    link: Option<Link>,
-    lane: Lane,
-    waiting: VecDeque<(Instant, Vec<u8>)>,
-}
-impl Session {
-    fn open(addr: SocketAddr, wake: Option<kui_native::Waker>) -> Self {
-        let (tx, rx) = mpsc::sync_channel(16);
-        // No Kui preface or route negotiation. The app sends its own handshake.
-        link::open_with(
-            addr,
-            0,
-            b"",
-            |b| {
-                if b.len() > LIMIT {
-                    return Err(invalid("service record too large"));
-                }
-                Ok(b.to_vec())
-            },
-            move |e| {
-                if tx.send(e).is_err() {
-                    return false;
-                }
-                if let Some(w) = &wake {
-                    w.wake();
-                }
-                true
-            },
-        );
-        Self {
-            rx,
-            link: None,
-            lane: Lane::default(),
-            waiting: VecDeque::new(),
-        }
-    }
-    fn poll(&mut self, p: Profile) -> (&'static str, Option<Vec<u8>>) {
-        while self.waiting.len() < 16 {
-            match self.rx.try_recv() {
-                Ok(Event::Connected(_, conn)) => {
-                    self.link = Some(conn);
-                    return ("open", None);
-                }
-                Ok(Event::Frame(_, at, len, data)) => {
-                    self.waiting.push_back((self.lane.due(at, len, p), *data))
-                }
-                Ok(Event::Closed(..)) | Err(mpsc::TryRecvError::Disconnected) => {
-                    return ("closed", None);
-                }
-                Err(mpsc::TryRecvError::Empty) => break,
-            }
-        }
-        if self
-            .waiting
-            .front()
-            .is_some_and(|(due, _)| *due <= Instant::now())
-        {
-            return ("data", self.waiting.pop_front().map(|(_, b)| b));
-        }
-        ("idle", None)
-    }
-}
 #[derive(Default)]
 struct Broker {
-    session: Option<Session>,
+    session: Option<Box<dyn Channel>>,
     profile: Profile,
 }
-pub(super) fn install(lua: &Lua, source: &Source, digest: &str, sync: bool) -> mlua::Result<()> {
+pub(super) fn install(
+    lua: &Lua,
+    source: &Source,
+    digest: &str,
+    runtime: &str,
+    sync: bool,
+) -> mlua::Result<()> {
     let g = lua.globals();
     let host = lua.create_table()?;
     // Route viewer controls separately from action names chosen by the pack.
@@ -100,6 +37,13 @@ pub(super) fn install(lua: &Lua, source: &Source, digest: &str, sync: bool) -> m
         "user",
         std::env::var("KUI_DEMO_USER").unwrap_or_else(|_| "Local".into()),
     )?;
+    let transport: Option<Box<dyn Transport>> = endpoint
+        .map(|addr| -> mlua::Result<Box<dyn Transport>> {
+            let file = std::env::var_os("KUI_DEMO_CA")
+                .ok_or_else(|| mlua::Error::runtime("no service trust root"))?;
+            Ok(Box::new(TlsTcp::new(addr, std::fs::read(file)?)?))
+        })
+        .transpose()?;
     let state = Rc::new(RefCell::new(Broker {
         session: None,
         profile: Profile {
@@ -113,7 +57,7 @@ pub(super) fn install(lua: &Lua, source: &Source, digest: &str, sync: bool) -> m
         "connect",
         lua.create_function(move |lua, ()| {
             let wake = lua.app_data_ref::<kui_native::Waker>().map(|v| v.clone());
-            b.borrow_mut().session = endpoint.map(|addr| Session::open(addr, wake));
+            b.borrow_mut().session = transport.as_ref().map(|t| t.open(wake));
             Ok(())
         })?,
     )?;
@@ -157,17 +101,13 @@ pub(super) fn install(lua: &Lua, source: &Source, digest: &str, sync: bool) -> m
         lua.create_function(move |lua, ()| {
             let mut b = b.borrow_mut();
             let p = b.profile;
-            let (tag, data) = b
-                .session
-                .as_mut()
-                .map(|s| s.poll(p))
-                .unwrap_or(("idle", None));
-            let delay = b
-                .session
-                .as_ref()
-                .and_then(|s| s.waiting.front())
-                .map(|(at, _)| at.saturating_duration_since(Instant::now()).as_secs_f64());
-            Ok((tag, data.map(|v| lua.create_string(v)).transpose()?, delay))
+            Ok(match b.session.as_mut().map(|s| s.poll(p)) {
+                Some(Event::Open) => ("open", None, None),
+                Some(Event::Data(bytes)) => ("data", Some(lua.create_string(bytes)?), None),
+                Some(Event::Closed) => ("closed", None, None),
+                Some(Event::Idle(delay)) => ("idle", None, delay),
+                None => ("idle", None, None),
+            })
         })?,
     )?;
     host.set(
@@ -175,10 +115,10 @@ pub(super) fn install(lua: &Lua, source: &Source, digest: &str, sync: bool) -> m
         lua.create_function(move |_, bytes: LuaString| {
             let mut b = state.borrow_mut();
             let p = b.profile;
-            let Some(l) = b.session.as_mut().and_then(|s| s.link.as_mut()) else {
+            let Some(l) = b.session.as_mut() else {
                 return Ok(false);
             };
-            Ok(l.send_packet(packet(&bytes.as_bytes(), LIMIT)?, p).is_ok())
+            Ok(l.send(&bytes.as_bytes(), p))
         })?,
     )?;
     if let Some(root) = std::env::var_os("KUI_DEMO_DRAFTS") {
@@ -189,32 +129,214 @@ pub(super) fn install(lua: &Lua, source: &Source, digest: &str, sync: bool) -> m
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
             Err(e) => return Err(e.into()),
         }
+        use std::sync::{
+            Arc,
+            atomic::{AtomicI64, Ordering},
+            mpsc,
+        };
+        // Persist accepted snapshots off the input thread. Intermediate drafts
+        // can be superseded, while a reported save always names an exact version.
+        let finished = Arc::new(AtomicI64::new(0));
+        let done = finished.clone();
+        // Take ownership before I/O. The latest pending edit supersedes its predecessor.
+        type Save = (i64, Vec<u8>, Option<kui_native::Waker>);
+        let latest = Arc::new(std::sync::Mutex::new(None::<Save>));
+        let reader = latest.clone();
+        let (tx, rx) = mpsc::sync_channel::<()>(1);
+        std::thread::spawn(move || {
+            while let Ok(()) = rx.recv() {
+                let Some((id, data, wake)) = reader.lock().unwrap().take() else {
+                    continue;
+                };
+                let save = || -> std::io::Result<()> {
+                    let mut f = tempfile::NamedTempFile::new_in(path.parent().unwrap())?;
+                    f.write_all(&data)?;
+                    f.persist(&path)?;
+                    Ok(())
+                };
+                let status = match save() {
+                    Ok(()) => id,
+                    Err(e) => {
+                        eprintln!("kui draft: {e}");
+                        -id
+                    }
+                };
+                done.store(status, Ordering::Release);
+                if let Some(w) = wake {
+                    w.wake()
+                }
+            }
+        });
+        let mut serial = 0i64;
         host.set(
             "save",
-            lua.create_function(move |_, bytes: LuaString| {
-                if bytes.as_bytes().len() > 256 << 10 {
-                    return Ok(false);
-                }
-                let mut f = tempfile::NamedTempFile::new_in(path.parent().unwrap())?;
-                f.write_all(&bytes.as_bytes())?;
-                f.persist(&path).map_err(mlua::Error::external)?;
-                Ok(true)
+            lua.create_function_mut(move |lua, bytes: LuaString| {
+                serial += 1;
+                let wake = lua.app_data_ref::<kui_native::Waker>().map(|w| w.clone());
+                let data = bytes.as_bytes().to_vec();
+                *latest.lock().unwrap() = Some((serial, data, wake));
+                Ok(match tx.try_send(()) {
+                    Err(mpsc::TrySendError::Disconnected(_)) => None,
+                    _ => Some(serial),
+                })
             })?,
         )?;
+        host.set(
+            "saved",
+            lua.create_function(move |_, ()| Ok(finished.load(Ordering::Acquire)))?,
+        )?;
     }
-    let code = source.member("main.lua", 256 << 10)?;
+    let Source::Pack(_, bytes) = source else {
+        return Err(mlua::Error::runtime("worker needs a pack"));
+    };
+    let template: serde_json::Value =
+        serde_json::from_slice(&source.member("controls.json", 32 << 10)?)
+            .map_err(mlua::Error::external)?;
+    host.set("template", lua.to_value(&template)?)?;
     host.set(
-        "load",
-        lua.create_function(move |lua, env: Table| {
-            lua.load(&code)
-                .set_mode(mlua::chunk::ChunkMode::Text)
-                .set_environment(env)
-                .set_name("@pack/main.lua")
-                .eval::<Table>()
-        })?,
+        "runtime",
+        if runtime == "lua-components" {
+            "Lua"
+        } else {
+            "Wasm"
+        },
     )?;
+    host.set("worker", super::worker::semantic(lua, bytes.clone())?)?;
     lua.load(include_str!("components.lua"))
         .set_name("@viewer/components")
         .call::<()>(host)?;
     g.set("component_guest", true)
+}
+
+// Exercise the same native control, change events, worker and private save
+// path as the interactive app. Frame pacing is only in this headless driver.
+pub(super) fn bench(path: &std::path::Path) -> Result<i32, String> {
+    use kui_native::{App, NodeSpec, Ui, Value, testing::Drive};
+    use std::{
+        thread::sleep,
+        time::{Duration, Instant},
+    };
+    struct Page;
+    impl App for Page {
+        fn view(&mut self, ui: &mut Ui<'_>) {
+            ui.configure_root(NodeSpec::column().fill().pad(18.));
+            ui.component(
+                "guest/surface",
+                &Value::map([
+                    ("id", Value::str("Folio")),
+                    ("standalone", true.into()),
+                    ("fresh", true.into()),
+                ]),
+            );
+        }
+    }
+    fn summary(mut a: Vec<f64>) -> [f64; 2] {
+        a.sort_by(f64::total_cmp);
+        if a.is_empty() {
+            return [0.; 2];
+        }
+        [a[a.len() / 2], a[(a.len() * 95 - 1) / 100]]
+    }
+    let ext = super::surface::configured("Folio", path, false, true).map_err(|e| e.to_string())?;
+    let probe: mlua::Function = ext
+        .lua()
+        .globals()
+        .get("semantic_probe")
+        .map_err(|e| e.to_string())?;
+    let read = || {
+        probe
+            .call::<(String, u32, f64, u32, bool, String, bool)>(())
+            .map_err(|e| e.to_string())
+    };
+    let mut d = Drive::new(kui_core::Core::new(), 660., 730.);
+    d.extension("guest", ext)?;
+    let mut page = Page;
+    let slow = std::env::var_os("KUI_BENCH_SLOW").is_some();
+    let start = Instant::now();
+    let settle = |d: &mut Drive, page: &mut Page| -> Result<(), String> {
+        let end = Instant::now() + Duration::from_secs(3);
+        loop {
+            d.advance(0.001);
+            d.frame(page);
+            let (_, seen, _, _, busy, _, saved) = read()?;
+            if seen != 0 && !busy && (saved || std::env::var_os("KUI_DEMO_DRAFTS").is_none()) {
+                return Ok(());
+            }
+            if Instant::now() > end {
+                return Err(format!("guest not settled: {:?}", d.warnings()));
+            }
+            sleep(Duration::from_millis(1));
+        }
+    };
+    settle(&mut d, &mut page)?;
+    if let Ok(expected) = std::env::var("KUI_BENCH_RESTORE") {
+        let key = d.key_of("surface-editor").ok_or("missing native edit")?;
+        if d.core.edit_text(key).as_ref() != Some(&expected) || read()?.0 != expected {
+            return Err("did not recover pending text".into());
+        }
+        println!("Recovered pending edit into native control");
+        return Ok(0);
+    }
+    let startup = start.elapsed().as_secs_f64() * 1000.;
+    if slow {
+        let button = d.key_of("slow").ok_or("missing worker control")?;
+        d.click_key(&mut page, button);
+        d.frame(&mut page);
+    }
+    let key = d.key_of("surface-editor").ok_or("missing edit")?;
+    d.focus(&mut page, key);
+    let mut expected = "Folio draft with native input.\n".repeat(64);
+    d.commit(&mut page, &expected);
+    settle(&mut d, &mut page)?;
+    let mut last = read()?.1;
+    let before = last;
+    let mut input = Vec::new();
+    let mut frames = Vec::new();
+    let mut ipc = Vec::new();
+    let begin = Instant::now();
+    eprintln!("editor trace started");
+    for i in 0..180 {
+        let deadline = begin + Duration::from_secs_f64(i as f64 / 60.);
+        sleep(deadline.saturating_duration_since(Instant::now()));
+        d.advance(1. / 60.);
+        let chunk = ["a", "b", " ", "é", "c", "d", "界", " "][(i / 2) % 8];
+        let at = Instant::now();
+        if i % 2 == 0 {
+            d.text(&mut page, chunk);
+        }
+        let paint = Instant::now();
+        d.frame(&mut page);
+        let end = Instant::now();
+        frames.push((end - paint).as_secs_f64() * 1000.);
+        if i % 2 == 0 {
+            input.push((end - at).as_secs_f64() * 1000.);
+            expected.push_str(chunk);
+        }
+        if d.core.edit_text(key).as_deref() != Some(expected.as_str()) {
+            return Err(format!("native buffer mismatch at {i}"));
+        }
+        let (text, n, ms, _, _, _, _) = read()?;
+        if text != expected {
+            return Err(format!("viewer binding mismatch at {i}"));
+        }
+        if n > last {
+            ipc.push(ms);
+            last = n;
+        }
+    }
+    settle(&mut d, &mut page)?;
+    let (text, n, ms, stale, _, detail, _) = read()?;
+    if n > last {
+        ipc.push(ms);
+    }
+    if text != expected
+        || !detail.starts_with(&format!("{} words ", expected.split_whitespace().count()))
+    {
+        return Err(format!("worker mismatch {detail}"));
+    }
+    println!(
+        "{}",
+        serde_json::json!({"slow":slow,"startup":startup,"input":summary(input),"frame":summary(frames),"ipc":summary(ipc),"edits":90,"accepted":n-before,"discarded":stale,"bytes":text.len(),"detail":detail})
+    );
+    Ok(0)
 }

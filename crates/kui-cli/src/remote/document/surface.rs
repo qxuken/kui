@@ -38,8 +38,14 @@ impl Manifest {
         }
         if !(self.runtime == "lua-source"
             || self.runtime == "lua-components"
-            || cfg!(feature = "surface-wasm") && self.runtime == "wasm32")
-            || self.abi.major != 1
+            || cfg!(feature = "surface-wasm")
+                && matches!(self.runtime.as_str(), "wasm32" | "wasm-components"))
+            || self.abi.major
+                != if self.runtime.ends_with("-components") {
+                    2
+                } else {
+                    1
+                }
             || self.abi.minor > 0
         {
             return Err("This pack needs a different runtime or surface ABI");
@@ -165,11 +171,12 @@ fn prepare(lua: &Lua, path: &Path, id: &str, isolated: bool) -> mlua::Result<()>
             let manifest: Manifest = serde_json::from_slice(&source.member("surface.json", 8192)?)
                 .map_err(mlua::Error::external)?;
             manifest.check(id).map_err(mlua::Error::runtime)?;
-            if manifest.runtime == "lua-components" {
+            if manifest.runtime.ends_with("-components") {
                 return super::components::install(
                     lua,
                     &source,
                     &digest,
+                    &manifest.runtime,
                     manifest.optional.iter().any(|s| s == "network.sync"),
                 );
             }

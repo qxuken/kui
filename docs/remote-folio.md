@@ -1,5 +1,7 @@
 # Folio · one editor in two places
 
+**Historical baseline at `prototype/folio`.** The launcher now runs [isolated Lua and Wasm workers](remote-semantic-workers.md). See that report for current commands, storage locations, TLS and measurements on the editor.
+
 Run `python3 scripts/folio.py` from the repository root. It builds a release binary and a 2,330-byte local pack, starts two independent loopback services, and opens two native windows. Use `--only standalone` or `--only embedded` to run just one. The first requires no document server. Each launch starts a new service, so use the default paired launch to collaborate.
 
 - **Alice** opens the pack as the root component via `kui surface`.

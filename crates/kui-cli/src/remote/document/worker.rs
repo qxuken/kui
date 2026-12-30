@@ -15,6 +15,7 @@ use std::{
 
 const FRAME: usize = 2 << 20;
 const TICK: usize = 4096;
+pub(super) const SEMANTIC: usize = 512 << 10;
 const PACK: usize = 8 << 20;
 enum Watch {
     Running,
@@ -23,7 +24,8 @@ enum Watch {
 }
 
 struct Worker {
-    tx: mpsc::SyncSender<(Instant, Vec<u8>, bool)>,
+    limit: usize,
+    tx: mpsc::SyncSender<(Instant, Vec<u8>, bool, bool)>,
     rx: mpsc::Receiver<(Vec<u8>, f64)>,
     watch: mpsc::Sender<Watch>,
 }
@@ -34,8 +36,8 @@ impl Drop for Worker {
     }
 }
 impl Worker {
-    fn launch(pack: Arc<[u8]>, wake: Option<kui_native::Waker>) -> Self {
-        let (tx, inputs) = mpsc::sync_channel::<(Instant, Vec<u8>, bool)>(1);
+    fn launch(pack: Arc<[u8]>, wake: Option<kui_native::Waker>, limit: usize) -> Self {
+        let (tx, inputs) = mpsc::sync_channel::<(Instant, Vec<u8>, bool, bool)>(1);
         let (outputs, rx) = mpsc::sync_channel(1);
         let (watch, events) = mpsc::channel();
         let timer = watch.clone();
@@ -53,9 +55,12 @@ impl Worker {
                 thread::spawn(move || {
                     let pump = || -> io::Result<()> {
                         input.write_all(&packet(&pack, PACK)?)?;
-                        for (start, bytes, early) in inputs {
+                        for (start, bytes, early, slow) in inputs {
+                            if slow {
+                                thread::sleep(Duration::from_millis(120));
+                            }
                             timer.send(Watch::Running).map_err(invalid)?;
-                            input.write_all(&packet(&bytes, TICK)?)?;
+                            input.write_all(&packet(&bytes, limit)?)?;
                             let reply = read_packet(&mut output, FRAME)?;
                             timer.send(Watch::Idle).map_err(invalid)?;
                             outputs
@@ -100,23 +105,32 @@ impl Worker {
                 eprintln!("kui worker: {e}");
             }
         });
-        Self { tx, rx, watch }
+        Self {
+            tx,
+            rx,
+            watch,
+            limit,
+        }
     }
 }
 
 impl UserData for Worker {
     fn add_methods<M: UserDataMethods<Self>>(methods: &mut M) {
-        methods.add_method("send", |_, s, (bytes, early): (LuaString, Option<bool>)| {
-            if bytes.as_bytes().len() > TICK {
-                return Err(mlua::Error::runtime("oversized guest tick"));
-            }
-            s.tx.try_send((
-                Instant::now(),
-                bytes.as_bytes().to_vec(),
-                early.unwrap_or(false),
-            ))
-            .map_err(mlua::Error::external)
-        });
+        methods.add_method(
+            "send",
+            |_, s, (bytes, early, slow): (LuaString, Option<bool>, Option<bool>)| {
+                if bytes.as_bytes().len() > s.limit {
+                    return Err(mlua::Error::runtime("oversized guest tick"));
+                }
+                s.tx.try_send((
+                    Instant::now(),
+                    bytes.as_bytes().to_vec(),
+                    early.unwrap_or(false),
+                    slow.unwrap_or(false),
+                ))
+                .map_err(mlua::Error::external)
+            },
+        );
         methods.add_method("poll", |lua, s, ()| match s.rx.try_recv() {
             Ok((bytes, ms)) => Ok((Some(lua.create_string(bytes)?), ms)),
             Err(mpsc::TryRecvError::Empty) => Ok((None, 0.0)),
@@ -136,6 +150,7 @@ pub(super) fn install(lua: &Lua, pack: Arc<[u8]>) -> mlua::Result<()> {
             Ok(Worker::launch(
                 pack.clone(),
                 lua.app_data_ref::<kui_native::Waker>().map(|v| v.clone()),
+                TICK,
             ))
         })?,
     )?;
@@ -144,30 +159,59 @@ pub(super) fn install(lua: &Lua, pack: Arc<[u8]>) -> mlua::Result<()> {
         .exec()
 }
 
+pub(super) fn semantic(lua: &Lua, pack: Arc<[u8]>) -> mlua::Result<Function> {
+    lua.create_function(move |lua, ()| {
+        Ok(Worker::launch(
+            pack.clone(),
+            lua.app_data_ref::<kui_native::Waker>().map(|w| w.clone()),
+            SEMANTIC,
+        ))
+    })
+}
+
 // The child receives the exact inspected bytes. No save filename or server socket.
 pub(crate) fn child() -> mlua::Result<()> {
     let mut input = io::stdin().lock();
     let mut output = io::stdout().lock();
     let pack = Source::pack(read_packet(&mut input, PACK)?)?;
     let (_, runtime) = pack.identity()?;
-    if runtime == "wasm32" {
+    if runtime.starts_with("wasm") {
         #[cfg(feature = "surface-wasm")]
-        return super::wasm::run(pack, input, output)
+        return super::wasm::run(pack, input, output, runtime == "wasm-components")
             .map_err(|e| mlua::Error::runtime(e.to_string()));
         #[cfg(not(feature = "surface-wasm"))]
         return Err(mlua::Error::runtime("Wasm support disabled"));
     }
-    if runtime != "lua-source" {
-        return Err(mlua::Error::runtime("expected a canvas pack"));
-    }
+
     let lua = Lua::new();
     lua.set_memory_limit(24 << 20)?;
-    surface::runtime(&lua, Rc::new(pack))?;
-    let tick: Function = lua
-        .load(include_str!("worker-guest.lua"))
-        .set_name("@surface/guest")
-        .eval()?;
-    while let Ok(bytes) = read_packet(&mut input, TICK) {
+    let (tick, limit): (Function, usize) = if runtime == "lua-components" {
+        // No host modules, filesystem, network, require or debug library.
+        let env = lua.create_table()?;
+        for k in [
+            "assert", "error", "ipairs", "pairs", "tostring", "tonumber", "math", "table",
+            "string", "utf8",
+        ] {
+            env.set(k, lua.globals().get::<mlua::Value>(k)?)?;
+        }
+        (
+            lua.load(pack.member("main.lua", 256 << 10)?)
+                .set_environment(env)
+                .set_mode(mlua::chunk::ChunkMode::Text)
+                .set_name("@pack/main.lua")
+                .eval()?,
+            SEMANTIC,
+        )
+    } else {
+        surface::runtime(&lua, Rc::new(pack))?;
+        (
+            lua.load(include_str!("worker-guest.lua"))
+                .set_name("@surface/guest")
+                .eval()?,
+            TICK,
+        )
+    };
+    while let Ok(bytes) = read_packet(&mut input, limit) {
         let reply: LuaString = tick.call(lua.create_string(bytes)?)?;
         output.write_all(&packet(&reply.as_bytes(), FRAME)?)?;
         output.flush()?;
@@ -221,6 +265,9 @@ pub(crate) fn bench(path: &Path) -> Result<i32, String> {
         .map_err(|e| e.to_string())?
         .identity()
         .map_err(|e| e.to_string())?;
+    if runtime.ends_with("-components") {
+        return super::components::bench(path);
+    }
     for (hz, mode) in [
         (120, "polled"),
         (120, "early"),

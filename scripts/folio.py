@@ -6,6 +6,8 @@ import contextlib
 import json
 import os
 from pathlib import Path
+import ssl
+import tempfile
 import struct
 import subprocess
 import zipfile
@@ -16,13 +18,50 @@ CLI = TARGET / "release/kui"
 SRC = ROOT / "examples/lua/folio"
 
 
-def package():
-    output = TARGET / "folio.kui"
+def package(runtime):
+    client = SRC / "client"
+    output = TARGET / f"folio-{runtime}.kui"
+    manifest = json.loads((client / "surface.json").read_text())
+    manifest["runtime"] = runtime + "-components"
+    if runtime == "wasm":
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "guest.wasm"
+            subprocess.run(["rustc", "--edition=2024", "--target=wasm32-unknown-unknown",
+                            "--crate-type=cdylib", "-Copt-level=s", "-Cpanic=abort", "-Cstrip=symbols",
+                            ROOT / "examples/wasm/folio/guest.rs", "-o", path], check=True)
+            name, code = "guest.wasm", path.read_bytes()
+    else:
+        name, code = "main.lua", (client / "main.lua").read_bytes()
     with zipfile.ZipFile(output, "w") as pack:
-        for name in ("surface.json", "main.lua"):
-            pack.writestr(zipfile.ZipInfo("app/" + name), (SRC / "client" / name).read_bytes(),
-                          compress_type=zipfile.ZIP_DEFLATED)
+        for member, data in [("surface.json", json.dumps(manifest).encode()),
+                             ("controls.json", (client / "controls.json").read_bytes()), (name, code)]:
+            pack.writestr(zipfile.ZipInfo("app/" + member), data, compress_type=zipfile.ZIP_DEFLATED)
     return output
+
+
+def local_tls(folder):
+    # A fresh trust anchor per launch, scoped to these viewers. No OS trust changes.
+    conf = folder / "local.cnf"
+    conf.write_text("""[req]
+prompt=no
+distinguished_name=demo
+x509_extensions=server
+[demo]
+CN=Folio loopback
+[server]
+subjectAltName=IP:127.0.0.1
+basicConstraints=critical,CA:FALSE
+extendedKeyUsage=serverAuth
+""")
+    key, cert, der = folder / "key.pem", folder / "cert.pem", folder / "root.der"
+    subprocess.run(["openssl", "req", "-new", "-newkey", "rsa:2048", "-nodes", "-x509",
+                    "-days", "1", "-sha256", "-config", conf, "-keyout", key, "-out", cert],
+                   check=True, stderr=subprocess.DEVNULL)
+    der.write_bytes(ssl.PEM_cert_to_DER_cert(cert.read_text()))
+    ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    ctx.load_cert_chain(cert, key)
+    key.unlink()
+    return ctx, der
 
 
 async def record(reader):
@@ -81,20 +120,28 @@ class Notebook:
             print(user, "disconnected", flush=True)
 
 
-async def launch(args):
+async def launch(args, folder):
     args.state.mkdir(parents=True, exist_ok=True)
     book = Notebook(args.state / "shared.json")
-    service = await asyncio.start_server(book.session, "127.0.0.1", 0)
+    context, root = local_tls(folder)
+    service = await asyncio.start_server(book.session, "127.0.0.1", 0, ssl=context)
     address = "127.0.0.1:%d" % service.sockets[0].getsockname()[1]
     print("Folio sync", address, "state", args.state, flush=True)
-    pack = package()
+    packs = {}
     children = []
     async with service:
         try:
             for user, placement, pos in [("Alice", "standalone", "10,48"), ("Bob", "embedded", "690,48")]:
                 if args.only and args.only != placement:
                     continue
-                env = {**os.environ, "KUI_WINDOW_AT": pos, "KUI_DEMO_USER": user,
+                runtime = args.runtime
+                if runtime in ("mixed", "swap"):
+                    runtime = "lua" if (user == "Alice") == (runtime == "mixed") else "wasm"
+                if runtime not in packs:
+                    packs[runtime] = package(runtime)
+                pack = packs[runtime]
+                print(user, placement, runtime, pack, flush=True)
+                env = {**os.environ, "KUI_DEMO_CA": str(root), "KUI_WINDOW_AT": pos, "KUI_DEMO_USER": user,
                        "KUI_DEMO_SERVICE": address, "KUI_DEMO_DRAFTS": str(args.state / user)}
                 cmd = [CLI, "surface", pack]
                 if placement == "embedded":
@@ -132,12 +179,14 @@ async def launch(args):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--state", type=Path, default=TARGET / "folio-demo")
+    parser.add_argument("--state", type=Path, default=TARGET / "folio-workers")
     parser.add_argument("--only", choices=["standalone", "embedded"])
+    parser.add_argument("--runtime", default="mixed", choices=["mixed", "swap", "lua", "wasm"])
     args = parser.parse_args()
     subprocess.run(["cargo", "build", "--locked", "--release", "-p", "kui-cli", "--features", "surface-wasm"],
                    cwd=ROOT, check=True)
     try:
-        asyncio.run(launch(args))
+        with tempfile.TemporaryDirectory() as tmp:
+            asyncio.run(launch(args, Path(tmp)))
     except KeyboardInterrupt:
         pass

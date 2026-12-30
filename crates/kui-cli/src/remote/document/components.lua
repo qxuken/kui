@@ -1,63 +1,94 @@
--- Trusted local prototype. Only the viewer holds connection controls.
+-- Local semantic ABI 2. The pack supplies a data-only template. The worker
+-- proposes bindings, a checkpoint and effects. Native input stays in this VM.
 local host=...
-local app=host.load{
-  assert=assert, error=error, ipairs=ipairs, pairs=pairs, tostring=tostring, tonumber=tonumber,
-  math=math, table=table, string=string, utf8=utf8, column=column, row=row, text=text, edit=edit,
-}
-local allowed,connecting,connected=false,false,false
-local cut,retry=0,0
-local now,profile,saved=0,host.profile(false),host.initial~=nil
-local send
-local previous=host.initial
-app.init(previous,host.user)
+local pack,unpack=string.pack,string.unpack
+local allowed,connected,connecting,slow=false,false,false,false
+local profile,now,cut,retry=host.profile(false),0,0,0
+local proc,pending,failure
+local fields,version,session,checkpoint={},0,"",host.initial or ""
+local saved,save_id=host.initial~=nil,nil
+local serial,event,record,action,action_version=1,"I","","",0
+local edited,deadline=nil,0
+local duration,accepted,stale=0,0,0
+-- Save the checkpoint and latest unsent value together, even while offline.
+if checkpoint:sub(1,4)=="KED2" then
+  local has,value
+  has,checkpoint,value=unpack("<Bs4s4",checkpoint,5)
+  if has==1 then edited=value end
+end
+local function persist(draft,overlay)
+  saved,save_id=false,nil
+  if host.save and #(overlay or "")<=131072 then
+    save_id=host.save("KED2"..pack("<Bs4s4",overlay and 1 or 0,draft,overlay or ""))
+  end
+end
 
-local function persist()
-  local data=app.draft()
-  if previous==data then saved=true return end
-  local ok,result=pcall(function() return host.save and host.save(data) end)
-  saved=ok and result
-  if saved then previous=data end
-end
 local function close()
-  send=nil
   host.close()
-  connecting,connected=false,false
-  app.closed()
-  persist()
+  connected,connecting=false,false
+  -- An old grant's reply, including its proposed network effect, is unusable.
+  serial,event,record,session=serial+1,"C","",""
 end
-local function new_sender()
-  local function write(data)
-    return write==send and allowed and connected and host.send(data)
+local function apply(data,ms)
+  local wake,draft,state,out,rev,pos=unpack("<ds4s4s4I4",data)
+  assert(#data<=524288 and #draft<=262144 and #state<=32768 and #out<=65536)
+  local values={}
+  for _=1,64 do
+    if pos>#data then break end
+    local key,v,nextpos=unpack("<s1s4",data,pos)
+    assert(key:match("^[%w_-]+$") and utf8.len(v))
+    values[key],pos=v,nextpos
   end
-  return write
+  assert(pos==#data+1 and values.value and #values.value<=131072)
+  if #out>0 and not (allowed and connected and host.send(out)) then
+    close() retry=now+1 return
+  end
+  if checkpoint~=draft or edited then persist(draft,nil) end
+  fields,version,checkpoint,session,deadline=values,rev,draft,state,wake
+  event,record,action,edited=nil,"","",nil
+  duration,accepted=ms,accepted+1
 end
-local function service(env)
+local function step(env)
   now=env.now
-  if not allowed then return end
-  if now<cut or now<retry then env.request_frame_at(now+.15) return end
-  if not connecting and not connected then host.connect() connecting=true end
-  local drained=false
-  for _=1,16 do
-    local tag,bytes,delay=host.poll()
-    if tag=="idle" then
+  if not proc then proc=host.worker() end
+
+  if pending then
+    local data,ms=proc:poll()
+    if data then
+      if pending==serial then apply(data,ms) else stale=stale+1 end
+      pending=nil
+    else
+      -- Watchdog fallback if the process exits without producing a reply.
+      env.request_frame_at(now+.25)
+      return
+    end
+  end
+  if allowed and not event then
+    if now<cut or now<retry then env.request_frame_at(now+.15)
+    else
+      if not connected and not connecting then host.connect() connecting=true end
+      local tag,bytes,delay=host.poll()
       if delay then env.request_frame_at(now+math.max(.001,delay)) end
-      drained=true
-      break
-    elseif tag=="closed" then close() retry=now+1 break
-    elseif tag=="open" then connected,connecting=true,false send=new_sender() app.open(send)
-    elseif tag=="data" then app.receive(bytes) persist() end
+      if tag=="open" then connected,connecting,event=true,false,"O"
+      elseif tag=="closed" then close() retry=now+1
+      elseif tag=="data" then event,record="D",bytes end
+    end
   end
-  if not drained then env.request_frame_for("service backlog") end
-  if connected then
-    local changed,next_time=app.flush(now,send)
-    if changed then persist() end
-    if next_time then env.request_frame_at(next_time) end
-  end
+  if deadline>now then env.request_frame_at(deadline) end
+  if not event and not edited and action=="" and (deadline==0 or deadline>now) then return end
+  if edited and #edited>131072 then return end
+  local flags=(allowed and 1 or 0)+(connected and 2 or 0)+(edited and 4 or 0)
+  proc:send(pack("<c1dBs1s4s4s4s4s1I4",event or "T",now,flags,host.user,checkpoint,session,
+                 edited or "",record,action,action_version),true,slow)
+  pending=serial
+  env.request_frame_at(now+.25)
 end
+
 function on_event(m)
   if m.host and m.control~=host.control then return end
   if m.host=="grant" and host.endpoint then
     allowed,cut,retry=true,0,0
+    close()
   elseif m.host=="revoke" then
     allowed,cut,retry=false,0,0
     close()
@@ -66,33 +97,89 @@ function on_event(m)
     retry=0
     close()
   elseif m.host=="profile" then profile=host.profile(true)
-  else app.update(m,now) persist() end
+  elseif m.host=="slow" then slow=not slow
+  elseif m.host=="restart" then failure=nil event="I"
+  elseif m.change then
+    serial,edited,action=serial+1,m.change.text,""
+    persist(checkpoint,edited)
+  elseif m.action then
+    serial,action,action_version=serial+1,m.action,m.version
+  end
 end
 
 local function button(label,k,bg)
-  return row{key=k,pad={x=10},height=30,radius=6,cursor="pointer",cross_align="center",
+  return row{key=k,pad={x=9},height=30,radius=6,cursor="pointer",cross_align="center",
     role="button",label=label,bg=bg or "#314855",hover_bg="#476074",on_click={host=k,control=host.control},
     text(label,{bold=true,size=13,color="#ffffff"})}
 end
+-- A small allowlist. No guest callbacks, host event names, or raw props.
+local function draw(n,h,depth)
+  assert(depth<12)
+  if n.show and (fields[n.show] or "")=="" then return row{height=0} end
+  local k=n.kind
+  if k=="space" then return row{width="grow"} end
+  if k=="label" then
+    local value=n.text or fields[n.bind] or ""
+    if n.bind=="$save" then
+      value=edited and (#edited>131072 and "Draft too large" or saved and "Draft saved" or save_id and "Saving…" or "In memory only") or
+            saved and "Saved locally" or save_id and "Saving…" or "In memory only"
+    end
+    return text(value,{size=n.size or 13,bold=n.bold,color=n.color or "#213d41"})
+  end
+  if k=="button" then
+    return row{key="guest-"..n.action,radius=5,pad={x=10,y=7},cursor="pointer",bg="#fcf5e6",
+      hover_bg="#fffdfa",role="button",label=n.text,on_click={action=n.action,version=version},
+      text(n.text,{size=13,color="#733a21",bold=true})}
+  end
+  if k=="edit" then
+    return column{width="grow",height=h,scroll_y=true,clip=true,bg="#ffffff",radius=7,border={w=1,color="#cddbd6"},
+      edit{key="surface-editor",label=n.text,multiline=true,tab_moves_focus=true,width="grow",
+        min_height=h-2,pad=15,size=16,line_height=24,color="#213d41",cursor="text",
+        value=edited or fields[n.bind] or "",placeholder=n.placeholder,on_change={field=n.bind}}}
+  end
+  assert(k=="row" or k=="column" or k=="scroll")
+  local t={width="grow",height=n.height,gap=n.gap,pad=n.pad,bg=n.bg,scroll_y=k=="scroll",clip=k=="scroll"}
+  if k=="row" then t.cross_align="center" end
+  for i,child in ipairs(n.children) do t[i]=draw(child,h,depth+1) end
+  return k=="row" and row(t) or column(t)
+end
 local function surface(env,p)
-  service(env)
+  if save_id and math.abs(host.saved())==save_id then saved,save_id=host.saved()>0,nil end
+  if not failure then
+    local ok,err=pcall(step,env)
+    if not ok then
+      if proc then proc:stop() end
+      failure,proc,pending,allowed=true,nil,nil,false
+      close()
+      print("component worker: "..tostring(err))
+    end
+  end
   local offline=now<cut
-  local state=not allowed and "Sync off" or offline and ("Offline  ·  %ds"):format(math.ceil(cut-now))
+  local state=failure and "Worker stopped" or not allowed and "Sync off" or offline and ("Offline  ·  %ds"):format(math.ceil(cut-now))
     or connected and "Connected" or "Reconnecting"
-  return column{width="grow",radius=12,clip=true,bg="#172e38",gap=0,
-    row{width="grow",cross_align="center",gap=10,pad={x=16,y=12},
+  local h=math.max(135,math.min(470,env.viewport_h-(p.standalone and 285 or 365)))
+  for _,n in ipairs(host.template.children) do
+    if n.show and (fields[n.show] or "")~="" then h=math.max(135,h-153) end
+  end
+  return column{width="grow",radius=12,clip=true,bg="#172e38",
+    row{width="grow",cross_align="center",gap=9,pad={x=14,y=12},
       text(host.user,{size=16,bold=true,color="#ffffff"}),
-      text(p.standalone and "Standalone" or p.online and "Embedded" or "Page offline",
+      text(host.runtime.."  /  "..(p.standalone and "Standalone" or p.online and "Embedded" or "Page offline"),
            {size=13,color="#b3cbd1"}),
       row{width="grow"},
+      button(slow and "Delay 120 ms" or ("Worker %.1f ms"):format(duration),"slow",slow and "#995820" or nil),
       text(state,{color=connected and "#99ebce" or "#ffda92",size=13,bold=true}),
+      failure and button("Restart","restart") or
       host.endpoint and button(allowed and "Revoke sync" or "Allow sync",allowed and "revoke" or "grant",
         allowed and "#864838" or "#116856") or row{}},
-    row{width="grow",gap=8,pad={x=16,y=9},bg="#203946",cross_align="center",
-      text(host.endpoint and ("Share with "..host.endpoint) or "No service configured",
+    row{width="grow",gap=8,pad={x=14,y=9},bg="#203946",cross_align="center",
+      text(host.endpoint and ("TLS  ·  "..host.endpoint) or "No service configured",
         {size=12,color="#dbe8eb"}), row{width="grow"},
       button(profile,"profile"),
       allowed and button(offline and "Reconnect" or "Cut 12s","cut") or row{}},
-    app.view{online=connected,allowed=allowed,saved=saved,height=env.viewport_h,standalone=p.standalone}}
+    draw(host.template,h,1)}
+end
+function semantic_probe()
+  return edited or fields.value or "",accepted,duration,stale,pending~=nil or edited~=nil,fields.detail or "",saved
 end
 components={surface=surface}

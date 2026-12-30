@@ -4,6 +4,7 @@ local rev,base,mine,sent,conflict,user=0,"","",nil,false
 local ready,pending,author,due=false,false,"",0
 local function init(data,name)
   user=name
+  rev,base,mine,sent,conflict,author=0,"","",nil,false,""
   if data then
     local flag
     rev,base,mine,sent,flag,author=unpack("<I4s4s4s4Bs1",data)
@@ -66,38 +67,34 @@ local function update(m,now)
   end
 end
 
-local ink,muted,teal="#213d41","#59706e","#106955"
-local function action(label,k)
-  return row{key=k,radius=5,pad={x=10,y=7},cursor="pointer",bg="#fcf5e6",hover_bg="#fffdfa",
-    role="button",label=label,on_click={note=k,version=rev},text(label,{size=13,color="#733a21",bold=true})}
-end
-local function view(p)
-  local dirty=mine~=base
+-- A proposal is safe to discard. Each tick starts at the viewer's last
+-- accepted checkpoint. Network and file effects happen only on acceptance.
+return function(bytes)
+  local event,now,flags,name,data,session,value,record,action,version=
+    unpack("<c1dBs1s4s4s4s4s1I4",bytes)
+  init(#data>0 and data or nil,name)
+  ready,pending,due=false,false,0
+  if #session>0 then
+    local r,p
+    r,p,due=unpack("<BBd",session)
+    ready,pending=r==1,p==1
+  end
+  if flags&2==0 or event=="O" then ready,pending=false,false end
+  if flags&4~=0 then update({note="edit",change={text=value}},now) end
+  if #action>0 then update({note=action,version=version},now) end
+  local out=""
+  if event=="O" then out="FOLIO/01"..pack("s1",user)
+  elseif event=="D" then receive(record) end
+  local _,wake=flush(now,function(b) out=b return true end)
   local status=#mine>60000 and "Too large to share" or conflict and "Review changes" or
-    not p.allowed and "Private draft" or not ready and "Waiting to reconnect" or
-    pending and "Sending…" or dirty and "Pending changes" or "In sync"
-  local h=math.max(135,math.min(470,p.height-(p.standalone and 285 or 365)-(conflict and 153 or 0)))
-  local count=0
-  for _ in mine:gmatch("%S+") do count=count+1 end
-  return column{width="grow",pad=18,gap=13,bg="#f9f9f3",
-    row{width="grow",cross_align="center",
-      text("FOLIO    /    01",{family="mono",size=12,bold=true,color=teal}),
-      row{width="grow"},text(status,{size=13,bold=true,color=conflict and "#9d4022" or teal})},
-    text("Field notes",{size=26,color=ink,bold=true}),
-    conflict and column{width="grow",bg="#f5dfbf",pad=10,radius=7,gap=8,
-      text("Also edited by "..author.."  ·  Shared version "..rev,{size=13,color="#733a21",bold=true}),
-      column{width="grow",height=54,scroll_y=true,clip=true,
-        text(base=="" and "(empty)" or base,{size=14,color=ink,width="grow"})},
-      row{gap=8,action("Keep mine","keep"),action("Use shared","use"),action("Keep both","both")}}
-      or row{height=0},
-    column{width="grow",height=h,scroll_y=true,clip=true,bg="#ffffff",radius=7,border={w=1,color="#cddbd6"},
-      edit{key="folio-body",label="Field notes",multiline=true,tab_moves_focus=true,
-        width="grow",min_height=h-2,pad=15,size=16,line_height=24,color=ink,cursor="text",
-        value=mine,placeholder="Write something here…",on_change={note="edit"}}},
-    row{width="grow",cross_align="center",
-      text(p.saved and "Saved locally" or "In memory only",{size=13,color=muted}),
-      row{width="grow"},text(("%d words   ·   v%d%s"):format(count,rev,author~="" and ("  /  "..author) or ""),
-        {size=13,color=muted})}}
+    flags&1==0 and "Private draft" or not ready and "Waiting to reconnect" or
+    pending and "Sending…" or mine~=base and "Pending changes" or "In sync"
+  local n=0
+  for _ in mine:gmatch("%S+") do n=n+1 end
+  local detail=("%d words   ·   v%d%s"):format(n,rev,author~="" and ("  /  "..author) or "")
+  local heading=conflict and ("Also edited by "..author.."  ·  Shared version "..rev) or ""
+  local function field(key,v) return pack("<s1s4",key,v) end
+  return pack("<ds4s4s4I4",wake or 0,draft(),pack("<BBd",ready and 1 or 0,pending and 1 or 0,due),out,rev)
+    ..field("value",mine)..field("status",status)..field("detail",detail)
+    ..field("conflict",heading)..field("shared",conflict and (base=="" and "(empty)" or base) or "")
 end
-return {init=init,draft=draft,open=function(send) send("FOLIO/01"..pack("s1",user)) end,
-  closed=function() pending,ready=false,false end,receive=receive,update=update,flush=flush,view=view}
