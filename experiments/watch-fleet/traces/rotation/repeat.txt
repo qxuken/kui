@@ -1,0 +1,32 @@
+issuer ready 7216743 0 2 0
+alice ready 152742215 50400 2 0
+alice enrolled
+alice switch 6379 1 1 249 249
+bob ready 7305105 -39600 2 0
+bob enrolled
+bob switch 8836 2 4 605 0
+issuer applied lose 0
+issuer dropped issuance reply
+alice retry UnexpectedEof
+issuer applied rotate 3
+issuer applied rotate 4
+alice switch 18380 2 6 725 729
+alice switch 23932 3 7 949 949
+alice switch 29474 3 8 1169 1169
+alice switch 35036 3 9 1389 1393
+alice switch 40603 4 10 1613 1613
+bob ready 7339333 -39600 2 0
+bob switch 551 4 11 1641 0
+alice sample 41347 4 10 1645 1641
+alice sample 41391 4 10 1645 1649
+alice sample 41572 4 10 1653 1649
+issuer applied revoke 4
+alice gap 41703
+alice denied 45889
+bob switch 6072 4 12 1861 0
+issuer ready 7265110 0 2 0
+alice ready 152790580 50400 2 0
+alice denied 224
+bob ready 7347283 -39600 2 0
+bob switch 549 5 1 29 0
+PASS {'link': 2, 'first_ms': 6379, 'alice_pools': 7, 'max_gaps_ms': [322, 322], 'offline_ms': 25183, 'bob_epochs': [2, 4], 'resume_ms': 551, 'revoke_ms': 131, 'durable_ms': 3282}

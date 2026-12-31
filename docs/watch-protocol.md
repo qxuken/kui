@@ -4,6 +4,8 @@
 
 The separate [three-machine experiment](../experiments/watch-fleet/README.md) exercises the same scheduler with an explicit native host, persistent mTLS enrollment and relative session budgets. Its ALPN is `kui-watch/2-mtls`. Only that profile interprets admission as remaining milliseconds and requires zero in the Open deadline field. The private runner constructors described below still require loopback and a shared clock.
 
+The [rolling credentials trial](../experiments/watch-fleet/ROTATION.md) adds separate pairing and lease endpoints in the headless host. Its watch frames still use /2. The reader establishes a second pool with the new identity, checks application revisions and switches the visible set. A pinned registrar remains the recovery authority for offline devices.
+
 ## Choose a boundary
 
 Use one pool per endpoint, pinned server identity, client identity, simulation profile and trust domain. A chart and a log panel can use separate watches over that pool. Either can stop requesting data. A shared connection also shares congestion, failure and a scheduling budget. The source of truth remains with the publisher.

@@ -2453,6 +2453,7 @@ dependencies = [
  "libc",
  "mlua",
  "rcgen",
+ "ring",
  "rmp-serde",
  "rustls",
  "serde",

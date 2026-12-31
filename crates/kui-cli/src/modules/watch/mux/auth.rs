@@ -66,7 +66,7 @@ pub(super) fn pool(
     )
 }
 
-fn lan(addr: SocketAddr) -> bool {
+pub(crate) fn lan(addr: SocketAddr) -> bool {
     matches!(addr.ip(),std::net::IpAddr::V4(ip) if ip.is_private() || ip.is_loopback())
         && addr.port() != 0
 }
@@ -338,18 +338,89 @@ pub(crate) fn fleet_listener(
         return Err(invalid("expected a private IPv4 address and port").into());
     }
     let grants: Vec<Grant> = lua.from_value(v)?;
-    let entries = peers.iter().map(|p| p.enroll(&grants)).collect();
-    let mut policy = Policy::new(entries)?;
-    for (s, peer) in policy.0.iter_mut().zip(peers) {
-        Arc::get_mut(s).unwrap().fleet = Some(peer.deadline);
-    }
-    policy.1 = Some((addr, id));
+    let policy = fleet_policy(&grants, peers, addr, id)?;
     // Do not turn a retry racing startup into a terminal withdrawal.
     let (ready, wait) = oneshot::channel();
     let (server, pubs, _, _) = listen_many(grants, link, policy, Some(wait))?;
     seed.call::<()>(lua.create_sequence_from(pubs)?)?;
     ready.send(()).map_err(|_| invalid("listener stopped"))?;
     lua.create_userdata(server)
+}
+
+fn fleet_policy(
+    grants: &[Grant],
+    peers: Vec<Peer>,
+    addr: SocketAddr,
+    id: Identity,
+) -> io::Result<Policy> {
+    let entries = peers.iter().map(|p| p.enroll(grants)).collect();
+    let mut policy = Policy::new(entries)?;
+    for (s, peer) in policy.0.iter_mut().zip(peers) {
+        Arc::get_mut(s).unwrap().fleet = Some(peer.deadline);
+    }
+    policy.1 = Some((addr, id));
+    Ok(policy)
+}
+
+// Native-only lab interface. No Lua access to key material or enrollment.
+#[allow(dead_code)]
+pub(crate) struct Live {
+    addr: SocketAddr,
+    grants: Vec<Grant>,
+    current: Arc<std::sync::RwLock<Option<AdmissionConfig>>>,
+    server: Server,
+}
+#[allow(dead_code)]
+impl Live {
+    pub(crate) fn listen(
+        lua: &Lua,
+        addr: SocketAddr,
+        v: mlua::Value,
+        link: u8,
+        seed: mlua::Function,
+    ) -> mlua::Result<Self> {
+        if !lan(addr) {
+            return Err(invalid("expected private endpoint").into());
+        }
+        let grants: Vec<Grant> = lua.from_value(v)?;
+        let current = Arc::new(std::sync::RwLock::new(None::<AdmissionConfig>));
+        let slot = current.clone();
+        let (server, pubs, _) = listen_bound(
+            grants.clone(),
+            link,
+            addr,
+            Policy::default(),
+            None,
+            move || slot.read().unwrap().clone(),
+        )?;
+        seed.call::<()>(lua.create_sequence_from(pubs)?)?;
+        Ok(Self {
+            addr,
+            grants,
+            current,
+            server,
+        })
+    }
+
+    pub(crate) fn disconnect(&self) {
+        self.server.cut.send_replace(false);
+    }
+    pub(crate) fn clear(&self) {
+        *self.current.write().unwrap() = None;
+        self.server.changed.send_replace(());
+    }
+
+    pub(crate) fn publish(&self, id: Identity, peers: Vec<Peer>) -> io::Result<()> {
+        let next = if peers.is_empty() {
+            None
+        } else {
+            let policy = fleet_policy(&self.grants, peers, self.addr, id)?;
+            Some(configured(policy, self.grants.len())?.0)
+        };
+        *self.current.write().unwrap() = next;
+        self.server.changed.send_replace(());
+        Ok(())
+    }
 }
 
 pub(super) fn cutoff(

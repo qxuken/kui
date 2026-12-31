@@ -417,12 +417,41 @@ impl Drop for Server {
         self.stop.take();
     }
 }
+type AdmissionConfig = (TlsAcceptor, auth::Policy);
+
+fn configured(
+    policy: auth::Policy,
+    count: usize,
+) -> io::Result<(AdmissionConfig, Vec<u8>, SocketAddr)> {
+    let (mut config, cert, addr) = policy.listener(count)?;
+    config.alpn_protocols = vec![policy.protocol().to_vec()];
+    config.send_tls13_tickets = 0;
+    Ok(((TlsAcceptor::from(Arc::new(config)), policy), cert, addr))
+}
+
 fn listen_many(
     grants: Vec<Grant>,
     link: u8,
     policy: auth::Policy,
     ready: Option<oneshot::Receiver<()>>,
 ) -> io::Result<(Server, Vec<Publisher>, SocketAddr, Vec<u8>)> {
+    let (config, cert, bind) = configured(policy.clone(), grants.len())?;
+    let (server, pubs, addr) = listen_bound(grants, link, bind, policy, ready, move || {
+        Some(config.clone())
+    })?;
+    Ok((server, pubs, addr, cert))
+}
+
+// Snapshot the TLS config and its corresponding policy together on accept.
+// Existing connections keep their original access and live revocation gates.
+fn listen_bound(
+    grants: Vec<Grant>,
+    link: u8,
+    bind: SocketAddr,
+    policy: auth::Policy,
+    ready: Option<oneshot::Receiver<()>>,
+    snapshot: impl Fn() -> Option<AdmissionConfig> + Send + 'static,
+) -> io::Result<(Server, Vec<Publisher>, SocketAddr)> {
     let p = profile(link)?;
     if !(1..=LIMIT).contains(&grants.len()) {
         return Err(invalid("bad watch count"));
@@ -433,11 +462,6 @@ fn listen_many(
             return Err(invalid("duplicate grant"));
         }
     }
-    let (mut config, cert, bind) = policy.listener(grants.len())?;
-    config.alpn_protocols = vec![policy.protocol().to_vec()];
-    config.send_tls13_tickets = 0;
-    let accept = TlsAcceptor::from(Arc::new(config));
-    let access = policy.clone();
     let listener = TcpListener::bind(bind)?;
     listener.set_nonblocking(true)?;
     let addr = listener.local_addr()?;
@@ -484,11 +508,13 @@ fn listen_many(
                 let Ok(permit) = slots.clone().try_acquire_owned() else {
                     continue;
                 };
-                let (accept, sources, changed) = (accept.clone(), sources.clone(), changed.clone());
+                let Some((accept, policy)) = snapshot() else {
+                    continue;
+                };
+                let (sources, changed) = (sources.clone(), changed.clone());
                 let mut disconnected = epoch.clone();
                 disconnected.borrow_and_update();
                 let count = counter.clone();
-                let policy = access.clone();
                 tokio::spawn(async move {
                     let _permit = permit;
                     let _ = socket.set_nodelay(true);
@@ -539,7 +565,6 @@ fn listen_many(
         },
         publishers,
         addr,
-        cert,
     ))
 }
 

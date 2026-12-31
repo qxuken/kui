@@ -1,0 +1,23 @@
+issuer ready 152709527 0 2 0
+alice ready 152709535 50400 2 0
+alice enrolled
+alice switch 3393 1 1 101 101
+bob ready 152712948 -39600 2 0
+bob enrolled
+bob switch 3398 1 2 205 0
+alice gap 6828
+bob gap 3415
+issuer ready 152716377 0 2 0
+alice switch 8949 1 1 57 61
+bob switch 8950 1 2 165 0
+alice gap 12549
+issuer applied rotate 2
+issuer applied revoke 2
+alice denied 14227
+bob switch 14629 2 3 345 0
+issuer ready 152727812 0 2 0
+alice ready 152727825 50400 2 0
+alice denied 222
+bob ready 152728097 -39600 2 0
+bob switch 521 2 1 17 0
+PASS {'recovered_ms': 2138, 'suspended_ms': 186, 'queued_ack_ms': 5358}

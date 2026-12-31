@@ -31,7 +31,7 @@ pub fn lock() -> io::Result<File> {
     dir.try_lock().map_err(io::Error::other)?;
     Ok(dir)
 }
-fn persist(path: &str, data: &[u8], replace: bool) -> io::Result<()> {
+pub fn persist(path: &str, data: &[u8], replace: bool) -> io::Result<()> {
     let mut file = NamedTempFile::new_in(".")?;
     file.write_all(data)?;
     file.as_file().sync_all()?;

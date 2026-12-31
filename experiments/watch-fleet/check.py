@@ -4,7 +4,6 @@ import argparse
 import contextlib
 import ipaddress
 import os
-from pathlib import Path
 import queue
 import re
 import shlex
@@ -13,13 +12,14 @@ import subprocess as sp
 import tempfile
 import threading
 import time
+from pathlib import Path
 
 TARGET = Path(__file__).resolve().parents[2] / "target"
 BIN = "kui-watch-fleet"
 
 
 class Node:
-    """Isolated role directories. Only public certificates cross machines."""
+    """Isolated role directories. Provisioning data depends on the experiment."""
 
     def __init__(self, stack, config, name):
         self.ssh = []
@@ -84,7 +84,7 @@ class Process:
         self.started = time.monotonic()
         script = f"cd {node.role(role)} && exec " + shlex.join([node.exe, *args])
         self.p = sp.Popen(node.argv(script), text=True, stdin=sp.PIPE, stdout=sp.PIPE)
-        stack.callback(self.close)
+        stack.push(self.cleanup)
         self.reader = threading.Thread(target=self.collect, daemon=True)
         self.reader.start()
         self.expiry = int(self.expect("ready")[1][-1])
@@ -150,6 +150,15 @@ class Process:
             self.watermark = int(fields[-1])
         return t
 
+    def cleanup(self, exc_type, error, tb):
+        try:
+            self.close()
+        except Exception as cleanup_error:
+            if error is None:
+                raise
+            print("cleanup failed", self.role, repr(cleanup_error))
+        return False
+
     def close(self, crash=False):
         if self.closed:
             assert not crash
@@ -158,7 +167,8 @@ class Process:
         try:
             assert self.p.poll() is None, (self.role, "unexpected exit")
             sent = self.send("crash" if crash else "quit")
-            assert self.p.wait(12) == (86 if crash else 0)
+            code = self.p.wait(35)
+            assert code == (86 if crash else 0), (self.role, "exit", code)
             return sent
         finally:
             if self.p.poll() is None:

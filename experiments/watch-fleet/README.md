@@ -1,5 +1,7 @@
 # Three-machine watch experiment
 
+See [automatic enrollment and rolling credentials](ROTATION.md) for the follow-up. This page describes the original operator-driven baseline.
+
 This is a private-LAN experiment for synthetic meters. The existing desktop preview remains loopback-only. The host here embeds the [same Rust mux](../../crates/kui-cli/src/modules/watch/mux.rs), [simulator](../../crates/kui-cli/src/simulator.rs) and [Lua reader](../pulse/session.lua) with a small headless event loop. [Locally compiled app code](fleet.lua) publishes two counters, checks the eight-byte payloads and reports state changes. No desktop renderer, remote Lua, SSH tunnel or public endpoint is involved.
 
 ## Run from the checkout

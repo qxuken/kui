@@ -42,6 +42,8 @@ pub(crate) mod ops {
     }
 }
 use modules::watch::{self, mux::auth};
+#[path = "rotation/mod.rs"]
+mod rotation;
 #[path = "state.rs"]
 mod state;
 use mlua::{Function, ObjectLike};
@@ -66,6 +68,13 @@ pub fn main() -> Result<()> {
     let _lock = state::lock()?;
     match args.as_slice() {
         [op] if op == "init" => state::generate()?,
+        [op] if op == "tickets" => rotation::setup()?,
+        [op, addr, link, interval] if op == "auto-serve" => {
+            rotation::run(addr.parse()?, link.parse()?, None, interval.parse()?)?
+        }
+        [op, addr, link, offset] if op == "auto-read" => {
+            rotation::run(addr.parse()?, link.parse()?, Some(offset.parse()?), 0)?
+        }
         [op, s] if op == "enroll" => state::enroll(s.parse()?)?,
         [op, addr, profile] if op == "serve" => run(addr.parse()?, profile.parse()?, None)?,
         [op, addr, profile, offset] if op == "read" => {
@@ -74,7 +83,8 @@ pub fn main() -> Result<()> {
         _ => {
             return Err(concat!(
                 "expected init | enroll ALICE_SECONDS | serve IP:PORT PROFILE | ",
-                "read IP:PORT PROFILE WALL_OFFSET_SECONDS"
+                "read IP:PORT PROFILE WALL_OFFSET_SECONDS | tickets | ",
+                    "auto-serve IP:PORT PROFILE ROTATION_SECONDS | auto-read IP:PORT PROFILE WALL_OFFSET_SECONDS"
             )
             .into());
         }
