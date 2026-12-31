@@ -32,6 +32,7 @@ pub(super) struct Mount {
     submit_changes: BTreeMap<ActionId, ActionId>,
     actions: BTreeMap<ActionId, Action>,
     disabled: BTreeSet<ActionId>,
+    domains: BTreeMap<ActionId, super::ValueDomain>,
     values: BTreeMap<ActionId, Value>,
     targets: BTreeMap<ActionId, Table>,
 }
@@ -145,6 +146,11 @@ impl Mount {
                     n.props.get(&b.property).cloned().unwrap_or_default(),
                 );
                 self.targets.insert(action.id, props.clone());
+                if b.field == "value"
+                    && let Some(domain) = super::ValueDomain::of(n)
+                {
+                    self.domains.insert(action.id, domain);
+                }
             }
             // Use the authoritative prop, not the temporary offline UI.
             if n.props.get("disabled") == Some(&Value::Bool(true)) {
@@ -186,15 +192,26 @@ impl Mount {
         }
         Ok(t)
     }
-    fn reconcile(&mut self, state: &mut LocalState, ack: u64, reconnect: bool) -> Vec<ActionId> {
-        // A disabled handler cannot accept replay. Keep a matching value
-        // for reconciliation in case only its acknowledgement was lost.
-        for id in &self.disabled {
-            if state.get(*id) != self.values.get(id) {
-                self.values.remove(id);
+    pub(super) fn reconcile(
+        &self,
+        state: &mut LocalState,
+        ack: u64,
+        reconnect: bool,
+    ) -> Vec<ActionId> {
+        // Preserve a matching value if only its acknowledgement was lost.
+        // Exclude unavailable edits from replay without removing the field
+        // from the live mount, which may still offer other valid choices.
+        let mut eligible = std::borrow::Cow::Borrowed(&self.values);
+        for id in self.disabled.iter().chain(self.domains.keys()) {
+            if let Some(value) = state.get(*id)
+                && Some(value) != self.values.get(id)
+                && (self.disabled.contains(id)
+                    || self.domains.get(id).is_some_and(|d| !d.accepts(value)))
+            {
+                eligible.to_mut().remove(id);
             }
         }
-        state.reconcile(&self.values, ack, reconnect)
+        state.reconcile(&eligible, ack, reconnect)
     }
 
     fn command(
@@ -733,7 +750,7 @@ impl Viewer {
                 eprintln!("kui resources: {}", self.assets.summary());
             }
         }
-        let (mut mount, root) = self.materialize(&snapshot.root, true)?;
+        let (mount, root) = self.materialize(&snapshot.root, true)?;
         if restarted && self.state.pending() > 0 {
             self.state = LocalState::default();
             self.draft_warning = Some(Instant::now() + Duration::from_secs(8));

@@ -156,6 +156,50 @@ impl<T: Serialize + serde::de::DeserializeOwned> Snapshot<T> {
     }
 }
 
+// A stable control ID can outlive a choice or a slider bound. Both
+// ends check the current declaration. App-specific validation stays in Lua.
+enum ValueDomain {
+    Choices(Vec<Value>),
+    Slider(f32, f32),
+}
+
+impl ValueDomain {
+    fn of(node: &Node) -> Option<Self> {
+        let kui_document::Kind::Component(name) = &node.kind else {
+            return None;
+        };
+        match name.as_str() {
+            "kit/segmented" | "kit/select" | "kit/radio_group" => Some(Self::Choices(
+                node.props
+                    .get("options")
+                    .and_then(Value::as_array)
+                    .into_iter()
+                    .flatten()
+                    .filter(|o| o.get("disabled") != Some(&Value::Bool(true)))
+                    .filter_map(|o| o.get("value").cloned())
+                    .collect(),
+            )),
+            "kit/slider" => {
+                // The native slider emits single-precision values.
+                let bound = |k: &str, default| {
+                    node.props.get(k).and_then(Value::as_f64).unwrap_or(default) as f32
+                };
+                Some(Self::Slider(bound("min", 0.), bound("max", 1.)))
+            }
+            _ => None,
+        }
+    }
+    fn accepts(&self, value: &Value) -> bool {
+        match self {
+            Self::Choices(items) => items.contains(value),
+            Self::Slider(lo, hi) => value.as_f64().is_some_and(|v| {
+                let v = v as f32;
+                v.is_finite() && (*lo..=*hi).contains(&v)
+            }),
+        }
+    }
+}
+
 // Explicit prototype vocabulary. Unknown providers cannot silently run
 // local extension code. Browse needs a future two-sided I/O contract.
 fn supported(name: &str) -> bool {

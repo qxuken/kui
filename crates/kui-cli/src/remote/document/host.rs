@@ -23,6 +23,7 @@ struct Handler {
     binding: Option<Binding>,
     enabled: bool,
     text_submit: bool,
+    domain: Option<super::ValueDomain>,
 }
 
 #[derive(serde::Serialize, serde::Deserialize)]
@@ -244,6 +245,7 @@ impl Builder<'_> {
                         message: v,
                         binding: binding.clone(),
                         enabled,
+                        domain: None,
                         text_submit: event == "submit"
                             && matches!(&node.kind, Kind::Component(s) if matches!(s.as_str(), "kit/search" | "kit/text_field")),
                     },
@@ -252,6 +254,11 @@ impl Builder<'_> {
             } else {
                 node.props.insert(name.to_string(), v);
             }
+        }
+        if let Some(action) = node.events.get("change")
+            && let Some(handler) = self.new.handlers.get_mut(&action.id)
+        {
+            handler.domain = super::ValueDomain::of(&node);
         }
         let kids = if component {
             t.get::<Option<Table>>("children")?
@@ -324,7 +331,10 @@ impl State {
                 "text" => v.is_string(),
                 "on" | "checked" => v.is_boolean(),
                 "fraction" => v.as_f64().is_some_and(|n| (0.0..=1.0).contains(&n)),
-                "value" => v.is_string() || v.is_number(),
+                "value" => {
+                    (v.is_string() || v.is_number())
+                        && h.domain.as_ref().is_some_and(|domain| domain.accepts(v))
+                }
                 _ => false,
             };
             if !valid {
@@ -780,6 +790,50 @@ impl Peer<'_> {
 mod tests {
     use super::*;
     use serde_json::json;
+    #[test]
+    fn changed_control_limits_reject_only_unavailable_drafts() {
+        use super::super::viewer::Mount;
+        let lua = Lua::new();
+        for kind in [
+            "kit/segmented",
+            "kit/select",
+            "kit/radio_group",
+            "kit/slider",
+        ] {
+            let mut host = State::default();
+            let mut capture = |narrow: bool| {
+                let control: Table = lua
+                    .load(
+                        r#"
+                  local name, narrow = ...
+                  local options = {{value=1},{value=2},{value=3,disabled=narrow}}
+                  if not narrow then options[4] = {value=4} end
+                  return {type="component",name=name,props={key="id",value=1,options=options,
+                    min=1,max=narrow and 2 or 4,on_change={kind="set",remote_draft=true}}}
+                "#,
+                    )
+                    .call((kind, narrow))
+                    .unwrap();
+                host.capture(&lua, control).unwrap();
+                host.root.clone().unwrap()
+            };
+            let old = capture(false);
+            let current = capture(true);
+            let action = &old.events["change"];
+            assert_eq!(current.events["change"].id, action.id);
+            let mut live = Mount::default();
+            live.node(&lua, &current, true).unwrap();
+            for value in [3, 4, 2] {
+                let mut state = kui_document::LocalState::default();
+                let data = json!({"value":value});
+                assert!(state.write(action, &json!(1), &data, 1, false));
+                assert_eq!(live.reconcile(&mut state, 0, true).is_empty(), value == 2);
+                assert_eq!(state.outgoing(true).len(), usize::from(value == 2));
+                assert_eq!(host.message(action.id, data).is_some(), value == 2);
+            }
+        }
+    }
+
     #[test]
     fn text_submit_is_typed_and_online_only_while_change_keeps_its_draft() {
         use super::super::viewer::Mount;

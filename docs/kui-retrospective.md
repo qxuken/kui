@@ -10,7 +10,7 @@ The work covers 25 prototype commits after `8ee86f61` through `ce829221`. The fi
 
 ## 1. Where the interaction moved
 
-**Quads → declarations.** The [drawing stream](../crates/kui-cli/src/remote/scene.rs) could preserve arbitrary rendering. A disconnected drawing was a frozen picture. Resize queued another layout on the server. Even hover, selection and scroll depended on getting a reply. That made the decisive question concrete. Which state must be close enough to change before the next paint?
+**Quads → declarations.** The [drawing stream](../crates/kui-cli/src/remote/scene.rs) carried the supported quad output, with a limit of 250,000 quads per frame and no sprite batches. A disconnected drawing was a frozen picture. Resize queued another layout on the server. Even hover, selection and scroll depended on getting a reply. That made the decisive question concrete. Which state must be close enough to change before the next paint?
 
 [Capture](../crates/kui-cli/src/remote/document/host.rs) before Kit expands controls. Send [a tree](../crates/kui-document/src/lib.rs) of kinds, properties, child groups, action IDs and a narrow binding from event field to local property. The [viewer](../crates/kui-cli/src/remote/document/viewer.rs) mounts installed behavior. It can lay out, type, select and scroll on available data. Search results, validation and saving still need the owner. Ordinary draft restoration can fail after replacement, eviction or conflicts. A Choose button exposed an unresolved distinction between choosing a server path, choosing something on this device and uploading its contents. The [picker protocol](remote-interfaces.md) is a proposal.
 
