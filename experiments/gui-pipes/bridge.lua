@@ -3,7 +3,23 @@ local B={}
 local fs,json=kui.fs,kui.json
 local live,heartbeat
 
-function B.write(path, cut, stream, status)
+local function native()
+  if not require("delivery").native then return false end
+  assert(kui.__pipe_watch and kui.__pipe_post, "Rebuild the macOS runner or use --delivery poll")
+  return true
+end
+
+function B.is_poll(msg)
+  if msg.kind=="pipe_poll" then return true end
+  -- Only a matching notification consumes the queued wake. Rearm before
+  -- opening the file so posts during a read queue another turn.
+  return msg.kind=="pipe_changed" and live and live.subscription
+    and live.subscription:rearm(msg.registration)
+end
+
+function B.write(path, cut, stream, status, origin)
+  local notify=status~="save" and native()
+  if status~="save" then heartbeat=nil end
   if cut then
     P.validate(cut)
     cut.rows=json.array(cut.rows)
@@ -19,11 +35,25 @@ function B.write(path, cut, stream, status)
   if live and cut and status~="save" and status~="stopped" and live.deadline then
     at=math.min(at,live.deadline-4)
   end
-  fs.write(tmp,json.encode({stream=stream,at=at,cut=cut,status=not cut and status or nil}))
+  fs.write(tmp,json.encode({stream=stream,at=at,cut=cut,origin=cut and origin or nil,status=not cut and status or nil}))
   fs.rename(tmp,path)
-  if live and status~="save" then
-    heartbeat={at=os.time(),path=path,cut=cut,stream=stream,status=status}
+  if status~="save" then
+    heartbeat=live and {at=at,path=path,cut=cut,stream=stream,status=status,origin=origin} or {at=at}
   end
+  if notify then
+    local ok,err=pcall(kui.__pipe_post,path)
+    if not ok then print("Missed pipe notification",err) end
+  end
+end
+
+-- Forward live renewals only when the source advances its lease. A local
+-- timer can independently renew a stop, withdrawal, or detached pin.
+function B.due()
+  if not heartbeat then return true end
+  if live and heartbeat.cut and heartbeat.status~="stopped" and live.deadline then
+    return heartbeat.at~=live.deadline-4
+  end
+  return heartbeat.at~=os.time()
 end
 
 function B.read(path, saved)
@@ -32,7 +62,7 @@ function B.read(path, saved)
     live.deadline,live.pending=nil,false
     if live.failed then return nil,"unavailable" end
   end
-  local ok,cut,stream=pcall(function()
+  local ok,cut,stream,origin=pcall(function()
     local stat=fs.stat(path)
     assert(stat and stat.file and stat.size<=131072)
     local data=fs.read(path)
@@ -49,10 +79,11 @@ function B.read(path, saved)
     end
     local value=P.validate(env.cut)
     assert(#value.rows>0 or json.encode(value.rows)=="[]")
-    return value,env.stream
+    assert(env.origin==nil or env.origin=="saved" or env.origin=="fixed")
+    return value,env.stream,env.origin
   end)
   if not ok then return nil,"unavailable" end
-  return cut,stream
+  return cut,stream,origin
 end
 
 function B.watch(interval)
@@ -86,42 +117,48 @@ function B.follow(path)
     live.pending=true
     kui.dispatch({kind="pipe_poll"})
   end
-  kui.spawn(function()
-    while true do
-      local ok,reason=pcall(function()
-        local proc=kui.process.spawn(config.python,{"-I","-S","watch_file.py",path})
-        live.proc,live.seen=proc,os.time()
-        while true do
-          local event=proc:read_line()
-          assert(event=="changed" or event=="alive","notification channel closed")
-          live.seen=os.time()
-          if event=="changed" then
-            live.failed=false
-            request()
-            if config.shot and not live.ready then
-              fs.write("watch.ready","ready")
-              live.ready=true
+  if native() then
+    live.subscription=kui.__pipe_watch(path)
+    request()
+    if config.shot then fs.write("watch.ready","ready") end
+  else
+    kui.spawn(function()
+      while true do
+        local ok,reason=pcall(function()
+          local proc=kui.process.spawn(config.python,{"-I","-S","watch_file.py",path})
+          live.proc,live.seen=proc,os.time()
+          while true do
+            local event=proc:read_line()
+            assert(event=="changed" or event=="alive","notification channel closed")
+            live.seen=os.time()
+            if event=="changed" then
+              live.failed=false
+              request()
+              if config.shot and not live.ready then
+                fs.write("watch.ready","ready")
+                live.ready=true
+              end
             end
+            proc:write("ok\n")
           end
-          proc:write("ok\n")
+        end)
+        if not ok then
+          print("Pipe notification interrupted",reason)
+          live.failed=true
+          request()
+          if config.shot then fs.write("watch.failed","failed") end
+          if live.proc then
+            local proc=live.proc
+            live.proc=nil
+            proc:close()
+            proc:kill("kill")
+            proc:try_wait()
+          end
+          kui.sleep(500)
         end
-      end)
-      if not ok then
-        print("Pipe notification interrupted",reason)
-        live.failed=true
-        request()
-        if config.shot then fs.write("watch.failed","failed") end
-        if live.proc then
-          local proc=live.proc
-          live.proc=nil
-          proc:close()
-          proc:kill("kill")
-          proc:try_wait()
-        end
-        kui.sleep(500)
       end
-    end
-  end)
+    end)
+  end
   -- The timer checks local liveness and forwards heartbeats, never polls
   -- the input. Independent pinned copies survive a source outage.
   return kui.timer.every(1000,function()
@@ -131,8 +168,8 @@ function B.follow(path)
     end
     if live.deadline and (now>=live.deadline or now<live.deadline-4) then
       request()
-    elseif heartbeat and heartbeat.at~=now and not live.pending then
-      B.write(heartbeat.path,heartbeat.cut,heartbeat.stream,heartbeat.status)
+    elseif heartbeat and B.due() and not live.pending then
+      B.write(heartbeat.path,heartbeat.cut,heartbeat.stream,heartbeat.status,heartbeat.origin)
     end
   end)
 end

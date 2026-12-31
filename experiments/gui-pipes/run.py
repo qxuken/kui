@@ -1,5 +1,6 @@
 """Run the trusted local pipes experiment in separate Kui processes."""
 import argparse
+import signal
 from contextlib import ExitStack
 from pathlib import Path
 import shutil
@@ -15,7 +16,7 @@ ROOT = HERE.parents[1]
 HARBOR = ROOT / "addons/kit/samples/server-console"
 
 
-DEFAULT_DELIVERY = "events" if sys.platform=="darwin" else "poll"
+DEFAULT_DELIVERY = "native" if sys.platform=="darwin" else "poll"
 
 
 class Transform(argparse.Action):
@@ -28,17 +29,42 @@ def stage(folder, role, entry, modules, delivery=DEFAULT_DELIVERY, shot=False):
     app.mkdir()
     for name, source in dict(modules, main=entry, bridge=HERE/"bridge.lua", pipe=HERE/"pipe.lua").items():
         shutil.copyfile(source, app / (name + ".lua"))
+    if delivery not in ("poll","events","native"):
+        raise ValueError("unknown delivery mode")
+    if delivery=="native":
+        (app/".kui-native-pipes").touch()
     if delivery=="events":
         shutil.copyfile(HERE/"watch_file.py",app/"watch_file.py")
-    (app/"delivery.lua").write_text("return {poll="+str(delivery=="poll").lower()+
+    (app/"delivery.lua").write_text("return {native="+str(delivery=="native").lower()+
+                                    ",poll="+str(delivery=="poll").lower()+
                                     ",shot="+str(shot).lower()+",python="+json.dumps(sys.executable,ensure_ascii=False)+"}")
     return app
+
+
+_shutdown=None
+
+
+def check_stop():
+    if _shutdown is not None:
+        raise SystemExit(128+_shutdown)
+
+
+def exit_on_signal():
+    # Never raise between spawning a child and registering its cleanup,
+    # or while reaping another child during ExitStack unwinding.
+    def stop(signum, frame):
+        global _shutdown
+        _shutdown=signum
+    signal.signal(signal.SIGINT,stop)
+    signal.signal(signal.SIGTERM,stop)
+    if hasattr(signal,"SIGHUP"):
+        signal.signal(signal.SIGHUP,stop)
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--kui", type=Path, default=ROOT/"target/release/kui")
-    parser.add_argument("--delivery", choices=["events","poll"], default=DEFAULT_DELIVERY)
+    parser.add_argument("--delivery", choices=["native","events","poll"], default=DEFAULT_DELIVERY)
     parser.add_argument("--transform", type=Path, action=Transform, default=[], help="Create new rows before the chart or after the preceding --via")
     parser.add_argument("--producer", type=Path, help="Local source module in place of Harbor")
     parser.add_argument("--via", type=Path, action="append", default=[], help="Panel publishing a subset")
@@ -49,12 +75,12 @@ def main():
     parser.add_argument("--show-harbor", action="store_true")
     parser.add_argument("--shot-dir", type=Path)
     args = parser.parse_args()
-    if args.delivery=="events" and sys.platform!="darwin":
-        parser.error("The event helper currently requires macOS")
+    if args.delivery in ("events","native") and sys.platform!="darwin":
+        parser.error("Event delivery requires macOS. Use --delivery poll on this platform")
     if len(args.transform)>4 or (args.transform and args.input=="saved"):
         parser.error("Use up to four transforms on live inputs")
-    if len(args.via)>4:
-        parser.error("At most four intermediate panels")
+    if len(args.via)>16:
+        parser.error("At most sixteen intermediate panels")
     if args.producer and (args.show_harbor or args.input=="saved"):
         parser.error("A provider cannot be combined with saved input or Harbor")
     watchers=[]
@@ -89,7 +115,7 @@ def main():
         processes = []
 
         def start(app, size, params, hidden=False):
-            if args.shot_dir and args.delivery=="events" and app.name not in ("Harbor","Provider") and params[1]!="saved":
+            if args.shot_dir and args.delivery in ("events","native") and app.name not in ("Harbor","Provider") and params[1]!="saved":
                 watchers.append(app)
             command = [args.kui.resolve(), "run", app, "--size", size, "--no-rename"]
             if hidden:
@@ -109,10 +135,12 @@ def main():
                         p.kill()
                         p.wait()
             stack.callback(close)
+            check_stop()
             return p
 
         def ready(p, path):
             for _ in range(200):
+                check_stop()
                 if path.exists():
                     return
                 if p.poll() is not None:
@@ -192,19 +220,30 @@ def main():
             host = prepare(folder,"Destination"+(str(i) if i else ""),HERE/"host.lua",{"consumer":module})
             windows.append(start(host,"620x700",[path,route,"","","",args.input,f"Reader {i+1}"]))
         if args.shot_dir:
-            if any(p.wait(15) for p in windows) or any(p.poll() is not None for p in upstream):
+            deadline=time.monotonic()+15
+            while any(p.poll() is None for p in windows):
+                check_stop()
+                if time.monotonic()>=deadline:
+                    raise SystemExit("Screenshot timed out")
+                time.sleep(.025)
+            check_stop()
+            if any(p.returncode for p in windows) or any(p.poll() is not None for p in upstream):
                 raise SystemExit("Screenshot failed")
             if any(not (app/"watch.ready").exists() or (app/"watch.failed").exists() for app in watchers):
                 raise SystemExit("Screenshot failed: delivery helper unavailable")
         else:
             while any(p.poll() is None for p in windows):
+                check_stop()
                 time.sleep(.2)
+            check_stop()
             if any(p.poll() for p in processes):
                 raise SystemExit("A pipe exited with an error")
 
 
 if __name__ == "__main__":
+    exit_on_signal()
     try:
         main()
+        check_stop()
     except KeyboardInterrupt:
         pass

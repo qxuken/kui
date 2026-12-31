@@ -18,6 +18,8 @@ pub mod http;
 pub mod input;
 pub mod log;
 pub(crate) mod operations;
+#[cfg(target_os = "macos")]
+mod pipe_events;
 pub mod process;
 pub mod secrets;
 pub mod sqlite;
@@ -468,6 +470,10 @@ pub fn install(lua: &Lua, shared: Arc<Shared>) -> mlua::Result<()> {
     secrets::install(lua, &kui)?;
     fs::install(lua, &kui)?;
     timer::install(lua, &kui)?;
+    #[cfg(target_os = "macos")]
+    if shared.worker.is_none() && shared.dir.join(".kui-native-pipes").is_file() {
+        pipe_events::install(lua, &kui)?;
+    }
     process::install(lua, &kui)?;
     http::install(lua, &kui)?;
     input::install(lua, &kui)?;

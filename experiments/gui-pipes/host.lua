@@ -16,8 +16,7 @@ local function project(m)
 end
 
 local function write(m)
-  B.write(output,m.result,stream.."."..m.session,m.paused and "stopped" or m.status or "unavailable")
-  m.at=os.time()
+  B.write(output,m.result,stream.."."..m.session,m.paused and "stopped" or m.status or "unavailable",m.origin)
 end
 
 local function refresh(m,changed)
@@ -42,7 +41,8 @@ local function refresh(m,changed)
 end
 
 local function poll(m)
-  local cut,source=B.read(input,saved)
+  local cut,source,origin=B.read(input,saved)
+  m.origin=saved and "saved" or origin
   if not cut then
     if m.status==source then return end
     m.cut,m.original,m.stream,m.state,m.status=nil,nil,nil,nil,source
@@ -71,9 +71,9 @@ end
 local timer=not saved and B.follow(input) or output and B.watch(500)
 function update(msg)
   local m=model
-  if msg.kind=="pipe_poll" then
+  if B.is_poll(msg) then
     if not saved then poll(m) end
-    if output and m.at~=os.time() then write(m) end
+    if output and B.due() then write(m) end
   elseif output and msg.kind=="pipe_pause" then
     if msg.control~=m.control or type(msg.paused)~="boolean" or m.paused==msg.paused then return end
     if not saved and m.paused then poll(m) end
@@ -97,7 +97,8 @@ function view()
   local caption=c and string.format("%s   /   %s   •   %d visible   •   Partial tail   •   %s",
     route,c.dataset,#c.rows,c.path) or ("Input "..model.status)
   if c and model.reopened then caption="Input reset  /  "..caption end
-  if copy then caption="Saved copy  /  "..caption end
+  if copy or model.origin=="saved" then caption="Saved copy  /  "..caption
+  elseif model.origin=="fixed" then caption="Pinned window  /  "..caption end
   local status=model.paused and "Paused" or model.limit and "Path limit" or model.refused and "Refused" or
     (model.result and (#model.result.rows.." out") or "Waiting")
   return column {width="grow",height="grow",bg="#f1f5f6",window_title=title,

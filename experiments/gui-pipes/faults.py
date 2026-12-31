@@ -69,6 +69,20 @@ end}
       t.key("tab") t.key("enter")
       assert(t.model().state.anchor)
     """)
+    exercise(panel,[raw,"selection"],MUTATE+"""
+      local function caption(label)
+        for _,node in ipairs(t.nodes()) do
+          if node.text and node.text:find(label,1,true) then return true end
+        end
+        return false
+      end
+      change('e.origin="fixed"')
+      assert(caption("Pinned window"))
+      change('e.origin="saved"')
+      assert(caption("Saved copy") and not caption("Pinned window"))
+      change('e.origin=nil')
+      assert(not caption("Saved copy"))
+    """)
     exercise(panel,[raw,"saved",out,"via","stage1","saved"],MUTATE+"""
       t.press("Pause output")
       local texts={}

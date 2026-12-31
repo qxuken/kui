@@ -1,5 +1,7 @@
 # New data through existing Kui panels
 
+This records the earlier trial at `bd378b10`. See [native notification results](NATIVE.md) for the current default and host migration.
+
 **The experiment worked.** One independent, trusted Lua process creates specimen rows. The existing chart, planner, moment scrubber and inspector consume them. Their source files, the original herbarium provider, the occurrence validator, panel host, Kit and the Kui viewer are unchanged relative to `5272a212`. The runner stages a revised transport bridge alongside those modules.
 
 ## Try it
@@ -38,7 +40,7 @@ On the first cut 32 attempts produced seven specimens. Five had incomplete measu
 
 ## Delivery measurements
 
-The two modes share atomic latest-value files. The macOS default uses [kqueue](watch_file.py) to notify the reader through an asynchronous Kui subprocess. The helper registers the directory before reading the current file identity, handles atomic renames, and waits for acknowledgement. Separate directories isolate stages. The [bridge](bridge.lua) coalesces requests until the input is read. Incidental reads may allow redundant wakes. There is no promise to deliver every intermediate revision. Writers still heartbeat, lease expiry still matters and a watchdog restarts a stalled helper. Other systems default to the 25 ms polling comparison path. This is a macOS prototype. Windows support was not tested.
+The two modes share atomic latest-value files. The former macOS default (`--delivery events`) uses [kqueue](watch_file.py) to notify the reader through an asynchronous Kui subprocess. The helper registers the directory before reading the current file identity, handles atomic renames, and waits for acknowledgement. Separate directories isolate stages. The [bridge](bridge.lua) coalesces requests until the input is read. Incidental reads may allow redundant wakes. There is no promise to deliver every intermediate revision. Writers still heartbeat, lease expiry still matters and a watchdog restarts a stalled helper. Other systems default to the 25 ms polling comparison path. This is a macOS prototype. Windows support was not tested.
 
 [Raw measurements](delivery-results.jsonl) use the same release executable, 32 rows and 100 replacements per condition. The 0, 1 and 4 pass-through depths run concurrently within each mode. The clock starts just before replacing the file and stops at the terminal model observation tap sampled about every millisecond. These are neither screen latency nor network RTT. They include tap overhead. Percentiles cover observed replacements only.
 
@@ -50,7 +52,7 @@ The two modes share atomic latest-value files. The macOS default uses [kqueue](w
 
 The main run used 211 ms spacing and delivered all 100 values in both modes. CPU is percent of one core over 60 idle seconds, including heartbeats and watcher children. Four-hop CPU quantization is roughly ±0.17 points for notifications and ±0.08 for polling. Summing RSS counts shared pages more than once. Four-hop active CPU went from 12.78% to 4.08% including the final drain.
 
-At 10 ms spacing through four panels, notifications delivered 100/100 and polling observed 37/100. Event active CPU rose to 26.32% versus 17.40% for polling while processing more replacements. This single burst does not guarantee delivery. Event watchers still consume a process per reader. The next engineering step is a shared native notification backend to reduce memory and supervision costs.
+At 10 ms spacing through four panels, notifications delivered 100/100 and polling observed 37/100. Event active CPU rose to 26.32% versus 17.40% for polling while processing more replacements. This single burst does not guarantee delivery. Event watchers still consume a process per reader. The next engineering step was a shared native notification backend to reduce memory and supervision costs.
 
 ### Specimen grouping itself
 

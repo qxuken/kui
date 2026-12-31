@@ -4,11 +4,13 @@ local input,output,file,stream=table.unpack(kui.args)
 local function publish(m)
   if m.output and not m.publishing then m.session=(m.session or 0)+1 end
   m.publishing=m.output~=nil
-  B.write(output,m.output,stream.."."..(m.session or 0),m.mode=="recent" and m.stream or "stopped")
-  m.at=os.time()
+  local origin=m.mode=="fixed" and (m.recalled and "saved" or "fixed")
+    or m.mode=="saved" and "saved" or m.inputOrigin
+  B.write(output,m.output,stream.."."..(m.session or 0),m.mode=="recent" and m.stream or "stopped",origin)
 end
 local function poll(m)
-  local c,status=B.read(input)
+  local c,status,origin=B.read(input)
+  m.inputOrigin=origin
   local revision=c and c.revision
   local changed=status~=m.lastStream or revision~=m.lastRevision
   local emit=false
@@ -20,7 +22,7 @@ local function poll(m)
     emit=M.step(m,{kind="input",cut=c})
     m.failed=c~=nil and not m.input
   end
-  if emit or m.at~=os.time() then publish(m) end
+  if emit or B.due() then publish(m) end
 end
 function init()
   local m=M.new()
@@ -31,7 +33,8 @@ end
 local timer=B.follow(input)
 function update(e)
   local m=model
-  if e.kind=="pipe_poll" then return poll(m) end
+  if B.is_poll(e) then return poll(m) end
+  if e.kind=="pipe_changed" then return end
   if e.serial and e.serial~=m.serial then return end
   m.note=nil
   if e.kind=="save" and m.output then
@@ -44,6 +47,8 @@ function update(e)
     if not e.cut then m.note="No saved copy" return end
   end
   if M.step(m,e) then
+    if e.kind=="recall" then m.recalled=true
+    elseif e.kind=="recent" or e.kind=="stop" then m.recalled=false end
     if e.kind=="recall" or e.kind=="recent" then m.publishing=false end
     publish(m)
   end

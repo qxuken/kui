@@ -16,7 +16,7 @@ The existing panel interface works unchanged. No knowledge of the provider or up
 
 ## Independent testing
 
-From experiments/gui-pipes run `python3 -B run.py --input source --producer PATH --consumer PATH --shot-dir DIR`. Use `fixture.lua` as the neutral source when developing a consumer. Omit --consumer for the reference inspector when developing a source. The shot is Destination.png. Insert up to four `--via PATH` intermediate modules implementing select. Each gets a ViaN.png. Omit --shot-dir for live use. Plain Lua tests may require pipe from this directory. Never depend on a specific path, emitted fields beyond the contract, or another builder's choices.
+From experiments/gui-pipes run `python3 -B run.py --input source --producer PATH --consumer PATH --shot-dir DIR`. Use `fixture.lua` as the neutral source when developing a consumer. Omit --consumer for the reference inspector when developing a source. The shot is Destination.png. Insert up to sixteen `--via PATH` intermediate modules implementing select. Each gets a ViaN.png. The 384-byte ancestry limit still applies. Omit --shot-dir for live use. Plain Lua tests may require pipe from this directory. Never depend on a specific path, emitted fields beyond the contract, or another builder's choices.
 
 ## Trial rule
 

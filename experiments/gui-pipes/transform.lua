@@ -18,14 +18,14 @@ local function derive(m,c)
     window="tail32",path=path,rows=rows}
 end
 local function publish(m)
-  B.write(output,m.result,stream.."."..m.session,m.status)
-  m.at=os.time()
+  B.write(output,m.result,stream.."."..m.session,m.status,m.origin)
 end
 local function refresh(m)
-  local c,status=B.read(input,saved)
+  local c,status,origin=B.read(input,saved)
+  m.origin=saved and "saved" or origin
   local scope=c and table.concat({c.issuer,c.dataset,c.epoch},"/")
   if status==m.lastStream and (c~=nil)==(m.rev~=nil) and (not c or (scope==m.identity and c.revision==m.rev)) then
-    if os.time()~=m.at then publish(m) end
+    if B.due() then publish(m) end
     return
   end
   local reset=status~=m.lastStream or scope~=m.identity or not m.result
@@ -52,7 +52,7 @@ function init()
 end
 local timer=saved and B.watch(1000) or B.follow(input)
 function update(msg)
-  if msg.kind=="pipe_poll" then
+  if B.is_poll(msg) then
     if saved then publish(model) else refresh(model) end
   end
 end
