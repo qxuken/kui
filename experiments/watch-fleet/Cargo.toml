@@ -5,7 +5,7 @@ edition.workspace = true
 publish = false
 
 [target.'cfg(any(target_os = "macos", target_os = "linux"))'.dependencies]
-kui-core = { package = "kui-value", path = "../../crates/kui-value", features = ["lua"] }
+kui-value = { workspace = true, features = ["lua"] }
 mlua = { workspace = true, features = ["serde"] }
 rustls = { version = "0.23.46", default-features = false, features = ["ring", "std", "tls12"] }
 serde = { version = "1", features = ["derive"] }

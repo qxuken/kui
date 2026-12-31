@@ -1,8 +1,8 @@
 # New data through existing Kui panels
 
-This records the earlier trial at `bd378b10`. See [native notification results](NATIVE.md) for the current default and host migration.
+This records the earlier trial at `4ce42c52`. See [native notification results](NATIVE.md) for the current default and host migration.
 
-**The experiment worked.** One independent, trusted Lua process creates specimen rows. The existing chart, planner, moment scrubber and inspector consume them. Their source files, the original herbarium provider, the occurrence validator, panel host, Kit and the Kui viewer are unchanged relative to `5272a212`. The runner stages a revised transport bridge alongside those modules.
+**The experiment worked.** One independent, trusted Lua process creates specimen rows. The existing chart, planner, moment scrubber and inspector consume them. Their source files, the original herbarium provider, the occurrence validator, panel host, Kit and the Kui viewer are unchanged relative to `a1a21eb7`. The runner stages a revised transport bridge alongside those modules.
 
 ## Try it
 

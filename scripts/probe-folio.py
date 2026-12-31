@@ -192,6 +192,15 @@ def replay(children, documents):
         else:
             assert wire.endswith(blob(data))
             step(b"D", record=snapshot(6, data, b"Alice", b"A"))
+    # Each side is valid alone, but their concatenation exceeds the draft limit.
+    step(value=b"m"*80000)
+    fields, out=step(b"D", record=snapshot(7,b"s"*60000))
+    assert fields["conflict"] and not out
+    fields, out=step(action=b"both",version=7)
+    assert fields["value"]==b"m"*80000 and b"128 KiB" in fields["conflict"] and not out
+    step(value=b"short")
+    fields, out=step(action=b"both",version=7)
+    assert fields["value"]==b"s"*60000+b"\n\nshort" and not fields["conflict"]
     print(f"{turns} identical proposals including reconnect, stale writes, conflict, Unicode and size limits")
 
 

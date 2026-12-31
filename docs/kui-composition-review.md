@@ -18,7 +18,7 @@ The resulting wager is intentionally small. A new consumer should be able to ins
 
 ## Record of the review loop
 
-Local branch `prototype/emergence` descends from `9299041b`. The reviewers saw the original draft `c9b1dd32` before any edits. The first revision is `edc3425e`. The subsequent changes split trial D's write timelines and fixed the retrospective's shop probe link. Use `git diff c9b1dd32 edc3425e -- docs` and `git diff edc3425e prototype/emergence -- docs` to inspect the changes. The table summarizes reviewer responses. Section numbers refer to the design unless marked retrospective. A–D refer to the proposed trials. Every “closed” entry means the reviewer accepted a documented rule and a way to check it.
+Local branch `prototype/emergence` descends from `ce829221`. The reviewers saw the original draft `4151b752` before any edits. The first revision is `451490ef`. The subsequent changes split trial D's write timelines and fixed the retrospective's shop probe link. Use `git diff 4151b752 451490ef -- docs` and `git diff 451490ef prototype/emergence -- docs` to inspect the changes. The table summarizes reviewer responses. Section numbers refer to the design unless marked retrospective. A–D refer to the proposed trials. Every “closed” entry means the reviewer accepted a documented rule and a way to check it.
 
 | Reviewer and angle | Objection | Resolution checked by the reviewer | Pass |
 | --- | --- | --- | --- |

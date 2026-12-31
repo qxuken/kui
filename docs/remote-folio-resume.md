@@ -1,6 +1,6 @@
 # Folio reconnect with pending edits
 
-These measurements describe FOLIO/03 on `prototype/folio-resume`. The launcher now defaults to [FOLIO/04 and durable receipts](remote-operations.md).
+These measurements describe FOLIO/03 on `prototype/folio-resume`. The current launcher uses FOLIO/06 with [bounded receipts](remote-receipts.md) and [client observations](remote-client-witness.md). The commands below exercise today’s reconnect behavior. The original byte counts describe FOLIO/03.
 
 Can two offline editors agree in one round trip? **Yes, for disjoint pending edits on a retained base.** The experiment combines a reconnect cursor and one proposed change in each client's first application record. The [previous incremental protocol](remote-folio-sync.md) already sent small edits. Most of the time saved here comes from removing sequential requests.
 

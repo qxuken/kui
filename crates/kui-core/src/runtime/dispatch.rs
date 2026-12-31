@@ -23,6 +23,9 @@ impl Core {
     pub fn cancel_input(&mut self) {
         self.keys_held.clear();
         self.tab_armed = None;
+        self.pressed_mods = None;
+        self.press_opened = None;
+        self.interaction.primary_press_frame = 0;
         self.edit.dragging = None;
         self.select_dragging = None;
         self.press_slop = None;

@@ -10,7 +10,7 @@ Try [Pulse](../pulse/README.md) to monitor file size directly in Kui. See [the n
 
 **Previous experiment** · [Create new rows and replace data polling with notifications](TRANSFORMS.md).
 
-**Follow-up** · [Derived selections, independent producer and consumer, costs and review](DERIVED.md). This page records the first experiment at 1ceac943.
+**Follow-up** · [Derived selections, independent producer and consumer, costs and review](DERIVED.md). This page records the first experiment at 1a6aeae2.
 
 **Verdict.** A useful result emerged from combining existing pieces. A chart selection became input to a sample planner its author chose independently. The planner worked against the frozen interface on the first integration. A second chart could also consume the saved selection and produce another usable selection. This supports a small local library experiment. It does **not** establish a general app platform.
 
@@ -54,13 +54,13 @@ Kui runs one native process per participant. The [bridge](bridge.lua) uses local
 
 | Git revision | Evidence |
 |---|---|
-| `4652bb5e` | Contract, SDK, connector, chart, brush, inspector, host, launcher and initial fixtures frozen before choosing the consumer. |
-| `bd08d915` | The fresh builder recorded the [task and falsifiers](holdout/TASK.md) before implementing it. The brief excluded familiar destinations. |
-| `d7dddf3c` and `0d68ef47` | Only the holdout directory changed. The builder reported consulting just the public contract and validator for implementation. It used the public launcher for native screenshots. |
-| `b780135b` | Added only the integration harness. A clean archive of the preceding implementation with this harness passed all 11 initial native checks. |
-| `d38d8dbd` | Post-challenge internal repairs, additional routes and tests. No edits to the public contract, planner, original Harbor, Kit or Kui viewer. See the [review ledger](REVIEW.md). |
+| `a9661e1f` | Contract, SDK, connector, chart, brush, inspector, host, launcher and initial fixtures frozen before choosing the consumer. |
+| `26bd7e2d` | The fresh builder recorded the [task and falsifiers](holdout/TASK.md) before implementing it. The brief excluded familiar destinations. |
+| `5a9ef949` and `775d35c5` | Only the holdout directory changed. The builder reported consulting just the public contract and validator for implementation. It used the public launcher for native screenshots. |
+| `6caa0f89` | Added only the integration harness. A clean archive of the preceding implementation with this harness passed all 11 initial native checks. |
+| `8748e7e9` | Post-challenge internal repairs, additional routes and tests. No edits to the public contract, planner, original Harbor, Kit or Kui viewer. See the [review ledger](REVIEW.md). |
 
-The release executable used for the archive replay had SHA-256 `cc2da62df5744b1c2cf78715033070a41ddaae5e55a3840d9514d04a7f5126b7`. To audit the handoff, run `git diff --name-only 4652bb5e 0d68ef47`. To repeat the original integration, use a disposable checkout of `b780135b` with that runner at `target/release/kui` and run its check.py. Its original three-second freshness assumption can affect slow test machines. The revised harness refreshes live fixtures explicitly.
+The release executable used for the archive replay had SHA-256 `cc2da62df5744b1c2cf78715033070a41ddaae5e55a3840d9514d04a7f5126b7`. To audit the handoff, run `git diff --name-only a9661e1f 775d35c5`. To repeat the original integration, use a disposable checkout of `6caa0f89` with that runner at `target/release/kui` and run its check.py. Its original three-second freshness assumption can affect slow test machines. The revised harness refreshes live fixtures explicitly.
 
 ## Results and counterexamples
 

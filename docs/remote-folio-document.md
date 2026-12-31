@@ -1,12 +1,12 @@
 # Folio on the document ABI
 
-The launcher now defaults to [retained workers](remote-folio-retained.md). Pass `--stateless` to reproduce this earlier experiment.
+The launcher now defaults to [retained workers](remote-folio-retained.md). Pass `--stateless --full-sync` to reproduce this earlier experiment.
 
 **Can a Lua reducer and a Rust Wasm reducer use the same native UI, draft storage and sync grant?** Yes for this editor. One child-side adapter produces the same document types as [Preferences](remote-unified.md). Both runtimes use the same viewer broker to authorize and commit effects. The app still owns its collaboration protocol and merge policy.
 
 ## Try the pair
 
-Run `python3 scripts/folio.py` with Python 3, OpenSSL and a Rust toolchain with `wasm32-unknown-unknown`. Alice runs Lua standalone. Bob runs Rust Wasm inside a remote page. Both use the same [document](../examples/lua/folio/client/document.json). The launcher builds the release CLI, starts a local TLS notebook service, and puts separate private drafts and the shared notebook under `target/folio-documents`. Use `--state PATH` for a fresh notebook.
+Run `python3 scripts/folio.py --stateless --full-sync` with Python 3, OpenSSL and a Rust toolchain with `wasm32-unknown-unknown`. Alice runs Lua standalone. Bob runs Rust Wasm inside a remote page. Both use the same [document](../examples/lua/folio/client/document.json). The launcher builds the release CLI, starts a local TLS notebook service, and puts separate private drafts and the shared notebook under `target/folio-documents`. Use `--state PATH` for a fresh notebook.
 
 1. Click **Allow sync** in each editor and wait for both to show **In sync**. Each starts with its own 350 ± 35 ms one-way delay at 256 kbps. Click the rate to cycle profiles.
 2. Click **Worker** on Bob to add 120 ms to each turn. Revoke sync and edit the same line differently in both windows. Alice can publish. Bob should show a private, locally saved draft.

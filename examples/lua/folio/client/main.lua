@@ -160,6 +160,7 @@ local function receive(record)
     conflict=mine~=other
   else
     local result=merge(base,mine,other)
+    if result and #result>131072 then result=nil end
     conflict=result==nil
     if result then mine=result end
   end
@@ -180,7 +181,9 @@ local function update(m,now)
   if m.note=="edit" then mine,due=m.change.text,now+.32
   elseif conflict and m.version==rev then
     if m.note=="use" then mine=base
-    elseif m.note=="both" then mine=base.."\n\n"..mine
+    elseif m.note=="both" then
+      if #base+2+#mine>131072 then return end
+      mine=base.."\n\n"..mine
     elseif m.note~="keep" then return end
     conflict,due,expired=false,now,false
   end
@@ -227,7 +230,7 @@ return function(bytes)
   for _ in mine:gmatch("%S+") do n=n+1 end
   local detail=("%d words   ·   v%d%s"):format(n,rev,author~="" and ("  /  "..author) or "")
   if rollback or expired then detail=detail.."  /  "..status end
-  local heading=expired and "Outcome unknown. Compare before sending again." or conflict and ("Also edited by "..author.."  ·  Shared version "..rev) or ""
+  local heading=conflict and #base+2+#mine>131072 and "Shorten the draft to keep both (128 KiB limit)" or expired and "Outcome unknown. Compare before sending again." or conflict and ("Also edited by "..author.."  ·  Shared version "..rev) or ""
   local function field(key,v) return pack("<s1s4",key,v) end
   return pack("<ds4s4s4I4",wake or 0,draft(),pack("<BBd",rollback or ready and 1 or 0,pending and 1 or 0,due),out,rev)
     ..field("value",mine)..field("status",status)..field("detail",detail)

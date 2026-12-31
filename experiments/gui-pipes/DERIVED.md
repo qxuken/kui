@@ -33,13 +33,13 @@ For a fixed input, equivalent sets suppress new publications. A corrected measur
 
 | Revision | What it fixes in time |
 |---|---|
-| `edbcc71f` | Interface, provider adapter, selection host, planner hook, reference fixture, launcher and initial checks before either builder started. |
-| `41ff4524`, `4281e7ce` | Each builder's choice and falsifier before its implementation. Read the [source brief](new-source/TASK.md) and [sink brief](new-sink/TASK.md). |
-| `aab7d3d2`, `273342ad` | Independent [producer](new-source/source.lua) and [consumer](new-sink/panel.lua) with their tests. Six new files total. |
-| `717c364a` | Added only the [native comparison](trial.py). A fresh archive passed all 44 original runner invocations, the source replay and the sink suite. |
-| `f1a9075f` | Internal repairs and additional checks after review. The public function shapes are unchanged. Includes a keyboard change to the scrubber, stronger source tests, inspector size display and interruption clarifications. |
+| `f51c3331` | Interface, provider adapter, selection host, planner hook, reference fixture, launcher and initial checks before either builder started. |
+| `42111c92`, `1f516013` | Each builder's choice and falsifier before its implementation. Read the [source brief](new-source/TASK.md) and [sink brief](new-sink/TASK.md). |
+| `2ebf78c0`, `8ca0c70b` | Independent [producer](new-source/source.lua) and [consumer](new-sink/panel.lua) with their tests. Six new files total. |
+| `33809e97` | Added only the [native comparison](trial.py). A fresh archive passed all 44 original runner invocations, the source replay and the sink suite. |
+| `29d57b97` | Internal repairs and additional checks after review. The public function shapes are unchanged. Includes a keyboard change to the scrubber, stronger source tests, inspector size display and interruption clarifications. |
 
-Both builders got fresh contexts. They saw the public contract and SDK, the consumer also had the neutral fixture. Each could use the launcher with a reference peer. They had no assignment to integrate with each other. Their choices were constrained to ordinary occurrence data and an interactive consumer with an output. The producer was asked for changing membership, diverse categories and both known and missing byte costs. The task domains were their own. Audit with `git diff --name-only edbcc71f 273342ad`. Nothing in the existing Kui viewer, Kit or Harbor changed.
+Both builders got fresh contexts. They saw the public contract and SDK, the consumer also had the neutral fixture. Each could use the launcher with a reference peer. They had no assignment to integrate with each other. Their choices were constrained to ordinary occurrence data and an interactive consumer with an output. The producer was asked for changing membership, diverse categories and both known and missing byte costs. The task domains were their own. Audit with `git diff --name-only f51c3331 8ca0c70b`. Nothing in the existing Kui viewer, Kit or Harbor changed.
 
 | Initial native input | Source | Follow 8 | Planner 50% | Latest visible moment |
 |---|---:|---:|---:|---:|

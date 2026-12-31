@@ -133,8 +133,11 @@ Two additional request shapes use the same collection action.
 * `recover(source, op)` looks up a write under the connection's actor in
   the current host session. A receipt preserves the original decision and
   revision. The accompanying row uses the latest server value. A missing
-  receipt permits retry with the original ID only because the demo keeps
-  every decision for the session. A new host session resets the viewer.
+  receipt permits retry with the original ID on a non-journal host that keeps
+  every decision for the session. A new host session resets that viewer.
+  The Nightshift launcher uses a [bounded journal](../../docs/remote-receipts.md).
+  Only an explicit negative lookup permits replay. An expired decision
+  leaves the attempt available for review, even alongside a matching row.
 
 See the
 [research and experiments](../../docs/remote-collections.md).

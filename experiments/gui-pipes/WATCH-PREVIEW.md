@@ -1,6 +1,6 @@
 # From GUI pipes to an opt-in watch preview
 
-**Ship candidate for a local developer preview.** Start with the 12-file branch `prototype/watch-preview` at `dced796f`, based directly on main `8ee86f61`. It contains the [Pulse app](../pulse/README.md), the watch transport, the link simulator, the runner hook and tests. It excludes the document server, drawing stream, worker experiments and Python launcher. The larger `prototype/network-watch` branch contains the same watch module and Pulse files and keeps the GUI pipes measurement harness.
+**Historical size comparison.** These measurements used the separate 12-file branch `prototype/watch-preview` at `dced796f`, based directly on main `8ee86f61`. It contains the [Pulse app](../pulse/README.md), the watch transport, the link simulator, the runner hook and tests. It excludes the document server, drawing stream, worker experiments and Python launcher. The current checkout contains the larger experiment including multiplexing. Follow the [current build and run instructions](../watch-mux/README.md) here. The size results below apply only to that earlier split.
 
 The release executable on this arm64 Mac was 38,712,880 bytes with the default features and 39,821,600 with the preview. Enabling it added **1,108,720 bytes**, about 1.06 MiB or 2.86%. A runner built with the feature required a local marker before the watch API appeared. A default build ignored the marker. The preview is private to trusted apps.
 

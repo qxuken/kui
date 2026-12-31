@@ -2,7 +2,7 @@
 
 [Read the design](kui-networking.md) · [Peer review](kui-networking-review.md) · [Earlier retrospective](kui-retrospective.md)
 
-The first retrospective stops at `9299041b`. This note connects it to the later composition work through `42e311dd` and adds one new example about meaning across reconnects. Three kinds of evidence matter here. Historical results come from the named experiment, reruns exercise this tree, and the proposed watch is a local model. No run joined the document server, a permission broker and remote GUI pipes end to end.
+The first retrospective stops at `ce829221`. This note connects it to the later composition work through `c2d54557` and adds one new example about meaning across reconnects. Three kinds of evidence matter here. Historical results come from the named experiment, reruns exercise this tree, and the proposed watch is a local model. No run joined the document server, a permission broker and remote GUI pipes end to end.
 
 ## What changed our minds
 
@@ -24,7 +24,7 @@ The [older transport diagnosis](remote-protocols.md) describes an earlier runner
 ## Did anything unexpected compose?
 
 1. [First freeze](../experiments/gui-pipes/README.md). A planner could make useful choices from a selection without changes to the original producer. The first trial used trusted modules and ordinary local data.
-2. [Derived selection](../experiments/gui-pipes/DERIVED.md). Compare `git diff --name-only edbcc71f 273342ad`. The independent provider and consumer introduced their own directories. The same panel could consume a subset and publish another. The reverse-order result below demonstrates that a graph must preserve order.
+2. [Derived selection](../experiments/gui-pipes/DERIVED.md). Compare `git diff --name-only f51c3331 8ca0c70b`. The independent provider and consumer introduced their own directories. The same panel could consume a subset and publish another. The reverse-order result below demonstrates that a graph must preserve order.
 3. [New rows](../experiments/gui-pipes/TRANSFORMS.md). Grouping 32 captures yielded seven visible specimens. Five lacked complete sizes. Two equally labeled trees needed different accession IDs. Identity came from the adapter's knowledge. A common label was insufficient.
 4. [Native fan-out](../experiments/gui-pipes/NATIVE.md). Eight stages and eight readers measured 207.70 ms p95 with polling, 22.69 ms with Python watchers and 23.26 ms with native wakeups. One suspended reader skipped 99 revisions. The OS shares a wakeup. Each process still reads and decodes.
 5. [Shared placement](../experiments/gui-pipes/SHARED.md). Eight synthetic maps and one reader used 25–26 MiB of summed physical footprint in a shared host versus about 73 MiB in separate processes. One-stage controls were noisy. Adding JSON back inside one host failed to establish a consistent latency penalty. Deeper results apply to short synthetic identifiers. The UI launcher accepts up to four maps and a 384-byte ancestry limit.

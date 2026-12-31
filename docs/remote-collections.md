@@ -94,7 +94,7 @@ thousands of sources. This is where six pages per source will stop scaling.
 
 ### 2. Write outcomes are independently recoverable
 
-Nightshift records decisions by actor, source and operation ID for the
+This section describes a manually started Nightshift host without a journal. The [comparison launcher](../scripts/compare-remote.py) now uses [bounded receipts](remote-receipts.md). It requires review for expired decisions. In the original in-memory trial, Nightshift records decisions by actor, source and operation ID for the
 lifetime of the host. A reconnect queries an uncertain write before
 retrying. The host returns its original decision alongside the current
 row. This also preserves a rejection across later writes. An unknown ID

@@ -240,7 +240,11 @@ fn propose(mut input: Read) -> Vec<u8> {
         mine = value.to_owned();
         due = now + 0.32;
     }
-    if conflict && version == rev && matches!(action, "use" | "both" | "keep") {
+    if conflict
+        && version == rev
+        && matches!(action, "use" | "both" | "keep")
+        && (action != "both" || base.len() + 2 + mine.len() <= 131072)
+    {
         match action {
             "use" => mine = base.to_owned(),
             "both" => mine = format!("{base}\n\n{mine}"),
@@ -347,7 +351,7 @@ fn propose(mut input: Read) -> Vec<u8> {
                 conflict = false
             } else if conflict {
                 conflict = mine != other
-            } else if let Some(v) = merge(&base, &mine, &other) {
+            } else if let Some(v) = merge(&base, &mine, &other).filter(|v| v.len() <= 131072) {
                 mine = v
             } else {
                 conflict = true
@@ -418,7 +422,9 @@ fn propose(mut input: Read) -> Vec<u8> {
         detail.push_str("  /  ");
         detail.push_str(status);
     }
-    let heading = if expired {
+    let heading = if conflict && base.len() + 2 + mine.len() > 131072 {
+        "Shorten the draft to keep both (128 KiB limit)".to_owned()
+    } else if expired {
         "Outcome unknown. Compare before sending again.".to_owned()
     } else if conflict {
         format!("Also edited by {author}  ·  Shared version {rev}")

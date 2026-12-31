@@ -406,6 +406,53 @@ mod tests {
     use super::*;
 
     #[test]
+    fn delayed_edit_keeps_the_following_versioned_action() -> mlua::Result<()> {
+        let lua = mlua::Lua::new();
+        let install = lua.load(include_str!("components.lua")).into_function()?;
+        lua.load(
+            r#"
+            local install=...
+            function row(t) return t end
+            column=row
+            function text(t) return t end
+            local function noop() end
+            local turns={}
+            local worker={send=noop,poll=function() return "reply",1 end}
+            install({
+                runtime="test",user="Alice",profile=function() return "local" end,
+                worker=function() return worker end,
+                turn=function(_,_,_,_,_,_,edit,_,action,version)
+                    turns[#turns+1]={edit=edit,action=action,version=version}
+                    return "request"
+                end,
+                receive=function()
+                    return {{type="edit",value="accepted"},{fit_editor=true},{save_status=true}},
+                        0,"draft","","",7
+                end,
+                commit=noop
+            })
+            local function frame()
+                components.surface({now=1,viewport_h=720,request_frame_at=noop},{})
+            end
+            frame()
+            frame()
+            on_event({change={text="mine"}})
+            frame()
+            on_event({action_id=4})
+            frame() -- discard stale proposal, submit latest edit
+            frame() -- accept edit, submit the choice for the original revision
+            frame()
+            assert(#turns==4)
+            assert(turns[3].edit=="mine" and not turns[3].action)
+            assert(not turns[4].edit and turns[4].action==4 and turns[4].version==7)
+            local _,_,_,_,busy=semantic_probe()
+            assert(not busy)
+        "#,
+        )
+        .call::<()>(install)
+    }
+
+    #[test]
     fn same_document_and_effects_through_all_reply_encodings() {
         let template: Template = serde_json::from_str(include_str!(
             "../../../../../examples/lua/folio/client/document.json"

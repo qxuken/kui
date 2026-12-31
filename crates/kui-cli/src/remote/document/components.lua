@@ -85,7 +85,10 @@ local function apply(data,ms)
   if event=="O" then last_up,last_down=0,0 end
   if event=="D" then delivered,last_down=delivered+1,#record+4 end
   fields,version,checkpoint,session,deadline=values,rev,draft,state,wake
-  event,record,action,edited=nil,"","",nil
+  -- ABI 3 carries one intent per turn. An edit superseding a proposal
+  -- must be accepted before submitting a choice for the displayed revision.
+  if not (host.turn and edited) then action="" end
+  event,record,edited=nil,"",nil
   duration,accepted=ms,accepted+1
   retrying=false
 end
@@ -120,7 +123,7 @@ local function step(env)
     end
     last_up,deferred=#deferred.bytes+4,nil
   end
-  if allowed and not event then
+  if allowed and not event and action=="" then
     if now<cut or now<retry then env.request_frame_at(now+.15)
     else
       if not connected and not connecting then host.connect() connecting=true end
@@ -138,7 +141,7 @@ local function step(env)
   local bytes
   if host.turn then
     bytes=host.turn(event or "T",now,flags,host.user,checkpoint,session,
-                    edited,record,tonumber(action),action_version,armed and edited~=nil)
+                    edited,record,not edited and tonumber(action) or nil,action_version,armed and edited~=nil)
     if edited then armed=false end
   else
     bytes=pack("<c1dBs1s4s4s4s4s1I4",event or "T",now,flags,host.user,checkpoint,session,

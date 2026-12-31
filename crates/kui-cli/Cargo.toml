@@ -14,7 +14,7 @@ path = "src/main.rs"
 
 [dependencies]
 kui-core.workspace = true
-kui-document = { path = "../kui-document" }
+kui-document.workspace = true
 winit.workspace = true
 pollster.workspace = true
 postcard = { version = "1", default-features = false }

@@ -156,14 +156,14 @@ function update(msg)
   if msg.kind=="start" then start(m) return end
   if msg.kind=="stop" then stop(m,"stopped") return end
   if msg.kind=="unit" then m.unit=msg.unit end
-  if msg.kind=="link" then m.link=(m.link+1)%3 end
   if not m.watch then
+    if msg.kind=="link" then m.link=(m.link+1)%3 end
     if m.status=="starting" and net.now()-m.started>5000 then stop(m,"unavailable") end
     return
   end
   local w=m.watch
   w.update(msg)
-  m.status=w.status
+  m.link,m.status=w.link,w.status
   if not w.socket and not w.retry then stop(m,w.status) end
 end
 

@@ -5,7 +5,7 @@ use super::{PACKED, invalid, packed, unpack};
 use serde::{Deserialize, Serialize};
 use std::{
     fs,
-    io::{self, Write},
+    io::{self, Seek, SeekFrom, Write},
     path::Path,
 };
 
@@ -162,11 +162,13 @@ impl Journal {
                 tmp.write_all(bytes)?;
                 tmp.persist(path)?;
             } else {
-                let mut f = fs::OpenOptions::new().append(true).open(path)?;
+                // Windows append-only handles cannot truncate a partial tail.
+                let mut f = fs::OpenOptions::new().write(true).open(path)?;
                 if f.metadata()?.len() < offset as u64 {
                     return Err(invalid("journal truncated"));
                 }
                 f.set_len(offset as u64)?;
+                f.seek(SeekFrom::Start(offset as u64))?;
                 f.write_all(bytes)?;
             }
             Ok(())

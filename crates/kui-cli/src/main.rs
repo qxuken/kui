@@ -400,12 +400,19 @@ fn main() -> ExitCode {
         return exit(packed.and_then(run_packed));
     }
     let mut argv: Vec<String> = std::env::args().skip(1).collect();
-    if let [cmd, path] = argv.as_slice()
-        && cmd == "surface"
-    {
-        return exit(remote::document::worker::standalone(std::path::Path::new(
-            path,
-        )));
+    if argv.first().is_some_and(|cmd| cmd == "surface") {
+        const HELP: &str =
+            "Usage: kui surface <pack.kui>\nOpen a trusted local surface without a server.";
+        return match &argv[1..] {
+            [arg] if matches!(arg.as_str(), "-h" | "--help") => {
+                println!("{HELP}");
+                ExitCode::SUCCESS
+            }
+            [path] => exit(remote::document::worker::standalone(std::path::Path::new(
+                path,
+            ))),
+            _ => exit(Err(HELP.into())),
+        };
     }
     if argv == ["__surface-worker"] {
         return exit(

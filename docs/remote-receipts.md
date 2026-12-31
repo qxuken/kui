@@ -35,7 +35,7 @@ python3 scripts/folio.py --fault rollback
   `KUI_RECEIPT_LIMIT=0 python3 scripts/folio.py --drop-resume-ack`.
 
 The document launcher uses temporary storage unless given `--ledger PATH`.
-Folio defaults to `target/folio-bounded`. Rollback simulation operates on
+Folio now defaults to `target/folio-witness`. Use `--state PATH` for a disposable notebook. Rollback simulation operates on
 copies. The live database is preserved. In chat and shop Ctrl+3 cycles
 profiles and Ctrl+4 cuts the link. Folio has equivalent on-screen controls.
 

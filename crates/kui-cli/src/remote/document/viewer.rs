@@ -376,6 +376,24 @@ fn request_packet(r: &Request, binary: bool) -> io::Result<Vec<u8>> {
     }
 }
 
+// Bound the binding envelope before it enters the replayable draft queue.
+// The clock can grow before a deferred send, so reserve its widest form.
+fn binding_fits(id: ActionId, seq: u64, field: &str, value: &Value, binary: bool) -> bool {
+    if value.as_str().is_some_and(|s| s.len() > super::MAX_INPUT) {
+        return false;
+    }
+    request_packet(
+        &Request::Invoke {
+            id,
+            seq,
+            stamp: u64::MAX,
+            data: json!({(field):value}),
+        },
+        binary,
+    )
+    .is_ok()
+}
+
 fn viewer(options: Options, kit: OriginId, lua: Lua, intents: Receiver<Intent>) -> Viewer {
     let (tx, rx) = mpsc::sync_channel(WINDOW as usize + 2);
     let now = Instant::now();
@@ -411,6 +429,7 @@ fn viewer(options: Options, kit: OriginId, lua: Lua, intents: Receiver<Intent>) 
         cut: None,
         retry: Some(now),
         draft_warning: None,
+        input_warning: None,
         generation: 1,
         online: false,
         optimistic: true,
@@ -460,6 +479,7 @@ struct Viewer {
     cut: Option<Instant>,
     retry: Option<Instant>,
     draft_warning: Option<Instant>,
+    input_warning: Option<Instant>,
     generation: u64,
     online: bool,
     optimistic: bool,
@@ -683,7 +703,19 @@ impl Viewer {
                 continue;
             }
             self.seq += 1;
-            if action.binding.is_some() {
+            if let Some(binding) = &action.binding {
+                if let Some(value) = data.get(&binding.field)
+                    && !binding_fits(
+                        id,
+                        self.seq,
+                        &binding.field,
+                        value,
+                        self.pack.is_some() || self.options.binary,
+                    )
+                {
+                    self.input_warning = Some(Instant::now() + Duration::from_secs(8));
+                    continue;
+                }
                 if self.state.write(
                     action,
                     &self.mount.values[&id],
@@ -1169,8 +1201,16 @@ impl App for Viewer {
         if self.draft_warning.is_some_and(|t| t <= Instant::now()) {
             self.draft_warning = None;
         }
+        if self.input_warning.is_some_and(|t| t <= Instant::now()) {
+            self.input_warning = None;
+        }
         if let Some(message) = self.pin.blocked {
             connection_status(ui, message);
+        } else if self.input_warning.is_some() {
+            connection_status(
+                ui,
+                "Edit too large · Kept the last value (16 KiB request limit)",
+            );
         } else if self.snapshot.is_some() && !self.collection() {
             connection_notice(
                 ui,
@@ -1185,6 +1225,7 @@ impl App for Viewer {
             self.cut,
             self.pending.front().map(|p| p.0),
             self.draft_warning,
+            self.input_warning,
         ]
         .into_iter()
         .flatten()
@@ -1201,6 +1242,23 @@ impl App for Viewer {
 mod tests {
     use super::*;
     use kui_native::{Core, testing::Drive};
+
+    #[test]
+    fn draft_budget_includes_envelope_and_json_escaping() {
+        for binary in [false, true] {
+            assert!(!binding_fits(
+                1,
+                1,
+                "text",
+                &json!("x".repeat(super::super::MAX_INPUT)),
+                binary
+            ));
+            assert!(binding_fits(1, 2, "text", &json!("next"), binary));
+        }
+        let text = json!("\n".repeat(9000));
+        assert!(binding_fits(1, 3, "text", &text, true));
+        assert!(!binding_fits(1, 3, "text", &text, false));
+    }
 
     #[test]
     fn offline_notice_keeps_the_viewport_and_clears_on_restore() {
@@ -1358,8 +1416,10 @@ mod tests {
             .unwrap();
         lua.load(
             r#"
-            publish({op = ack, error = "Rejected"})
-            view(env)
+            publish({op = ack, unknown = "expired", error = "Review",
+                row = {id=1,origin=ack,fields={title="recorded",picked=true,total=8}}})
+            local rows=view(env)[2]
+            assert(rows[1].key==ack and rows[2].key=="review/"..ack)
             on_event({intent = {kind = "edit"}, origin = ack})
             assert(view(env)[1].value == "return 1 + 2")
         "#,

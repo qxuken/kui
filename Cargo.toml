@@ -64,6 +64,7 @@ categories = ["gui"]
 # they publish (cargo xtask publish-crates), and crates.io refuses a
 # dependency from any other registry.
 kui-value = { path = "crates/kui-value", version = "0.1.0-alpha.95" }
+kui-document = { path = "crates/kui-document", version = "0.1.0-alpha.95" }
 kui-channel = { path = "crates/kui-channel", version = "0.1.0-alpha.95" }
 kui-core = { path = "crates/kui-core", version = "0.1.0-alpha.95" }
 kui-derive = { path = "crates/kui-derive", version = "0.1.0-alpha.95" }

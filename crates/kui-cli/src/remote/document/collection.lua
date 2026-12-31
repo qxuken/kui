@@ -483,7 +483,10 @@ end
 local function build(item, height)
   local node = render(s.template, project(item))
   node.height = height - s.spacing
-  return column { key = item.origin or tostring(item.id), width = "grow", height = height, node }
+  -- An expired decision can leave a confirmed row and an outbox entry
+  -- with the same origin. Keep the latter available for review.
+  local key = item.error and not item.id and ("review/" .. item.origin) or item.origin or tostring(item.id)
+  return column { key = key, width = "grow", height = height, node }
 end
 
 -- Window a contiguous run of cached pages. Only its rows have height
@@ -526,7 +529,7 @@ local function window(env, p)
     local seen = {}
     for _, item in ipairs(items) do if item.origin then seen[item.origin] = true end end
     for _, item in ipairs(s.inserts) do
-      if not seen[item.origin] then include(item) end
+      if item.error or not seen[item.origin] then include(item) end
     end
   end
 

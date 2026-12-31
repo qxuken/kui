@@ -53,6 +53,11 @@ with tempfile.TemporaryDirectory() as directory:
       wait(function() return get("model.watch.ticket")>=5 end)
       assert(get("#model.watch.data")==3)
       local turn=get("model.turn")
+      local link={kind="link",turn=turn,generation=get("model.watch.generation")}
+      local expected=(get("model.link")+1)%3
+      t.dispatch(link)
+      t.dispatch(link)
+      assert(get("model.link")==expected and get("model.watch.link")==expected)
       t.dispatch({kind="drop",drop={phase="drop",paths={get("kui.args[1]")}}})
       assert(status()=="preview" and get("model.child==nil"))
       t.dispatch({event="files",tag="pulse."..turn,files={paths={"/stale"}}})

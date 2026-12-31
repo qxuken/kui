@@ -16,12 +16,17 @@ pub(super) struct Transport<I, O> {
     pub frames: SyncSender<O>,
 }
 
+enum Cancel {
+    Resize,
+    Blur,
+}
+
 struct Peer {
     io: Transport<Request, Frame>,
     view: Option<Viewport>,
     encoder: Encoder,
     stamp: u64,
-    cancel: bool,
+    cancel: Option<Cancel>,
     sent: u64,
     applied: u64,
     dirty: bool,
@@ -92,7 +97,7 @@ impl Peer {
             view: None,
             encoder: Encoder::default(),
             stamp: 0,
-            cancel: false,
+            cancel: None,
             sent: 0,
             applied: 0,
             dirty: true,
@@ -136,15 +141,19 @@ impl Peer {
                     if self.view.is_none() {
                         input.focus(true)
                     } else {
-                        self.cancel = true;
+                        self.cancel = Some(Cancel::Resize);
                     }
                     self.view = Some(view);
                     break;
                 }
                 _ if self.view.is_none() => return Err(invalid("expected viewport")),
                 Input::Focus(focus) => {
-                    self.cancel = !focus;
-                    input.focus(focus);
+                    if focus {
+                        input.focus(true);
+                    } else {
+                        // Blur synthesizes releases. Cancel captures before queuing it.
+                        self.cancel = Some(Cancel::Blur);
+                    }
                     break;
                 }
                 Input::Button {
@@ -300,8 +309,11 @@ fn drive<A: App>(mut runner: HeadlessRunner<A>, listener: TcpListener) -> Result
         }
         if !detached && let Some(p) = &mut peer {
             // Cancel after the input queued earlier in the batch has run.
-            if std::mem::take(&mut p.cancel) {
+            if let Some(reason) = p.cancel.take() {
                 runner.core_mut().cancel_input();
+                if matches!(reason, Cancel::Blur) {
+                    runner.input().focus(false);
+                }
                 runner.waker().wake();
                 if !runner.turn() {
                     return Ok(());

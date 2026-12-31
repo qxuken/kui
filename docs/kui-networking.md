@@ -12,6 +12,19 @@ An operator highlights errors in Harbor, groups them by minute, puts the chart b
 
 **Recommendation.** Keep native interaction in the viewer, decisions in the owning app and connections in an optional workspace. Standardize the behavior of a connection before fixing its byte format. A local call, a worker and a remote server should be interchangeable only where they can keep the same promises.
 
+## What runs today
+
+Choose the smallest trial that covers your question. All of these assume trusted local code. Keep the experimental listeners on their intended loopback or private lab networks.
+
+| Goal | Run | Transport and authority |
+| --- | --- | --- |
+| Try remote layout and native typing | [Preferences comparison](../crates/kui-cli/README.md#compare-document-and-quads) | Matching builds, plaintext loopback. The server sends quads or a document. The viewer owns the document controls. |
+| Embed a local editor and work offline | [Folio](remote-client-witness.md) | A locally installed Lua or Rust Wasm worker, a separate sync grant and the app’s FOLIO/06 protocol. |
+| Compose live read-only views | [Pulse](../experiments/pulse/README.md) and [watch dashboard](../experiments/watch-mux/README.md) | Opt-in macOS and Linux loopback preview. Choose a single watch or multiplexed TLS with optional client certificates. |
+| Test enrollment, rotation and revocation | [Fleet recovery](../experiments/watch-fleet/RECOVERY.md) | Separate headless LAN lab. A pinned witness can detect a registry restore. A joint restore can go unnoticed by readers that missed intervening commits. |
+
+The [watch protocol](watch-protocol.md) describes the current read implementation. The examples below explore a wider design. No general cross-app consent broker, public Internet listener or production identity service ships with these experiments.
+
 ## The idea to keep small
 
 A view can expose the result of a user's choice as data. Another view can accept that result wherever it accepts an original source. A composed tool can therefore become one part of a larger tool.
