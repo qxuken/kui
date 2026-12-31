@@ -367,5 +367,5 @@ fn subscription_and_receipt_survive_a_lost_reply_and_a_later_writer() {
 
 #[path = "document/operations.rs"]
 mod operations;
-#[path = "../src/remote/link/simulator.rs"]
+#[path = "../src/simulator.rs"]
 mod simulator;

@@ -29,7 +29,7 @@ weekend = [{feature}]
 [workspace]
 """)
     shutil.copyfile(ROOT / "scripts/shared-store.rs", src / "main.rs")
-    shutil.copyfile(ROOT / "crates/kui-cli/src/remote/link/simulator.rs", src / "simulator.rs")
+    shutil.copyfile(ROOT / "crates/kui-cli/src/simulator.rs", src / "simulator.rs")
     subprocess.run(["cargo", "build", "--offline", "--release", "--target-dir", base / "build"],
                    cwd=base, check=True)
     return base / "build/release/shared-store"
