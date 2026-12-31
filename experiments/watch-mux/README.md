@@ -39,7 +39,7 @@ Arguments are mode (`session` for mutual TLS, `mux` for grant-only multiplexing,
 | Poor 8 mixed | 23.2–23.3 → 8.3–8.5 | 0.68–0.90 → 1.61–3.08 | 1,181–1,218 → 229–231 | 2,317–2,344 → 433–434 | 24–25 → 142–143 |
 | Poor 8 overload | 18.1–18.5 → 8.4 | 0.73–1.28 → 1.36–1.60 | no arrivals → 227–233 | mostly missing → 476–482 | 0 → 133–134 |
 
-- **Large transfers lose bandwidth.** In mixed, the large reader got 3–4 → 3 arrivals. Its maximum delivered delay rose from 1.15–1.25 s to 1.58–1.61 s. Its sampled p95 age rose from about 2.3 to 3.1–3.2 s. Slow alone got four arrivals per run in both versions. Tiny samples cannot establish tails.
+- **Large values arrived later.** In mixed, the large reader got 3–4 → 3 arrivals. Its maximum delivered delay rose from 1.15–1.25 s to 1.58–1.61 s. Its sampled p95 age rose from about 2.3 to 3.1–3.2 s. Slow alone got four arrivals per run in both versions. Tiny samples cannot establish tails.
 - **Freshness and throughput differ.** At 32 poor, the least served ordinary reader got 20 → 17 and 20 → 19 arrivals. At mixed, that minimum rose from 4 to 23 in both pairs. Every mux run used exactly one accepted TLS connection. One watch often needs neither the machinery nor the scheduling cost.
 - **Both fail under overload.** Two maximum values take at least 8.19 s on the poor link before overhead. No large reader completed a new in-window publication before cutoff. All four runs show two opens per large reader. Current retained some warm-up values but ordinary readers lacked a value at 627 of 672 and 660 of 672 sample points. Mux had zero ordinary gaps. A five-second lease cannot guarantee completion. Try admission by declared size, smaller projections or separate bulk delivery before lengthening every lease.
 

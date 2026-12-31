@@ -1,5 +1,7 @@
 # Kui networking · What should survive a broken connection?
 
+[Implemented native watch preview](watch-protocol.md) · [Multiplexing measurements](../experiments/watch-mux/README.md)
+
 **Design proposal for the prototype tree.** [Experiment notes](kui-networking-evidence.md) · [Review and decisions](kui-networking-review.md) · [Detailed composition rules](kui-composition.md)
 
 An operator highlights errors in Harbor, groups them by minute, puts the chart beside a Folio incident note and shares a few rows with a teammate. The network drops. She can finish a sentence, scroll an approved copy and resize the chart. The live feed stops claiming to be current. A post awaiting confirmation stays pending. On reconnect the app must find out whether the post committed before offering a retry. Knowing it committed says nothing about who has read it.
