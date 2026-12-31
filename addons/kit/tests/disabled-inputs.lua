@@ -20,7 +20,7 @@ for i, name in ipairs({ "select", "slider", "radio_group", "segmented" }) do
     local node = controls[name](c, props)
     if name == "select" then assert(node.expanded == "collapsed") end
     if name == "radio_group" or name == "segmented" then
-      assert(node[2].disabled)
+      assert(node[2].disabled and node[2].opacity == "$disabledOpacity")
       node = node[1]
     end
     assert(node.disabled == offline, name)

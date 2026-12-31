@@ -759,7 +759,7 @@ impl Viewer {
         for id in mount.reconcile(&mut self.state, snapshot.ack, first) {
             self.draft_warning = Some(Instant::now() + Duration::from_secs(8));
             eprintln!(
-                "kui connect: field {id} changed, disappeared or became disabled while offline"
+                "kui connect: field {id} changed, disappeared or became unavailable before confirmation"
             );
         }
         mount
@@ -1131,7 +1131,7 @@ fn connection_notice(ui: &mut Ui<'_>, online: bool, pending: usize, rejected: bo
             n => format!("Offline · {n} local drafts · Reconnecting…"),
         }
     } else if rejected {
-        "Reconnected · Couldn’t restore all drafts".into()
+        "Couldn’t restore all drafts · Check your edits".into()
     } else {
         return;
     };

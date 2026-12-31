@@ -160,7 +160,7 @@ impl<T: Serialize + serde::de::DeserializeOwned> Snapshot<T> {
 // ends check the current declaration. App-specific validation stays in Lua.
 enum ValueDomain {
     Choices(Vec<Value>),
-    Slider(f32, f32),
+    Slider(kui_core::slider::SliderRange),
 }
 
 impl ValueDomain {
@@ -180,11 +180,20 @@ impl ValueDomain {
                     .collect(),
             )),
             "kit/slider" => {
-                // The native slider emits single-precision values.
-                let bound = |k: &str, default| {
-                    node.props.get(k).and_then(Value::as_f64).unwrap_or(default) as f32
-                };
-                Some(Self::Slider(bound("min", 0.), bound("max", 1.)))
+                // Kit supplies 0..1 and a hundredth of the span by
+                // default. Use the core's decimal grid, including End.
+                let number =
+                    |k: &str, default| node.props.get(k).and_then(Value::as_f64).unwrap_or(default);
+                let lo = number("min", 0.);
+                let hi = number("max", 1.);
+                let step = number("step", (hi - lo) / 100.) as f32;
+                kui_core::slider::SliderRange::of(&kui_core::spec::AccessSpec {
+                    value_min: Some(lo as f32),
+                    value_max: Some(hi as f32),
+                    value_step: (step.is_finite() && step > 0.).then_some(step),
+                    ..kui_core::spec::AccessSpec::EMPTY
+                })
+                .map(Self::Slider)
             }
             _ => None,
         }
@@ -192,10 +201,7 @@ impl ValueDomain {
     fn accepts(&self, value: &Value) -> bool {
         match self {
             Self::Choices(items) => items.contains(value),
-            Self::Slider(lo, hi) => value.as_f64().is_some_and(|v| {
-                let v = v as f32;
-                v.is_finite() && (*lo..=*hi).contains(&v)
-            }),
+            Self::Slider(range) => value.as_f64().is_some_and(|v| range.snap(v) == v),
         }
     }
 }

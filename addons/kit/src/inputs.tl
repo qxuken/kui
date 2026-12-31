@@ -962,7 +962,7 @@ function M.segmented(c: Ctx, p: P): kui.Node
       label = o.label as string,
       checked = here,
       disabled = p.disabled == true or o.disabled == true,
-      opacity = p.disabled == true and "$disabledOpacity" or nil,
+      opacity = (p.disabled == true or o.disabled == true) and "$disabledOpacity" or nil,
       height = "grow",
       min_width = "fit",
       pad = { x = 10 },

@@ -129,7 +129,9 @@ impl LocalState {
         let mut rejected = Vec::new();
         self.values.retain(|id, e| {
             let Some(value) = values.get(id) else {
-                if reconnect {
+                // An earlier replayed edit (e.g. a search filter) can
+                // remove a later field after the first reconnect snapshot.
+                if reconnect || (e.draft && e.seq > ack) {
                     rejected.push(*id);
                 }
                 return false;
@@ -231,6 +233,25 @@ mod tests {
         );
         assert_eq!(s.reconcile(&BTreeMap::new(), 0, true), [7]);
         assert_eq!(s.pending(), 0);
+    }
+
+    #[test]
+    fn an_earlier_replayed_filter_can_hide_an_unconfirmed_edit() {
+        let mut state = LocalState::default();
+        for id in [1, 2] {
+            state.write(
+                &field(id, true),
+                &json!(""),
+                &json!({"text":"edit"}),
+                u64::from(id),
+                false,
+            );
+        }
+        let before = BTreeMap::from([(1, json!("")), (2, json!(""))]);
+        assert!(state.reconcile(&before, 0, true).is_empty());
+        assert_eq!(state.outgoing(true).len(), 2);
+        assert_eq!(state.reconcile(&BTreeMap::new(), 1, false), [2]);
+        assert_eq!(state.pending(), 0);
     }
 
     #[test]

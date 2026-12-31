@@ -791,6 +791,23 @@ mod tests {
     use super::*;
     use serde_json::json;
     #[test]
+    fn slider_replay_respects_changed_step_decimals_and_the_end_key() {
+        use super::super::ValueDomain;
+        let accepts = |step: f64, value: f64| {
+            let n = serde_json::from_value(json!({
+                "kind":{"Component":"kit/slider"},"props":{"min":0,"max":10,"step":step}
+            }))
+            .unwrap();
+            ValueDomain::of(&n).unwrap().accepts(&json!(value))
+        };
+        assert!(accepts(1., 3.));
+        assert!(!accepts(2., 3.));
+        assert!(accepts(0.1, 0.3));
+        assert!(accepts(3., 10.));
+        assert!(!accepts(3., 10.1));
+    }
+
+    #[test]
     fn changed_control_limits_reject_only_unavailable_drafts() {
         use super::super::viewer::Mount;
         let lua = Lua::new();
