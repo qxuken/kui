@@ -1,5 +1,7 @@
 # Can the result of a panel be another panel's input?
 
+For the next experiment see [specimen transforms and event delivery](TRANSFORMS.md). This report covers the earlier polling prototype.
+
 **Yes for a subset of one ordered collection.** The planner now feeds an unmodified reader. Two independent builders invented a herbarium capture stream and an interactive moment scrubber. Their first connection required zero edits outside their two directories. The scrubber could itself sit in the middle. We tested two different orders and obtained two meaningfully different results.
 
 ## Try it
@@ -67,7 +69,8 @@ Run from this directory with Lua 5.4+ and Python 3. The performance probe uses m
 
 ```sh
 for f in test.lua subset_test.lua holdout/test.lua new-source/test.lua new-sink/test.lua; do lua "$f" || exit 1; done
-for f in check.py trial.py faults.py concurrent.py flow_test.py poll_cost.py; do python3 -B "$f" || exit 1; done
+for f in check.py trial.py faults.py concurrent.py flow_test.py; do python3 -B "$f" || exit 1; done
+python3 -B poll_cost.py --delivery poll
 ```
 
 The reviewed suite passed 15 original native cases, 46 matrix cases and 8 fault cases. It also passed the original concurrent test and [two live stages](flow_test.py) with correction under unchanged IDs, withdrawal, anchor loss, a suspended reader, pause, recovery and forced producer death. Plain Lua checks cover 1,255 exhaustive planner comparisons, 180 source snapshots and 100 scrubber fixture replacements. See [the 20 reviewer roles](HATS.md).

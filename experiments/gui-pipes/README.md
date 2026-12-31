@@ -1,5 +1,7 @@
 # GUI pipes · a held-out consumer
 
+**Latest experiment** · [Create new rows and replace data polling with notifications](TRANSFORMS.md).
+
 **Follow-up** · [Derived selections, independent producer and consumer, costs and review](DERIVED.md). This page records the first experiment at 1ceac943.
 
 **Verdict.** A useful result emerged from combining existing pieces. A chart selection became input to a sample planner its author chose independently. The planner worked against the frozen interface on the first integration. A second chart could also consume the saved selection and produce another usable selection. This supports a small local library experiment. It does **not** establish a general app platform.
@@ -38,7 +40,7 @@ The launcher stages the [original Harbor](../../addons/kit/samples/server-consol
 
 The [contract](CONTRACT.md) is a bounded replacement value. Identity includes issuer, dataset, epoch and opaque row ID. UTC milliseconds then bytewise ID determine order. Missing bytes differ from zero. A projection preserves order, identities and partial coverage, records its input revision and issues its own revision. The last eight selected from a tail say nothing about rows outside that tail. A pin keeps a copy through eviction. It never silently expands. The [brush](brush.lua) has no destination-specific branches.
 
-Kui runs one native process per participant. The [bridge](bridge.lua) uses local atomic replacement and the runner's own JSON encoding. Each process has its own model. The first experiment polled every 120 ms at the chart and 150 ms at live readers. The current bridge checks for changes every 25 ms. Changes can coalesce, and the two stages can add roughly 270 ms of polling delay plus scheduling and rendering. That is a budget estimate. We did not measure input-to-display latency. A heartbeat older than three whole seconds or in the future is offline. A stopped stream, incompatible input and an empty selection have different outcomes. This spool cannot deliver an audit log or act as an authority boundary.
+Kui runs one native process per participant. The [bridge](bridge.lua) uses local atomic replacement and the runner's own JSON encoding. Each process has its own model. The first experiment polled every 120 ms at the chart and 150 ms at live readers. The later polling baseline checks every 25 ms. The current macOS default uses vnode notifications. Changes can coalesce, and the two stages can add roughly 270 ms of polling delay plus scheduling and rendering. That is a budget estimate. We did not measure input-to-display latency. A heartbeat older than three whole seconds or in the future is offline. A stopped stream, incompatible input and an empty selection have different outcomes. This spool cannot deliver an audit log or act as an authority boundary.
 
 ## What was frozen
 

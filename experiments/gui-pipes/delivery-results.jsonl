@@ -1,0 +1,18 @@
+{"delivery": "poll", "via": 0, "sent": 100, "received": 100, "idle_seconds": 60, "interval_ms": 211, "p50": 16.44, "p95": 29.02, "active_cpu": 4.21, "idle_cpu": 4.94, "rss_mib": 21.09}
+{"delivery": "poll", "via": 1, "sent": 100, "received": 100, "idle_seconds": 60, "interval_ms": 211, "p50": 33.29, "p95": 54.33, "active_cpu": 6.48, "idle_cpu": 6.65, "rss_mib": 41.44}
+{"delivery": "poll", "via": 4, "sent": 100, "received": 100, "idle_seconds": 60, "interval_ms": 211, "p50": 84.94, "p95": 112.07, "active_cpu": 12.78, "idle_cpu": 11.58, "rss_mib": 103.84}
+{"delivery": "events", "via": 0, "sent": 100, "received": 100, "idle_seconds": 60, "interval_ms": 211, "p50": 1.91, "p95": 3.89, "active_cpu": 1.0, "idle_cpu": 0.4, "rss_mib": 36.95}
+{"delivery": "events", "via": 1, "sent": 100, "received": 100, "idle_seconds": 60, "interval_ms": 211, "p50": 3.55, "p95": 6.88, "active_cpu": 1.86, "idle_cpu": 0.6, "rss_mib": 73.25}
+{"delivery": "events", "via": 4, "sent": 100, "received": 100, "idle_seconds": 60, "interval_ms": 211, "p50": 6.21, "p95": 13.63, "active_cpu": 4.08, "idle_cpu": 1.19, "rss_mib": 181.56}
+{"delivery": "events", "via": 0, "sent": 100, "received": 100, "idle_seconds": 5, "interval_ms": 10, "p50": 1.67, "p95": 2.2, "active_cpu": 5.64, "idle_cpu": 0.59, "rss_mib": 36.7}
+{"delivery": "events", "via": 1, "sent": 100, "received": 100, "idle_seconds": 5, "interval_ms": 10, "p50": 1.83, "p95": 3.84, "active_cpu": 10.34, "idle_cpu": 0.59, "rss_mib": 72.45}
+{"delivery": "events", "via": 4, "sent": 100, "received": 100, "idle_seconds": 5, "interval_ms": 10, "p50": 4.67, "p95": 8.83, "active_cpu": 26.32, "idle_cpu": 0.99, "rss_mib": 179.73}
+{"delivery": "poll", "via": 0, "sent": 100, "received": 40, "idle_seconds": 5, "interval_ms": 10, "p50": 7.2, "p95": 13.71, "active_cpu": 3.76, "idle_cpu": 4.35, "rss_mib": 21.11}
+{"delivery": "poll", "via": 1, "sent": 100, "received": 39, "idle_seconds": 5, "interval_ms": 10, "p50": 33.67, "p95": 41.4, "active_cpu": 7.52, "idle_cpu": 5.73, "rss_mib": 41.52}
+{"delivery": "poll", "via": 4, "sent": 100, "received": 37, "idle_seconds": 5, "interval_ms": 10, "p50": 74.05, "p95": 83.94, "active_cpu": 17.4, "idle_cpu": 9.88, "rss_mib": 102.86}
+{"delivery": "poll", "group": true, "via": 1, "sent": 100, "received": 100, "idle_seconds": 5, "interval_ms": 80, "p50": 35.59, "p95": 60.68, "active_cpu": 4.78, "idle_cpu": 1.97, "rss_mib": 39.55}
+{"delivery": "events", "group": true, "via": 1, "sent": 100, "received": 100, "idle_seconds": 5, "interval_ms": 80, "p50": 3.59, "p95": 38.53, "active_cpu": 2.61, "idle_cpu": 0.4, "rss_mib": 70.44}
+{"delivery": "events", "group": true, "via": 1, "sent": 100, "received": 100, "idle_seconds": 5, "interval_ms": 80, "p50": 1.58, "p95": 3.52, "active_cpu": 2.32, "idle_cpu": 0.4, "rss_mib": 70.31}
+{"delivery": "poll", "group": true, "via": 1, "sent": 100, "received": 100, "idle_seconds": 5, "interval_ms": 80, "p50": 30.15, "p95": 51.67, "active_cpu": 2.86, "idle_cpu": 1.98, "rss_mib": 39.64}
+{"delivery": "poll", "group": true, "via": 1, "sent": 100, "received": 100, "idle_seconds": 5, "interval_ms": 80, "p50": 31.23, "p95": 52.18, "active_cpu": 6.7, "idle_cpu": 1.78, "rss_mib": 39.55}
+{"delivery": "events", "group": true, "via": 1, "sent": 100, "received": 100, "idle_seconds": 5, "interval_ms": 80, "p50": 1.56, "p95": 3.58, "active_cpu": 2.21, "idle_cpu": 0.4, "rss_mib": 70.48}

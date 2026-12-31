@@ -1,6 +1,7 @@
 """Run four simultaneous hosts. Freeze a reader across pause/resume and kill the producer."""
 from contextlib import ExitStack
 import json
+import sys
 from pathlib import Path
 import signal
 import subprocess
@@ -8,7 +9,7 @@ import tempfile
 import time
 
 from concurrent import READER
-from run import HERE, ROOT, stage
+from run import HERE, ROOT, stage, DEFAULT_DELIVERY
 
 DRIVE = """
 require("host")
@@ -33,7 +34,7 @@ def main():
         (d/"observe.lua").write_text(READER)
 
         def launch(name,entry,modules,*args):
-            folder=stage(d,name,entry,modules)
+            folder=stage(d,name,entry,modules,delivery=sys.argv[1] if len(sys.argv)>1 else DEFAULT_DELIVERY)
             proc=subprocess.Popen([ROOT/"target/release/kui","run",folder,"--headless","--",*args])
             def stop():
                 proc.kill()
