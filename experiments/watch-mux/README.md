@@ -9,7 +9,7 @@
 From the repository root, with a Rust toolchain on macOS or Linux, run the following commands. The measurements and native checks here ran on macOS.
 
 ```sh
-cargo build --release --locked -p kui-cli --features watch-preview
+cargo build --release --locked -p kui-cli --features watch-preview --target-dir target
 target/release/kui run experiments/watch-mux --no-rename --size 1024x870
 ```
 

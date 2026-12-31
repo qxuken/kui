@@ -70,6 +70,18 @@ enum CollectionRequest {
     },
 }
 
+/// Reuse the receiver's decoder before the viewer replays a saved write.
+/// Reserve 1 KiB for the resume watch, identity and request envelope.
+pub(super) fn replayable_write(data: &Value) -> bool {
+    let op = match serde_json::from_value::<CollectionRequest>(data.clone()) {
+        Ok(CollectionRequest::Append { op, .. } | CollectionRequest::Set { op, .. }) => op,
+        _ => return false,
+    };
+    !op.is_empty()
+        && op.len() <= 80
+        && serde_json::to_vec(data).is_ok_and(|b| b.len() <= super::super::MAX_INPUT - 1024)
+}
+
 #[derive(Default)]
 struct Registry {
     next: ActionId,

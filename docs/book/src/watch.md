@@ -9,7 +9,7 @@ This chapter is an **experimental desktop lab** in the prototype checkout. It us
 From the repository root on macOS or Linux, build the optional runner and launch the lab.
 
 ```sh
-cargo build --locked --release -p kui-cli --features watch-preview
+cargo build --locked --release -p kui-cli --features watch-preview --target-dir target
 target/release/kui run experiments/watch-mux --no-rename --size 1024x870
 ```
 

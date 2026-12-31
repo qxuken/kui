@@ -18,10 +18,11 @@ pub(super) struct HeldKey {
 
 impl Core {
     /// Abandon transient input when a driver loses its input stream.
-    /// Discard synthetic releases so an interrupted drag or shortcut cannot
-    /// commit. Keep editor focus and changes the app has already accepted.
+    /// Cancel primary gestures without a click or drag end. Release paired
+    /// keys and non-primary captures so retained handlers never stay held.
+    /// Keep editor focus and changes the app has already accepted.
     pub fn cancel_input(&mut self) {
-        self.keys_held.clear();
+        self.release_held_keys();
         self.tab_armed = None;
         self.pressed_mods = None;
         self.press_opened = None;
@@ -34,7 +35,10 @@ impl Core {
         self.interaction.lent_drag = None;
         let mut discarded = Vec::new();
         self.interaction.release_primary(&mut discarded);
-        self.interaction.release_buttons(&mut discarded);
+        let mut releases = Vec::new();
+        let n = self.interaction.release_buttons(&mut releases);
+        self.attach_pointer(&mut releases, n);
+        self.pending.append(&mut releases);
         self.scroll_latch = Default::default();
         self.pinch_latch = Default::default();
         self.wheel_turns = [None; 2];

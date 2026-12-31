@@ -193,6 +193,29 @@ impl Peer {
     }
 }
 
+fn decode_key(
+    name: &str,
+    physical: Option<&str>,
+    location: Option<&str>,
+    mods: u32,
+) -> io::Result<KeyPress> {
+    let code = KeyCode::from_name(name).ok_or_else(|| invalid("unknown key"))?;
+    let mods = KeyMods::from_bits(mods);
+    let mut key = if let Some(name) = physical {
+        let at = KeyCode::from_name(name).ok_or_else(|| invalid("unknown physical key"))?;
+        KeyPress::from_layout(code, at, mods)
+    } else {
+        KeyPress::new(code, mods)
+    };
+    if let Some(name) = location {
+        key = key.with_location(
+            kui_core::KeyLocation::from_name(name)
+                .ok_or_else(|| invalid("unknown key location"))?,
+        );
+    }
+    Ok(key)
+}
+
 fn dispatch(input: &HeadlessInput, platform: kui_core::Platform, event: Input) -> io::Result<()> {
     let ev = match event {
         Input::Move(x, y) if x.is_finite() && y.is_finite() => {
@@ -231,13 +254,14 @@ fn dispatch(input: &HeadlessInput, platform: kui_core::Platform, event: Input) -
         Input::Modifiers(bits) => InputEvent::Modifiers(KeyMods::from_bits(bits)),
         Input::Key {
             name,
+            physical,
+            location,
             text,
             mods,
             down,
             repeat,
         } => {
-            let code = KeyCode::from_name(&name).ok_or_else(|| invalid("unknown key"))?;
-            let mut key = KeyPress::new(code, KeyMods::from_bits(mods));
+            let mut key = decode_key(&name, physical.as_deref(), location.as_deref(), mods)?;
             key.repeat = repeat;
             if !text.is_empty() {
                 key = key.with_text(text)
@@ -344,6 +368,17 @@ mod tests {
     use super::super::{MAX_FRAME, packet, scene::Scene};
     use super::*;
     use kui_native::{Color, NodeSpec, Ui, UiEvent};
+
+    #[test]
+    fn shifted_keys_keep_their_physical_identity_until_release() {
+        let press = decode_key("!", Some("1"), Some("standard"), 0).unwrap();
+        let release = decode_key("1", Some("1"), Some("standard"), 0).unwrap();
+        assert_eq!(press.physical, release.physical);
+        assert_ne!(press.code, release.code);
+        let keypad = decode_key("1", Some("1"), Some("numpad"), 0).unwrap();
+        assert_ne!(keypad.location, release.location);
+        assert_eq!(decode_key("f5", None, None, 0).unwrap().code, KeyCode::F(5));
+    }
 
     struct Toggle(bool);
     impl App for Toggle {

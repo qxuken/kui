@@ -513,6 +513,18 @@ fn the_window_losing_the_keyboard_ends_every_capture_with_a_release() {
 }
 
 #[test]
+fn cancellation_releases_a_captured_button_once() {
+    let mut core = Core::new();
+    two_owners(&mut core);
+    to(&mut core, 50.0, 50.0);
+    core.handle_input(down(MouseButton::Middle));
+    core.cancel_input();
+    core.cancel_input();
+    assert_eq!(buttons_of(&core.take_pending_events()), ["release:a"]);
+    assert!(buttons_of(&core.handle_input(up(MouseButton::Middle))).is_empty());
+}
+
+#[test]
 fn a_second_press_of_a_held_button_releases_the_first_capture() {
     let mut core = Core::new();
     two_owners(&mut core);

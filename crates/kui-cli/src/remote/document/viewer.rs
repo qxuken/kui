@@ -265,7 +265,13 @@ fn install_outbox(lua: &Lua, dir: std::path::PathBuf, port: u16) -> mlua::Result
         "load_outbox",
         lua.create_function(move |lua, session: String| match fs::read(read(session)?) {
             Ok(bytes) => {
-                lua.to_value(&serde_json::from_slice::<Value>(&bytes).map_err(Error::external)?)
+                let saved = serde_json::from_slice::<Value>(&bytes).map_err(Error::external)?;
+                if let Some(queue) = saved["queue"].as_array()
+                    && !queue.iter().all(super::host::replayable_write)
+                {
+                    return Err(Error::runtime("incompatible saved operation"));
+                }
+                lua.to_value(&saved)
             }
             Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(mlua::Value::Nil),
             Err(e) => Err(Error::external(e)),
@@ -1492,7 +1498,20 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let file = tmp.path().join("collection-1234-42.json");
         let task = json!({"kind":"set","source":"tasks","id":1,"field":"done","value":true});
+        let bad_set = |extra: Value| {
+            let mut op = task.clone();
+            op["op"] = json!("last");
+            op.as_object_mut()
+                .unwrap()
+                .extend(extra.as_object().unwrap().clone());
+            (json!([op]), json!({}))
+        };
         for (queue, views) in [
+            bad_set(json!({"id":4294967296_u64})),
+            bad_set(json!({"base":-1})),
+            bad_set(json!({"unexpected":true})),
+            bad_set(json!({"op":"a".repeat(81)})),
+            bad_set(json!({"value":"a".repeat(16384)})),
             (json!([task]), json!({})),
             (json!({"2":task}), json!({})),
             (

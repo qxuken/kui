@@ -1,6 +1,6 @@
 # Remote Kui with local interaction and two-sided I/O
 
-The [native comparison](../crates/kui-cli/README.md#compare-document-and-quads) implements two loopback prototypes. Quads uses `KUI-RM01`. Document mode uses `KUI-DOC1`, data-only snapshots, optional deltas and local bindings. The [Harbor prototype](../addons/kit/samples/server-console) browses temporary files through host actions. The broader service contracts, interface negotiation, authentication and filesystem operations below remain proposals. See the [document implementation notes](../crates/kui-document/README.md) for the current boundary.
+The [native comparison](../crates/kui-cli/README.md#compare-document-and-quads) implements two loopback prototypes. Quads uses `KUI-RM01`. Its key messages carry optional physical key and location names alongside the logical key. Older messages fall back to the logical key and standard location. The viewer reserves F1–F4 and Ctrl+1–4. A cut releases held keys and captured non-primary buttons, clears hover and cancels the primary gesture without a click or drag end. Document mode uses `KUI-DOC1`, data-only snapshots, optional deltas and local bindings. The [Harbor prototype](../addons/kit/samples/server-console) browses temporary files through host actions. The broader service contracts, interface negotiation, authentication and filesystem operations below remain proposals. See the [document implementation notes](../crates/kui-document/README.md) for the current boundary.
 
 ## Where to split
 

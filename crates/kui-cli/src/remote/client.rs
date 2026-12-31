@@ -416,36 +416,18 @@ impl Client {
             }
             _ => None,
         };
-        if let Some(n) = shortcut {
-            if down && !event.repeat {
+        // A digit pressed before Ctrl still needs its release. The core
+        // ignores unmatched releases for shortcuts consumed here.
+        if down && let Some(n) = shortcut {
+            if !event.repeat {
                 self.control(n)
             }
             return;
         }
-        let code = match event.logical_key {
-            Key::Character(c) => match c.chars().next() {
-                Some(c) => KeyCode::Char(c),
-                None => return,
-            },
-            Key::Named(n) => match n {
-                NamedKey::Space => KeyCode::Space,
-                NamedKey::ArrowLeft => KeyCode::Left,
-                NamedKey::ArrowRight => KeyCode::Right,
-                NamedKey::ArrowUp => KeyCode::Up,
-                NamedKey::ArrowDown => KeyCode::Down,
-                NamedKey::Home => KeyCode::Home,
-                NamedKey::End => KeyCode::End,
-                NamedKey::PageUp => KeyCode::PageUp,
-                NamedKey::PageDown => KeyCode::PageDown,
-                NamedKey::Backspace => KeyCode::Backspace,
-                NamedKey::Delete => KeyCode::Delete,
-                NamedKey::Enter => KeyCode::Enter,
-                NamedKey::Tab => KeyCode::Tab,
-                NamedKey::Escape => KeyCode::Escape,
-                _ => return,
-            },
-            _ => return,
-        };
+        let (code, physical, location) = kui_native::window_key_codes(&event);
+        if code == KeyCode::Unknown && physical == KeyCode::Unknown {
+            return;
+        }
         let text = if down
             && matches!(code, KeyCode::Char(_) | KeyCode::Space)
             && !self.mods.ctrl
@@ -457,6 +439,8 @@ impl Client {
         };
         self.send(Input::Key {
             name: code.name(),
+            physical: Some(physical.name()),
+            location: Some(location.name().into()),
             text,
             down,
             repeat: event.repeat,
@@ -621,7 +605,7 @@ impl ApplicationHandler<Event> for Client {
                     }
                     _ => 1,
                 };
-                if down {
+                if down && button == 0 {
                     self.last_click = self.cursor.map(|point| (now, point, clicks));
                 }
                 self.send(Input::Button {

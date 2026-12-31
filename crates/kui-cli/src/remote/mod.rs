@@ -107,6 +107,8 @@ enum Input {
     Modifiers(u32),
     Key {
         name: String,
+        physical: Option<String>,
+        location: Option<String>,
         text: String,
         mods: u32,
         down: bool,

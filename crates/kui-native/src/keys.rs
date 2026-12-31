@@ -7,6 +7,53 @@
 use super::*;
 use kui_core::LayoutScript;
 
+/// Share native key identities with the experimental quads window.
+#[doc(hidden)]
+pub fn window_key_codes(event: &winit::event::KeyEvent) -> (KeyCode, KeyCode, KeyLocation) {
+    (
+        logical_code(&event.logical_key),
+        physical_code(event.physical_key),
+        location_of(event.location),
+    )
+}
+
+fn logical_code(logical: &WinitKey) -> KeyCode {
+    match logical {
+        WinitKey::Character(s) => KeyCode::Char(s.chars().next().unwrap_or('\u{fffd}')),
+        WinitKey::Named(n) => match n {
+            NamedKey::Space => KeyCode::Space,
+            NamedKey::ArrowLeft => KeyCode::Left,
+            NamedKey::ArrowRight => KeyCode::Right,
+            NamedKey::ArrowUp => KeyCode::Up,
+            NamedKey::ArrowDown => KeyCode::Down,
+            NamedKey::Home => KeyCode::Home,
+            NamedKey::End => KeyCode::End,
+            NamedKey::PageUp => KeyCode::PageUp,
+            NamedKey::PageDown => KeyCode::PageDown,
+            NamedKey::Backspace => KeyCode::Backspace,
+            NamedKey::Delete => KeyCode::Delete,
+            NamedKey::Enter => KeyCode::Enter,
+            NamedKey::Tab => KeyCode::Tab,
+            NamedKey::Escape => KeyCode::Escape,
+            NamedKey::Insert => KeyCode::Insert,
+            NamedKey::F1 => KeyCode::F(1),
+            NamedKey::F2 => KeyCode::F(2),
+            NamedKey::F3 => KeyCode::F(3),
+            NamedKey::F4 => KeyCode::F(4),
+            NamedKey::F5 => KeyCode::F(5),
+            NamedKey::F6 => KeyCode::F(6),
+            NamedKey::F7 => KeyCode::F(7),
+            NamedKey::F8 => KeyCode::F(8),
+            NamedKey::F9 => KeyCode::F(9),
+            NamedKey::F10 => KeyCode::F(10),
+            NamedKey::F11 => KeyCode::F(11),
+            NamedKey::F12 => KeyCode::F(12),
+            other => named_code(other),
+        },
+        _ => KeyCode::Unknown,
+    }
+}
+
 /// The US-QWERTY key at a physical position, in kui's own vocabulary (see
 /// [`kui_core::KeyPress::physical`]). Letters and digits are their US
 /// characters, punctuation the character US-QWERTY prints there, and the
@@ -685,40 +732,7 @@ impl DynShell<'_> {
         };
         // Where the key *is*, which no layout moves.
         let physical = physical_code(event.physical_key);
-        let logical_code = match &logical {
-            WinitKey::Character(s) => KeyCode::Char(s.chars().next().unwrap_or('\u{fffd}')),
-            WinitKey::Named(n) => match n {
-                NamedKey::Space => KeyCode::Space,
-                NamedKey::ArrowLeft => KeyCode::Left,
-                NamedKey::ArrowRight => KeyCode::Right,
-                NamedKey::ArrowUp => KeyCode::Up,
-                NamedKey::ArrowDown => KeyCode::Down,
-                NamedKey::Home => KeyCode::Home,
-                NamedKey::End => KeyCode::End,
-                NamedKey::PageUp => KeyCode::PageUp,
-                NamedKey::PageDown => KeyCode::PageDown,
-                NamedKey::Backspace => KeyCode::Backspace,
-                NamedKey::Delete => KeyCode::Delete,
-                NamedKey::Enter => KeyCode::Enter,
-                NamedKey::Tab => KeyCode::Tab,
-                NamedKey::Escape => KeyCode::Escape,
-                NamedKey::Insert => KeyCode::Insert,
-                NamedKey::F1 => KeyCode::F(1),
-                NamedKey::F2 => KeyCode::F(2),
-                NamedKey::F3 => KeyCode::F(3),
-                NamedKey::F4 => KeyCode::F(4),
-                NamedKey::F5 => KeyCode::F(5),
-                NamedKey::F6 => KeyCode::F(6),
-                NamedKey::F7 => KeyCode::F(7),
-                NamedKey::F8 => KeyCode::F(8),
-                NamedKey::F9 => KeyCode::F(9),
-                NamedKey::F10 => KeyCode::F(10),
-                NamedKey::F11 => KeyCode::F(11),
-                NamedKey::F12 => KeyCode::F(12),
-                other => named_code(other),
-            },
-            _ => KeyCode::Unknown,
-        };
+        let logical_code = logical_code(&logical);
         // A Mac's Option types unless the window made it Alt (backlog
         // F195): an app's own editor on a key sink gets the `–` kui's
         // editor inserts.

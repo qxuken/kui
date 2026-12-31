@@ -9,7 +9,7 @@ This macOS experiment moves the last edge of a [trusted transform chain](SHARED.
 From the repo root on a trusted Mac, run
 
 ```sh
-cargo build --release --locked -p kui-cli --features watch-preview
+cargo build --release --locked -p kui-cli --features watch-preview --target-dir target
 python3 -B experiments/gui-pipes/network.py --readers 2
 ```
 

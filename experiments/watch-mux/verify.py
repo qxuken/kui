@@ -21,7 +21,7 @@ KUI = ROOT / "target/release/kui"
 def verify_book(tmp):
     chapter = CHAPTER.read_text()
     shell = re.findall(r"```sh\n(.*?)\n```", chapter, re.S)
-    build = "cargo build --locked --release -p kui-cli --features watch-preview"
+    build = "cargo build --locked --release -p kui-cli --features watch-preview --target-dir target"
     assert shell == [
         build + "\ntarget/release/kui run experiments/watch-mux --no-rename --size 1024x870",
         'lab=$(mktemp -d)\ncp experiments/pulse/session.lua "$lab/session.lua"\ntouch "$lab/.kui-network-watch"',

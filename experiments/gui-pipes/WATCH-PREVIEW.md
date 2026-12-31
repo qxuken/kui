@@ -47,7 +47,7 @@ The simulator models complete application frames. Every connection has an indepe
 Use the research branch for the full comparison. Python only stages apps and instruments the experiments. The native runner owns all live connections.
 
 ```sh
-cargo build --release --locked -p kui-cli --features watch-preview
+cargo build --release --locked -p kui-cli --features watch-preview --target-dir target
 cargo test --locked -p kui-cli --features watch-preview --bin kui
 cargo test --locked -p kui-cli --features watch-preview --test document
 python3 -B experiments/pulse/pulse_test.py

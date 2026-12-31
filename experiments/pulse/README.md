@@ -7,7 +7,7 @@ Watch a log grow or a build artifact change size. The native viewer draws the la
 Build from the repository root. The preview is an opt-in feature. It has been exercised on macOS. Linux has a clock implementation but has not been validated.
 
 ```sh
-cargo build --locked --release -p kui-cli --features watch-preview
+cargo build --locked --release -p kui-cli --features watch-preview --target-dir target
 target/release/kui run experiments/pulse --size 760x740
 ```
 
