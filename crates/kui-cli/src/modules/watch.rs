@@ -22,6 +22,8 @@ use std::{
     time::{Duration, Instant},
 };
 
+mod mux;
+
 const VERSION: &[u8; 4] = b"KW02";
 const MAX: usize = 128 * 1024;
 // Reserve space for the largest ticket, ordinal and envelope.
@@ -80,11 +82,14 @@ enum Reply<T = ByteBuf> {
     Withdrawn,
 }
 fn pack(value: &impl Serialize) -> io::Result<Vec<u8>> {
+    frame(VERSION, value, MAX)
+}
+fn frame(version: &[u8; 4], value: &impl Serialize, max: usize) -> io::Result<Vec<u8>> {
     let body = rmp_serde::to_vec(value).map_err(invalid)?;
-    if body.len() > MAX {
+    if body.len() > max {
         return Err(invalid("record too large"));
     }
-    let mut buf = VERSION.to_vec();
+    let mut buf = version.to_vec();
     buf.extend((body.len() as u32).to_be_bytes());
     buf.extend(body);
     Ok(buf)
@@ -106,14 +111,17 @@ fn read<T: serde::de::DeserializeOwned>(
     }
     let mut bytes = vec![0; n];
     input.read_exact(&mut bytes)?;
+    Ok((decode(&bytes)?, n + 8))
+}
+fn decode<T: serde::de::DeserializeOwned>(bytes: &[u8]) -> io::Result<T> {
     let mut cursor = io::Cursor::new(bytes);
     let mut de = rmp_serde::Deserializer::new(&mut cursor);
     de.set_max_depth(12);
     let value = T::deserialize(&mut de).map_err(invalid)?;
-    if cursor.position() != n as u64 {
+    if cursor.position() != bytes.len() as u64 {
         return Err(invalid("extra bytes"));
     }
-    Ok((value, n + 8))
+    Ok(value)
 }
 fn configure(socket: &TcpStream) -> io::Result<()> {
     socket.set_nodelay(true)?;
@@ -137,10 +145,19 @@ struct Hub {
     state: Mutex<State>,
     changed: Condvar,
     active: AtomicUsize,
+    multiplex: Option<tokio::sync::watch::Sender<()>>,
 }
 struct Publisher(Arc<Hub>, SocketAddr);
 
 impl Hub {
+    fn notify(&self) {
+        if let Some(changed) = &self.multiplex {
+            changed.send_replace(());
+        } else {
+            self.changed.notify_all();
+        }
+    }
+
     fn serve(&self, socket: TcpStream, config: Arc<ServerConfig>) -> io::Result<()> {
         configure(&socket)?;
         let mut tls = StreamOwned::new(ServerConnection::new(config).map_err(invalid)?, socket);
@@ -212,7 +229,7 @@ impl Hub {
         Ok(())
     }
 }
-fn listen(grants: Vec<Grant>) -> io::Result<(Publisher, Vec<u8>)> {
+fn validate(grants: &[Grant]) -> io::Result<()> {
     let Some(first) = grants.first() else {
         return Err(invalid("missing grant"));
     };
@@ -236,6 +253,9 @@ fn listen(grants: Vec<Grant>) -> io::Result<(Publisher, Vec<u8>)> {
     {
         return Err(invalid("invalid grants for a single watch source"));
     }
+    Ok(())
+}
+fn server_config() -> io::Result<(Arc<ServerConfig>, Vec<u8>)> {
     let pair = rcgen::generate_simple_self_signed(vec!["localhost".into()]).map_err(invalid)?;
     let cert = pair.cert.der().clone();
     let config = Arc::new(
@@ -250,6 +270,11 @@ fn listen(grants: Vec<Grant>) -> io::Result<(Publisher, Vec<u8>)> {
             )
             .map_err(invalid)?,
     );
+    Ok((config, cert.to_vec()))
+}
+fn listen(grants: Vec<Grant>) -> io::Result<(Publisher, Vec<u8>)> {
+    validate(&grants)?;
+    let (config, cert) = server_config()?;
     let listener = TcpListener::bind("127.0.0.1:0")?;
     let addr = listener.local_addr()?;
     let hub = Arc::new(Hub::default());
@@ -278,7 +303,7 @@ fn listen(grants: Vec<Grant>) -> io::Result<(Publisher, Vec<u8>)> {
             }
         }
     })?;
-    Ok((Publisher(hub, addr), cert.to_vec()))
+    Ok((Publisher(hub, addr), cert))
 }
 impl Drop for Publisher {
     fn drop(&mut self) {
@@ -295,7 +320,10 @@ impl Publisher {
             state.stopped = true;
             state.latest = None;
         }
-        self.0.changed.notify_all();
+        self.0.notify();
+        if self.0.multiplex.is_some() {
+            return;
+        }
         let _ = TcpStream::connect_timeout(&self.1, Duration::from_millis(20));
     }
 }
@@ -321,7 +349,7 @@ impl UserData for Publisher {
             }
             s.ordinal += 1;
             s.latest = Some(Arc::new(ByteBuf::from(bytes.as_ref())));
-            this.0.changed.notify_all();
+            this.0.notify();
             Ok(true)
         });
         m.add_method("revoke", |_, this, name: String| {
@@ -330,7 +358,7 @@ impl UserData for Publisher {
             if state.grants.is_empty() {
                 state.latest = None;
             }
-            this.0.changed.notify_all();
+            this.0.notify();
             Ok(())
         });
         m.add_method("withdraw", |_, this, ()| {
@@ -350,6 +378,12 @@ fn failure(e: io::Error) -> &'static str {
     }
 }
 static REGISTRATION: AtomicI64 = AtomicI64::new(1);
+#[derive(Clone, Default)]
+struct Bandwidth {
+    up: Arc<Mutex<Lane>>,
+    down: Arc<Mutex<Lane>>,
+}
+impl UserData for Bandwidth {}
 struct Inbox {
     registration: i64,
     slot: Mutex<Option<Delivery>>,
@@ -381,8 +415,8 @@ impl Inbox {
             ])));
         }
     }
-    fn delay(&self, lane: &mut Lane, bytes: usize, profile: Profile) -> io::Result<()> {
-        let due = lane.due(Instant::now(), bytes, profile);
+    fn delay(&self, lane: &Mutex<Lane>, bytes: usize, profile: Profile) -> io::Result<()> {
+        let due = lane.lock().unwrap().due(Instant::now(), bytes, profile);
         while Instant::now() < due {
             if self.closed.load(Ordering::Acquire) {
                 return Err(invalid("retired"));
@@ -396,6 +430,7 @@ impl Inbox {
         options: Options,
         cert: Vec<u8>,
         ack: Option<mpsc::Receiver<u64>>,
+        bandwidth: Bandwidth,
     ) -> io::Result<&'static str> {
         let control = ack.is_none();
         let mut roots = RootCertStore::empty();
@@ -421,7 +456,7 @@ impl Inbox {
         let client = ClientConnection::new(Arc::new(config), "localhost".try_into().unwrap())
             .map_err(invalid)?;
         let mut tls = StreamOwned::new(client, socket);
-        let (mut up, mut down) = (Lane::default(), Lane::default());
+
         let mut profile = Profile::default();
         for _ in 0..options.link {
             profile.adjust(3);
@@ -442,14 +477,26 @@ impl Inbox {
                 control,
                 open: (ticket == 1).then(|| options.grant.clone()),
             })?;
-            self.delay(&mut up, buf.len(), profile)?;
+            self.delay(&bandwidth.up, buf.len(), profile)?;
             if now() >= deadline {
                 return Ok("expired");
             }
             tls.write_all(&buf)?;
             tls.flush()?;
-            let (reply, size) = read::<Reply>(&mut tls, if control { 256 } else { MAX })?;
-            self.delay(&mut down, size, profile)?;
+            let (reply, size) = match read::<Reply>(&mut tls, if control { 256 } else { MAX }) {
+                // A blocking socket read deadline can fire just ahead of
+                // the Lua lease timer, including WouldBlock on Unix.
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
+                    ) =>
+                {
+                    return Ok("expired");
+                }
+                result => result?,
+            };
+            self.delay(&bandwidth.down, size, profile)?;
             if now() >= deadline {
                 return Ok("expired");
             }
@@ -505,9 +552,22 @@ struct Options {
     generation: i64,
     started: u64,
 }
-struct Watch(Arc<Inbox>, mpsc::SyncSender<u64>, Vec<thread::Thread>);
+enum Endpoint {
+    Direct(mpsc::SyncSender<u64>, Vec<thread::Thread>),
+    Shared(mux::Port),
+}
+struct Watch(Arc<Inbox>, Endpoint);
 impl Watch {
+    #[cfg(test)]
     fn open(options: Options, der: Vec<u8>, ops: Ops) -> io::Result<Self> {
+        Self::shared(options, der, ops, None)
+    }
+    fn shared(
+        options: Options,
+        der: Vec<u8>,
+        ops: Ops,
+        link: Option<Bandwidth>,
+    ) -> io::Result<Self> {
         if options.started > now() || options.link > 2 || der.len() > 16384 {
             return Err(invalid("bad watch options"));
         }
@@ -520,7 +580,7 @@ impl Watch {
             generation: options.generation,
         });
         let (tx, rx) = mpsc::sync_channel(1);
-        let mut handle = Watch(inbox, tx, vec![]);
+        let mut handle = Watch(inbox, Endpoint::Direct(tx, vec![]));
         let lanes = if options.control {
             vec![Some(rx), None]
         } else {
@@ -530,8 +590,11 @@ impl Watch {
             let worker = handle.0.clone();
             let options = options.clone();
             let der = der.clone();
+            let bandwidth = link.clone().unwrap_or_default();
             let thread = thread::Builder::new().spawn(move || {
-                let status = worker.run(options, der, rx).unwrap_or_else(failure);
+                let status = worker
+                    .run(options, der, rx, bandwidth)
+                    .unwrap_or_else(failure);
                 worker.put(Delivery {
                     status,
                     ticket: 0,
@@ -541,13 +604,22 @@ impl Watch {
                     cut: None,
                 });
             })?;
-            handle.2.push(thread.thread().clone());
+            if let Endpoint::Direct(_, workers) = &mut handle.1 {
+                workers.push(thread.thread().clone());
+            }
         }
         Ok(handle)
     }
 
     fn close(&self) {
-        self.0.closed.store(true, Ordering::Release);
+        if self.0.closed.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        self.0.slot.lock().unwrap().take();
+        let (ack, workers) = match &self.1 {
+            Endpoint::Shared(port) => return port.close(),
+            Endpoint::Direct(ack, workers) => (ack, workers),
+        };
         for sock in self
             .0
             .sockets
@@ -558,9 +630,8 @@ impl Watch {
         {
             let _ = sock.shutdown(Shutdown::Both);
         }
-        self.0.slot.lock().unwrap().take();
-        let _ = self.1.try_send(0);
-        for worker in &self.2 {
+        let _ = ack.try_send(0);
+        for worker in workers {
             worker.unpark();
         }
     }
@@ -598,7 +669,12 @@ impl UserData for Watch {
             row.set("expires", d.expires)?;
             Ok(Some(row))
         });
-        m.add_method("ack", |_, this, t: u64| Ok(this.1.try_send(t).is_ok()));
+        m.add_method("ack", |_, this, t: u64| {
+            Ok(match &this.1 {
+                Endpoint::Shared(port) => port.ack(t),
+                Endpoint::Direct(tx, _) => tx.try_send(t).is_ok(),
+            })
+        });
         m.add_method("close", |_, this, ()| {
             this.close();
             Ok(())
@@ -646,16 +722,22 @@ pub fn install(lua: &Lua, kui: &Table) -> mlua::Result<()> {
     )?;
     api.set(
         "open",
-        lua.create_function(|lua, (value, cert): (mlua::Value, mlua::LuaString)| {
+        lua.create_function(|lua, (value, cert, link): (mlua::Value, mlua::LuaString, Option<mlua::AnyUserData>)| {
             let options: Options = lua.from_value(value)?;
-            Watch::open(
+            Watch::shared(
                 options,
                 cert.as_bytes().to_vec(),
                 crate::modules::shared(lua).ops.clone(),
+                link.map(|v| v.borrow::<Bandwidth>().map(|b| b.clone())).transpose()?,
             )
             .map_err(mlua::Error::external)
         })?,
     )?;
+    api.set(
+        "bandwidth",
+        lua.create_function(|_, ()| Ok(Bandwidth::default()))?,
+    )?;
+    mux::install(lua, &api)?;
     kui.set("__watch", api)
 }
 

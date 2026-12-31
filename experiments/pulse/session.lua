@@ -31,8 +31,7 @@ function W.new(net,opt,accept)
   end
   function m.check()
     local t=net.now()
-    if t>=scope["until"] and m.status~="ended" then retire("ended")
-    elseif m.deadline and t>=m.deadline then retire("expired",750) end
+    if t>=scope["until"] and m.status~="ended" then retire("ended") end
     if m.socket and m.socket.terminal then
       local status=m.socket:terminal()
       if status then
@@ -40,7 +39,13 @@ function W.new(net,opt,accept)
         retire(status,retry and 750 or nil)
       end
     end
+    if m.deadline and t>=m.deadline then retire("expired",750) end
     return m.data
+  end
+  function m.ack_failed()
+    -- A queued terminal takes precedence over a transport retry.
+    m.check()
+    if m.socket then retire("lost",750) end
   end
   local function deliver()
     local r=m.socket:take()
@@ -58,12 +63,14 @@ function W.new(net,opt,accept)
       if m.ordinal>0 then m.skipped=m.skipped+r.ordinal-m.ordinal-1 end
       m.received=net.now()
     elseif r.ordinal~=m.ordinal or m.data==nil then return retire("invalid") end
+    m.check()
+    if not m.socket then return end
     if net.now()>=math.min(m.deadline,r.expires) then return retire("expired",750) end
     m.last,m.ticket,m.ordinal,m.deadline=net.now(),r.ticket,r.ordinal,r.expires
     if r.ticket>=3 then m.failures=0 end
     m.status="live"
-    if not m.check() then return end
-    if not m.socket:ack(r.ticket) then return retire("lost",750) end
+    if m.check()==nil then return end
+    if not m.socket:ack(r.ticket) then return m.ack_failed() end
     return r
   end
   local function approve()

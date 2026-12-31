@@ -39,11 +39,15 @@ pub(crate) struct Lane {
     seed: u32,
 }
 impl Lane {
+    pub fn available(&self, now: Instant) -> Instant {
+        self.free.unwrap_or(now).max(now)
+    }
+
     pub fn due(&mut self, now: Instant, bytes: usize, p: Profile) -> Instant {
         self.seed = self.seed.wrapping_mul(1664525).wrapping_add(1013904223);
         let travel = (p.latency + (self.seed as u64) % (2 * p.jitter + 1)).saturating_sub(p.jitter);
         let serialization = (bytes as u64 * 8000).checked_div(p.kbps).unwrap_or(0);
-        let free = self.free.unwrap_or(now).max(now) + Duration::from_micros(serialization);
+        let free = self.available(now) + Duration::from_micros(serialization);
         self.free = Some(free);
         let due = (free + Duration::from_millis(travel)).max(self.last.unwrap_or(now));
         self.last = Some(due);

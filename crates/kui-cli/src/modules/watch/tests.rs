@@ -45,7 +45,7 @@ fn no_payload_after_close() {
         generation: 2,
     });
     let (tx, _rx) = mpsc::sync_channel(1);
-    let w = Watch(inbox.clone(), tx, vec![thread::current()]);
+    let w = Watch(inbox.clone(), Endpoint::Direct(tx, vec![thread::current()]));
     w.close();
     inbox.put(Delivery {
         status: "late",
@@ -59,7 +59,7 @@ fn no_payload_after_close() {
     assert!(inbox.ops.take().1.is_empty());
 }
 
-fn grant() -> Grant {
+pub(super) fn grant() -> Grant {
     Grant {
         secret: "t".repeat(32),
         scope: Scope {
