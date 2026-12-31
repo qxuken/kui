@@ -265,7 +265,8 @@ def main():
                     servers.append(bridge)
                 for name, position in ([("Alice", "10,65"), ("Bob", "705,65")] if pair else [(None, None)]):
                     identity = ["--client", name] if name else []
-                    viewer = start("connect", viewer_addr, "--mode", mode, *DEFAULTS, *flags, *identity,
+                    options = flags if mode == "document" else [f for f in flags if f != "--binary"]
+                    viewer = start("connect", viewer_addr, "--mode", mode, *DEFAULTS, *options, *identity,
                                    position=position)
                     viewers.append(viewer)
                     threading.Thread(target=log, args=(name or mode, viewer.stderr), daemon=True).start()

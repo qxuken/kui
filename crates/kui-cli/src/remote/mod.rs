@@ -73,7 +73,7 @@ pub fn address(s: &str) -> Result<SocketAddr, String> {
     Ok(addr)
 }
 
-const VERSION: &[u8; 8] = b"KUI-RM01";
+const VERSION: &[u8; 8] = b"KUI-RM02";
 const MAX_FRAME: usize = 16 << 20;
 const MAX_INPUT: usize = 16 << 10;
 const WINDOW: u64 = 4;
@@ -107,8 +107,8 @@ enum Input {
     Modifiers(u32),
     Key {
         name: String,
-        physical: Option<String>,
-        location: Option<String>,
+        physical: String,
+        location: String,
         text: String,
         mods: u32,
         down: bool,

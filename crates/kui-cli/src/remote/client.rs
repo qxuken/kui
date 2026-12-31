@@ -439,8 +439,8 @@ impl Client {
         };
         self.send(Input::Key {
             name: code.name(),
-            physical: Some(physical.name()),
-            location: Some(location.name().into()),
+            physical: physical.name(),
+            location: location.name().into(),
             text,
             down,
             repeat: event.repeat,

@@ -193,27 +193,12 @@ impl Peer {
     }
 }
 
-fn decode_key(
-    name: &str,
-    physical: Option<&str>,
-    location: Option<&str>,
-    mods: u32,
-) -> io::Result<KeyPress> {
+fn decode_key(name: &str, physical: &str, location: &str, mods: u32) -> io::Result<KeyPress> {
     let code = KeyCode::from_name(name).ok_or_else(|| invalid("unknown key"))?;
-    let mods = KeyMods::from_bits(mods);
-    let mut key = if let Some(name) = physical {
-        let at = KeyCode::from_name(name).ok_or_else(|| invalid("unknown physical key"))?;
-        KeyPress::from_layout(code, at, mods)
-    } else {
-        KeyPress::new(code, mods)
-    };
-    if let Some(name) = location {
-        key = key.with_location(
-            kui_core::KeyLocation::from_name(name)
-                .ok_or_else(|| invalid("unknown key location"))?,
-        );
-    }
-    Ok(key)
+    let at = KeyCode::from_name(physical).ok_or_else(|| invalid("unknown physical key"))?;
+    let location = kui_core::KeyLocation::from_name(location)
+        .ok_or_else(|| invalid("unknown key location"))?;
+    Ok(KeyPress::from_layout(code, at, KeyMods::from_bits(mods)).with_location(location))
 }
 
 fn dispatch(input: &HeadlessInput, platform: kui_core::Platform, event: Input) -> io::Result<()> {
@@ -261,7 +246,7 @@ fn dispatch(input: &HeadlessInput, platform: kui_core::Platform, event: Input) -
             down,
             repeat,
         } => {
-            let mut key = decode_key(&name, physical.as_deref(), location.as_deref(), mods)?;
+            let mut key = decode_key(&name, &physical, &location, mods)?;
             key.repeat = repeat;
             if !text.is_empty() {
                 key = key.with_text(text)
@@ -371,13 +356,40 @@ mod tests {
 
     #[test]
     fn shifted_keys_keep_their_physical_identity_until_release() {
-        let press = decode_key("!", Some("1"), Some("standard"), 0).unwrap();
-        let release = decode_key("1", Some("1"), Some("standard"), 0).unwrap();
+        fn roundtrip(name: &str, physical: &str, location: &str, down: bool) -> KeyPress {
+            let input = Input::Key {
+                name: name.into(),
+                physical: physical.into(),
+                location: location.into(),
+                text: String::new(),
+                mods: 0,
+                down,
+                repeat: false,
+            };
+            let bytes = postcard::to_extend(&Request { input, stamp: 1 }, Vec::new()).unwrap();
+            let req: Request = postcard::from_bytes(&bytes).unwrap();
+            let Input::Key {
+                name,
+                physical,
+                location,
+                mods,
+                ..
+            } = req.input
+            else {
+                unreachable!()
+            };
+            decode_key(&name, &physical, &location, mods).unwrap()
+        }
+        assert_ne!(VERSION, b"KUI-RM01");
+        let press = roundtrip("!", "1", "standard", true);
+        let release = roundtrip("1", "1", "standard", false);
         assert_eq!(press.physical, release.physical);
         assert_ne!(press.code, release.code);
-        let keypad = decode_key("1", Some("1"), Some("numpad"), 0).unwrap();
-        assert_ne!(keypad.location, release.location);
-        assert_eq!(decode_key("f5", None, None, 0).unwrap().code, KeyCode::F(5));
+        assert_ne!(
+            roundtrip("1", "1", "numpad", true).location,
+            release.location
+        );
+        assert_eq!(roundtrip("f5", "f5", "standard", true).code, KeyCode::F(5));
     }
 
     struct Toggle(bool);

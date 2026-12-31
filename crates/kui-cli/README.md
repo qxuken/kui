@@ -160,6 +160,7 @@ on separate loopback ports. Both start at 100 ± 35 ms each way and 256 kbps.
 F4 disconnects the active window for eight seconds. Close both windows or
 press Ctrl+C in the launcher's terminal to stop the pair and remove their
 temporary settings files. Pass viewer flags to change both profiles.
+`--binary` selects MessagePack for the document viewer only.
 
 Try typing `sync`, resizing and scrolling in each window. Press F4, select
 the search text and type `proxy`. The document viewer shows an amber offline
