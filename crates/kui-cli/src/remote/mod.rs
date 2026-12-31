@@ -6,6 +6,8 @@ pub(crate) mod document;
 mod link;
 mod scene;
 mod server;
+#[cfg(target_os = "macos")]
+pub(crate) mod watch;
 
 use serde::{Deserialize, Serialize};
 use std::io::{self, Read};

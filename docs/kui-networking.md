@@ -4,7 +4,7 @@
 
 An operator highlights errors in Harbor, groups them by minute, puts the chart beside a Folio incident note and shares a few rows with a teammate. The network drops. She can finish a sentence, scroll an approved copy and resize the chart. The live feed stops claiming to be current. A post awaiting confirmation stays pending. On reconnect the app must find out whether the post committed before offering a retry. Knowing it committed says nothing about who has read it.
 
-**We have tested parts of this workflow separately.** The next thing to build is a small read adapter between two Kui processes, with the same behavior as a local connection. That would let a user assemble something neither app author planned. If a file and a link serve the task just as well, keep them.
+**We have tested parts of this workflow separately.** The [loopback read prototype](../experiments/gui-pipes/NETWORK.md) now connects a trusted transform pipeline to independent native windows. It tests live selection, expiry and reconnection for one record shape. If a file and a link serve the task just as well, keep them.
 
 **Reading paths** · [Build a local tool](#build-the-local-version-today) · [Run a server-driven app](#keep-the-frame-local) · [Choose delivery rules](#decide-what-may-be-lost) · [Trace a watch](#how-a-network-watch-would-work) · [Recover a write](#how-an-uncertain-write-would-work)
 
@@ -147,6 +147,8 @@ Run `lua watch_model_test.lua` for the counterexample. A reconnect with a change
 
 ## How a network watch would work
 
+[The loopback trial](../experiments/gui-pipes/NETWORK.md) now exercises this read path in a release runner. It combines Open with the first credit and uses a single TLS connection per binding. It omits the independent withdrawal lane and keeps a single fixed row schema. See [the review](../experiments/gui-pipes/NETWORK-REVIEW.md) for limitations.
+
 Here is a proposed exchange after the user approves a source and recipient. Each letter stands for a distinct session, watch and generation tuple. The numbers are local to that tuple. Grants remain with their issuer.
 
 ```text
@@ -208,7 +210,7 @@ A drawing stream can preserve arbitrary pixels but it puts routine interaction b
 
 ## What would change the decision?
 
-Build a loopback read adapter against the same frozen subset consumer. Freeze the meaning of each field first. Have another author supply a compatible producer and an intentionally incompatible one. Compare typed copy, a deep link and a direct app integration on the same task.
+Repeat the loopback trial with a second payload type and freeze the meaning of each field first. Have another author supply a compatible producer and an intentionally incompatible one. Compare typed copy, a deep link and a direct app integration on the same task.
 
 | Challenge | Fail the design if… |
 |---|---|
