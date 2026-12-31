@@ -1,5 +1,7 @@
 # GUI pipes · a held-out consumer
 
+[Networking proposal](../../docs/kui-networking.md) · [Local watch counterexample](watch_model_test.lua) · [Experiment notes](../../docs/kui-networking-evidence.md)
+
 **Latest experiment** · [Trusted transforms in a shared runtime](SHARED.md)
 
 **Previous experiment** · [Native fan-out, latency and memory](NATIVE.md)

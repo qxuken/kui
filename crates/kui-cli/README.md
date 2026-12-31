@@ -98,6 +98,8 @@ toward the geometry limit.
 
 ## Native remote window
 
+See [the networking proposal](../../docs/kui-networking.md) for ownership, reconnects and the limits of these experiments.
+
 The prototype uses unencrypted, unauthenticated TCP on loopback.
 Only shared collection apps support multiple viewers. Use matching builds on a trusted machine with an app you trust.
 Anyone who can reach the port can operate the app.

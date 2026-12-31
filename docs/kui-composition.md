@@ -1,5 +1,7 @@
 # When can a Kui view become somebody else's tool?
 
+For the proposed networking design and later local results, start with [Kui networking](kui-networking.md). This earlier draft records the original constraints and trial rules.
+
 **Design draft 2 · proposed experiment · no compatibility promise.** [Retrospective](kui-retrospective.md) · [Trial plan](kui-composition-trials.md) · [Review record](kui-composition-review.md)
 
 > Our goal is to provide rich interactive ui. And we should have server driven and local experiences. But do give good foundation for really complex systems that we can't invision yet.

@@ -1,5 +1,7 @@
 # Remote Kui, from drawing commands to durable decisions
 
+[Current networking proposal](kui-networking.md) · [Later GUI pipe results and reruns](kui-networking-evidence.md)
+
 **Retrospective through 9299041b.** The strongest result was that an editor could keep its native text buffer while its worker died, its enclosing page disconnected and its authority moved ahead. We tested these failures separately. The weakest assumption was that the last thing on screen could also tell us what the server had committed. That mistake kept returning in different forms.
 
 The work covers 25 prototype commits from `57a82bd3` to `prototype/prefetched-witness`. The first snapshot includes work on rendering, documents and Node that predates the console. Use `git log --reverse --oneline 57a82bd3..9299041b` to find the source corresponding to a measurement. These are local research branches, outside the base release. Links below point to the retained tree. Older reports describe their own snapshots and sometimes recommend work that later happened.

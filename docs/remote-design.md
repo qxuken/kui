@@ -1,5 +1,7 @@
 # Where should a Kui app run?
 
+See [Kui networking](kui-networking.md) for the later proposal connecting these placements to user-composed data and durable operations.
+
 [Folio in isolated workers](remote-semantic-workers.md) exercises both placements, native editing, revocable sync over TLS, and matched Lua and Rust Wasm measurements. The [earlier Folio report](remote-folio.md) records the in-process baseline.
 
 **Draft for review.** Choose who owns each part of the UI, then separately choose which services it can talk to. A remote screen needs no executable from the host. A local program needs no Kui connection. An embedded program can outlive a connection that delivered its surrounding screen.

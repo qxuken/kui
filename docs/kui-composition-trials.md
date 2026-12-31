@@ -1,5 +1,7 @@
 # How to lose the composition bet
 
+[The later local experiments](kui-networking-evidence.md) exercise parts of this plan. They do not meet the full promotion criteria.
+
 Proposed acceptance plan for [the design](kui-composition.md). **None of these new trials has passed.** The [historical measurements](kui-retrospective.md) motivate them. Record rejection as a useful result. Freeze these gates and the meaning of each endpoint before collecting data. A failed prerequisite stops promotion at that stage.
 
 ## First cut, in an optional app

@@ -159,6 +159,8 @@ CI uses the same files in locked mode.
 - **[docs/guide.md](docs/guide.md)**: testing without a window, the
   devtools panel, the same app from Node, Lua and C, and the reference
   documents in detail.
+- [Kui networking design](docs/kui-networking.md) explores native interaction,
+  composable data and reconnects on the prototype branch.
 - **[docs/design.md](docs/design.md)**: the design notes (one schema for
   every binding, events, focus, modals, transitions, text, windows,
   audio, the C ABI) and the layout solver pass by pass.
