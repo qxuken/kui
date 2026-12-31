@@ -80,6 +80,8 @@ const WINDOW: u64 = 4;
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 struct Viewport {
+    // Echoed by the server. Equal dimensions can belong to different resizes.
+    serial: u64,
     width: u32,
     height: u32,
     scale: f32,

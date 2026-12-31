@@ -172,6 +172,9 @@ pub fn connect(args: &[String]) -> Result<i32, String> {
         pending: VecDeque::new(),
         scene: Scene::default(),
         current: None,
+        resize_serial: 0,
+        next_ime: None,
+        presented_ime: None,
         presented_layout: 0,
         ready: false,
         started: now,
@@ -206,6 +209,9 @@ struct Client {
     pending: VecDeque<(Instant, usize, Box<Frame>)>,
     scene: Scene,
     current: Option<Viewport>,
+    resize_serial: u64,
+    next_ime: Option<[f32; 4]>,
+    presented_ime: Option<[f32; 4]>,
     presented_layout: u64,
     ready: bool,
     started: Instant,
@@ -226,6 +232,7 @@ impl Client {
         let window = self.window.as_ref().unwrap();
         let size = window.inner_size();
         Viewport {
+            serial: self.resize_serial,
             width: size.width.max(1),
             height: size.height.max(1),
             scale: window.scale_factor() as f32,
@@ -264,7 +271,7 @@ impl Client {
         self.down = Lane::default();
         self.current = None;
         self.ready = false;
-        self.preedit_open = false;
+        self.sync_ime();
         self.last_click = None;
         self.last_scroll = None;
         self.stamp = 0;
@@ -276,10 +283,25 @@ impl Client {
     // The window can lose focus or the pointer while the link is down
     // or awaiting the first frame at a new size.
     fn sync_focus(&mut self) {
+        self.sync_ime();
         self.send(Input::Focus(self.focused));
         if self.focused {
             self.send(Input::Modifiers(self.mods.bits()));
             self.send(self.cursor.map_or(Input::Leave, |(x, y)| Input::Move(x, y)));
+        }
+    }
+
+    fn sync_ime(&mut self) {
+        let Some(window) = &self.window else { return };
+        if self.focused
+            && self.ready
+            && let Some([x, y, width, height]) = self.presented_ime
+        {
+            window.set_ime_allowed(true);
+            window.set_ime_cursor_area(LogicalPosition::new(x, y), LogicalSize::new(width, height));
+        } else {
+            self.preedit_open = false;
+            window.set_ime_allowed(false);
         }
     }
 
@@ -350,10 +372,7 @@ impl Client {
         self.current = Some(view);
         let w = self.window.as_ref().unwrap();
         w.set_cursor(cursor);
-        w.set_ime_allowed(ime.is_some());
-        if let Some([x, y, width, height]) = ime {
-            w.set_ime_cursor_area(LogicalPosition::new(x, y), LogicalSize::new(width, height));
-        }
+        self.next_ime = ime;
         if stamp > self.stamp {
             self.feedback =
                 (self.started.elapsed().as_micros() as u64).saturating_sub(stamp) / 1000;
@@ -386,12 +405,16 @@ impl Client {
         match r.render(&scene.list, &mut scene.atlas) {
             Ok(_) => {
                 self.presented_layout = scene.layout;
-                if self.current == Some(view) && self.net.is_some() && !self.ready {
-                    self.ready = true;
+                let was_ready = self.ready;
+                self.ready = self.current == Some(view) && self.net.is_some();
+                self.presented_ime = self.next_ime;
+                if self.ready && !was_ready {
                     if let Some(delay) = self.options.disconnect_after.take() {
                         self.cut = Some(Instant::now() + delay)
                     }
                     self.sync_focus();
+                } else {
+                    self.sync_ime();
                 }
                 self.status();
             }
@@ -578,8 +601,12 @@ impl ApplicationHandler<Event> for Client {
                 }
             }
             WindowEvent::Resized(_) | WindowEvent::ScaleFactorChanged { .. } => {
+                self.resize_serial = self.resize_serial.wrapping_add(1);
+                self.ready = false;
+                self.current = None;
+                self.sync_ime();
+                self.status();
                 let view = self.view();
-                self.preedit_open = false;
                 if !view.supported() {
                     self.detach(Duration::ZERO);
                     return;
@@ -588,7 +615,6 @@ impl ApplicationHandler<Event> for Client {
                     .as_mut()
                     .unwrap()
                     .resize(view.width, view.height);
-                self.ready = false;
                 self.send(Input::Resize(view));
             }
             WindowEvent::Focused(f) => {

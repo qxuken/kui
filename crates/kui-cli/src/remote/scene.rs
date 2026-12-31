@@ -428,6 +428,7 @@ mod tests {
     use super::*;
     use kui_core::{NodeSpec, TextStyle};
     const VIEW: Viewport = Viewport {
+        serial: 0,
         width: 320,
         height: 200,
         scale: 1.0,
@@ -453,13 +454,24 @@ mod tests {
             if i == 1 {
                 continue;
             }
-            let frame = encoder.record(&core, VIEW, scene.id + 1, 0).unwrap();
+            let view = Viewport {
+                serial: i as u64,
+                ..VIEW
+            };
+            let frame = encoder.record(&core, view, scene.id + 1, 0).unwrap();
             if i == 4 {
                 assert!(frame.atlas.is_none());
                 assert!(matches!(frame.runs.as_slice(), [Run::Copy { .. }]));
             }
             let bytes = frame.encode().unwrap();
             let decoded = Frame::decode(&bytes[4..]).unwrap();
+            assert_eq!(decoded.view, view);
+            if i > 0 {
+                assert_ne!(
+                    decoded.view, VIEW,
+                    "a previous viewport with the same size is stale"
+                );
+            }
             scene.apply(decoded).unwrap();
             let (dl, a) = core.drawn();
             assert!(!dl.quads.is_empty());
@@ -501,7 +513,11 @@ mod tests {
             let mut ui = core.frame(Size::new(320., 200.), 1.);
             ui.image(image, NodeSpec::row().size(10., 10.));
             ui.finish();
-            let frame = encoder.record(&core, VIEW, scene.id + 1, 0).unwrap();
+            let view = Viewport {
+                serial: i as u64,
+                ..VIEW
+            };
+            let frame = encoder.record(&core, view, scene.id + 1, 0).unwrap();
             assert_eq!(frame.textures[0].pixels.is_some(), i != 1);
             scene.apply(frame).unwrap();
             assert_eq!(scene.list.texture_pixels[0].rgba.as_slice(), &[shade; 16]);

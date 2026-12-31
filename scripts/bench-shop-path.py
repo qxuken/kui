@@ -10,6 +10,7 @@ import json
 import os
 from pathlib import Path
 import runpy
+import statistics
 import struct
 import subprocess
 import tempfile
@@ -28,7 +29,7 @@ now = time.perf_counter
 
 def report(name, samples):
     data = sorted(samples)
-    print(f"{name:28} n={len(data):4}  median={data[len(data)//2]:8.3f}  "
+    print(f"{name:28} n={len(data):4}  median={statistics.median(data):8.3f}  "
           f"p95={data[(95*len(data)-1)//100]:8.3f} ms", flush=True)
 
 

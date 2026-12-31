@@ -108,7 +108,9 @@ It alternates transport order, discards two warmups per path and makes 30
 fresh connections per transport with 10 sequential echoes per connection.
 The first usable document includes connection setup. Asset timing starts
 after the document and includes four serial requests and digest checks.
-Values are median / p95 in milliseconds, without simulated record delay.
+These historical values are upper median / p95 in milliseconds, without
+simulated record delay. The original harness chose the higher middle
+observation for even sample counts. The current harness averages the two.
 
 | Operation | QUIC, one stream | TCP + TLS 1.3 |
 | --- | ---: | ---: |

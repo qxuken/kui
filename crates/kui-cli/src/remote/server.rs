@@ -169,7 +169,13 @@ impl Peer {
                         Input::Commit(_) => self.preedit_open = false,
                         _ => {}
                     }
-                    dispatch(&input, runner.core_mut().platform(), event)?;
+                    let core = runner.core_mut();
+                    dispatch(
+                        &input,
+                        core.platform(),
+                        core.edit.focused().is_some(),
+                        event,
+                    )?;
                 }
             }
         }
@@ -215,7 +221,30 @@ fn decode_key(name: &str, physical: &str, location: &str, mods: u32) -> io::Resu
     Ok(KeyPress::from_layout(code, at, KeyMods::from_bits(mods)).with_location(location))
 }
 
-fn dispatch(input: &HeadlessInput, platform: kui_core::Platform, event: Input) -> io::Result<()> {
+fn edit_event(key: &KeyPress, platform: kui_core::Platform, editing: bool) -> Option<InputEvent> {
+    use kui_core::EditKey;
+    if editing
+        && key.mods.primary_on(platform)
+        && !key.mods.alt
+        && let KeyCode::Char(c) = key.code
+    {
+        let command = match c.to_ascii_lowercase() {
+            'a' => EditKey::SelectAll,
+            'z' if !key.mods.shift => EditKey::Undo,
+            'z' | 'y' => EditKey::Redo,
+            _ => return key.edit_event_on(platform),
+        };
+        return Some(InputEvent::Key(command, Default::default()));
+    }
+    key.edit_event_on(platform)
+}
+
+fn dispatch(
+    input: &HeadlessInput,
+    platform: kui_core::Platform,
+    editing: bool,
+    event: Input,
+) -> io::Result<()> {
     let ev = match event {
         Input::Move(x, y) if x.is_finite() && y.is_finite() => {
             InputEvent::CursorMoved(Vec2::new(x, y))
@@ -266,7 +295,7 @@ fn dispatch(input: &HeadlessInput, platform: kui_core::Platform, event: Input) -
                 key = key.with_text(text)
             }
             if down {
-                let edit = key.edit_event_on(platform);
+                let edit = edit_event(&key, platform, editing);
                 input.send(InputEvent::KeyDown(key));
                 if let Some(ev) = edit {
                     input.send(ev)
@@ -370,8 +399,36 @@ mod tests {
     use kui_native::{Color, NodeSpec, Ui, UiEvent};
 
     #[test]
+    fn primary_editor_chords_leave_raw_key_sinks_alone() {
+        use kui_core::{EditKey, Platform};
+        let platform = Platform::current();
+        let mac = platform == Platform::MacOs;
+        for (c, shift, expected) in [
+            ('a', false, EditKey::SelectAll),
+            ('z', false, EditKey::Undo),
+            ('Z', true, EditKey::Redo),
+            ('y', false, EditKey::Redo),
+        ] {
+            let key = KeyPress::new(
+                KeyCode::Char(c),
+                KeyMods {
+                    super_key: mac,
+                    ctrl: !mac,
+                    shift,
+                    alt: false,
+                },
+            );
+            assert!(
+                matches!(edit_event(&key,platform,true),Some(InputEvent::Key(k,_)) if k == expected)
+            );
+            assert!(edit_event(&key, platform, false).is_none());
+        }
+    }
+
+    #[test]
     fn viewport_limit_is_shared_in_physical_pixels() {
         let view = Viewport {
+            serial: 0,
             width: 8192,
             height: 1600,
             scale: 2.,
@@ -492,6 +549,7 @@ mod tests {
             send(
                 &mut socket,
                 Input::Resize(Viewport {
+                    serial: 0,
                     width: 200,
                     height: 200,
                     scale: 1.,

@@ -45,6 +45,7 @@ type Signal = Arc<(Mutex<u64>, Condvar)>;
 // One watch per authorized viewer. Send changes and a bounded heartbeat.
 fn watch(mut sock: TcpStream, db: &Connection, signal: &Signal, path: &Path) -> Result<()> {
     sock.set_write_timeout(Some(Duration::from_secs(2)))?;
+    sock.set_read_timeout(Some(Duration::from_millis(25)))?;
     // Propagation overlaps across records, just like the app link. Never make
     // a new observation wait for an in-flight heartbeat to reach the client.
     let mut lane = simulator::Lane::default();
@@ -66,8 +67,13 @@ fn watch(mut sock: TcpStream, db: &Connection, signal: &Signal, path: &Path) -> 
         if queue.front().is_some_and(|(due, _)| *due <= now) {
             // Skip delivery during the outage probe. Keep polling for disconnects.
             if path.with_added_extension("hold-watch").exists() {
-                thread::sleep(Duration::from_millis(25));
-                continue;
+                // The watch is one-way after registration. A timeout keeps
+                // the stream parked, EOF releases its database and thread.
+                match sock.peek(&mut [0]) {
+                    Ok(_) => return Ok(()),
+                    Err(e) if matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut | io::ErrorKind::Interrupted) => continue,
+                    Err(e) => return Err(e.into()),
+                }
             }
             let (_, point) = queue.pop_front().unwrap();
             if let Err(e) = sock.write_all(&point) {
