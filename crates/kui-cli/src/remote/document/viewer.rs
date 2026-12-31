@@ -215,6 +215,36 @@ fn bridge_for(embedded: bool) -> mlua::Result<(LuaExtension, Receiver<Intent>)> 
     Ok((ext, rx))
 }
 
+// Names are case sensitive even on case-folding filesystems. A dotted
+// prefix also separates device names and the old raw-name directories.
+fn client_dir(root: &std::path::Path, client: Option<&str>) -> io::Result<std::path::PathBuf> {
+    use std::fmt::Write as _;
+    let Some(name) = client else {
+        return Ok(root.to_owned());
+    };
+    let mut component = String::from("client.");
+    for byte in name.bytes() {
+        write!(component, "{byte:02x}").unwrap();
+    }
+    std::fs::create_dir_all(root)?;
+    for entry in std::fs::read_dir(root)? {
+        let entry = entry?;
+        if entry
+            .file_name()
+            .to_str()
+            .is_some_and(|n| n.eq_ignore_ascii_case(name))
+            && entry.path().metadata()?.is_dir()
+        {
+            return Err(invalid(format!(
+                "legacy outbox {}: stop viewers, verify its owner and move the whole directory to {} only if it belongs to {name}",
+                entry.path().display(),
+                root.join(&component).display()
+            )));
+        }
+    }
+    Ok(root.join(component))
+}
+
 // Only an explicit local option enables persistence. The peer supplies
 // neither a path nor a filename. A persistent journal can span restarts.
 fn install_outbox(lua: &Lua, dir: std::path::PathBuf, port: u16) -> mlua::Result<()> {
@@ -287,16 +317,14 @@ pub(in crate::remote) fn connect(options: Options) -> Result<i32, String> {
 fn run(options: Options, pack: Option<Pack>) -> Result<i32, String> {
     let (ext, intents) = bridge().map_err(|e| e.to_string())?;
     let lua = ext.lua().clone();
-    if let Some(dir) = &options.outbox_dir {
-        install_outbox(
-            &lua,
-            options
-                .client
-                .as_ref()
-                .map_or_else(|| dir.clone(), |name| dir.join(name)),
-            options.addr.port(),
-        )
+    let outbox = options
+        .outbox_dir
+        .as_deref()
+        .map(|root| client_dir(root, options.client.as_deref()))
+        .transpose()
         .map_err(|e| e.to_string())?;
+    if let Some(dir) = &outbox {
+        install_outbox(&lua, dir.clone(), options.addr.port()).map_err(|e| e.to_string())?;
     }
     let mut extensions = Extensions::new();
     extensions.push_as("app", Box::new(ext))?;
@@ -306,12 +334,7 @@ fn run(options: Options, pack: Option<Pack>) -> Result<i32, String> {
     )?;
     let (w, h) = options.size;
     let mut app = viewer(options, kit, lua, intents);
-    if let Some(dir) = &app.options.outbox_dir {
-        let path = app
-            .options
-            .client
-            .as_ref()
-            .map_or_else(|| dir.clone(), |name| dir.join(name));
+    if let Some(path) = outbox {
         app.pin = super::witness::Pin::open(&path).map_err(|e| e.to_string())?;
     }
     app.pack = pack;
@@ -1289,6 +1312,23 @@ mod tests {
         assert!(d.warnings().is_empty());
     }
     #[test]
+    fn named_outboxes_separate_case_and_require_explicit_legacy_migration() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        assert_eq!(client_dir(root, None).unwrap(), root);
+        let dir = |name| client_dir(root, Some(name));
+        let alice = dir("Alice").unwrap();
+        std::fs::create_dir(&alice).unwrap();
+        assert!(!dir("alice").unwrap().exists());
+        assert_eq!(dir("CON").unwrap(), root.join("client.434f4e"));
+        std::fs::create_dir(root.join("Bob")).unwrap();
+        assert!(dir("bob").is_err());
+        assert!(dir("Bob").is_err());
+        assert!(root.join("Bob").exists());
+        assert_eq!(dir("Alice").unwrap(), alice);
+    }
+
+    #[test]
     fn durable_outbox_reopens_as_a_query_and_clears_on_matching_receipt() {
         let tmp = tempfile::tempdir().unwrap();
         let start = |port| {
@@ -1452,7 +1492,8 @@ mod tests {
                         row {editor="title", activate={kind="append"}}, column {slot="items"},
                         text("", {metric="queued"})
                     }},
-                    item = {row {height=32, activate={kind="edit",field="title"}, text("", {bind="title"})}}
+                    item = {column {activate={kind="edit",field="title"},
+                        text("", {bind="title",height=32}), text("Review", {height=24,conflict=true})}}
                 }}
                 return view(env)
             end
@@ -1503,7 +1544,21 @@ mod tests {
             assert(b[4][1][1][1].value == "remote B" and b[3].value == "draft B")
             on_event(b[4][1][1].on_click)
             assert(view(env)[3].value == "revised B")
+            on_event(view(env)[3].on_submit)
+            pending_height = view(env)[4][1].height
         "#).exec().unwrap();
+        let retry = intents.try_recv().unwrap().data;
+        lua.globals()
+            .set("op", retry["op"].as_str().unwrap())
+            .unwrap();
+        lua.load(
+            r#"
+            local b = publish({op=op, source="b", error="Review", unknown="expired"})
+            assert(b[4][1].height == pending_height + 24)
+        "#,
+        )
+        .exec()
+        .unwrap();
         assert!(intents.try_recv().is_err());
     }
 }

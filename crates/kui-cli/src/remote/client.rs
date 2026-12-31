@@ -179,7 +179,8 @@ pub fn connect(args: &[String]) -> Result<i32, String> {
         feedback: 0,
         last_click: None,
         last_scroll: None,
-        cursor: (0., 0.),
+        cursor: None,
+        focused: false,
         mods: KeyMods::NONE,
         fail: None,
         bytes: 0,
@@ -211,7 +212,8 @@ struct Client {
     feedback: u64,
     last_click: Option<(Instant, (f32, f32), u8)>,
     last_scroll: Option<Instant>,
-    cursor: (f32, f32),
+    cursor: Option<(f32, f32)>,
+    focused: bool,
     mods: KeyMods,
     fail: Option<String>,
     bytes: usize,
@@ -260,11 +262,20 @@ impl Client {
         self.ready = false;
         self.last_click = None;
         self.last_scroll = None;
-        self.mods = KeyMods::NONE;
         self.stamp = 0;
         self.feedback = 0;
         self.retry = Some(Instant::now() + delay);
         self.status();
+    }
+
+    // The window can lose focus or the pointer while the link is down
+    // or awaiting the first frame at a new size.
+    fn sync_focus(&mut self) {
+        self.send(Input::Focus(self.focused));
+        if self.focused {
+            self.send(Input::Modifiers(self.mods.bits()));
+            self.send(self.cursor.map_or(Input::Leave, |(x, y)| Input::Move(x, y)));
+        }
     }
 
     fn send(&mut self, input: Input) {
@@ -375,7 +386,7 @@ impl Client {
                     if let Some(delay) = self.options.disconnect_after.take() {
                         self.cut = Some(Instant::now() + delay)
                     }
-                    self.send(Input::Move(self.cursor.0, self.cursor.1));
+                    self.sync_focus();
                 }
                 self.status();
             }
@@ -480,6 +491,7 @@ impl ApplicationHandler<Event> for Client {
                 return;
             }
         }
+        self.focused = window.has_focus();
         self.window = Some(window);
     }
 
@@ -567,13 +579,26 @@ impl ApplicationHandler<Event> for Client {
                 self.ready = false;
                 self.send(Input::Resize(view));
             }
-            WindowEvent::Focused(f) => self.send(Input::Focus(f)),
+            WindowEvent::Focused(f) => {
+                self.focused = f;
+                if !f {
+                    self.last_click = None;
+                    self.last_scroll = None;
+                    self.mods = KeyMods::NONE;
+                }
+                self.sync_focus();
+            }
             WindowEvent::CursorMoved { position, .. } => {
                 let (x, y) = (position.x as f32 / scale, position.y as f32 / scale);
-                self.cursor = (x, y);
-                self.send(Input::Move(x, y));
+                self.cursor = Some((x, y));
+                if self.focused {
+                    self.send(Input::Move(x, y));
+                }
             }
-            WindowEvent::CursorLeft { .. } => self.send(Input::Leave),
+            WindowEvent::CursorLeft { .. } => {
+                self.cursor = None;
+                self.send(Input::Leave);
+            }
             WindowEvent::MouseInput { state, button, .. } => {
                 let button = match button {
                     MouseButton::Left => 0,
@@ -582,10 +607,12 @@ impl ApplicationHandler<Event> for Client {
                     _ => return,
                 };
                 let down = state == ElementState::Pressed;
+                if down && (!self.focused || self.cursor.is_none() || !self.ready) {
+                    return;
+                }
                 let now = Instant::now();
-                let (x, y) = self.cursor;
-                let clicks = match self.last_click {
-                    Some((at, (a, b), n))
+                let clicks = match (self.last_click, self.cursor) {
+                    (Some((at, (a, b), n)), Some((x, y)))
                         if now - at < Duration::from_millis(400)
                             && (x - a).abs() < 4.
                             && (y - b).abs() < 4. =>
@@ -595,7 +622,7 @@ impl ApplicationHandler<Event> for Client {
                     _ => 1,
                 };
                 if down {
-                    self.last_click = Some((now, self.cursor, clicks))
+                    self.last_click = self.cursor.map(|point| (now, point, clicks));
                 }
                 self.send(Input::Button {
                     layout: self.presented_layout,

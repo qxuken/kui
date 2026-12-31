@@ -3446,6 +3446,8 @@ impl Interaction {
         }
         self.pressed = None;
         self.pressed_group = None;
+        self.clicked_on_press = false;
+        self.press_via = None;
         n
     }
 

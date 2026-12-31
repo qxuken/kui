@@ -153,9 +153,15 @@ local function receive(p, reply)
         end
       end
       if v.follow or (v.target and not v.previous) then v.target = v.count end
-    elseif r.error then
-      v.hint = r.error
-      if head.base then v.errors[tostring(head.id)] = { message = r.error, value = head.value } end
+    else
+      -- Removal can change predicted fields or reveal review controls even
+      -- when an expired receipt supplies no replacement row.
+      local item = get(v, head.id)
+      if item then v.measured[item] = nil end
+      if r.error then
+        v.hint = r.error
+        if head.base then v.errors[tostring(head.id)] = { message = r.error, value = head.value } end
+      end
     end
     checkpoint()
   end

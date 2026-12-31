@@ -117,6 +117,12 @@ Jump to a message by ID, press F4, send two messages and react to a third.
 The installed collection component queues the operations and retries them
 when the same server reconnects. The sample README covers the optional
 `--outbox-dir DIR` setting for recovering after a viewer restart.
+Use a separate directory per service and one viewer per identity. With
+`--client NAME`, the viewer keeps the outbox and witness together under
+`DIR/client.<hex bytes of NAME>`, so `Alice` and `alice` stay separate.
+If the viewer detects a legacy name directory, stop the viewers and verify
+its owner before moving that directory to the empty destination shown for
+the correct name. Preserve ambiguous or mixed data separately for review.
 
 Run `python3 scripts/compare-remote.py --checklist` to try the same
 [collection operations](../kui-document/README.md#collection-experiment)

@@ -208,7 +208,7 @@ def main():
             ready(a, source)
         upstream=[a] if a else []
         transform_hosts={}
-        def maps(path,index):
+        def maps(path,index,route):
             specs=[(i,module,fresh_id()) for i,(pos,module) in enumerate(args.transform,1) if pos==index]
             for app,i,params in map_hosts(prepare,folder,specs,args.runtime):
                 out=spool(f"map{i}")
@@ -219,16 +219,16 @@ def main():
                 envelope=json.loads(out.read_text())
                 if not envelope.get("cut"):
                     parser.error(f"{app.name} refused its initial input")
-                path=out
-            return path
-        source=maps(source,0)
+                path,route=out,f"map{i}"
+            return path,route
+        source,source_route=maps(source,0,"source")
         if args.input == "selection":
             chart = prepare(folder,"Chart",HERE/"chart.lua",{"brush": HERE/"brush.lua"})
             b = start(chart,"730x720",[source,selection,saved,uid,"workspace" if args.workspace else "session"])
             ready(b, selection)
             windows.append(b)
         path = {"selection":selection,"source":source,"saved":saved}[args.input]
-        route = args.input
+        route = source_route if args.input=="source" else args.input
         if args.input=="saved":
             try:
                 with saved.open('rb') as archive:
@@ -262,8 +262,7 @@ def main():
             panel = start(host,"620x746",[path,route,out,uid+"."+name,name,args.input,f"Stage {i}",audience])
             windows.append(panel)
             ready(panel, out)
-            path=maps(out,i)
-            route=f"map{next_maps[-1]}" if next_maps else name
+            path,route=maps(out,i,name)
         for i, module in enumerate(destinations):
             host = prepare(folder,"Destination"+(str(i) if i else ""),HERE/"host.lua",{"consumer":module})
             windows.append(start(host,"620x700",[path,route,"","","",args.input,f"Reader {i+1}"]))
