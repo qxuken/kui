@@ -1,4 +1,4 @@
-//! Private loopback read experiment. A TLS connection is one binding. No
+//! Private loopback read experiment. Each binding has a data connection and an optional independent revocation connection. No
 //! connection pool, resumable sessions, executable payloads or writes.
 use super::{
     invalid,
@@ -64,12 +64,14 @@ struct Grant {
 #[derive(Serialize, Deserialize, Clone)]
 struct Credit {
     ticket: u64,
+    control: bool,
     open: Option<Grant>,
 }
 #[derive(Serialize, Deserialize, Clone)]
 enum Reply<T = ByteBuf> {
     Replace(u64, u64, T),
     Confirm(u64, u64),
+    StillOpen(u64),
     Denied,
     Incompatible,
     Withdrawn,
@@ -138,6 +140,7 @@ impl Hub {
         configure(&socket)?;
         let mut tls = StreamOwned::new(ServerConnection::new(config).map_err(invalid)?, socket);
         let mut binding = None;
+        let mut control = false;
         let mut sent = 0;
         for ticket in 1u64.. {
             let (credit, _) = read::<Credit>(&mut tls, 2048)?;
@@ -146,6 +149,9 @@ impl Hub {
             }
             if ticket == 1 {
                 binding = credit.open;
+                control = credit.control;
+            } else if control != credit.control {
+                return Err(invalid("lane changed"));
             }
             let grant = binding.as_ref().unwrap();
             let state = self.state.lock().unwrap();
@@ -153,7 +159,7 @@ impl Hub {
                 .changed
                 .wait_timeout_while(state, Duration::from_millis(900), |s| {
                     !s.stopped
-                        && sent == s.ordinal
+                        && (control || sent == s.ordinal)
                         && s.latest.is_some()
                         && now() < s.fresh_until
                         && s.grants.iter().any(|g| {
@@ -179,6 +185,12 @@ impl Hub {
                 drop(state);
                 tls.write_all(&pack(&end)?)?;
                 return tls.flush();
+            }
+            if control {
+                drop(state);
+                tls.write_all(&pack(&Reply::<ByteBuf>::StillOpen(ticket))?)?;
+                tls.flush()?;
+                continue;
             }
             let cut = state.latest.clone().unwrap();
             let ordinal = state.ordinal;
@@ -245,7 +257,7 @@ fn listen(grants: Vec<Grant>) -> io::Result<(Publisher, Vec<u8>)> {
                 break;
             }
             let Ok(socket) = incoming else { break };
-            if server.active.load(Ordering::Relaxed) >= 16 {
+            if server.active.load(Ordering::Relaxed) >= 32 {
                 continue;
             }
             let h = server.clone();
@@ -335,7 +347,7 @@ fn failure(e: io::Error) -> &'static str {
 }
 struct Inbox {
     slot: Mutex<Option<Delivery>>,
-    socket: Mutex<Option<TcpStream>>,
+    sockets: Mutex<[Option<TcpStream>; 2]>,
     closed: AtomicBool,
     ops: Ops,
     generation: i64,
@@ -351,7 +363,9 @@ struct Delivery {
 impl Inbox {
     fn put(&self, d: Delivery) {
         let mut slot = self.slot.lock().unwrap();
-        if !self.closed.load(Ordering::Acquire) {
+        // A terminal response outranks any outstanding data. Once observed
+        // by either thread, no late value can make this binding live again.
+        if !self.closed.load(Ordering::Acquire) && !slot.as_ref().is_some_and(|v| v.ticket == 0) {
             *slot = Some(d);
             drop(slot);
             self.ops.send(Inbound::Dispatch(Value::map([
@@ -374,8 +388,9 @@ impl Inbox {
         &self,
         options: Options,
         cert: Vec<u8>,
-        ack: mpsc::Receiver<u64>,
+        ack: Option<mpsc::Receiver<u64>>,
     ) -> io::Result<&'static str> {
+        let control = ack.is_none();
         let mut roots = RootCertStore::empty();
         roots.add(cert.into()).map_err(invalid)?;
         let config = ClientConfig::builder_with_provider(provider())
@@ -387,11 +402,11 @@ impl Inbox {
         let socket = TcpStream::connect_timeout(&addr, TIMEOUT)?;
         configure(&socket)?;
         {
-            let mut slot = self.socket.lock().unwrap();
+            let mut slot = self.sockets.lock().unwrap();
             if self.closed.load(Ordering::Acquire) {
                 return Ok("closed");
             }
-            *slot = Some(socket.try_clone()?);
+            slot[usize::from(control)] = Some(socket.try_clone()?);
         }
         let client = ClientConnection::new(Arc::new(config), "localhost".try_into().unwrap())
             .map_err(invalid)?;
@@ -414,6 +429,7 @@ impl Inbox {
             };
             let buf = pack(&Credit {
                 ticket,
+                control,
                 open: (ticket == 1).then(|| options.grant.clone()),
             })?;
             self.delay(&mut up, buf.len(), profile)?;
@@ -422,7 +438,7 @@ impl Inbox {
             }
             tls.write_all(&buf)?;
             tls.flush()?;
-            let (reply, size) = read::<Reply>(&mut tls, MAX)?;
+            let (reply, size) = read::<Reply>(&mut tls, if control { 256 } else { MAX })?;
             self.delay(&mut down, size, profile)?;
             if now() >= deadline {
                 return Ok("expired");
@@ -431,6 +447,13 @@ impl Inbox {
                 Reply::Denied => return Ok("denied"),
                 Reply::Incompatible => return Ok("incompatible"),
                 Reply::Withdrawn => return Ok("withdrawn"),
+                Reply::StillOpen(t) if control && t == ticket => {
+                    // Extends only the control thread's own exchange timeout.
+                    // Never touches the data lease or the reader's UI.
+                    deadline = expires;
+                    continue;
+                }
+                _ if control => return Ok("invalid"),
                 Reply::Confirm(t, n) if t == ticket && n == seen && seen > 0 => ("confirm", None),
                 Reply::Replace(t, n, c)
                     if t == ticket && n > seen && !c.is_empty() && c.len() <= MAX_VALUE =>
@@ -449,6 +472,8 @@ impl Inbox {
                 cut,
             });
             if ack
+                .as_ref()
+                .unwrap()
                 .recv_timeout(Duration::from_millis(deadline.saturating_sub(now())))
                 .ok()
                 != Some(ticket)
@@ -461,24 +486,34 @@ impl Inbox {
         Ok("closed")
     }
 }
-#[derive(Deserialize)]
+#[derive(Deserialize, Clone)]
 struct Options {
+    control: bool,
     addr: String,
     grant: Grant,
     link: u8,
     generation: i64,
     started: u64,
 }
-struct Watch(Arc<Inbox>, mpsc::SyncSender<u64>, thread::Thread);
+struct Watch(Arc<Inbox>, mpsc::SyncSender<u64>, Vec<thread::Thread>);
 impl Watch {
     fn close(&self) {
         self.0.closed.store(true, Ordering::Release);
-        if let Some(sock) = self.0.socket.lock().unwrap().take() {
+        for sock in self
+            .0
+            .sockets
+            .lock()
+            .unwrap()
+            .iter_mut()
+            .filter_map(Option::take)
+        {
             let _ = sock.shutdown(Shutdown::Both);
         }
         self.0.slot.lock().unwrap().take();
         let _ = self.1.try_send(0);
-        self.2.unpark();
+        for worker in &self.2 {
+            worker.unpark();
+        }
     }
 }
 impl Drop for Watch {
@@ -488,6 +523,16 @@ impl Drop for Watch {
 }
 impl UserData for Watch {
     fn add_methods<M: UserDataMethods<Self>>(m: &mut M) {
+        m.add_method("terminal", |_, this, ()| {
+            Ok(this
+                .0
+                .slot
+                .lock()
+                .unwrap()
+                .as_ref()
+                .filter(|v| v.ticket == 0)
+                .map(|v| v.status))
+        });
         m.add_method("take", |lua, this, ()| {
             let Some(d) = this.0.slot.lock().unwrap().take() else {
                 return Ok(None);
@@ -555,26 +600,37 @@ pub fn install(lua: &Lua, kui: &Table) -> mlua::Result<()> {
             let options: Options = lua.from_value(value)?;
             let inbox = Arc::new(Inbox {
                 slot: Mutex::default(),
-                socket: Mutex::default(),
+                sockets: Mutex::default(),
                 closed: AtomicBool::new(false),
                 ops: crate::modules::shared(lua).ops.clone(),
                 generation: options.generation,
             });
-            let worker = inbox.clone();
             let (tx, rx) = mpsc::sync_channel(1);
             let der = cert.as_bytes().to_vec();
-            let handle = thread::Builder::new().spawn(move || {
-                let status = worker.run(options, der, rx).unwrap_or_else(failure);
-                worker.put(Delivery {
-                    status,
-                    ticket: 0,
-                    ordinal: 0,
-                    expires: 0,
-                    size: 0,
-                    cut: None,
-                });
-            })?;
-            Ok(Watch(inbox, tx, handle.thread().clone()))
+            let mut handle = Watch(inbox, tx, vec![]);
+            let lanes = if options.control {
+                vec![Some(rx), None]
+            } else {
+                vec![Some(rx)]
+            };
+            for rx in lanes {
+                let worker = handle.0.clone();
+                let options = options.clone();
+                let der = der.clone();
+                let thread = thread::Builder::new().spawn(move || {
+                    let status = worker.run(options, der, rx).unwrap_or_else(failure);
+                    worker.put(Delivery {
+                        status,
+                        ticket: 0,
+                        ordinal: 0,
+                        expires: 0,
+                        size: 0,
+                        cut: None,
+                    });
+                })?;
+                handle.2.push(thread.thread().clone());
+            }
+            Ok(handle)
         })?,
     )?;
     kui.set("__watch", api)
@@ -611,13 +667,13 @@ mod tests {
     fn no_payload_after_close() {
         let inbox = Arc::new(Inbox {
             slot: Mutex::default(),
-            socket: Mutex::default(),
+            sockets: Mutex::default(),
             closed: AtomicBool::new(false),
             ops: Ops::default(),
             generation: 2,
         });
         let (tx, _rx) = mpsc::sync_channel(1);
-        let w = Watch(inbox.clone(), tx, thread::current());
+        let w = Watch(inbox.clone(), tx, vec![thread::current()]);
         w.close();
         inbox.put(Delivery {
             status: "late",

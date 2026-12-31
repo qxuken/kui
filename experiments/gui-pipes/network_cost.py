@@ -13,9 +13,10 @@ def sample(procs):
     return list(zip(*(resources(p.pid) for p in procs)))
 
 
-def measure(link, readers, interval, span, recipe):
+def measure(link, readers, interval, span, recipe, control=True):
     args = launch_options().parse_args(["--allow", "--link", link, "--readers", str(readers),
                                        "--interval", str(interval), "--recipe", recipe])
+    args.single_lane=not control
     with graph(args, test=True) as (folder, ps):
         paths = [folder/f"Reader{i+1}"/"times" for i in range(readers)]
         for p, path in zip(ps[1:], paths):
@@ -72,7 +73,7 @@ def measure(link, readers, interval, span, recipe):
         cpu = [1000*(v-u) for u,v in zip(a[0],b[0])]
         def pct(data, p=95):
             return round(sorted(data)[ceil(len(data)*p/100)-1],3)
-        return dict(link=link, recipe=recipe, readers=readers, interval=interval,
+        return dict(link=link, control=control, recipe=recipe, readers=readers, interval=interval,
                     seconds=round((end-begin)/1000,3), drift_ms=round(drift,3),
                     sent=len(sent), delivered=counts, expected=len(sent)*readers,
                     age_p95_by_reader_ms=freshness, worst_age_p95_ms=max(freshness),

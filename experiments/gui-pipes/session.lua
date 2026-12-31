@@ -23,13 +23,20 @@ function W.new(net,opt,accept)
     if t>=scope["until"] then return retire("ended") end
     m.ordinal,m.ticket,m.skipped=0,0,0
     m.deadline=math.min(scope["until"],t+5000)
-    local ok,socket=pcall(net.open,{addr=opt.addr,grant=opt.grant,generation=m.generation,started=t,link=m.link},opt.der)
+    local ok,socket=pcall(net.open,{addr=opt.addr,grant=opt.grant,generation=m.generation,started=t,link=m.link,control=opt.control~=false},opt.der)
     if ok then m.socket=socket else retire("invalid") end
   end
   function m.check()
     local t=net.now()
     if t>=scope["until"] and m.status~="ended" then retire("ended")
     elseif m.deadline and t>=m.deadline then retire("expired",750) end
+    if m.socket and m.socket.terminal then
+      local status=m.socket:terminal()
+      if status then
+        local retry=status=="lost" or status=="expired"
+        retire(status,retry and 750 or nil)
+      end
+    end
     return m.data
   end
   local function deliver()
@@ -52,6 +59,7 @@ function W.new(net,opt,accept)
     m.last,m.ticket,m.ordinal,m.deadline=net.now(),r.ticket,r.ordinal,r.expires
     if r.ticket>=3 then m.failures=0 end
     m.status="live"
+    if not m.check() then return end
     if not m.socket:ack(r.ticket) then return retire("lost",750) end
     return r
   end

@@ -35,6 +35,7 @@ def launch_options():
     p.add_argument("--link", choices=["local", "home", "poor"], default="poor")
     p.add_argument("--interval", type=int, default=1000, help="Publication interval in ms (10–1000)")
     p.add_argument("--revoke-after", type=int, help="Revoke reader 1 after N seconds")
+    p.add_argument("--single-lane", action="store_true", help="Comparison mode without the independent revocation lane")
     p.add_argument("--mismatch", action="store_true", help="Require a different byte interpretation")
     p.add_argument("--allow", action="store_true", help="Approve this session on the command line")
     p.add_argument("--shot", type=Path, help="Capture the first window and exit")
@@ -78,6 +79,13 @@ def graph(args, *, test=None, provider=None, panel=None):
         def start(role, entry, modules, options, hidden):
             modules.update(session=HERE/"session.lua", occurrence_wire=HERE/"occurrence_wire.lua")
             app = stage(folder, role, HERE/entry, modules, delivery="poll")
+            if test=="hold" and role.startswith("Reader"):
+                # Fault injection in the temporary copy only. Keep Lua awake,
+                # but never grant a second data credit.
+                session=app/"session.lua"
+                code=session.read_text()
+                assert code.count("m.socket:ack(r.ticket)")==1
+                session.write_text(code.replace("m.socket:ack(r.ticket)", "true"))
             (app/".kui-network-watch").touch()
             (app/"options").write_text(json.dumps({k:v for k,v in dict(options, test=test).items() if v is not None}))
             cmd = [args.kui.resolve(), "run", app, "--no-rename", "--size", args.size]
@@ -104,7 +112,7 @@ def graph(args, *, test=None, provider=None, panel=None):
                 start(f"Reader{i+1}", "net_reader.lua",
                       dict(consumer=panel or HERE/module, inspector=HERE/"inspect.lua",
                            watch=HERE/"watch.lua"),
-                      dict(grant=grant, title=title, detail=detail, addr=endpoint["addr"],
+                      dict(grant=grant, control=not args.single_lane, title=title, detail=detail, addr=endpoint["addr"],
                            stamp=stamp, source="Herbarium" if args.recipe!="samples" else "Sample lab",
                            capture=str(args.shot.resolve()) if args.shot else None,
                            link=["local","home","poor"].index(args.link), allow=args.allow,
