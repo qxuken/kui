@@ -4,7 +4,7 @@
 
 ## Try it
 
-Run `python3 scripts/preferences.py` at the repository root. It builds a release viewer and opens three independent copies. Each saves to its own TOML file under `target/preferences-demo`. Use `--state PATH` for a new workspace or `--only server`, `--only local` or `--only embedded` to run just one.
+Run `python3 scripts/preferences.py` at the repository root. It builds a release viewer and opens three independent copies. Each saves to its own TOML file under `${CARGO_TARGET_DIR:-target}/preferences-demo`. Use `--state PATH` for a new workspace or `--only server`, `--only local` or `--only embedded` to run just one.
 
 | Window | App logic | What to try |
 | --- | --- | --- |

@@ -573,6 +573,7 @@ end
 function M.select(c, p)
    local options = (p.options or {})
    local st = ctx.state(c, function() return { open = false } end)
+   if p.disabled == true then st.open = false; st.hand = nil end
    if st.hand then
       if st.hand == "prev" then c.env.focus_prev() else c.env.focus_next() end
       st.hand = nil
@@ -581,6 +582,8 @@ function M.select(c, p)
    local before, after = neighbours(options, p.value)
    local field = pressable(c, "default", {
       label = (str(p.label) or "choice") .. ": " .. (current or "none"),
+      disabled = p.disabled == true,
+      opacity = p.disabled == true and "$disabledOpacity" or nil,
       expanded = st.open and "expanded" or "collapsed",
       pad = { x = 8 },
       gap = 6,
@@ -916,8 +919,8 @@ function M.radio_group(c, p)
          role = "radio",
          label = o.label,
          checked = here,
-         disabled = o.disabled == true,
-         opacity = o.disabled == true and "$disabledOpacity" or nil,
+         disabled = p.disabled == true or o.disabled == true,
+         opacity = (p.disabled == true or o.disabled == true) and "$disabledOpacity" or nil,
          height = "$kitRow",
          gap = 8,
          cross_align = "center",
@@ -959,7 +962,8 @@ function M.segmented(c, p)
          role = "radio",
          label = o.label,
          checked = here,
-         disabled = o.disabled == true,
+         disabled = p.disabled == true or o.disabled == true,
+         opacity = p.disabled == true and "$disabledOpacity" or nil,
          height = "grow",
          min_width = "fit",
          pad = { x = 10 },
@@ -1013,6 +1017,8 @@ function M.slider(c, p)
       key = "track",
       hover_group = group,
       role = "slider",
+      disabled = p.disabled == true,
+      opacity = p.disabled == true and "$disabledOpacity" or nil,
       label = str(p.label),
       value_now = v,
       value_text = str(p.value_label),

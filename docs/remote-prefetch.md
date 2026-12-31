@@ -36,7 +36,7 @@ python3 -B scripts/compare-remote.py --shop --basic --shared wal --confirm-publi
   receipt** fault kills the host before publication starts.
 
 The shop and chat default to scratch data. Use `--ledger PATH` for stable
-files. Folio uses `--state DIR` or `target/folio-shared-ENGINE`. Use
+files. Folio uses `--state DIR` or `${CARGO_TARGET_DIR:-target}/folio-shared-ENGINE`. Use
 `--shared wal` for SQLite WAL. The weekend-db adapter uses the checkout at
 `$WEEKEND_DB` or `~/projects/weekend-db` and the local Cargo cache.
 

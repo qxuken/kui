@@ -12,7 +12,7 @@ From the repository root, use a Rust toolchain with the wasm32-unknown-unknown t
 python3 scripts/folio.py --abi 2
 ```
 
-Alice runs a standalone Lua worker. Bob runs a Rust Wasm worker inside the Fieldwork page. Both load the same [control tree](../examples/lua/folio/client/controls.json). Use `--runtime swap` to exchange them, `--runtime lua` or `--runtime wasm` to run matching workers, and `--only standalone` to run without a document server. Local storage defaults to `target/folio-workers`, separate from the [previous in-process demo](remote-folio.md). Each user and pack digest has a separate draft. Switching runtimes or modifying a pack changes that digest. Use a fresh `--state PATH` for a new shared workspace.
+Alice runs a standalone Lua worker. Bob runs a Rust Wasm worker inside the Fieldwork page. Both load the same [control tree](../examples/lua/folio/client/controls.json). Use `--runtime swap` to exchange them, `--runtime lua` or `--runtime wasm` to run matching workers, and `--only standalone` to run without a document server. Local storage defaults to `${CARGO_TARGET_DIR:-target}/folio-workers`, separate from the [previous in-process demo](remote-folio.md). Each user and pack digest has a separate draft. Switching runtimes or modifying a pack changes that digest. Use a fresh `--state PATH` for a new shared workspace.
 
 1. Choose **Allow sync** in both windows. The speed button cycles the viewer's simulated link profiles. The initial profile is 350 ± 35 ms one way at 256 kbps.
 2. Click **Worker** to delay every worker request by 120 ms. Type a paragraph. Text stays local while computed fields catch up. Click **Delay 120 ms** to restore normal speed.

@@ -45,7 +45,7 @@ python3 -B scripts/folio.py --shared weekend --fault restore-pair
   Run again without the fault flag to return to the original service.
 
 Chat and shop use scratch data unless given `--ledger PATH`. Folio uses
-`target/folio-shared-ENGINE` or `--state DIR`. Use fresh paths for new
+`${CARGO_TARGET_DIR:-target}/folio-shared-ENGINE` or `--state DIR`. Use fresh paths for new
 authorities. Changing engines selects separate local files without migration.
 All servers, client simulation and the mailbox run on one computer. Restores
 operate on copies. Keep the mailbox out of the service's restore set.

@@ -21,12 +21,12 @@ CLI = TARGET / "release/kui"
 SRC = ROOT / "examples/lua/folio"
 
 
-def package(runtime, abi=2, incremental=False, resume=False):
+def package(runtime, abi=2, incremental=False, resume=False, *, directory=TARGET):
     assert not resume or incremental
     client = SRC / "client"
-    output = TARGET / (f"folio-{runtime}.kui" if abi == 2 else f"folio-{runtime}-document.kui")
+    output = directory / (f"folio-{runtime}.kui" if abi == 2 else f"folio-{runtime}-document.kui")
     if incremental:
-        output = TARGET / (f"folio-{runtime}-resume.kui" if resume else f"folio-{runtime}-sync.kui")
+        output = directory / (f"folio-{runtime}-resume.kui" if resume else f"folio-{runtime}-sync.kui")
     manifest = json.loads((client / "surface.json").read_text())
     manifest["runtime"] = runtime + ("-reducer" if abi == 3 else "-components")
     manifest["abi"]["major"] = abi
@@ -524,7 +524,7 @@ async def launch(args, folder):
                 if runtime in ("mixed", "swap"):
                     runtime = "lua" if (user == "Alice") == (runtime == "mixed") else "wasm"
                 if runtime not in packs:
-                    packs[runtime] = package(runtime, args.abi, incremental, resume)
+                    packs[runtime] = package(runtime, args.abi, incremental, resume, directory=folder)
                 pack = packs[runtime]
                 print(user, placement, runtime, pack, flush=True)
                 env = {**os.environ, **shared, "KUI_DOCUMENT_CODEC": args.codec, "KUI_DEMO_CA": str(root), "KUI_WINDOW_AT": pos, "KUI_DEMO_USER": user,

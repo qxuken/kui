@@ -39,7 +39,7 @@ python3 scripts/folio.py --fault restore-pair
 The link starts at 350 ± 35 ms each way and 256 kbps. Chat and shop use
 Ctrl+3 for profiles, Ctrl+4 for cuts and Ctrl+6 to lose a receipt. Use
 `--ledger PATH` to retain the server and per-client files across launcher
-runs. Folio uses `target/folio-witness` by default.
+runs. Folio uses `${CARGO_TARGET_DIR:-target}/folio-witness` by default.
 
 ## Evidence and decisions
 
