@@ -9,6 +9,7 @@ The useful separation is between a **logical transformation** and a **process bo
 From the repository root on macOS, build the release binary and run
 
 ```sh
+export CARGO_TARGET_DIR="$PWD/target"
 cargo build --release -p kui-cli
 python3 -B experiments/gui-pipes/run.py --runtime shared \
   --producer experiments/gui-pipes/new-source/source.lua \

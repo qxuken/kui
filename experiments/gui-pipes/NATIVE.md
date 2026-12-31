@@ -7,6 +7,7 @@
 From the repository root on macOS, build the release runner for `prototype/native-pipes` and launch the grouped capture demo.
 
 ```sh
+export CARGO_TARGET_DIR="$PWD/target"
 cargo build --release -p kui-cli
 python3 -B experiments/gui-pipes/run.py \
   --producer experiments/gui-pipes/new-source/source.lua \

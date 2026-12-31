@@ -130,6 +130,10 @@ def main():
     if transport and "--client" in flags:
         raise SystemExit("Shop transport simulation requires the default viewer. Remove --client to use the leased connection.")
     cold = cold or loss
+    if cold and (basic or "--resource-cache" in flags):
+        raise SystemExit("--cold and --drop-font require shop resources and a fresh cache. Remove --basic and --resource-cache.")
+    if loss and "--resource-lock" in flags:
+        raise SystemExit("--drop-font requires the bundled shop resource lock.")
     ledger = None
     if sample in ("--shop", "--chat") and "--ledger" in flags:
         i = flags.index("--ledger")

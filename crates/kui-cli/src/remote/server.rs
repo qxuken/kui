@@ -169,13 +169,7 @@ impl Peer {
                         Input::Commit(_) => self.preedit_open = false,
                         _ => {}
                     }
-                    let core = runner.core_mut();
-                    dispatch(
-                        &input,
-                        core.platform(),
-                        core.edit.focused().is_some(),
-                        event,
-                    )?;
+                    dispatch(&input, runner.core_mut().platform(), event)?;
                 }
             }
         }
@@ -221,10 +215,11 @@ fn decode_key(name: &str, physical: &str, location: &str, mods: u32) -> io::Resu
     Ok(KeyPress::from_layout(code, at, KeyMods::from_bits(mods)).with_location(location))
 }
 
-fn edit_event(key: &KeyPress, platform: kui_core::Platform, editing: bool) -> Option<InputEvent> {
+// Focus is resolved when the core processes these events. A click queued
+// earlier in the same transport batch can still change the target.
+fn edit_event(key: &KeyPress, platform: kui_core::Platform) -> Option<InputEvent> {
     use kui_core::EditKey;
-    if editing
-        && key.mods.primary_on(platform)
+    if key.mods.primary_on(platform)
         && !key.mods.alt
         && let KeyCode::Char(c) = key.code
     {
@@ -239,12 +234,7 @@ fn edit_event(key: &KeyPress, platform: kui_core::Platform, editing: bool) -> Op
     key.edit_event_on(platform)
 }
 
-fn dispatch(
-    input: &HeadlessInput,
-    platform: kui_core::Platform,
-    editing: bool,
-    event: Input,
-) -> io::Result<()> {
+fn dispatch(input: &HeadlessInput, platform: kui_core::Platform, event: Input) -> io::Result<()> {
     let ev = match event {
         Input::Move(x, y) if x.is_finite() && y.is_finite() => {
             InputEvent::CursorMoved(Vec2::new(x, y))
@@ -295,7 +285,7 @@ fn dispatch(
                 key = key.with_text(text)
             }
             if down {
-                let edit = edit_event(&key, platform, editing);
+                let edit = edit_event(&key, platform);
                 input.send(InputEvent::KeyDown(key));
                 if let Some(ev) = edit {
                     input.send(ev)
@@ -399,7 +389,7 @@ mod tests {
     use kui_native::{Color, NodeSpec, Ui, UiEvent};
 
     #[test]
-    fn primary_editor_chords_leave_raw_key_sinks_alone() {
+    fn primary_editor_chords_follow_the_preceding_click() {
         use kui_core::{EditKey, Platform};
         let platform = Platform::current();
         let mac = platform == Platform::MacOs;
@@ -419,9 +409,32 @@ mod tests {
                 },
             );
             assert!(
-                matches!(edit_event(&key,platform,true),Some(InputEvent::Key(k,_)) if k == expected)
+                matches!(edit_event(&key,platform),Some(InputEvent::Key(k,_)) if k == expected)
             );
-            assert!(edit_event(&key, platform, false).is_none());
+            if expected == EditKey::SelectAll {
+                let mut core = kui_core::Core::new();
+                let mut ui = core.frame(kui_core::Size::new(300., 100.), 1.);
+                ui.configure_root(NodeSpec::column().fill());
+                let field = ui.text_edit_value(
+                    "field",
+                    "sync",
+                    &Default::default(),
+                    NodeSpec::column().size(250., 40.),
+                );
+                ui.finish();
+                let chord = edit_event(&key, platform).unwrap();
+                for event in [
+                    InputEvent::CursorMoved(Vec2::new(10., 10.)),
+                    InputEvent::mouse_down(1),
+                    InputEvent::mouse_up(),
+                    InputEvent::KeyDown(key),
+                    chord,
+                    InputEvent::Text("proxy".into()),
+                ] {
+                    core.handle_input(event);
+                }
+                assert_eq!(core.edit_text(field).as_deref(), Some("proxy"));
+            }
         }
     }
 

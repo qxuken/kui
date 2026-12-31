@@ -141,6 +141,7 @@ uncertain retry.
 
 ```sh
 cargo test --locked -p kui-cli --features surface-wasm --test document client_witness -- --nocapture
+export CARGO_TARGET_DIR="$PWD/target"
 cargo build --locked --release -p kui-cli --features surface-wasm
 uv run scripts/bench-folio-sync.py --resume --window-faults
 uv run scripts/bench-folio-sync.py --resume --drop-ack

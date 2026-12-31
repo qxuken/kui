@@ -78,6 +78,7 @@ python3 scripts/compare-remote.py --shop --split --drop-font --wasm --stats
 Choose Play Solar Shift, Start game, then click the flight area. Ctrl+4 cuts the connection, Ctrl+7 restarts the shop, and Ctrl+8 toggles simulated UDP loss. The interactive shop adds the normal viewer profile to the private IP link. Replace `--split` with `--single-stream` for shared delivery, add `--tcp` to force TCP, or use `--polled` to compare input scheduling. Omit `--wasm` for the original Lua game. The loss switch forces a fresh resource cache.
 
 ```sh
+export CARGO_TARGET_DIR="$PWD/target"
 cargo build --locked --release -p kui-cli --features surface-wasm
 python3 scripts/pack-flight.py
 target/release/kui surface target/wasm-demo/solar-shift-wasm.kui

@@ -111,6 +111,7 @@ after rollback in 709 ms. These timings exclude restart and rendering.
 
 ```sh
 cargo test --locked -p kui-cli --features surface-wasm --test document durable_ -- --nocapture
+export CARGO_TARGET_DIR="$PWD/target"
 cargo build --locked --release -p kui-cli --features surface-wasm
 uv run scripts/bench-folio-sync.py --resume --drop-ack
 uv run scripts/bench-folio-sync.py --resume --window-faults

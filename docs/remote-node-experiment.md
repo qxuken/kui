@@ -18,6 +18,7 @@ The [experiment](../examples/node/tools/document-bench.mjs) starts a release Lua
 Run from the repository root with the release addon and CLI. Each process runs the whole experiment and cleans up its test server.
 
 ```sh
+export CARGO_TARGET_DIR="$PWD/target"
 cargo build --release --locked -p kui-cli -p kui-node
 node examples/node/tools/document-bench.mjs
 ```

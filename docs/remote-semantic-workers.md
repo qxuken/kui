@@ -46,6 +46,7 @@ For an initial public deployment I would try TLS on 443 with a dedicated, negoti
 ## Measurements on the editor
 
 ```sh
+export CARGO_TARGET_DIR="$PWD/target"
 cargo build --locked --release -p kui-cli --features surface-wasm
 python3 scripts/probe-folio.py
 uv run scripts/bench-folio.py 3

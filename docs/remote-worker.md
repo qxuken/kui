@@ -63,6 +63,7 @@ directory mappings and the inline comparison run inside the viewer.
 ## Measuring input and rendering
 
 ```sh
+export CARGO_TARGET_DIR="$PWD/target"
 cargo build --locked --release -p kui-cli
 target/release/kui pack examples/lua/apps/solar-shift --format kui --out target/worker-demo
 target/release/kui __surface-bench target/worker-demo/solar-shift-0.1.0.kui

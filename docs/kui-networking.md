@@ -47,6 +47,7 @@ The arrows have different consequences. A live read can replace old rows. A copy
 From the repository root on macOS, try the [independent modules](../experiments/gui-pipes/DERIVED.md#try-it) with a release runner. These trusted Lua modules run with your local account access.
 
 ```sh
+export CARGO_TARGET_DIR="$PWD/target"
 cargo build --release -p kui-cli
 python3 -B experiments/gui-pipes/run.py --producer experiments/gui-pipes/new-source/source.lua --via experiments/gui-pipes/holdout/panel.lua --via experiments/gui-pipes/new-sink/panel.lua
 ```

@@ -42,6 +42,7 @@ The editor is Lua only. To compare guest runtimes, the [matched Lua game](../exa
 Run on macOS arm64 in release mode with Lua 5.5 and the wasmi interpreter. The benchmark needs the Rust wasm32-unknown-unknown target, uv and a release binary.
 
 ```sh
+export CARGO_TARGET_DIR="$PWD/target"
 cargo build --release --locked -p kui-cli --features surface-wasm
 uv run scripts/bench-surface-pair.py 3
 ```

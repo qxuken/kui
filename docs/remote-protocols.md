@@ -12,6 +12,7 @@ Run from the repository root. The [probe](../scripts/probe-remote-link.py)
 starts a private shop with a temporary SQLite ledger and witness file. It takes about 33 seconds.
 
 ```sh
+export CARGO_TARGET_DIR="$PWD/target"
 cargo build --locked --release -p kui-cli
 python3 scripts/probe-remote-link.py
 ```

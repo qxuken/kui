@@ -19,6 +19,7 @@ Try [Pulse](../pulse/README.md) to monitor file size directly in Kui. See [the n
 Use a release Kui runner built from this prototype branch, Python 3 and a trusted local panel. Commands run from the repository root. This experiment used macOS. Persistent writers use POSIX file locking.
 
 ```sh
+export CARGO_TARGET_DIR="$PWD/target"
 cargo build --release -p kui-cli
 python3 -B experiments/gui-pipes/run.py --consumer experiments/gui-pipes/holdout/panel.lua --workspace target/gui-pipes-demo
 ```

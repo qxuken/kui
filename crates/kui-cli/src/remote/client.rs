@@ -186,6 +186,7 @@ pub fn connect(args: &[String]) -> Result<i32, String> {
         focused: false,
         preedit_open: false,
         mods: KeyMods::NONE,
+        keys: Default::default(),
         fail: None,
         bytes: 0,
     };
@@ -223,6 +224,7 @@ struct Client {
     focused: bool,
     preedit_open: bool,
     mods: KeyMods,
+    keys: kui_native::WindowKeys,
     fail: Option<String>,
     bytes: usize,
 }
@@ -452,7 +454,7 @@ impl Client {
             }
             return;
         }
-        let (code, physical, location) = kui_native::window_key_codes(&event);
+        let (code, physical, location, mods) = self.keys.translate(&event, self.mods);
         if code == KeyCode::Unknown && physical == KeyCode::Unknown {
             return;
         }
@@ -472,7 +474,7 @@ impl Client {
             text,
             down,
             repeat: event.repeat,
-            mods: self.mods.bits(),
+            mods: mods.bits(),
         });
     }
 }
@@ -624,6 +626,7 @@ impl ApplicationHandler<Event> for Client {
                     self.last_click = None;
                     self.last_scroll = None;
                     self.mods = KeyMods::NONE;
+                    self.keys = Default::default();
                 }
                 self.sync_focus();
             }
@@ -700,7 +703,13 @@ impl ApplicationHandler<Event> for Client {
                 };
                 self.send(Input::Modifiers(self.mods.bits()));
             }
-            WindowEvent::KeyboardInput { event, .. } => self.key(event),
+            WindowEvent::KeyboardInput {
+                event,
+                is_synthetic,
+                ..
+            } if self.focused && !(is_synthetic && event.state == ElementState::Pressed) => {
+                self.key(event)
+            }
             WindowEvent::Ime(Ime::Preedit(s, c)) if self.ready && self.focused => {
                 self.preedit_open = !s.is_empty();
                 self.send(Input::Preedit(s, c));

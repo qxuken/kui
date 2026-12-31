@@ -7,14 +7,25 @@
 use super::*;
 use kui_core::LayoutScript;
 
-/// Share native key identities with the experimental quads window.
+/// Native key identity and modifier transitions for the quads window.
 #[doc(hidden)]
-pub fn window_key_codes(event: &winit::event::KeyEvent) -> (KeyCode, KeyCode, KeyLocation) {
-    (
-        logical_code(&event.logical_key),
-        physical_code(event.physical_key),
-        location_of(event.location),
-    )
+#[derive(Default)]
+pub struct WindowKeys(Vec<HeldModifier>);
+
+impl WindowKeys {
+    pub fn translate(
+        &mut self,
+        event: &winit::event::KeyEvent,
+        mods: KeyMods,
+    ) -> (KeyCode, KeyCode, KeyLocation, KeyMods) {
+        let code = logical_code(&event.logical_key);
+        let at = physical_code(event.physical_key);
+        let meaning = meaning_of(code, at);
+        let side = side_of(event.physical_key, meaning, location_of(event.location));
+        let pressed = event.state == winit::event::ElementState::Pressed;
+        let mods = modifier_after(&mut self.0, meaning, at, side, pressed, mods);
+        (code, at, side, mods)
+    }
 }
 
 fn logical_code(logical: &WinitKey) -> KeyCode {

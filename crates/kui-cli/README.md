@@ -194,6 +194,7 @@ From the repository root, start the existing Kit Preferences sample with a
 temporary settings file so you can try saving changes safely.
 
 ```sh
+export CARGO_TARGET_DIR="$PWD/target"
 cargo build --locked -p kui-cli
 target/debug/kui serve addons/kit/samples/preferences -- --config "$(mktemp -d)/tidewater.toml"
 ```
