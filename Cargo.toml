@@ -25,6 +25,7 @@ members = [
     "crates/kui-addon-schema",
     # The `kui` runner (ADR 0064).
     "crates/kui-cli",
+    "experiments/watch-fleet",
     "crates/kui-runner",
     # Kit's embedded extension and generated typed wrappers.
     "addons/kit",

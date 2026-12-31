@@ -24,7 +24,10 @@ pub mod process;
 pub mod secrets;
 pub mod sqlite;
 pub mod timer;
-#[cfg(all(feature = "watch-preview", any(target_os = "macos", target_os = "linux")))]
+#[cfg(all(
+    feature = "watch-preview",
+    any(target_os = "macos", target_os = "linux")
+))]
 mod watch;
 pub mod worker;
 
@@ -476,7 +479,10 @@ pub fn install(lua: &Lua, shared: Arc<Shared>) -> mlua::Result<()> {
     if shared.worker.is_none() && shared.dir.join(".kui-native-pipes").is_file() {
         pipe_events::install(lua, &kui)?;
     }
-    #[cfg(all(feature = "watch-preview", any(target_os = "macos", target_os = "linux")))]
+    #[cfg(all(
+        feature = "watch-preview",
+        any(target_os = "macos", target_os = "linux")
+    ))]
     if shared.worker.is_none() && shared.dir.join(".kui-network-watch").is_file() {
         watch::install(lua, &kui)?;
     }

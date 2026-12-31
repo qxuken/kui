@@ -107,4 +107,8 @@ Expect `Queue depth 4`. Keep the server, publishers and pool alive while reading
 
 Here the app owns both endpoints and explicitly approves its own synthetic read with `allow=true`. For independent apps you would first need a trusted way to enroll the right certificate, convey the grant privately and obtain consent. The marker enables the module. It provides no isolation from other trusted Lua code in that app.
 
+## Try separate machines
+
+An uptime deadline from your laptop has no meaning on another computer. The separate headless experiment in `experiments/watch-fleet/README.md` gives the issuer ownership of expiry. It sends the time left, and each reader starts its own countdown before connecting. You can first run all three roles locally, then try two Linux guests on a trusted LAN. The check rotates a client key, restarts the issuer twice and verifies that ending Alice’s access leaves Bob’s watch live. The desktop example above stays on loopback.
+
 The full comparison, limits and fault checks are in `experiments/watch-mux/README.md` in this checkout. Read `docs/watch-protocol.md` for details on authority, failure and scheduling. For local UI without a network, return to [Kit and the runner](runner.md).

@@ -1,7 +1,7 @@
-//! KM01. A single viewer to one loopback authority. One credit per
+//! KM01. A single viewer to one authority. One credit per
 //! registration; the scheduler interleaves fragments, never app values.
 use super::*;
-mod auth;
+pub(crate) mod auth;
 use std::collections::BTreeMap;
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
@@ -213,11 +213,12 @@ struct Scheduler {
     cursor: Id,
     round_end: Id,
     highest: Id,
+    remote: bool,
 }
 impl Scheduler {
     fn request(&mut self, msg: Request, sources: &[Arc<Hub>]) -> io::Result<Option<Response>> {
         match msg {
-            Request::Open(id, grant) => {
+            Request::Open(id, mut grant) => {
                 if id <= self.highest {
                     return Err(invalid("reused stream"));
                 }
@@ -236,6 +237,18 @@ impl Scheduler {
                             .is_some_and(|g| g.secret == grant.secret)
                     })
                     .cloned();
+                if self.remote {
+                    // /2 carries only a selector and scope. The issuer supplies
+                    // its own deadline, never the client's uptime.
+                    if grant.scope.until != 0 {
+                        return Ok(Some(Response::End(id, End::Invalid)));
+                    }
+                    if let Some(h) = &source
+                        && let Some(g) = h.state.lock().unwrap().grants.first()
+                    {
+                        grant.scope.until = g.scope.until;
+                    }
+                }
                 self.streams.insert(
                     id,
                     Stream {
@@ -311,7 +324,10 @@ async fn serve(
     access: auth::Access,
     mut changed: watch::Receiver<()>,
 ) -> io::Result<()> {
-    let mut schedule = Scheduler::default();
+    let mut schedule = Scheduler {
+        remote: access.session.as_ref().is_some_and(|s| s.remote()),
+        ..Default::default()
+    };
     let sources = &access.sources;
     let mut idle = Instant::now();
     loop {
@@ -405,6 +421,7 @@ fn listen_many(
     grants: Vec<Grant>,
     link: u8,
     policy: auth::Policy,
+    ready: Option<oneshot::Receiver<()>>,
 ) -> io::Result<(Server, Vec<Publisher>, SocketAddr, Vec<u8>)> {
     let p = profile(link)?;
     if !(1..=LIMIT).contains(&grants.len()) {
@@ -416,12 +433,12 @@ fn listen_many(
             return Err(invalid("duplicate grant"));
         }
     }
-    let (mut config, cert) = server_config(policy.verifier(grants.len())?)?;
-    config.alpn_protocols = vec![auth::protocol(policy.private()).to_vec()];
+    let (mut config, cert, bind) = policy.listener(grants.len())?;
+    config.alpn_protocols = vec![policy.protocol().to_vec()];
     config.send_tls13_tickets = 0;
     let accept = TlsAcceptor::from(Arc::new(config));
     let access = policy.clone();
-    let listener = TcpListener::bind("127.0.0.1:0")?;
+    let listener = TcpListener::bind(bind)?;
     listener.set_nonblocking(true)?;
     let addr = listener.local_addr()?;
     let (tx, changed) = watch::channel(());
@@ -452,6 +469,11 @@ fn listen_many(
     };
     thread::Builder::new().spawn(move || {
         rt.block_on(async move {
+            if let Some(start) = ready
+                && start.await.is_err()
+            {
+                return;
+            }
             let slots = Arc::new(tokio::sync::Semaphore::new(8));
             loop {
                 let incoming = tokio::select! {r=listener.accept()=>r,_=&mut done=>break};
@@ -646,17 +668,21 @@ impl Port {
 }
 
 #[derive(Default)]
-struct Clients(BTreeMap<Id, Reader>, Option<u64>);
+struct Clients {
+    readers: BTreeMap<Id, Reader>,
+    limit: Option<u64>,
+    remote: bool,
+}
 impl Clients {
     fn failure_status(&self, reason: &'static str) -> &'static str {
-        if self.1.is_some_and(|until| now() >= until) {
+        if self.limit.is_some_and(|until| now() >= until) {
             "denied"
         } else {
             reason
         }
     }
     fn retire(&mut self, id: Id, status: &'static str) {
-        if let Some(s) = self.0.remove(&id) {
+        if let Some(s) = self.readers.remove(&id) {
             finish(&s.inbox, self.failure_status(status));
         }
     }
@@ -666,18 +692,18 @@ impl Clients {
                 if inbox.closed.load(Ordering::Acquire) {
                     return None;
                 }
-                if self.0.len() >= LIMIT {
+                if self.readers.len() >= LIMIT {
                     finish(&inbox, "invalid");
                     return None;
                 }
-                let until = opt.grant.scope.until.min(self.1.unwrap_or(u64::MAX));
+                let until = opt.grant.scope.until.min(self.limit.unwrap_or(u64::MAX));
                 let expires = (opt.started + LEASE).min(until);
                 if now() >= expires {
                     finish(&inbox, self.failure_status("expired"));
                     return None;
                 }
 
-                self.0.insert(
+                self.readers.insert(
                     id,
                     Reader {
                         inbox,
@@ -690,11 +716,15 @@ impl Clients {
                         assembly: Assembly::default(),
                     },
                 );
-                Some(Request::Open(id, opt.grant))
+                let mut grant = opt.grant;
+                if self.remote {
+                    grant.scope.until = 0;
+                }
+                Some(Request::Open(id, grant))
             }
-            Command::Close(id) => self.0.remove(&id).map(|_| Request::Close(id)),
+            Command::Close(id) => self.readers.remove(&id).map(|_| Request::Close(id)),
             Command::Ack(id, t) => {
-                let s = self.0.get_mut(&id)?;
+                let s = self.readers.get_mut(&id)?;
                 if !s.delivered || t != s.ticket {
                     self.retire(id, "invalid");
                     return Some(Request::Close(id));
@@ -722,7 +752,7 @@ impl Clients {
         let mut progress = now() + LEASE;
         loop {
             let t = now();
-            if self.1.is_some_and(|limit| t >= limit) {
+            if self.limit.is_some_and(|limit| t >= limit) {
                 return Err(io::ErrorKind::PermissionDenied.into());
             }
             if t >= progress {
@@ -730,7 +760,7 @@ impl Clients {
             }
             // Retire an unused pool early, leaving headroom for a
             // re-open just before the idle cutoff.
-            let mut deadline = if self.0.is_empty() {
+            let mut deadline = if self.readers.is_empty() {
                 progress - LEASE / 2
             } else {
                 progress
@@ -738,9 +768,9 @@ impl Clients {
             if t >= deadline {
                 return Ok(());
             }
-            deadline = deadline.min(self.1.unwrap_or(u64::MAX));
+            deadline = deadline.min(self.limit.unwrap_or(u64::MAX));
             let mut ended = Vec::new();
-            for (&id, s) in &self.0 {
+            for (&id, s) in &self.readers {
                 if s.inbox.closed.load(Ordering::Acquire) || t >= s.deadline {
                     ended.push(id);
                 } else {
@@ -752,7 +782,7 @@ impl Clients {
                 self.retire(id, "expired");
                 link.send(Request::Close(id)).await?;
             }
-            if reaped && self.0.is_empty() {
+            if reaped && self.readers.is_empty() {
                 continue;
             }
             tokio::select! {
@@ -760,8 +790,8 @@ impl Clients {
                     let (msg,size)=msg?;
                     if matches!(msg,Response::End(0,End::Denied)){return Err(io::ErrorKind::PermissionDenied.into());}
                     let id=match &msg{Response::End(i,_)|Response::Confirm(i,..)|Response::Part(i,..)=>*i};
-                    if self.0.contains_key(&id) {progress=now()+LEASE;}
-                    if let Some(s)=self.0.get_mut(&id) && let Err(status)=s.reply(msg,size){
+                    if self.readers.contains_key(&id) {progress=now()+LEASE;}
+                    if let Some(s)=self.readers.get_mut(&id) && let Err(status)=s.reply(msg,size){
                         self.retire(id,status);
                         link.send(Request::Close(id)).await?;
                     }
@@ -775,6 +805,7 @@ impl Clients {
 }
 
 struct Pool {
+    pin: Option<Vec<u8>>,
     addr: SocketAddr,
     config: Arc<ClientConfig>,
     link: u8,
@@ -786,6 +817,7 @@ impl Pool {
         let (tx, mut rx) = queue::channel::<Command>(LIMIT * 4);
         let (cancel, mut cut) = watch::channel(false);
         let addr = self.addr;
+        let pin = self.pin.clone();
         let expected = self.config.alpn_protocols[0].clone();
         let connector = TlsConnector::from(self.config.clone());
         let p = profile(self.link)?;
@@ -795,18 +827,20 @@ impl Pool {
                 let mut clients = Clients::default();
                 let run = async {
                     let stream=timeout(TIMEOUT,async {
+                        let start=now();
                         let socket=Socket::connect(addr).await?;
                         socket.set_nodelay(true)?;
                         let mut stream=connector.connect("localhost".try_into().unwrap(),socket).await?;
                         if stream.get_ref().1.alpn_protocol()!=Some(expected.as_slice()){
                             return Err(invalid("watch protocol mismatch"));
                         }
-                        if expected==auth::protocol(true){
+                        if let Some(pin)=pin {
+                            auth::check_pin(&pin,stream.get_ref().1.peer_certificates())?;
+                            clients.remote=true;
+                        }
+                        if clients.remote || expected==auth::protocol(true){
                             let (admission,_)=packet::<auth::Admission>(&mut stream).await?;
-                            match admission{
-                                auth::Admission::Accepted(until) if until>now() && until<=now()+auth::MAX_SESSION_MS=>clients.1=Some(until),
-                                _=>return Err(io::ErrorKind::PermissionDenied.into())
-                            }
+                            clients.limit=Some(auth::cutoff(admission,start,now(),clients.remote)?);
                         }
                         Ok(stream)
                     }).await??;
@@ -821,7 +855,7 @@ impl Pool {
                 };
                 let status=clients.failure_status(status);
                 rx.close();
-                for s in clients.0.values() {
+                for s in clients.readers.values() {
                     finish(&s.inbox, status);
                 }
                 while let Some(cmd) = rx.recv().await {
@@ -898,7 +932,7 @@ fn listen_lua(
     link: u8,
     policy: auth::Policy,
 ) -> mlua::Result<(Server, Table, String, mlua::LuaString)> {
-    let (server, pubs, addr, cert) = listen_many(lua.from_value(v)?, link, policy)?;
+    let (server, pubs, addr, cert) = listen_many(lua.from_value(v)?, link, policy, None)?;
     Ok((
         server,
         lua.create_sequence_from(pubs)?,

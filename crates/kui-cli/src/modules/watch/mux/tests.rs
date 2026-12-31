@@ -139,7 +139,8 @@ fn max_partial_values_drop_on_retirement() {
         let (inbox, opt) = reader(i);
         weak.push(Arc::downgrade(&inbox));
         c.command(Command::Open(i, inbox, opt));
-        c.0.get_mut(&i)
+        c.readers
+            .get_mut(&i)
             .unwrap()
             .reply(
                 Response::Part(i, 1, 1, MAX_VALUE, 0, ByteBuf::from(vec![0; CHUNK])),
@@ -154,7 +155,7 @@ fn max_partial_values_drop_on_retirement() {
             c.retire(i, "denied");
         }
     }
-    assert!(c.0.is_empty() && weak.iter().all(|v| v.upgrade().is_none()));
+    assert!(c.readers.is_empty() && weak.iter().all(|v| v.upgrade().is_none()));
 }
 #[test]
 fn saturated_close_never_cancels_siblings() {
@@ -265,7 +266,7 @@ fn pinned_value_then_latest_after_ack() {
     let (a, opt) = reader(1);
     c.command(Command::Open(1, a.clone(), opt));
     s.request(open(&sources[0], 1), &sources).unwrap();
-    let r = c.0.get_mut(&1).unwrap();
+    let r = c.readers.get_mut(&1).unwrap();
     r.reply(s.next().unwrap(), CHUNK + 20).unwrap();
     assert!(a.slot.lock().unwrap().is_none());
     for n in [2, 3] {
@@ -280,7 +281,8 @@ fn pinned_value_then_latest_after_ack() {
     assert!(s.next().is_none());
     s.request(c.command(Command::Ack(1, 1)).unwrap(), &sources)
         .unwrap();
-    c.0.get_mut(&1)
+    c.readers
+        .get_mut(&1)
         .unwrap()
         .reply(s.next().unwrap(), 25)
         .unwrap();
@@ -290,7 +292,7 @@ fn pinned_value_then_latest_after_ack() {
     s.request(c.command(Command::Ack(1, 2)).unwrap(), &sources)
         .unwrap();
     s.streams.get_mut(&1).unwrap().confirm = Instant::now();
-    let r = c.0.get_mut(&1).unwrap();
+    let r = c.readers.get_mut(&1).unwrap();
     assert!(r.reply(Response::Confirm(1, 99, 3), 30).is_err());
     r.reply(s.next().unwrap(), 30).unwrap();
     assert_eq!(a.slot.lock().unwrap().as_ref().unwrap().status, "confirm");
@@ -300,13 +302,54 @@ fn pinned_value_then_latest_after_ack() {
 fn session_expiry_before_first_payload_is_final() {
     let mut c = Clients::default();
     let (a, opt) = reader(1);
-    c.1 = Some(now());
+    c.limit = Some(now());
     assert!(c.command(Command::Open(1, a.clone(), opt)).is_none());
     assert_eq!(a.slot.lock().unwrap().as_ref().unwrap().status, "denied");
     let (b, opt) = reader(2);
-    c.1 = Some(now() + 1000);
+    c.limit = Some(now() + 1000);
     c.command(Command::Open(2, b.clone(), opt));
-    c.1 = Some(now());
+    c.limit = Some(now());
     c.retire(2, "expired");
     assert_eq!(b.slot.lock().unwrap().as_ref().unwrap().status, "denied");
+}
+
+#[test]
+fn remote_scopes_are_local_to_the_stream() {
+    let sources = [hub(8)];
+    let mut s = Scheduler {
+        remote: true,
+        ..Default::default()
+    };
+    assert!(matches!(
+        s.request(open(&sources[0], 1), &sources).unwrap(),
+        Some(Response::End(1, End::Invalid))
+    ));
+    let mut g = sources[0].state.lock().unwrap().grants[0].clone();
+    g.scope.until = 0;
+    let mut bad = g.clone();
+    bad.scope.epoch.push('x');
+    s.request(Request::Open(2, bad), &sources).unwrap();
+    s.request(Request::Open(3, g.clone()), &sources).unwrap();
+    assert!(matches!(
+        s.terminal(),
+        Some(Response::End(2, End::Incompatible))
+    ));
+    assert!(matches!(s.next(), Some(Response::Part(3, ..))));
+    let mut local = Scheduler::default();
+    local.request(Request::Open(1, g), &sources).unwrap();
+    assert!(matches!(
+        local.terminal(),
+        Some(Response::End(1, End::Incompatible))
+    ));
+}
+
+#[test]
+fn relative_budget_charges_setup_and_drift() {
+    use auth::{Admission::*, cutoff};
+    assert_eq!(cutoff(Accepted(10000), 170, 900, true).unwrap(), 10060);
+    assert!(cutoff(Accepted(10000), 170, 10060, true).is_err());
+    assert!(cutoff(Accepted(0), 170, 170, true).is_err());
+    assert!(cutoff(Accepted(900001), 170, 170, true).is_err());
+    assert!(cutoff(Denied, 170, 170, true).is_err());
+    assert_eq!(cutoff(Accepted(10000), 170, 900, false).unwrap(), 10000);
 }

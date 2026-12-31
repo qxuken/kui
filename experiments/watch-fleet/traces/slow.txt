@@ -1,0 +1,63 @@
+issuer ready 146687264 0 2 1798732967969
+alice ready 146687280 50400 2 0
+bob ready 146687288 -39600 2 0
+alice watch 1 live 164 5 1 59359 1
+alice watch 2 live 274 5 1 59359 1
+bob watch 1 live 164 5 1 831551 1
+bob watch 2 denied 272 0 2 0 0
+next ready 146687569 50400 2 0
+next watch 1 denied 2 0 2 0 0
+next watch 2 denied 2 0 2 0 0
+issuer applied drop 13
+alice watch 1 lost 356 0 2 59359 1
+alice watch 1 live 1300 37 3 59369 2
+bob watch 1 lost 348 0 2 831551 1
+bob watch 1 live 1377 41 3 831562 2
+alice watch 2 live 1569 45 3 59369 2
+issuer applied renew 120 1798733029569 133
+alice watch 1 denied 4329 0 4 59369 16
+alice watch 2 denied 4329 0 4 59369 14
+next ready 146691631 50400 2 0
+next watch 1 live 165 141 1 116035 1
+next watch 2 live 274 141 1 116035 1
+bob watch 1 live 1787 49 3 831562 3
+bob watch 1 live 2207 61 3 831562 5
+bob watch 1 live 2611 73 3 831562 7
+bob watch 1 live 3014 89 3 831562 9
+bob watch 1 live 3430 101 3 831562 11
+bob watch 1 live 3835 117 3 831562 13
+bob watch 1 live 4248 129 3 831562 15
+bob watch 1 live 4664 141 3 831562 17
+next watch 1 lost 331 0 2 116035 1
+bob watch 1 lost 4674 0 4 831562 17
+issuer ready 146693224 0 2 1798733029569
+next watch 1 live 3108 45 5 116063 2
+bob watch 1 live 7401 45 7 831624 18
+alice ready 146694749 50400 2 0
+alice watch 1 denied 1 0 2 0 0
+alice watch 2 denied 1 0 2 0 0
+next ready 146694808 50400 2 0
+next watch 1 live 162 53 1 112891 1
+next watch 2 live 273 57 1 112891 1
+issuer applied revoke 1798733029569 141
+next watch 1 denied 387 0 2 112891 2
+next watch 2 denied 387 0 2 112891 1
+bob watch 1 live 7806 53 7 831624 19
+bob watch 1 live 8220 65 7 831624 21
+bob watch 1 live 8646 77 7 831624 23
+bob watch 1 live 9054 89 7 831624 25
+bob watch 1 live 9484 105 7 831624 27
+bob watch 1 live 9904 117 7 831624 29
+bob watch 1 live 10325 133 7 831624 31
+bob watch 1 live 10737 145 7 831624 33
+bob watch 1 lost 10799 0 8 831624 34
+issuer ready 146698099 0 2 1798733029569
+bob watch 1 live 11857 29 9 831668 35
+alice ready 146699162 50400 2 0
+alice watch 1 denied 2 0 2 0 0
+alice watch 2 denied 2 0 2 0 0
+next ready 146699212 50400 2 0
+next watch 1 denied 2 0 2 0 0
+next watch 2 denied 2 0 2 0 0
+issuer applied revoke 37
+PASS loopback profile 2 first_ms 164 164 drop_to_live_ms 965 1051 revoke_to_clear_ms 113 durable_ms 2654

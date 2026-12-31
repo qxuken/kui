@@ -2,6 +2,8 @@
 
 **Status.** Same-build, same-host developer preview on macOS and Linux. The [lab](../experiments/watch-mux/README.md) includes release measurements on macOS. The [book walkthrough](book/src/watch.md) contains an executable example. See the [networking proposal](kui-networking.md) for broader design goals. This document describes only the read path implemented here.
 
+The separate [three-machine experiment](../experiments/watch-fleet/README.md) exercises the same scheduler with an explicit native host, persistent mTLS enrollment and relative session budgets. Its ALPN is `kui-watch/2-mtls`. Only that profile interprets admission as remaining milliseconds and requires zero in the Open deadline field. The private runner constructors described below still require loopback and a shared clock.
+
 ## Choose a boundary
 
 Use one pool per endpoint, pinned server identity, client identity, simulation profile and trust domain. A chart and a log panel can use separate watches over that pool. Either can stop requesting data. A shared connection also shares congestion, failure and a scheduling budget. The source of truth remains with the publisher.

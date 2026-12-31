@@ -1,4 +1,4 @@
-//! Private loopback watcher. Bindings carry replaceable bytes on one TLS
+//! Private watch transport. Bindings carry replaceable bytes on one TLS
 //! connection. An independent control connection can withdraw access even
 //! when a reader holds its sole credit. All app code is installed locally.
 use crate::ops::{Inbound, Ops};
@@ -22,7 +22,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-mod mux;
+pub(crate) mod mux;
 
 const VERSION: &[u8; 4] = b"KW02";
 const MAX: usize = 128 * 1024;
@@ -35,8 +35,8 @@ fn invalid(e: impl std::fmt::Display) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, e.to_string())
 }
 
-// Same machine in this trial. Darwin's CLOCK_MONOTONIC advances over sleep.
-fn now() -> u64 {
+// Local deadlines include sleep. Only the loopback profiles share a clock.
+pub(crate) fn now() -> u64 {
     let mut ts = libc::timespec {
         tv_sec: 0,
         tv_nsec: 0,

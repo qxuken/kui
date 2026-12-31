@@ -2446,6 +2446,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "kui-watch-fleet"
+version = "0.1.0-alpha.95"
+dependencies = [
+ "kui-value",
+ "libc",
+ "mlua",
+ "rcgen",
+ "rmp-serde",
+ "rustls",
+ "serde",
+ "serde_bytes",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "tokio-rustls",
+]
+
+[[package]]
 name = "kui-web"
 version = "0.1.0-alpha.95"
 dependencies = [
