@@ -29,6 +29,7 @@ pub(super) struct Mount {
     surface: Option<String>,
     route: Option<&'static str>,
     selector: Option<ActionId>,
+    submit_changes: BTreeMap<ActionId, ActionId>,
     actions: BTreeMap<ActionId, Action>,
     values: BTreeMap<ActionId, Value>,
     targets: BTreeMap<ActionId, Table>,
@@ -97,6 +98,11 @@ impl Mount {
         {
             props.set("value", text)?;
         }
+        if matches!(&n.kind, Kind::Component(s) if matches!(s.as_str(), "kit/search" | "kit/text_field"))
+            && let (Some(change), Some(submit)) = (n.events.get("change"), n.events.get("submit"))
+        {
+            self.submit_changes.insert(submit.id, change.id);
+        }
         // An offline-only omission (e.g. Submit) must not disable
         // another event on the same control that still accepts edits.
         let draft_change = n
@@ -153,6 +159,31 @@ impl Mount {
         }
         Ok(t)
     }
+    fn command(
+        &self,
+        state: &LocalState,
+        intent: Intent,
+        seq: u64,
+        stamp: u64,
+        binary: bool,
+    ) -> Option<Request> {
+        let Intent { id, mut data } = intent;
+        // Enter can follow a change before Kit redraws the submit message.
+        if let Some(change) = self.submit_changes.get(&id)
+            && let Some(text) = state.get(*change)
+        {
+            data = json!({"text": text});
+        }
+        let request = Request::Invoke {
+            id,
+            seq,
+            stamp,
+            data,
+        };
+        request_packet(&request, binary).ok()?;
+        Some(request)
+    }
+
     fn overlay(&self, lua: &Lua, state: &LocalState, optimistic: bool) -> mlua::Result<()> {
         for (&id, t) in &self.targets {
             if let Some(v) = state.get(id)
@@ -767,8 +798,20 @@ impl Viewer {
                         .map_err(invalid)?;
                 }
             } else if self.online {
+                let stamp = self.started.elapsed().as_micros() as u64;
+                let Some(command) = self.mount.command(
+                    &self.state,
+                    Intent { id, data },
+                    self.seq,
+                    stamp,
+                    self.pack.is_some() || self.options.binary,
+                ) else {
+                    self.input_warning = Some(Instant::now() + Duration::from_secs(8));
+                    continue;
+                };
                 self.flush(true)?;
-                self.invoke(id, self.seq, data)?;
+                self.send(command)?;
+                self.inflight = self.seq;
             }
         }
         let now = Instant::now();
@@ -1291,6 +1334,49 @@ impl App for Viewer {
 mod tests {
     use super::*;
     use kui_native::{Core, testing::Drive};
+
+    #[test]
+    fn submit_uses_pending_change_and_checks_the_whole_request() {
+        let node: Node = serde_json::from_value(json!({
+            "kind":{"Component":"kit/search"}, "props":{"value":"a"},
+            "events":{"change":{"id":1,"binding":{"field":"text","property":"value","draft":true}},
+                      "submit":{"id":2,"binding":null}}
+        }))
+        .unwrap();
+        let lua = Lua::new();
+        let mut mount = Mount::default();
+        mount.node(&lua, &node, true).unwrap();
+        let mut state = LocalState::default();
+        let intent = |text: &str| Intent {
+            id: 2,
+            data: json!({"text":text}),
+        };
+        for binary in [true, false] {
+            assert!(
+                mount
+                    .command(
+                        &state,
+                        intent(&"a".repeat(super::super::MAX_INPUT)),
+                        1,
+                        1,
+                        binary
+                    )
+                    .is_none()
+            );
+        }
+        assert!(state.write(
+            &mount.actions[&1],
+            &mount.values[&1],
+            &json!({"text":"ab"}),
+            1,
+            true
+        ));
+        let Some(Request::Invoke { data, .. }) = mount.command(&state, intent("a"), 2, 1, true)
+        else {
+            panic!()
+        };
+        assert_eq!(data, json!({"text":"ab"}));
+    }
 
     #[test]
     fn draft_budget_includes_envelope_and_json_escaping() {
