@@ -37,7 +37,7 @@ end
 
 -- A single ordered outbox, with explicit addresses on every operation.
 local function checkpoint()
-  if not save_outbox then return end
+  if not save_outbox or d.unreadable then return end
   local saved = {}
   for key, v in pairs(d.views) do
     if #v.inserts > 0 or next(v.errors) then
@@ -68,19 +68,27 @@ local function open(p)
     end
   end
   s = assert(d.views[p.initial or p.key], "Missing selection")
-  if not old and load_outbox then
+  if load_outbox then
+    -- Never replace an unreadable or incompatible file with a fresh queue.
+    -- Validate all source names before restoring any part of the outbox.
     local ok, data = pcall(load_outbox, d.session)
-    if ok and data and data.key == p.key and data.views then
+    if not ok then d.unreadable = true return end
+    if data ~= nil then
+      if type(data) ~= "table" or data.key ~= p.key or type(data.views) ~= "table"
+        or type(data.queue) ~= "table" then d.unreadable = true return end
       for key, saved in pairs(data.views) do
-        local v = d.views[key]
-        if v then v.inserts, v.errors = saved.inserts, saved.errors end
+        if not d.views[key] or type(saved) ~= "table" or type(saved.inserts) ~= "table"
+          or type(saved.errors) ~= "table" then d.unreadable = true return end
       end
       for _, req in ipairs(data.queue) do
-        if d.views[req.source] then table.insert(d.queue, req) end
+        if type(req) ~= "table" or not d.views[req.source] then d.unreadable = true return end
       end
-      d.sent = data.sent
+      for key, saved in pairs(data.views) do
+        local v = d.views[key]
+        v.inserts, v.errors = saved.inserts, saved.errors
+      end
+      d.queue, d.sent = data.queue, data.sent
     end
-    d.disk_error = not ok
   end
 end
 
@@ -88,7 +96,7 @@ local function install(v, item)
   local k = page(v, item.id)
   if v.pages[k] then
     v.pages[k][item.id - k + 1] = item
-  elseif item.id == k and k == page(v, v.count) then
+  elseif item.id == k and k == v.count then
     store(v, k, {item})
   end
 end
@@ -157,7 +165,7 @@ local function receive(p, reply)
       -- Removal can change predicted fields or reveal review controls even
       -- when an expired receipt supplies no replacement row.
       local item = get(v, head.id)
-      if item then v.measured[item] = nil end
+      if item and v.measured then v.measured[item] = nil end
       if r.error then
         v.hint = r.error
         if head.base then v.errors[tostring(head.id)] = { message = r.error, value = head.value } end
@@ -303,6 +311,8 @@ function on_event(msg)
   if not s or not msg.intent then return forward(msg) end
   if msg.source and msg.source ~= s.key then return end
   local action = msg.intent
+  if d.unreadable and (action.kind == "append" or action.kind == "toggle"
+    or action.kind == "discard" or action.kind == "edit") then return end
   if action.kind == "input" then
     if s.editing and action.field == s.editing.field then s.editing.value = msg.change.text
     else s.inputs[action.field] = msg.change.text end
@@ -647,6 +657,7 @@ function view(env)
   end
   if d.rollback then status = "Database rollback · Writes paused · Outbox saved" end
   if d.disk_error then status = "Outbox storage unavailable · Keep this window open" end
+  if d.unreadable then status = "Outbox unreadable · Writes paused · Check the file and restart" end
   return render(document.children.layout[1], {
     state = connected and "online" or "offline", count = number(s.count), queued = #d.queue,
     cached = cached, drawn = s.built, center = number(s.center), status = status, fields = s.fields,

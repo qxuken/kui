@@ -219,12 +219,13 @@ fn bridge_for(embedded: bool) -> mlua::Result<(LuaExtension, Receiver<Intent>)> 
 // prefix also separates device names and the old raw-name directories.
 fn client_dir(root: &std::path::Path, client: Option<&str>) -> io::Result<std::path::PathBuf> {
     use std::fmt::Write as _;
-    let Some(name) = client else {
-        return Ok(root.to_owned());
-    };
-    let mut component = String::from("client.");
-    for byte in name.bytes() {
-        write!(component, "{byte:02x}").unwrap();
+    let name = client.unwrap_or("Local");
+    let mut component = String::new();
+    if name != "Local" {
+        component.push_str("client.");
+        for byte in name.bytes() {
+            write!(component, "{byte:02x}").unwrap();
+        }
     }
     std::fs::create_dir_all(root)?;
     for entry in std::fs::read_dir(root)? {
@@ -236,9 +237,9 @@ fn client_dir(root: &std::path::Path, client: Option<&str>) -> io::Result<std::p
             && entry.path().metadata()?.is_dir()
         {
             return Err(invalid(format!(
-                "legacy outbox {}: stop viewers, verify its owner and move the whole directory to {} only if it belongs to {name}",
+                "legacy outbox {}: stop viewers and verify ownership. For {name}, copy its contents to {} in a fresh --outbox-dir and keep the original offline",
                 entry.path().display(),
-                root.join(&component).display()
+                std::path::Path::new("DIR").join(&component).display()
             )));
         }
     }
@@ -1221,25 +1222,34 @@ impl App for Viewer {
         } else {
             ui.window_title(&format!("{title}  /  {status}{path}{pending}  ·  {} ± {} ms each way  ·  {rate}{feedback}  ·  F3 profile  F4 cut",p.latency,p.jitter));
         }
-        if self.draft_warning.is_some_and(|t| t <= Instant::now()) {
-            self.draft_warning = None;
-        }
-        if self.input_warning.is_some_and(|t| t <= Instant::now()) {
-            self.input_warning = None;
-        }
+        // An embedded document uses the guest's Lua view. Only the parent
+        // renders native notices and schedules their expiry.
+        let now = Instant::now();
+        let guest = self
+            .embedded
+            .as_ref()
+            .filter(|_| self.snapshot.is_some() && self.mount.surface.is_none());
+        let input_warning = self
+            .input_warning
+            .max(guest.and_then(|v| v.input_warning))
+            .filter(|t| *t > now);
+        let draft_warning = self.draft_warning.filter(|t| *t > now);
+        let guest_warning = guest.and_then(|v| v.draft_warning).filter(|t| *t > now);
         if let Some(message) = self.pin.blocked {
             connection_status(ui, message);
-        } else if self.input_warning.is_some() {
+        } else if input_warning.is_some() {
             connection_status(
                 ui,
                 "Edit too large · Kept the last value (16 KiB request limit)",
             );
+        } else if guest_warning.is_some() {
+            connection_status(ui, "Embedded app · Couldn’t restore all drafts");
         } else if self.snapshot.is_some() && !self.collection() {
             connection_notice(
                 ui,
                 self.online,
                 self.state.pending(),
-                self.draft_warning.is_some(),
+                draft_warning.is_some(),
             );
         }
         if let Some(t) = [
@@ -1247,8 +1257,9 @@ impl App for Viewer {
             self.retry,
             self.cut,
             self.pending.front().map(|p| p.0),
-            self.draft_warning,
-            self.input_warning,
+            draft_warning,
+            guest_warning,
+            input_warning,
         ]
         .into_iter()
         .flatten()
@@ -1281,6 +1292,45 @@ mod tests {
         let text = json!("\n".repeat(9000));
         assert!(binding_fits(1, 3, "text", &text, true));
         assert!(!binding_fits(1, 3, "text", &text, false));
+    }
+
+    #[test]
+    fn mounted_guest_warnings_reach_the_outer_view_and_expire() {
+        let build = |guest| {
+            let (ext, rx) = bridge_for(guest).unwrap();
+            viewer(local_options(), OriginId::HOST, ext.lua().clone(), rx)
+        };
+        let mut parent = build(false);
+        parent.online = true;
+        parent.retry = None;
+        parent.snapshot = Some(Box::new(Snapshot {
+            session: 1,
+            id: 1,
+            ack: 0,
+            stamp: 0,
+            offer: None,
+            root: serde_json::from_value(json!({"kind":"Row"})).unwrap(),
+        }));
+        let mut child = build(true);
+        child.retry = None;
+        child.input_warning = Some(Instant::now() + Duration::from_secs(8));
+        parent.embedded = Some(Box::new(child));
+        let mut d = Drive::new(Core::new(), 600., 400.);
+        let key = "kui:connection";
+        d.frame(&mut parent);
+        assert!(d.texts_under(key)[0].contains("too large"));
+        parent.mount.surface = Some("absent".into());
+        d.frame(&mut parent);
+        assert!(d.key_of(key).is_none());
+        parent.mount.surface = None;
+        let child = parent.embedded.as_mut().unwrap();
+        child.input_warning = Some(Instant::now());
+        child.draft_warning = Some(Instant::now() + Duration::from_secs(8));
+        d.frame(&mut parent);
+        assert!(d.texts_under(key)[0].contains("restore"));
+        parent.embedded.as_mut().unwrap().draft_warning = Some(Instant::now());
+        d.frame(&mut parent);
+        assert!(d.key_of(key).is_none());
     }
 
     #[test]
@@ -1317,6 +1367,11 @@ mod tests {
         let root = tmp.path();
         assert_eq!(client_dir(root, None).unwrap(), root);
         let dir = |name| client_dir(root, Some(name));
+        assert_eq!(dir("Local").unwrap(), root);
+        assert_ne!(dir("local").unwrap(), root);
+        std::fs::create_dir(root.join("Local")).unwrap();
+        assert!(client_dir(root, None).is_err());
+        assert!(dir("Local").is_err());
         let alice = dir("Alice").unwrap();
         std::fs::create_dir(&alice).unwrap();
         assert!(!dir("alice").unwrap().exists());
@@ -1384,6 +1439,54 @@ mod tests {
             .unwrap();
         assert_eq!(std::fs::read_dir(tmp.path()).unwrap().count(), 0);
     }
+    #[test]
+    fn cold_viewer_fetches_the_whole_page_after_a_single_row_reply() {
+        for (count, pending, broken) in [
+            (5, false, false),
+            (5, true, false),
+            (1, true, false),
+            (1, false, true),
+        ] {
+            let (ext, intents) = bridge().unwrap();
+            let lua = ext.lua();
+            lua.globals().set("count", count).unwrap();
+            lua.globals().set("pending", pending).unwrap();
+            lua.globals().set("broken", broken).unwrap();
+            lua.load(r#"
+                connected, stream_id, host_session = true, 1, "1"
+                local function noop() end
+                local env = { viewport_w = 500, viewport_h = 500, scroll_geometry = noop,
+                    request_frame_for = noop, set_scroll = noop, shift_scroll = noop }
+                local saved = false
+                function save_outbox() saved = true end
+                function load_outbox()
+                  if broken then error("unreadable") end
+                  if pending then return {key="tasks",views={},sent="last",
+                    queue={{kind="set",id=1,source="tasks",op="last",field="done",value=true}}} end
+                end
+                document = {name="kui/collection", props={
+                    key="tasks",count=count,page_size=16,flags={done={}},on_collection={action_id=5},
+                    reply={op="last",row={id=1,fields={done=true}}}
+                },children={
+                    layout={column{column{slot="items"},text("",{metric="status"})}},
+                    item={row{height=32}}
+                }}
+                local layout = view(env)
+                if broken then
+                    on_event({id=1,intent={kind="toggle",field="done"}})
+                    assert(view(env)[2].value:find("unreadable"))
+                end
+                assert(saved == pending)
+            "#).exec().unwrap();
+            if count > 1 {
+                let page = intents.try_recv().unwrap().data;
+                assert_eq!(page["kind"], "page");
+                assert_eq!(page["start"], 1);
+            }
+            assert!(intents.try_recv().is_err());
+        }
+    }
+
     #[test]
     fn collection_binds_literals_and_reconciles_assignments() {
         let (ext, intents) = bridge().unwrap();

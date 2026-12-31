@@ -127,6 +127,8 @@ def main():
         raise SystemExit("--wasm needs the shop worker")
     lab = single or split or tcp or loss
     transport = transport or lab
+    if transport and "--client" in flags:
+        raise SystemExit("Shop transport simulation requires the default viewer. Remove --client to use the leased connection.")
     cold = cold or loss
     ledger = None
     if sample in ("--shop", "--chat") and "--ledger" in flags:

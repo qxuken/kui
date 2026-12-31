@@ -43,10 +43,12 @@ impl Core {
         {
             self.edit_with_fonts(|edit, fs| edit.set_preedit(key, "", None, fs));
         }
+        // Retained handlers need the transition too. Replaying an already
+        // empty cursor or modifiers on reconnect cannot produce it again.
         self.interaction
-            .handle(InputEvent::Modifiers(Default::default()), &mut discarded);
+            .handle(InputEvent::Modifiers(Default::default()), &mut self.pending);
         self.interaction
-            .handle(InputEvent::CursorLeft, &mut discarded);
+            .handle(InputEvent::CursorLeft, &mut self.pending);
         self.request_frame();
     }
 

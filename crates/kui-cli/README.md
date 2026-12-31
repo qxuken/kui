@@ -120,9 +120,11 @@ when the same server reconnects. The sample README covers the optional
 Use a separate directory per service and one viewer per identity. With
 `--client NAME`, the viewer keeps the outbox and witness together under
 `DIR/client.<hex bytes of NAME>`, so `Alice` and `alice` stay separate.
+The default identity, also written `--client Local`, uses `DIR` directly.
 If the viewer detects a legacy name directory, stop the viewers and verify
-its owner before moving that directory to the empty destination shown for
-the correct name. Preserve ambiguous or mixed data separately for review.
+its owner. Copy the contents, including the witness, into the indicated
+location in a fresh directory. Keep the original offline. An unreadable
+outbox pauses collection writes until you repair it and restart the viewer.
 
 Run `python3 scripts/compare-remote.py --checklist` to try the same
 [collection operations](../kui-document/README.md#collection-experiment)

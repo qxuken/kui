@@ -4,7 +4,7 @@
 
 **Retrospective through ce829221.** The strongest result was that an editor could keep its native text buffer while its worker died, its enclosing page disconnected and its authority moved ahead. We tested these failures separately. The weakest assumption was that the last thing on screen could also tell us what the server had committed. That mistake kept returning in different forms.
 
-The work covers 25 prototype commits from `57a82bd3` to `prototype/prefetched-witness`. The first snapshot includes work on rendering, documents and Node that predates the console. Use `git log --reverse --oneline 57a82bd3..ce829221` to find the source corresponding to a measurement. These are local research branches, outside the base release. Links below point to the retained tree. Older reports describe their own snapshots and sometimes recommend work that later happened.
+The work covers 25 prototype commits after `8ee86f61` through `ce829221`. The first snapshot includes work on rendering, documents and Node that predates the console. Use `git log --reverse --oneline 8ee86f61..ce829221` to find the source corresponding to a measurement. The experiments are outside the base release. Links below point to the retained tree. Older reports describe their own snapshots and sometimes recommend work that later happened.
 
 **Reading the evidence.** “Measured” below means a recorded run with its stated workload. “Demonstrated” means a runnable path or a fault exercise. “Decision” is a recommendation for the next design. No public deployment, comparative user study, power-loss qualification or security assessment follows from these results. This retrospective audits the recorded experiments. It does not rerun the historical binaries.
 

@@ -33,6 +33,35 @@ fn phases(evs: &[UiEvent]) -> Vec<String> {
 }
 
 #[test]
+fn cancellation_clears_retained_hover_and_modifiers_once() {
+    use kui_core::{EventKind, KeyMods, WindowEvents};
+    let mut core = Core::new();
+    let mut ui = core.frame(Size::new(400.0, 300.0), 1.0);
+    ui.configure_root(NodeSpec::row().fill());
+    ui.window_events(WindowEvents::default().on_modifiers(Value::str("mods")));
+    ui.leaf(NodeSpec::column().fill().on_hover("hover"));
+    ui.finish();
+    core.handle_input(InputEvent::CursorMoved(Vec2::new(105.0, 50.0)));
+    core.handle_input(InputEvent::Modifiers(KeyMods {
+        shift: true,
+        ..Default::default()
+    }));
+    core.cancel_input();
+    core.cancel_input();
+    let events = core.take_pending_events();
+    assert_eq!(
+        events.iter().filter(|e| e.is(EventKind::Modifiers)).count(),
+        1
+    );
+    let mut hover = events.iter().filter(|e| e.is(EventKind::Hover));
+    assert_eq!(
+        hover.next().unwrap().data().unwrap().get_str("phase"),
+        Some("leave")
+    );
+    assert!(hover.next().is_none());
+}
+
+#[test]
 fn interrupted_input_stream_cancels_drag_without_committing() {
     let mut core = Core::new();
     drag_frame(&mut core);
