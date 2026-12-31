@@ -24,7 +24,10 @@ function W.new(net,opt,accept)
     m.ordinal,m.ticket,m.skipped=0,0,0
     m.deadline=math.min(scope["until"],t+5000)
     local ok,socket=pcall(net.open,{addr=opt.addr,grant=opt.grant,generation=m.generation,started=t,link=m.link,control=opt.control~=false},opt.der)
-    if ok then m.socket=socket else retire("invalid") end
+    if ok then
+      m.socket=socket
+      m.registration=socket.registration and socket:registration()
+    else retire("invalid") end
   end
   function m.check()
     local t=net.now()
@@ -85,7 +88,7 @@ function W.new(net,opt,accept)
       elseif k=="link" then
         m.link=(m.link+1)%3
         if m.socket then begin() end
-      elseif k=="watch_ready" and m.socket then return deliver()
+      elseif k=="watch_ready" and m.socket and msg.registration==m.registration then return deliver()
       end
     end
   end

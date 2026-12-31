@@ -1,3 +1,4 @@
+package.path="../pulse/?.lua;"..package.path
 local W=require("watch")
 local P=require("pipe")
 local C=require("holdout.panel")

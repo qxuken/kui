@@ -1,35 +1,37 @@
-//! Private loopback read experiment. Each binding has a data connection and an optional independent revocation connection. No
-//! connection pool, resumable sessions, executable payloads or writes.
-use super::{
-    invalid,
-    link::{Lane, Profile},
-};
+//! Private loopback watcher. Bindings carry replaceable bytes on one TLS
+//! connection. An independent control connection can withdraw access even
+//! when a reader holds its sole credit. All app code is installed locally.
 use crate::ops::{Inbound, Ops};
+use crate::simulator::{Lane, Profile};
 use kui_core::Value;
 use mlua::{Lua, LuaSerdeExt, Table, UserData, UserDataMethods};
 use rustls::{
     ClientConfig, ClientConnection, RootCertStore, ServerConfig, ServerConnection, StreamOwned,
 };
 use serde::{Deserialize, Serialize};
+use serde_bytes::ByteBuf;
 use std::{
     io::{self, Read, Write},
     net::{Shutdown, SocketAddr, TcpListener, TcpStream},
     sync::{
         Arc, Condvar, Mutex,
-        atomic::{AtomicBool, AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicI64, AtomicUsize, Ordering},
         mpsc,
     },
     thread,
     time::{Duration, Instant},
 };
 
-const VERSION: &[u8; 4] = b"KW01";
+const VERSION: &[u8; 4] = b"KW02";
 const MAX: usize = 128 * 1024;
 // Reserve space for the largest ticket, ordinal and envelope.
 const MAX_VALUE: usize = MAX - 64;
-use serde_bytes::ByteBuf;
 const LEASE: u64 = 5000;
 const TIMEOUT: Duration = Duration::from_secs(5);
+
+fn invalid(e: impl std::fmt::Display) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, e.to_string())
+}
 
 // Same machine in this trial. Darwin's CLOCK_MONOTONIC advances over sleep.
 fn now() -> u64 {
@@ -37,11 +39,12 @@ fn now() -> u64 {
         tv_sec: 0,
         tv_nsec: 0,
     };
+    #[cfg(target_os = "macos")]
+    let clock = libc::CLOCK_MONOTONIC;
+    #[cfg(target_os = "linux")]
+    let clock = libc::CLOCK_BOOTTIME;
     // SAFETY: ts is writable for the duration of the call.
-    assert_eq!(
-        unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut ts) },
-        0
-    );
+    assert_eq!(unsafe { libc::clock_gettime(clock, &mut ts) }, 0);
     ts.tv_sec as u64 * 1000 + ts.tv_nsec as u64 / 1_000_000
 }
 
@@ -104,7 +107,9 @@ fn read<T: serde::de::DeserializeOwned>(
     let mut bytes = vec![0; n];
     input.read_exact(&mut bytes)?;
     let mut cursor = io::Cursor::new(bytes);
-    let value = rmp_serde::from_read(&mut cursor).map_err(invalid)?;
+    let mut de = rmp_serde::Deserializer::new(&mut cursor);
+    de.set_max_depth(12);
+    let value = T::deserialize(&mut de).map_err(invalid)?;
     if cursor.position() != n as u64 {
         return Err(invalid("extra bytes"));
     }
@@ -217,7 +222,6 @@ fn listen(grants: Vec<Grant>) -> io::Result<(Publisher, Vec<u8>)> {
             let b = &g.scope;
             g.secret.len() < 32
                 || g.secret.len() > 128
-                || b.recipient.is_empty()
                 || b.until <= now()
                 || b.until > now() + 900000
                 || [&b.meaning, &b.issuer, &b.dataset, &b.epoch, &b.recipient]
@@ -345,7 +349,9 @@ fn failure(e: io::Error) -> &'static str {
         "lost"
     }
 }
+static REGISTRATION: AtomicI64 = AtomicI64::new(1);
 struct Inbox {
+    registration: i64,
     slot: Mutex<Option<Delivery>>,
     sockets: Mutex<[Option<TcpStream>; 2]>,
     closed: AtomicBool,
@@ -371,6 +377,7 @@ impl Inbox {
             self.ops.send(Inbound::Dispatch(Value::map([
                 ("kind", Value::Str("watch_ready".into())),
                 ("generation", Value::Int(self.generation)),
+                ("registration", Value::Int(self.registration)),
             ])));
         }
     }
@@ -398,7 +405,10 @@ impl Inbox {
             .map_err(invalid)?
             .with_root_certificates(roots)
             .with_no_client_auth();
-        let addr = super::address(&options.addr).map_err(invalid)?;
+        let addr: SocketAddr = options.addr.parse().map_err(invalid)?;
+        if !addr.ip().is_loopback() {
+            return Err(invalid("watch requires loopback"));
+        }
         let socket = TcpStream::connect_timeout(&addr, TIMEOUT)?;
         configure(&socket)?;
         {
@@ -413,7 +423,7 @@ impl Inbox {
         let mut tls = StreamOwned::new(client, socket);
         let (mut up, mut down) = (Lane::default(), Lane::default());
         let mut profile = Profile::default();
-        for _ in 0..options.link % 3 {
+        for _ in 0..options.link {
             profile.adjust(3);
         }
         let mut seen = 0;
@@ -497,6 +507,45 @@ struct Options {
 }
 struct Watch(Arc<Inbox>, mpsc::SyncSender<u64>, Vec<thread::Thread>);
 impl Watch {
+    fn open(options: Options, der: Vec<u8>, ops: Ops) -> io::Result<Self> {
+        if options.started > now() || options.link > 2 || der.len() > 16384 {
+            return Err(invalid("bad watch options"));
+        }
+        let inbox = Arc::new(Inbox {
+            registration: REGISTRATION.fetch_add(1, Ordering::Relaxed),
+            slot: Mutex::default(),
+            sockets: Mutex::default(),
+            closed: AtomicBool::new(false),
+            ops,
+            generation: options.generation,
+        });
+        let (tx, rx) = mpsc::sync_channel(1);
+        let mut handle = Watch(inbox, tx, vec![]);
+        let lanes = if options.control {
+            vec![Some(rx), None]
+        } else {
+            vec![Some(rx)]
+        };
+        for rx in lanes {
+            let worker = handle.0.clone();
+            let options = options.clone();
+            let der = der.clone();
+            let thread = thread::Builder::new().spawn(move || {
+                let status = worker.run(options, der, rx).unwrap_or_else(failure);
+                worker.put(Delivery {
+                    status,
+                    ticket: 0,
+                    ordinal: 0,
+                    expires: 0,
+                    size: 0,
+                    cut: None,
+                });
+            })?;
+            handle.2.push(thread.thread().clone());
+        }
+        Ok(handle)
+    }
+
     fn close(&self) {
         self.0.closed.store(true, Ordering::Release);
         for sock in self
@@ -523,6 +572,7 @@ impl Drop for Watch {
 }
 impl UserData for Watch {
     fn add_methods<M: UserDataMethods<Self>>(m: &mut M) {
+        m.add_method("registration", |_, this, ()| Ok(this.0.registration));
         m.add_method("terminal", |_, this, ()| {
             Ok(this
                 .0
@@ -598,92 +648,16 @@ pub fn install(lua: &Lua, kui: &Table) -> mlua::Result<()> {
         "open",
         lua.create_function(|lua, (value, cert): (mlua::Value, mlua::LuaString)| {
             let options: Options = lua.from_value(value)?;
-            let inbox = Arc::new(Inbox {
-                slot: Mutex::default(),
-                sockets: Mutex::default(),
-                closed: AtomicBool::new(false),
-                ops: crate::modules::shared(lua).ops.clone(),
-                generation: options.generation,
-            });
-            let (tx, rx) = mpsc::sync_channel(1);
-            let der = cert.as_bytes().to_vec();
-            let mut handle = Watch(inbox, tx, vec![]);
-            let lanes = if options.control {
-                vec![Some(rx), None]
-            } else {
-                vec![Some(rx)]
-            };
-            for rx in lanes {
-                let worker = handle.0.clone();
-                let options = options.clone();
-                let der = der.clone();
-                let thread = thread::Builder::new().spawn(move || {
-                    let status = worker.run(options, der, rx).unwrap_or_else(failure);
-                    worker.put(Delivery {
-                        status,
-                        ticket: 0,
-                        ordinal: 0,
-                        expires: 0,
-                        size: 0,
-                        cut: None,
-                    });
-                })?;
-                handle.2.push(thread.thread().clone());
-            }
-            Ok(handle)
+            Watch::open(
+                options,
+                cert.as_bytes().to_vec(),
+                crate::modules::shared(lua).ops.clone(),
+            )
+            .map_err(mlua::Error::external)
         })?,
     )?;
     kui.set("__watch", api)
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    #[test]
-    fn framing_errors_are_terminal() {
-        for body in [
-            vec![0xc1],
-            rmp_serde::to_vec("UnknownV2").unwrap(),
-            vec![0xa6, b'D', b'e', b'n', b'i', b'e', b'd', 0],
-        ] {
-            let mut input = VERSION.to_vec();
-            input.extend((body.len() as u32).to_be_bytes());
-            input.extend(body);
-            let err = read::<Reply>(&mut input.as_slice(), MAX).err().unwrap();
-            assert_eq!(failure(err), "invalid");
-        }
-        for n in [0u32, MAX as u32 + 1] {
-            let err = read::<Reply>(
-                &mut [VERSION.as_slice(), &n.to_be_bytes()].concat().as_slice(),
-                MAX,
-            )
-            .err()
-            .unwrap();
-            assert_eq!(failure(err), "invalid");
-        }
-        assert_eq!(failure(io::ErrorKind::UnexpectedEof.into()), "lost");
-    }
-    #[test]
-    fn no_payload_after_close() {
-        let inbox = Arc::new(Inbox {
-            slot: Mutex::default(),
-            sockets: Mutex::default(),
-            closed: AtomicBool::new(false),
-            ops: Ops::default(),
-            generation: 2,
-        });
-        let (tx, _rx) = mpsc::sync_channel(1);
-        let w = Watch(inbox.clone(), tx, vec![thread::current()]);
-        w.close();
-        inbox.put(Delivery {
-            status: "late",
-            ticket: 1,
-            ordinal: 1,
-            expires: 0,
-            size: 0,
-            cut: None,
-        });
-        assert!(inbox.slot.lock().unwrap().is_none());
-        assert!(inbox.ops.take().1.is_empty());
-    }
-}
+mod tests;

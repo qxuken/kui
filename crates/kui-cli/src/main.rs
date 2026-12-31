@@ -36,6 +36,7 @@ mod release;
 mod remote;
 mod rename;
 mod shell_env;
+mod simulator;
 mod snapshot;
 mod teal;
 mod testing;

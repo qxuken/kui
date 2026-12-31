@@ -55,8 +55,8 @@ def wait_for(proc, path, timeout=6):
 
 @contextmanager
 def graph(args, *, test=None, provider=None, panel=None):
-    if sys.platform != "darwin":
-        raise SystemExit("The network watch prototype requires a macOS release runner")
+    if sys.platform not in ("darwin","linux"):
+        raise SystemExit("The network watch prototype requires a macOS or Linux runner built with --features watch-preview")
     if not 10 <= args.interval <= 1000:
         raise ValueError("interval outside 10–1000 ms")
     if args.shot and args.readers != 1:
@@ -77,7 +77,7 @@ def graph(args, *, test=None, provider=None, panel=None):
                   for i in range(args.readers)]
 
         def start(role, entry, modules, options, hidden):
-            modules.update(session=HERE/"session.lua", occurrence_wire=HERE/"occurrence_wire.lua")
+            modules.update(session=HERE.parent/"pulse/session.lua", occurrence_wire=HERE/"occurrence_wire.lua")
             app = stage(folder, role, HERE/entry, modules, delivery="poll")
             if test=="hold" and role.startswith("Reader"):
                 # Fault injection in the temporary copy only. Keep Lua awake,

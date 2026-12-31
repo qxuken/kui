@@ -9,8 +9,7 @@ use std::{
 };
 use winit::event_loop::EventLoopProxy;
 
-mod simulator;
-pub(super) use simulator::{Lane, Profile};
+pub(super) use crate::simulator::{Lane, Profile};
 
 pub(super) enum Event<T = Frame> {
     Connected(u64, Link),

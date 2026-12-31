@@ -52,6 +52,7 @@ mimalloc = { version = "=0.1.48", optional = true }
 libmimalloc-sys = { version = "=0.1.44", optional = true, default-features = false }
 
 [features]
+watch-preview = ["dep:rcgen", "mlua/serde"]
 default = ["mimalloc"]
 surface-wasm = ["dep:wasmi"]
 # mimalloc as the runner's global allocator, the Lua heaps' too: mlua
@@ -69,10 +70,10 @@ socket2 = "0.6"
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
+rcgen = { version = "0.14", optional = true }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 block2 = "0.6"
-rcgen = "0.14"
 dispatch2 = "0.3"
 apple-native-keyring-store = { version = "1", features = ["keychain"] }
 

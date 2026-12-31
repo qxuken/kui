@@ -24,6 +24,8 @@ pub mod process;
 pub mod secrets;
 pub mod sqlite;
 pub mod timer;
+#[cfg(all(feature = "watch-preview", any(target_os = "macos", target_os = "linux")))]
+mod watch;
 pub mod worker;
 
 /// What every module of one Lua state reaches: kept as the state's app
@@ -474,9 +476,9 @@ pub fn install(lua: &Lua, shared: Arc<Shared>) -> mlua::Result<()> {
     if shared.worker.is_none() && shared.dir.join(".kui-native-pipes").is_file() {
         pipe_events::install(lua, &kui)?;
     }
-    #[cfg(target_os = "macos")]
+    #[cfg(all(feature = "watch-preview", any(target_os = "macos", target_os = "linux")))]
     if shared.worker.is_none() && shared.dir.join(".kui-network-watch").is_file() {
-        crate::remote::watch::install(lua, &kui)?;
+        watch::install(lua, &kui)?;
     }
     process::install(lua, &kui)?;
     http::install(lua, &kui)?;
