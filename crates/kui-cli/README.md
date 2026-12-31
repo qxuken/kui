@@ -175,12 +175,14 @@ and the active profile. F3 changes only the focused viewer.
 | `--mode document` | Run local Core and bundled Kit on data-only declarations, lay out the window, route input and apply bindings | Resize, scroll cached content, hover, select and edit text. Server actions wait for connectivity and must be triggered again. |
 
 In document mode, the server owns search results, validation, navigation
-and saves. The viewer shows the latest local draft while waiting. Reconnect
-resends the latest pending text for fields still mounted in the same session
-if the server value still matches the base or last sent edit. Conflicts use
-the server value. Drafts live only in the viewer process. A new app session
-or a removed field drops its draft. If a draft cannot be restored, the
-viewer shows a warning for eight seconds and logs the reason.
+and saves. The viewer shows the latest local draft while waiting. On reconnect,
+a matching server value retires the draft. The viewer retries a different
+value only when the field remains mounted and enabled in the same session,
+the proposed value is still allowed and the server value matches the base
+or last sent edit. Conflicts, removed or unavailable fields and new sessions
+discard the affected drafts. Drafts live only in the viewer process. If a
+draft cannot be restored, the viewer shows a warning for eight seconds and
+logs the reason.
 
 The [document prototype](../kui-document) supports the Preferences subset of
 Kit and ordinary rows, columns, text and menu bars. The Sync folder field

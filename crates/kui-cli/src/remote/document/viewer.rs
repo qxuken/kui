@@ -1151,25 +1151,34 @@ impl Viewer {
 
 // Kept outside the document so status also works when the host is unreachable.
 // A viewport float leaves the app's layout and scroll offsets alone.
-fn connection_notice(ui: &mut Ui<'_>, online: bool, pending: usize, rejected: bool) {
-    let message: String = if !online {
-        match pending {
-            0 => "Offline · Reconnecting…".into(),
-            1 => "Offline · 1 local draft · Reconnecting…".into(),
-            n => format!("Offline · {n} local drafts · Reconnecting…"),
-        }
-    } else if rejected {
-        "Some changes were rejected · Check your edits".into()
-    } else {
+fn connection_notice(
+    ui: &mut Ui<'_>,
+    online: bool,
+    pending: usize,
+    rejected: bool,
+    mut messages: Vec<&str>,
+) {
+    if rejected {
+        messages.push("Some changes were rejected · Check your edits");
+    }
+    if online && messages.is_empty() {
         return;
-    };
-    connection_status(ui, &message);
-}
-
-fn connection_status(ui: &mut Ui<'_>, message: &str) {
+    }
+    let mut message = messages.join("\n");
+    if !online {
+        if !message.is_empty() {
+            message.push('\n');
+        }
+        match pending {
+            0 => message.push_str("Offline · Reconnecting…"),
+            1 => message.push_str("Offline · 1 local draft · Reconnecting…"),
+            n => message.push_str(&format!("Offline · {n} local drafts · Reconnecting…")),
+        }
+    }
     ui.with_keyed(
         "kui:connection",
-        NodeSpec::row()
+        NodeSpec::column()
+            .max_width(ui.viewport().w)
             .float(
                 FloatConfig::viewport()
                     .inside(Align::Center, Align::End)
@@ -1181,10 +1190,12 @@ fn connection_status(ui: &mut Ui<'_>, message: &str) {
             .bg(Color::hex(0xffcf69ff))
             .live(Live::Polite),
         |ui| {
-            ui.text(
-                message,
-                TextStyle::new(13.0).bold().color(Color::hex(0x32220aff)),
-            );
+            for line in message.lines() {
+                ui.text(
+                    line,
+                    TextStyle::new(13.0).bold().color(Color::hex(0x32220aff)),
+                );
+            }
         },
     );
 }
@@ -1381,23 +1392,29 @@ impl App for Viewer {
             .filter(|t| *t > now);
         let draft_warning = self.draft_warning.filter(|t| *t > now);
         let guest_warning = guest.and_then(|v| v.draft_warning).filter(|t| *t > now);
+        // Independent warnings can overlap for their entire lifetime.
+        // Present them together in one live region with separate deadlines.
+        let mut messages = Vec::new();
         if let Some(message) = self.pin.blocked {
-            connection_status(ui, message);
-        } else if input_warning.is_some() {
-            connection_status(
-                ui,
-                "Edit too large · Kept the last value (16 KiB request limit)",
-            );
-        } else if guest_warning.is_some() {
-            connection_status(ui, "Embedded app · Some changes were rejected");
-        } else if self.snapshot.is_some() && !self.collection() {
-            connection_notice(
-                ui,
-                self.online,
-                self.state.pending(),
-                draft_warning.is_some(),
-            );
+            messages.push(message);
         }
+        if input_warning.is_some() {
+            messages.push("Edit too large · 16 KiB request limit");
+        }
+        if guest_warning.is_some() {
+            messages.push("Embedded app · Some changes were rejected");
+        }
+        let show_offline = self.pin.blocked.is_none()
+            && self.snapshot.is_some()
+            && !self.collection()
+            && !self.online;
+        connection_notice(
+            ui,
+            !show_offline,
+            self.state.pending(),
+            draft_warning.is_some(),
+            messages,
+        );
         if let Some(t) = [
             self.pulse.as_ref().map(|p| p.next),
             self.retry,
@@ -1624,8 +1641,18 @@ mod tests {
         assert!(d.key_of(key).is_none());
         parent.mount.surface = None;
         let child = parent.embedded.as_mut().unwrap();
-        child.input_warning = Some(Instant::now());
-        child.draft_warning = Some(Instant::now() + Duration::from_secs(8));
+        child.draft_warning = child.input_warning;
+        parent.draft_warning = child.input_warning;
+        d.frame(&mut parent);
+        let text = d.texts_under(key).join(" ");
+        assert!(
+            text.contains("too large")
+                && text.contains("Embedded app")
+                && text.contains("Check your edits"),
+            "{text:?}"
+        );
+        parent.draft_warning = None;
+        parent.embedded.as_mut().unwrap().input_warning = Some(Instant::now());
         d.frame(&mut parent);
         assert!(d.texts_under(key)[0].contains("rejected"));
         parent.embedded.as_mut().unwrap().draft_warning = Some(Instant::now());
@@ -1640,7 +1667,7 @@ mod tests {
             fn view(&mut self, ui: &mut Ui<'_>) {
                 ui.configure_root(NodeSpec::column().fill());
                 ui.leaf_keyed("app", NodeSpec::column().fill());
-                connection_notice(ui, self.0, self.1, self.2);
+                connection_notice(ui, self.0, self.1, self.2, vec![]);
             }
         }
         let mut d = Drive::new(Core::new(), 420.0, 200.0);
