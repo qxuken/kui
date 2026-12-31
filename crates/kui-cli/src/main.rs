@@ -443,7 +443,7 @@ fn main() -> ExitCode {
     }
 
     match argv.first().map(String::as_str) {
-        Some("serve" | "connect")
+        Some("serve")
             if argv[1..]
                 .iter()
                 .take_while(|arg| arg.as_str() != "--")

@@ -58,7 +58,7 @@ impl Default for Options {
     }
 }
 
-fn parse(args: &[String]) -> Result<Options, String> {
+fn parse(args: &[String]) -> Result<Option<Options>, String> {
     let mut options = Options::default();
     let mut has_addr = false;
     let mut iter = args.iter();
@@ -75,6 +75,7 @@ fn parse(args: &[String]) -> Result<Options, String> {
                 .ok_or_else(|| format!("{flag} expects 0..={max}"))
         };
         match flag.as_str() {
+            "-h" | "--help" => return Ok(None),
             "--mode" => options.mode = value()?.parse()?,
             "--size" => {
                 let (w, h) = value()?.split_once('x').ok_or("--size expects WxH")?;
@@ -145,11 +146,14 @@ fn parse(args: &[String]) -> Result<Options, String> {
     if options.binary && options.mode != super::Mode::Document {
         return Err("--binary requires --mode document".into());
     }
-    Ok(options)
+    Ok(Some(options))
 }
 
 pub fn connect(args: &[String]) -> Result<i32, String> {
-    let options = parse(args)?;
+    let Some(options) = parse(args)? else {
+        print!("{HELP}");
+        return Ok(0);
+    };
     if options.mode == super::Mode::Document {
         return super::document::connect(options);
     }
@@ -716,6 +720,20 @@ impl ApplicationHandler<Event> for Client {
                 self.send(Input::Preedit(String::new(), None));
             }
             _ => {}
+        }
+    }
+}
+
+#[cfg(test)]
+mod option_tests {
+    use super::parse;
+
+    #[test]
+    fn help_is_special_only_in_flag_position() {
+        for name in ["-h", "--help"] {
+            let args = ["--mode", "document", "--client", name].map(String::from);
+            assert_eq!(parse(&args).unwrap().unwrap().client.as_deref(), Some(name));
+            assert!(parse(&["--stats".into(), name.into()]).unwrap().is_none());
         }
     }
 }

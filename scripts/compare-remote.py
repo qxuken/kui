@@ -51,8 +51,23 @@ def snapshot(ledger, dest):
     raise SystemExit("Timed out waiting for receipt history")
 
 
+def client_args(args):
+    # Client names can be identical to launcher flags, including --help.
+    flags, client = [], []
+    args = iter(args)
+    for arg in args:
+        if arg == "--client":
+            name = next(args, None)
+            if name is None:
+                raise SystemExit("--client requires a name")
+            client = [arg, name]
+        else:
+            flags.append(arg)
+    return flags, client
+
+
 def main():
-    flags = sys.argv[1:]
+    flags, client = client_args(sys.argv[1:])
     if "--help" in flags or "-h" in flags:
         print(__doc__)
         print("--shared sqlite|wal|weekend uses an independent mailbox and per-client observation stores.")
@@ -75,7 +90,7 @@ def main():
     pair = "--pair" in flags
     if pair:
         flags.remove("--pair")
-        if "--chat" not in flags or "--client" in flags:
+        if "--chat" not in flags or client:
             raise SystemExit("--pair uses --chat and assigns the two client names.")
     sizes = {"--shop": "1060x730", "--chat": "1100x780", "--checklist": "780x580", "--console": "1060x790"}
     selected = [flag for flag in flags if flag in sizes]
@@ -102,7 +117,7 @@ def main():
     flags = [f for f in flags if f not in ("--prefetch", "--confirm-publication", "--drop-publication-ack")]
     handoff = "--handoff" in flags
     if handoff:
-        if not (engine and sample == "--shop" and "--restore-pair" in flags and "--client" not in flags):
+        if not (engine and sample == "--shop" and "--restore-pair" in flags and not client):
             raise SystemExit("--handoff requires --shop --restore-pair --shared ENGINE")
         flags.remove("--handoff")
     cold = sample == "--shop" and "--cold" in flags
@@ -127,7 +142,7 @@ def main():
         raise SystemExit("--wasm needs the shop worker")
     lab = single or split or tcp or loss
     transport = transport or lab
-    if transport and "--client" in flags:
+    if transport and client:
         raise SystemExit("Shop transport simulation requires the default viewer. Remove --client to use the leased connection.")
     cold = cold or loss
     if cold and (basic or "--resource-cache" in flags):
@@ -269,7 +284,7 @@ def main():
                     threading.Thread(target=log, args=("path", bridge.stdout), daemon=True).start()
                     servers.append(bridge)
                 for name, position in ([("Alice", "10,65"), ("Bob", "705,65")] if pair else [(None, None)]):
-                    identity = ["--client", name] if name else []
+                    identity = ["--client", name] if name else client
                     options = flags if mode == "document" else [f for f in flags if f != "--binary"]
                     viewer = start("connect", viewer_addr, "--mode", mode, *DEFAULTS, *options, *identity,
                                    position=position)
@@ -343,7 +358,7 @@ def main():
                     if switching:
                         i = flags.index("--outbox-dir") + 1
                         flags[i] = flags[i] + ".Bob"
-                        viewer = start("connect", viewer_addr, "--mode", mode, *DEFAULTS, *flags)
+                        viewer = start("connect", viewer_addr, "--mode", mode, *DEFAULTS, *flags, *client)
                         viewers.append(viewer)
                         threading.Thread(target=log, args=("Bob", viewer.stderr), daemon=True).start()
                     print(f"[{sample[2:]}] new pid {server.pid}", flush=True)
