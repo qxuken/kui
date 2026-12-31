@@ -25,7 +25,7 @@ There are useful precedents in [Wayland's interface versions](https://wayland.fr
 
 ## Pressing Choose in Preferences
 
-[Sync folder](../addons/kit/samples/preferences/view.lua#L71) declares `browse = "folder"`. [Kit](../addons/kit/src/inputs.tl#L314) calls `request_files`, then [treats a selected path as a text change](../addons/kit/src/inputs.tl#L1077). The [headless runner](../crates/kui-native/src/headless.rs#L771) immediately returns an empty selection, which [Core defines as cancellation](../crates/kui-core/src/dialog.rs#L1). Moving Kit into the viewer could cause the opposite bug. A successful native pick would send a device path to an app that [expands the server's HOME and checks its filesystem](../addons/kit/samples/preferences/settings.lua#L72) before [saving server settings](../addons/kit/samples/preferences/main.lua#L118).
+[Sync folder](../addons/kit/samples/preferences/view.lua#L71) declares `browse = "folder"`. [Kit](../addons/kit/src/inputs.tl#L314) calls `request_files`, then [treats a selected path as a text change](../addons/kit/src/inputs.tl#L1079). The [headless runner](../crates/kui-native/src/headless.rs#L771) immediately returns an empty selection, which [Core defines as cancellation](../crates/kui-core/src/dialog.rs#L1). Moving Kit into the viewer could cause the opposite bug. A successful native pick would send a device path to an app that [expands the server's HOME and checks its filesystem](../addons/kit/samples/preferences/settings.lua#L72) before [saving server settings](../addons/kit/samples/preferences/main.lua#L118).
 
 | User intent | UI on the viewer | Owner and result |
 | --- | --- | --- |

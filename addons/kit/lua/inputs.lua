@@ -499,10 +499,11 @@ ctx.muted(c, ctx.label(c, p.label), { bold = true }), field, }, p.width, 80))
 end
 
 function M.search(c, p)
-   focus_request(c, p)
-   local focused = c.env.is_focused("edit")
+   if p.disabled ~= true then focus_request(c, p) end
+   local focused = p.disabled ~= true and c.env.is_focused("edit")
    local value = str(p.value) or ""
    local box = {
+      opacity = p.disabled == true and "$disabledOpacity" or nil,
       height = "$kitCtl",
       width = "grow",
       gap = 6,
@@ -510,7 +511,7 @@ function M.search(c, p)
       cross_align = "center",
       icons.node(c, "search", 13, "muted"),
       edit({
-         key = "edit",
+         key = "edit", disabled = p.disabled == true,
          value = value,
          placeholder = str(p.placeholder) or "Search",
          label = str(p.label) or str(p.placeholder) or "Search",
@@ -527,6 +528,7 @@ function M.search(c, p)
    if str(p.count) then box[#box + 1] = ctx.data(c, p.count, { size = "$kitSizeLabel", color = ref(c, "muted") }) end
    if value ~= "" then
       box[#box + 1] = row({
+         disabled = p.disabled == true,
          role = "button", label = "Clear", width = 18, height = 18, main_align = "center",
          cross_align = "center", radius = "$kitRadius", hover_bg = ref(c, "hover"), cursor = "pointer",
          on_click = act(c, "search.clear"),

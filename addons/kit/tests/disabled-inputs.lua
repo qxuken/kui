@@ -55,3 +55,11 @@ for _, offline in ipairs({ false, true, true, false, false }) do
   assert(buttons[3].disabled == offline and buttons[4].disabled == offline)
 end
 assert(starts == 2 and stops == 1)
+
+function edit(t) return t end
+local search = { inst = 7, s = { skin = { field_box = true } }, env = { is_focused = function() return false end } }
+for _, offline in ipairs({ false, true, false }) do
+  local box = controls.search(search, { value = "logs", disabled = offline })[1]
+  assert(box[2].key == "edit" and box[2].disabled == offline)
+  assert(box[3].label == "Clear" and box[3].disabled == offline)
+end
