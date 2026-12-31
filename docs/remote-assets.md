@@ -21,6 +21,7 @@ device's full font inventory.
 ### Why a font change is a layout change
 
 ```sh
+cargo build --locked --release -p kui-cli --target-dir target
 target/release/kui run examples/lua/tools/font-probe.lua --size 840x400 --shot /tmp/kui-font-probe.png
 ```
 

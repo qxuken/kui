@@ -22,7 +22,12 @@ Use `--stateless` for the earlier full-checkpoint MessagePack path or `--runtime
 
 ## Results
 
-Run these after building the release CLI.
+From the repository root, use Python 3, uv, OpenSSL and Rust with the `wasm32-unknown-unknown` target. Build the runner in the same shell as the probes.
+
+```sh
+export CARGO_TARGET_DIR="$PWD/target"
+cargo build --locked --release -p kui-cli --features surface-wasm
+```
 
 ```sh
 uv run scripts/probe-folio.py --retained

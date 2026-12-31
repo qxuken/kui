@@ -97,6 +97,13 @@ impl Mount {
         {
             props.set("value", text)?;
         }
+        // An offline-only omission (e.g. Submit) must not disable
+        // another event on the same control that still accepts edits.
+        let draft_change = n
+            .events
+            .get("change")
+            .and_then(|a| a.binding.as_ref())
+            .is_some_and(|b| b.draft);
         for (event, action) in &n.events {
             if self.actions.insert(action.id, action.clone()).is_some() {
                 return Err(mlua::Error::runtime("duplicate action"));
@@ -122,7 +129,9 @@ impl Mount {
                 msg.set("event_slot", event.as_str())?;
                 props.set(format!("on_{event}"), msg)?;
             } else if name == "component" {
-                props.set("disabled", true)?;
+                if !draft_change {
+                    props.set("disabled", true)?;
+                }
             } else if event == "click" {
                 props.set("disabled", true)?;
                 props.set("opacity", 0.55)?;

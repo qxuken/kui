@@ -11,7 +11,9 @@ Bob’s reconnect checks and the SQLite versus weekend-db storage comparison.
 
 ## Try the three release apps
 
-Run these commands in separate terminals. The simulators use disposable
+Run from the repository root in separate terminals with Python 3 and Rust.
+Folio also needs OpenSSL and the `wasm32-unknown-unknown` Rust target.
+The simulators use disposable
 backup copies and preserve the original databases.
 
 ```sh

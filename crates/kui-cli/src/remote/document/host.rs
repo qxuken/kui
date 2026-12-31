@@ -22,6 +22,7 @@ struct Handler {
     message: Value,
     binding: Option<Binding>,
     enabled: bool,
+    text_submit: bool,
 }
 
 #[derive(serde::Serialize, serde::Deserialize)]
@@ -243,6 +244,8 @@ impl Builder<'_> {
                         message: v,
                         binding: binding.clone(),
                         enabled,
+                        text_submit: event == "submit"
+                            && matches!(&node.kind, Kind::Component(s) if matches!(s.as_str(), "kit/search" | "kit/text_field")),
                     },
                 );
                 node.events.insert(event.into(), Action { id, binding });
@@ -328,6 +331,8 @@ impl State {
                 return None;
             }
             message[&h.event] = serde_json::json!({(&b.field):v});
+        } else if h.text_submit {
+            message["submit"] = serde_json::json!({"text":data.get("text")?.as_str()?});
         } else if h.event == "collection" {
             let req = serde_json::from_value::<CollectionRequest>(data).ok()?;
             message["collection"] = serde_json::to_value(req).ok()?;
@@ -775,6 +780,41 @@ impl Peer<'_> {
 mod tests {
     use super::*;
     use serde_json::json;
+    #[test]
+    fn text_submit_is_typed_and_online_only_while_change_keeps_its_draft() {
+        use super::super::viewer::Mount;
+        let lua = Lua::new();
+        for name in ["kit/search", "kit/text_field"] {
+            let mut state = State::default();
+            let field: Table = lua
+                .load(
+                    r#"return {type="component", name=..., props={
+                key="query", value="", on_change={kind="edit"}, on_submit={kind="find"}
+            }}"#,
+                )
+                .call(name)
+                .unwrap();
+            state.capture(&lua, field).unwrap();
+            let node = state.root.as_ref().unwrap();
+            let id = node.events["submit"].id;
+            assert_eq!(
+                state.message(id, json!({"text":"abc","kind":"save"})),
+                Some(json!({"kind":"find","submit":{"text":"abc"}}))
+            );
+            assert!(state.message(id, json!({"text":false})).is_none());
+            for online in [false, true] {
+                let props = Mount::default()
+                    .node(&lua, node, online)
+                    .unwrap()
+                    .get::<Table>("props")
+                    .unwrap();
+                assert!(!props.get::<bool>("disabled").unwrap());
+                assert!(props.contains_key("on_change").unwrap());
+                assert_eq!(props.contains_key("on_submit").unwrap(), online);
+            }
+        }
+    }
+
     #[test]
     fn document_contains_data_and_opaque_ids_only() {
         let lua = Lua::new();

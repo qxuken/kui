@@ -27,6 +27,13 @@ In the interactive release trial, Bob revoked sync at revision 1. Alice publishe
 
 ## Cost of the document boundary
 
+From the repository root, use Python 3, uv, OpenSSL and Rust with the `wasm32-unknown-unknown` target. Build the runner in the same shell as the probes.
+
+```sh
+export CARGO_TARGET_DIR="$PWD/target"
+cargo build --locked --release -p kui-cli --features surface-wasm
+```
+
 Run `uv run scripts/probe-folio.py --document` and `uv run scripts/bench-folio.py 3 --compare` after building. The [42 raw editor runs](remote-folio-document-editor.jsonl) use the same executable, native headless Drive, 180 paced frames, 90 Unicode edits, real worker processes and private draft writes. Sync is off to isolate the worker. These are medians of three runs per case, with order reversed in the middle run. Input covers event handling through frame construction. Frame time covers the frame call. Neither includes physical display latency or GPU presentation. CPU is percent of one core. RSS is sampled per process and includes shared pages.
 
 | Runtime and ABI | Input p50 / p95 ms | Frame p50 / p95 ms | Worker CPU | Viewer CPU | Worker / viewer RSS MiB |

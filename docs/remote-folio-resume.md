@@ -36,7 +36,14 @@ This assumes a single writer per demo identity and one outstanding submission pe
 
 ## Measurements
 
-Build with `cargo build --locked --release -p kui-cli --features surface-wasm`. Run `uv run scripts/bench-folio-sync.py --resume --drop-ack` to compare both incremental protocols, or `uv run scripts/bench-folio-sync.py --resume --wire-only` for controlled delivery and failure cases.
+From the repository root, use Python 3, uv, OpenSSL and Rust with the `wasm32-unknown-unknown` target. Build the runner in the same shell as the probes.
+
+```sh
+export CARGO_TARGET_DIR="$PWD/target"
+cargo build --locked --release -p kui-cli --features surface-wasm
+```
+
+Run `uv run scripts/bench-folio-sync.py --resume --drop-ack` to compare both incremental protocols, or `uv run scripts/bench-folio-sync.py --resume --wire-only` for controlled delivery and failure cases.
 
 The [driver](../scripts/bench-folio-sync.py) uses two release workers and two native headless editor shells with the real broker, private storage and the same simulator as the interactive pair. Each direction has 350 ± 35 ms delay and 256 kbps. The simulator schedules whole service records after the loopback TLS handshake. The outer page and GPU are excluded. Each editor checks its local text while cut, then verifies the exact merged text in the native buffer and worker at revision 4. Each timing uses the slower of the two intervals from reconnect to convergence.
 

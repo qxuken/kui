@@ -25,7 +25,14 @@ The service serializes writes. This is a conservative three-way merge with a cen
 
 ## Measurements
 
-Build the release CLI with `cargo build --locked --release -p kui-cli --features surface-wasm`. Run `uv run scripts/bench-folio-sync.py --offline` for the full trace, or add `--wire-only` to skip native timing. The [driver](../scripts/bench-folio-sync.py) runs the two release workers against the TLS service and controls delivery for repeatable races. Counts include the four-byte record lengths and exclude TCP/TLS overhead, worker traffic and the outer page. Edit totals include one upload, its acknowledgement and one peer push. Warm reconnect includes the hello and response. Ten missed edits are ten one-byte insertions.
+From the repository root, use Python 3, uv, OpenSSL and Rust with the `wasm32-unknown-unknown` target. Build the runner in the same shell as the probes.
+
+```sh
+export CARGO_TARGET_DIR="$PWD/target"
+cargo build --locked --release -p kui-cli --features surface-wasm
+```
+
+Run `uv run scripts/bench-folio-sync.py --offline` for the full trace, or add `--wire-only` to skip native timing. The [driver](../scripts/bench-folio-sync.py) runs the two release workers against the TLS service and controls delivery for repeatable races. Counts include the four-byte record lengths and exclude TCP/TLS overhead, worker traffic and the outer page. Edit totals include one upload, its acknowledgement and one peer push. Warm reconnect includes the hello and response. Ten missed edits are ten one-byte insertions.
 
 | Exchange | 2,048 B full | 2,048 B edits | 59,000 B full | 59,000 B edits |
 |---|---:|---:|---:|---:|
