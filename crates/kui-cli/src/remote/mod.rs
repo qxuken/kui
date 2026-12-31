@@ -85,6 +85,16 @@ struct Viewport {
     scale: f32,
 }
 
+impl Viewport {
+    const MAX_SIDE: u32 = 8192;
+
+    fn supported(self) -> bool {
+        (1..=Self::MAX_SIDE).contains(&self.width)
+            && (1..=Self::MAX_SIDE).contains(&self.height)
+            && (0.5..=8.).contains(&self.scale)
+    }
+}
+
 #[derive(Debug, Serialize, Deserialize)]
 enum Input {
     Resize(Viewport),

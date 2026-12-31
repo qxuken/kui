@@ -9,7 +9,7 @@ round trips. Both are testable on today's loopback connection.
 ## What the release host did
 
 Run from the repository root. The [probe](../scripts/probe-remote-link.py)
-starts a private shop with an in-memory ledger. It takes about 33 seconds.
+starts a private shop with a temporary SQLite ledger and witness file. It takes about 33 seconds.
 
 ```sh
 cargo build --locked --release -p kui-cli

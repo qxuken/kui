@@ -164,7 +164,7 @@ async def interference(folder):
 
 async def main(folder):
     with subprocess.Popen(
-        [shop["CLI"], "serve", shop["SHOP"], "--mode", "document", "--listen", "127.0.0.1:0", "--", "--db", ":memory:"],
+        [shop["CLI"], "serve", shop["SHOP"], "--mode", "document", "--listen", "127.0.0.1:0", "--", "--db", folder / "shop.sqlite"],
         env={**os.environ, "KUI_RESOURCE_DIR": str(shop["SHOP"] / "resources")},
         stderr=subprocess.PIPE, text=True,
     ) as host:
@@ -172,6 +172,7 @@ async def main(folder):
             for line in host.stderr:
                 if "Open with kui connect " in line:
                     port = int(line.split("Open with kui connect ")[1].split()[0].split(":")[1])
+                    shop["warm_up"](port)
                     await path["run"](port, folder / "block", folder, actual)
                     break
             else:

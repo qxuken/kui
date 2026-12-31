@@ -14,6 +14,7 @@ import socket
 import struct
 import subprocess
 import time
+import tempfile
 import zlib
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -49,6 +50,12 @@ def root(sock, reader):
         offer = view.get("offer", offer)
         if "qty-wake" in json.dumps(view["root"]):
             return offer
+
+
+def warm_up(port):
+    # Wait for the ledger restore before timing a leased (delta) subscriber.
+    with attach(("127.0.0.1", int(port))) as sock, sock.makefile("rb") as reader:
+        root(sock, reader)
 
 
 def resources(sock, reader, offer, pipelined):
@@ -105,8 +112,8 @@ def probe(addr):
 
 
 if __name__ == "__main__":
-    with subprocess.Popen(
-        [CLI, "serve", SHOP, "--mode", "document", "--listen", "127.0.0.1:0", "--", "--db", ":memory:"],
+    with tempfile.TemporaryDirectory() as folder, subprocess.Popen(
+        [CLI, "serve", SHOP, "--mode", "document", "--listen", "127.0.0.1:0", "--", "--db", Path(folder) / "shop.sqlite"],
         env={**os.environ, "KUI_RESOURCE_DIR": str(SHOP / "resources")},
         stderr=subprocess.PIPE, text=True,
     ) as host:

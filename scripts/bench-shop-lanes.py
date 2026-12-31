@@ -11,6 +11,7 @@ import subprocess
 import sys
 import threading
 import time
+import tempfile
 import zlib
 
 base = Path(__file__).resolve().parent
@@ -104,13 +105,14 @@ def run(host_port, tcp, single, loss, rounds):
 if __name__ == "__main__":
     rounds = int(sys.argv[1]) if len(sys.argv) > 1 else 12
     subprocess.run(["go", "build", "-o", link, "."], cwd=base / "shop-link", check=True)
-    with subprocess.Popen(
-        [cli, "serve", shop, "--mode", "document", "--listen", "127.0.0.1:0", "--", "--db", ":memory:"],
+    with tempfile.TemporaryDirectory() as folder, subprocess.Popen(
+        [cli, "serve", shop, "--mode", "document", "--listen", "127.0.0.1:0", "--", "--db", Path(folder) / "shop.sqlite"],
         env={**os.environ,"KUI_RESOURCE_DIR": str(shop / "resources")},
         stderr=subprocess.PIPE, text=True,
     ) as host:
         try:
             port = next(line for line in host.stderr if "Open with kui connect " in line).split("127.0.0.1:")[1].split()[0]
+            probe["warm_up"](port)
             for loss in [False, True]:
                 for tcp in [False, True]:
                     for single in [True, False]:

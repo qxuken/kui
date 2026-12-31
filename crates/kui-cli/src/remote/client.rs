@@ -181,6 +181,7 @@ pub fn connect(args: &[String]) -> Result<i32, String> {
         last_scroll: None,
         cursor: None,
         focused: false,
+        preedit_open: false,
         mods: KeyMods::NONE,
         fail: None,
         bytes: 0,
@@ -214,6 +215,7 @@ struct Client {
     last_scroll: Option<Instant>,
     cursor: Option<(f32, f32)>,
     focused: bool,
+    preedit_open: bool,
     mods: KeyMods,
     fail: Option<String>,
     bytes: usize,
@@ -233,7 +235,9 @@ impl Client {
     fn status(&self) {
         let Some(window) = &self.window else { return };
         let p = self.options.profile;
-        let state = if self.ready {
+        let state = if !self.view().supported() {
+            "Paused · Resize to 8192 physical pixels or less (scale 0.5–8)"
+        } else if self.ready {
             "Live"
         } else if self.retry.is_some() {
             "Offline · retrying"
@@ -260,6 +264,7 @@ impl Client {
         self.down = Lane::default();
         self.current = None;
         self.ready = false;
+        self.preedit_open = false;
         self.last_click = None;
         self.last_scroll = None;
         self.stamp = 0;
@@ -457,6 +462,10 @@ impl ApplicationHandler<Event> for Client {
         let (width, height) = self.options.size;
         let attrs = Window::default_attributes()
             .with_title("Kui · Connecting")
+            .with_max_inner_size(winit::dpi::PhysicalSize::new(
+                Viewport::MAX_SIDE,
+                Viewport::MAX_SIDE,
+            ))
             .with_inner_size(LogicalSize::new(width, height));
         let window = match el.create_window(attrs) {
             Ok(w) => Arc::new(w),
@@ -467,7 +476,11 @@ impl ApplicationHandler<Event> for Client {
             }
         };
         let size = window.inner_size();
-        match pollster::block_on(Renderer::new(window.clone(), size.width, size.height)) {
+        match pollster::block_on(Renderer::new(
+            window.clone(),
+            size.width.min(Viewport::MAX_SIDE),
+            size.height.min(Viewport::MAX_SIDE),
+        )) {
             Ok(r) => self.renderer = Some(r),
             Err(e) => {
                 self.fail = Some(e.to_string());
@@ -482,8 +495,13 @@ impl ApplicationHandler<Event> for Client {
     fn user_event(&mut self, _el: &ActiveEventLoop, event: Event) {
         match event {
             Event::Connected(g, net) if g == self.generation => {
+                let view = self.view();
+                if !view.supported() {
+                    self.detach(Duration::ZERO);
+                    return;
+                }
                 self.net = Some(net);
-                self.send(Input::Resize(self.view()));
+                self.send(Input::Resize(view));
             }
             Event::Closed(g, reason) if g == self.generation => {
                 eprintln!("kui connect: {reason}, retrying");
@@ -503,6 +521,11 @@ impl ApplicationHandler<Event> for Client {
 
     fn about_to_wait(&mut self, el: &ActiveEventLoop) {
         if self.window.is_none() {
+            return;
+        }
+        if !self.view().supported() {
+            self.status();
+            el.set_control_flow(ControlFlow::Wait);
             return;
         }
         let now = Instant::now();
@@ -556,6 +579,11 @@ impl ApplicationHandler<Event> for Client {
             }
             WindowEvent::Resized(_) | WindowEvent::ScaleFactorChanged { .. } => {
                 let view = self.view();
+                self.preedit_open = false;
+                if !view.supported() {
+                    self.detach(Duration::ZERO);
+                    return;
+                }
                 self.renderer
                     .as_mut()
                     .unwrap()
@@ -566,6 +594,7 @@ impl ApplicationHandler<Event> for Client {
             WindowEvent::Focused(f) => {
                 self.focused = f;
                 if !f {
+                    self.preedit_open = false;
                     self.last_click = None;
                     self.last_scroll = None;
                     self.mods = KeyMods::NONE;
@@ -646,8 +675,17 @@ impl ApplicationHandler<Event> for Client {
                 self.send(Input::Modifiers(self.mods.bits()));
             }
             WindowEvent::KeyboardInput { event, .. } => self.key(event),
-            WindowEvent::Ime(Ime::Preedit(s, c)) => self.send(Input::Preedit(s, c)),
-            WindowEvent::Ime(Ime::Commit(s)) => self.send(Input::Commit(s)),
+            WindowEvent::Ime(Ime::Preedit(s, c)) if self.ready && self.focused => {
+                self.preedit_open = !s.is_empty();
+                self.send(Input::Preedit(s, c));
+            }
+            WindowEvent::Ime(Ime::Commit(s)) if self.ready && self.focused => {
+                self.preedit_open = false;
+                self.send(Input::Commit(s));
+            }
+            WindowEvent::Ime(Ime::Disabled) if std::mem::take(&mut self.preedit_open) => {
+                self.send(Input::Preedit(String::new(), None));
+            }
             _ => {}
         }
     }

@@ -1063,7 +1063,7 @@ impl App for Viewer {
         if self.pack.is_some() {
             return false;
         }
-        if let InputEvent::KeyDown(k) | InputEvent::KeyUp(k) = event {
+        if let InputEvent::KeyDown(k) = event {
             let n = match k.code {
                 KeyCode::F(8) if self.gate.is_some() => 8,
                 KeyCode::Char('8') if k.mods.ctrl && self.gate.is_some() => 8,
@@ -1073,7 +1073,7 @@ impl App for Viewer {
                 KeyCode::Char(c @ '1'..='6') if k.mods.ctrl => c as u8 - b'0',
                 _ => return false,
             };
-            if matches!(event, InputEvent::KeyDown(_)) && !k.repeat {
+            if !k.repeat {
                 self.control(n)
             }
             return true;
@@ -1298,6 +1298,16 @@ mod tests {
         let text = json!("\n".repeat(9000));
         assert!(binding_fits(1, 3, "text", &text, true));
         assert!(!binding_fits(1, 3, "text", &text, false));
+    }
+
+    #[test]
+    fn adding_ctrl_while_a_digit_is_held_does_not_consume_its_release() {
+        let (ext, rx) = bridge().unwrap();
+        let mut app = viewer(local_options(), OriginId::HOST, ext.lua().clone(), rx);
+        let mut digit = kui_core::KeyPress::new(KeyCode::Char('3'), Default::default());
+        assert!(!app.on_input(&InputEvent::KeyDown(digit.clone())));
+        digit.mods.ctrl = true;
+        assert!(!app.on_input(&InputEvent::KeyUp(digit.released())));
     }
 
     #[test]

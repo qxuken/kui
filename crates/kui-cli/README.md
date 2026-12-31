@@ -161,6 +161,8 @@ F4 disconnects the active window for eight seconds. Close both windows or
 press Ctrl+C in the launcher's terminal to stop the pair and remove their
 temporary settings files. Pass viewer flags to change both profiles.
 `--binary` selects MessagePack for the document viewer only.
+Quads supports up to 8192 physical pixels per side. On a 2× display that
+means 4096 logical pixels. Reduce the window size to resume a paused view.
 
 Try typing `sync`, resizing and scrolling in each window. Press F4, select
 the search text and type `proxy`. The document viewer shows an amber offline

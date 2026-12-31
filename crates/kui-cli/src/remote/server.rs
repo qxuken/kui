@@ -27,6 +27,7 @@ struct Peer {
     encoder: Encoder,
     stamp: u64,
     cancel: Option<Cancel>,
+    preedit_open: bool,
     sent: u64,
     applied: u64,
     dirty: bool,
@@ -98,6 +99,7 @@ impl Peer {
             encoder: Encoder::default(),
             stamp: 0,
             cancel: None,
+            preedit_open: false,
             sent: 0,
             applied: 0,
             dirty: true,
@@ -127,10 +129,7 @@ impl Peer {
                 }
                 Input::Applied(_) => return Err(invalid("bad ACK")),
                 Input::Resize(view) => {
-                    if !(1..=8192).contains(&view.width)
-                        || !(1..=8192).contains(&view.height)
-                        || !(0.5..=8.).contains(&view.scale)
-                    {
+                    if !view.supported() {
                         return Err(invalid("unsupported viewport"));
                     }
                     input.resize(
@@ -165,11 +164,26 @@ impl Peer {
                 }
                 event => {
                     self.stamp = req.stamp;
+                    match &event {
+                        Input::Preedit(text, _) => self.preedit_open = !text.is_empty(),
+                        Input::Commit(_) => self.preedit_open = false,
+                        _ => {}
+                    }
                     dispatch(&input, runner.core_mut().platform(), event)?;
                 }
             }
         }
         Ok(true)
+    }
+
+    fn cancel_input<A: App>(&mut self, runner: &mut HeadlessRunner<A>) {
+        runner.core_mut().cancel_input();
+        // A custom key sink keeps its own composition outside the core editor.
+        if std::mem::take(&mut self.preedit_open) {
+            runner
+                .input()
+                .send(InputEvent::Preedit(String::new(), None));
+        }
     }
 
     fn publish<A: App>(&mut self, runner: &mut HeadlessRunner<A>) -> io::Result<()> {
@@ -319,7 +333,7 @@ fn drive<A: App>(mut runner: HeadlessRunner<A>, listener: TcpListener) -> Result
         if !detached && let Some(p) = &mut peer {
             // Cancel after the input queued earlier in the batch has run.
             if let Some(reason) = p.cancel.take() {
-                runner.core_mut().cancel_input();
+                p.cancel_input(&mut runner);
                 if matches!(reason, Cancel::Blur) {
                     runner.input().focus(false);
                 }
@@ -340,8 +354,9 @@ fn drive<A: App>(mut runner: HeadlessRunner<A>, listener: TcpListener) -> Result
             }
         }
         if detached {
-            peer = None;
-            runner.core_mut().cancel_input();
+            if let Some(mut p) = peer.take() {
+                p.cancel_input(&mut runner);
+            }
             runner.input().focus(false);
             eprintln!("kui serve: viewer detached, app retained");
         }
@@ -353,6 +368,37 @@ mod tests {
     use super::super::{MAX_FRAME, packet, scene::Scene};
     use super::*;
     use kui_native::{Color, NodeSpec, Ui, UiEvent};
+
+    #[test]
+    fn viewport_limit_is_shared_in_physical_pixels() {
+        let view = Viewport {
+            width: 8192,
+            height: 1600,
+            scale: 2.,
+        };
+        assert!(view.supported());
+        assert!(
+            !Viewport {
+                width: 9000,
+                ..view
+            }
+            .supported()
+        );
+        assert!(
+            !Viewport {
+                height: 8193,
+                ..view
+            }
+            .supported()
+        );
+        assert!(
+            !Viewport {
+                scale: f32::NAN,
+                ..view
+            }
+            .supported()
+        );
+    }
 
     #[test]
     fn shifted_keys_keep_their_physical_identity_until_release() {
