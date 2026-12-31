@@ -157,31 +157,7 @@ pub(super) struct Encoder {
 // A conservative guard against clicking through a layout change while the
 // old picture is still on screen. Only the server resolves actual handlers.
 pub(super) fn layout(core: &Core) -> u64 {
-    use std::hash::{DefaultHasher, Hash, Hasher};
-    let mut h = DefaultHasher::new();
-    for hit in core.interaction.hits() {
-        hit.key.hash(&mut h);
-        rect(hit.rect).map(f32::to_bits).hash(&mut h);
-        rect(hit.clip).map(f32::to_bits).hash(&mut h);
-        // Node rectangles are in local space. A transform alone can put
-        // a different target under a stationary pointer.
-        if let Some(turn) = &hit.turn {
-            let Transform {
-                angle,
-                scale,
-                tx,
-                ty,
-                sx,
-                sy,
-                shear,
-            } = turn.transform;
-            [angle, scale, tx, ty, sx, sy, shear]
-                .map(f32::to_bits)
-                .hash(&mut h);
-            rect(turn.inner).map(f32::to_bits).hash(&mut h);
-        }
-    }
-    h.finish()
+    core.interaction.hit_geometry_stamp()
 }
 
 impl Encoder {
@@ -450,6 +426,28 @@ mod tests {
         height: 200,
         scale: 1.0,
     };
+    #[test]
+    fn changing_only_the_hit_contour_invalidates_delayed_presses() {
+        let mut core = Core::new();
+        let mut stamp = |radius| {
+            let mut ui = core.frame(Size::new(300., 200.), 1.);
+            ui.configure_root(NodeSpec::column().fill());
+            ui.leaf_keyed(
+                "tile",
+                NodeSpec::row()
+                    .size(100., 100.)
+                    .radius(radius)
+                    .on_click("tile"),
+            );
+            ui.finish();
+            layout(&core)
+        };
+        let square = stamp(0.);
+        let rounded = stamp(50.);
+        assert_ne!(square, rounded);
+        assert_ne!(rounded, stamp(25.));
+    }
+
     #[test]
     fn moving_cards_without_reflow_invalidates_the_press_guard() {
         let mut core = Core::new();
