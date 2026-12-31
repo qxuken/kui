@@ -10,7 +10,10 @@ use kui_core::LayoutScript;
 /// Native key identity and modifier transitions for the quads window.
 #[doc(hidden)]
 #[derive(Default)]
-pub struct WindowKeys(Vec<HeldModifier>);
+pub struct WindowKeys {
+    held: Vec<HeldModifier>,
+    script: LayoutScript,
+}
 
 impl WindowKeys {
     pub fn translate(
@@ -25,18 +28,18 @@ impl WindowKeys {
             meaning_of(code, at),
             location_of(event.location),
         );
-        let mut key = KeyPress::new(code, mods)
-            .with_physical(at)
+        let pressed = event.state == winit::event::ElementState::Pressed;
+        if pressed {
+            self.script = script_after(self.script, code, at);
+        }
+        // Only the viewer has access to the active keyboard layout.
+        let mut key = KeyPress::from_layout_in(code, at, mods, layout_script(self.script))
             .with_location(side);
         key.repeat = event.repeat;
-        if event.state == winit::event::ElementState::Pressed {
+        if pressed {
             key.text = text;
         }
-        self.transition(
-            key,
-            event.state == winit::event::ElementState::Pressed,
-            cfg!(windows),
-        )
+        self.transition(key, pressed, cfg!(windows))
     }
 
     fn transition(
@@ -48,11 +51,11 @@ impl WindowKeys {
         let at = key.physical;
         let side = key.location;
         let meaning = meaning_of(key.code, at);
-        key.repeat = pressed && is_repeat(key.repeat, &self.0, meaning, at, side);
+        key.repeat = pressed && is_repeat(key.repeat, &self.held, meaning, at, side);
         let mut releases = Vec::new();
         if windows && !pressed {
-            for (twin, location) in twins_let_go(&self.0, meaning, at, side) {
-                let mods = modifier_after(&mut self.0, meaning, twin, location, false, key.mods);
+            for (twin, location) in twins_let_go(&self.held, meaning, at, side) {
+                let mods = modifier_after(&mut self.held, meaning, twin, location, false, key.mods);
                 releases.push(
                     KeyPress::new(meaning, mods)
                         .with_physical(twin)
@@ -60,7 +63,7 @@ impl WindowKeys {
                 );
             }
         }
-        key.mods = modifier_after(&mut self.0, meaning, at, side, pressed, key.mods);
+        key.mods = modifier_after(&mut self.held, meaning, at, side, pressed, key.mods);
         releases.into_iter().chain(std::iter::once(key))
     }
 }
@@ -1338,7 +1341,7 @@ mod tests {
             ups,
             [(KeyLocation::Right, true), (KeyLocation::Left, false)]
         );
-        assert!(keys.0.is_empty());
+        assert!(keys.held.is_empty());
     }
 
     #[test]

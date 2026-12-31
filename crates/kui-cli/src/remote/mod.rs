@@ -57,6 +57,8 @@ Viewer options:
 
 F1/F2 lower/raise one-way latency by 25 ms, F3 cycles link profiles,
 F4 cuts the socket and reconnects. Ctrl+1 through Ctrl+4 also work.
+Quads disconnects after 30 seconds without progress on an outstanding frame.
+If a slow link keeps reconnecting, use F3 or increase --kbps.
 In document mode F5 or Ctrl+5 toggles optimistic control updates.
 F6 or Ctrl+6 drops the next accepted shared write receipt and disconnects.
 Shared collections support multiple viewers. Other apps accept one. The app lives until it exits or you stop serve.

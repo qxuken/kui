@@ -165,12 +165,14 @@ impl Snapshot<Body> {
                     .ok_or_else(|| invalid("wrong patch base"))?;
                 let mut root = old.root;
                 edit.apply(&mut root)?;
-                if serde_json::to_vec(&root).map_err(invalid)?.len() > MAX_DOCUMENT {
-                    return Err(invalid("expanded document too large"));
-                }
                 root
             }
         };
+        // A full MessagePack root can grow when serialized to JSON.
+        // It must fit the same reconstruction budget as the next edit.
+        if serde_json::to_vec(&root).map_err(invalid)?.len() > MAX_DOCUMENT {
+            return Err(invalid("expanded document too large"));
+        }
         Ok(Snapshot {
             session: self.session,
             offer: self.offer,
@@ -197,6 +199,35 @@ pub(super) fn decoder() -> impl FnMut(&[u8]) -> io::Result<Snapshot> {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn binary_roots_and_edits_share_the_expanded_budget() {
+        let node = |text: String| -> Node {
+            serde_json::from_value(json!({"kind":"Text","props":{"text":text}})).unwrap()
+        };
+        let frame = |root| Snapshot {
+            session: 1,
+            id: 2,
+            ack: 0,
+            stamp: 0,
+            offer: None,
+            root,
+        };
+        let overhead = serde_json::to_vec(&node(String::new())).unwrap().len();
+        let exact = node("a".repeat(MAX_DOCUMENT - overhead));
+        let previous = frame(Body::Full(exact)).expand(None).unwrap();
+        let large = node("\\".repeat(MAX_DOCUMENT / 2));
+        let wire = frame(Body::Full(large.clone())).binary(false).unwrap();
+        assert!(decoder()(&wire[4..]).is_err());
+        let delta = frame(Body::Delta {
+            base: 2,
+            edit: Edit::Replace(large),
+        });
+        assert!(delta.expand(Some(previous)).is_err());
+        let oversized = frame(Body::Full(node("a".repeat(MAX_DOCUMENT))));
+        assert!(oversized.binary(false).is_err());
+        assert!(oversized.binary(true).is_err());
+    }
 
     #[test]
     fn nested_slot_edits_round_trip_over_socket_and_worker() {

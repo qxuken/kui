@@ -239,11 +239,19 @@ echoed input when a frame is applied. Document mode reports the time from
 sending a semantic action to applying the server response. Neither measures
 local input-to-screen latency.
 
+Quads drops the connection after 30 seconds without progress while waiting
+for setup or a frame acknowledgment. At 1 kbps even a 32 KB first frame
+takes about 256 seconds. If the viewer keeps reconnecting, press F3 to
+switch profiles or raise `--kbps`. Document snapshots and deltas have a
+4 MiB uncompressed record limit and a 4 MiB limit on the reconstructed
+root measured as compact JSON.
+
 When started separately, closing the viewer leaves the session running. Stop `serve` with Ctrl+C to
 end it. Restarting the server loses unsaved state. Quads mode supports
 one window and no sprite batches. The headless clipboard serves app
 requests only. Quads does not forward the system clipboard or implement
-the editor shortcuts for Copy, Cut and Paste. Select All, Undo and Redo
+the editor shortcuts for Copy, Cut and Paste. Key events omit Caps Lock
+and Num Lock state and the viewer uses the platform default for Option. Select All, Undo and Redo
 work in stock editors. Use document mode for native text interaction.
 For another port,
 pass `--listen 127.0.0.1:7879` to `serve` and `127.0.0.1:7879` to `connect`.

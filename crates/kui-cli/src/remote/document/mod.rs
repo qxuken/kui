@@ -122,7 +122,7 @@ impl<T: Serialize + serde::de::DeserializeOwned> Snapshot<T> {
         if compress {
             Self::compress(&bytes[PACKED.len()..], DEFLATED)
         } else {
-            packet(&bytes, MAX_FRAME)
+            packet(&bytes, MAX_DOCUMENT + PACKED.len())
         }
     }
     fn compress(raw: &[u8], prefix: &[u8]) -> io::Result<Vec<u8>> {
