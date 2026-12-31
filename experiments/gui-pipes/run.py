@@ -1,5 +1,6 @@
 """Run the trusted local pipes experiment in separate Kui processes."""
 import argparse
+import base64
 import signal
 from contextlib import ExitStack
 from pathlib import Path
@@ -61,10 +62,33 @@ def exit_on_signal():
         signal.signal(signal.SIGHUP,stop)
 
 
+def fresh_id():
+    # A full UUID within 22 path-safe bytes. Ancestry includes both stream
+    # and epoch per hop, so repeating a long launcher prefix wastes space.
+    return base64.urlsafe_b64encode(uuid.uuid4().bytes).decode("ascii").rstrip("=")
+
+
+def map_hosts(prepare, folder, specs, runtime):
+    """Group only consecutive transforms on a single route between UI panels."""
+    if not specs:
+        return
+    groups=[specs] if runtime=="shared" else [[spec] for spec in specs]
+    for group in groups:
+        first,last=group[0][0],group[-1][0]
+        name=f"Map{first}" if first==last else f"Map{first}-{last}"
+        modules={"mapper" if j==1 else f"mapper{j}":module
+                 for j,(_,module,_) in enumerate(group,1)}
+        app=prepare(folder,name,HERE/"transform.lua",modules)
+        streams=[ident for _,_,ident in group]
+        yield app,last,[streams[0],"live",*streams[1:]]
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--kui", type=Path, default=ROOT/"target/release/kui")
     parser.add_argument("--delivery", choices=["native","events","poll"], default=DEFAULT_DELIVERY)
+    parser.add_argument("--runtime",choices=["process","shared"],default="process",
+                        help="Share a Lua state only among consecutive trusted transforms")
     parser.add_argument("--transform", type=Path, action=Transform, default=[], help="Create new rows before the chart or after the preceding --via")
     parser.add_argument("--producer", type=Path, help="Local source module in place of Harbor")
     parser.add_argument("--via", type=Path, action="append", default=[], help="Panel publishing a subset")
@@ -83,6 +107,11 @@ def main():
         parser.error("At most sixteen intermediate panels")
     if args.producer and (args.show_harbor or args.input=="saved"):
         parser.error("A provider cannot be combined with saved input or Harbor")
+    if args.runtime=="shared":
+        print("Adjacent transforms share Lua globals, execution time and failures. Use trusted modules only.",flush=True)
+    print("All modules run with local account access. Stop only interrupts future selection delivery.",flush=True)
+    if args.input!="saved":
+        print(f"Source: {(args.producer or HARBOR/'main.lua').resolve()}",flush=True)
     watchers=[]
     def prepare(*params):
         return stage(*params,delivery=args.delivery,shot=bool(args.shot_dir))
@@ -92,6 +121,19 @@ def main():
         print(f"Map {i}: {module.resolve()} receives {source_label} with local account access.",flush=True)
         if not index and args.input=="selection":
             print("Stopping selection leaves this transform running.",flush=True)
+
+    if args.input=="selection":
+        print(f"Selection: {HERE/'chart.lua'} receives the full upstream output.",flush=True)
+    route=args.input
+    for index in range(len(args.via)+1):
+        for j,(pos,_) in enumerate(args.transform,1):
+            if pos==index and (index or args.input=="source"):
+                route=f"Map {j}"
+        if index<len(args.via):
+            print(f"Stage {index+1}: {args.via[index].resolve()} receives {route}.",flush=True)
+            route=f"Stage {index+1}"
+    for j,module in enumerate([args.consumer,*args.also],1):
+        print(f"Reader {j}: {module.resolve()} receives {route}.",flush=True)
 
     with ExitStack() as stack:
         folder = Path(stack.enter_context(tempfile.TemporaryDirectory(prefix="kui-pipes-")))
@@ -111,8 +153,23 @@ def main():
             directory.mkdir()
             return directory/"value"
         source, selection, saved = spool("source"), spool("selection"), workspace/"selection.json"
-        uid = uuid.uuid4().hex
+        uid = fresh_id()
         processes = []
+
+        def close_graph():
+            # Give the graph one grace period, including stopped hosts.
+            for proc in processes:
+                if proc.poll() is None:
+                    proc.terminate()
+            deadline=time.monotonic()+2
+            for proc in processes:
+                try:
+                    proc.wait(timeout=max(0,deadline-time.monotonic()))
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+            for proc in processes:
+                proc.wait()
+        stack.callback(close_graph)
 
         def start(app, size, params, hidden=False):
             if args.shot_dir and args.delivery in ("events","native") and app.name not in ("Harbor","Provider") and params[1]!="saved":
@@ -126,15 +183,6 @@ def main():
             p = subprocess.Popen([*command, "--", *params])
             processes.append(p)
 
-            def close():
-                if p.poll() is None:
-                    p.terminate()
-                    try:
-                        p.wait(2)
-                    except subprocess.TimeoutExpired:
-                        p.kill()
-                        p.wait()
-            stack.callback(close)
             check_stop()
             return p
 
@@ -159,18 +207,18 @@ def main():
             a = start(src,"1060x790",[folder,uid,source,"18"],not args.show_harbor or args.shot_dir)
             ready(a, source)
         upstream=[a] if a else []
+        transform_hosts={}
         def maps(path,index):
-            for i,(position,transform) in enumerate(args.transform,1):
-                if position!=index:
-                    continue
-                app=prepare(folder,f"Map{i}",HERE/"transform.lua",{"mapper":transform})
+            specs=[(i,module,fresh_id()) for i,(pos,module) in enumerate(args.transform,1) if pos==index]
+            for app,i,params in map_hosts(prepare,folder,specs,args.runtime):
                 out=spool(f"map{i}")
-                proc=start(app,"640x480",[path,out,f"{uid}.map{i}","live"],True)
+                proc=start(app,"640x480",[path,out,*params],True)
                 upstream.append(proc)
+                transform_hosts[proc]=app.name
                 ready(proc,out)
                 envelope=json.loads(out.read_text())
                 if not envelope.get("cut"):
-                    parser.error(f"Transform {i} refused its initial input")
+                    parser.error(f"{app.name} refused its initial input")
                 path=out
             return path
         source=maps(source,0)
@@ -232,11 +280,17 @@ def main():
             if any(not (app/"watch.ready").exists() or (app/"watch.failed").exists() for app in watchers):
                 raise SystemExit("Screenshot failed: delivery helper unavailable")
         else:
+            lost=set()
             while any(p.poll() is None for p in windows):
                 check_stop()
+                for proc,name in transform_hosts.items():
+                    if proc not in lost and proc.poll() is not None:
+                        lost.add(proc)
+                        print(f"{name} exited ({proc.returncode}). Downstream input will expire.",
+                              file=sys.stderr,flush=True)
                 time.sleep(.2)
             check_stop()
-            if any(p.poll() for p in processes):
+            if lost or any(p.poll() is not None for p in transform_hosts) or any(p.poll() for p in processes):
                 raise SystemExit("A pipe exited with an error")
 
 

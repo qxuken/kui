@@ -117,16 +117,22 @@ def times(path):
     return result
 
 
-def measure(delivery,depth,readers,count,interval,idle):
+def measure(delivery,depth,readers,count,interval,idle,graph=None):
     with ExitStack() as cleanup:
         d=Path(cleanup.enter_context(tempfile.TemporaryDirectory()))
-        (d/"panel.lua").write_text(PANEL)
-        (d/"publish.lua").write_text(SOURCE)
+        (d/"panel.lua").write_text(graph.panel if graph else PANEL)
+        (d/"publish.lua").write_text(graph.source if graph else SOURCE)
         procs=[]
 
         def start(role, *args):
-            app=stage(d,role,d/"publish.lua" if role=="Source" else HERE/"host.lua",
-                      {"consumer":d/"panel.lua"},delivery=delivery)
+            if role=="Source":
+                modules=graph.modules if graph else {}
+                app=stage(d,role,d/"publish.lua",modules,delivery=delivery)
+            else:
+                app=stage(d,role,HERE/"host.lua",{"consumer":d/"panel.lua"},delivery=delivery)
+            return launch(app,*args)
+
+        def launch(app,*args):
             proc=subprocess.Popen([ROOT/"target/release/kui","run",app,"--headless","--",*args],
                                   stdout=subprocess.DEVNULL)
             procs.append(proc)
@@ -160,7 +166,9 @@ def measure(delivery,depth,readers,count,interval,idle):
 
         path=d/"source.cut"
         source=start("Source",path,str(count),str(interval))
-        for i in range(depth):
+        if graph:
+            path=graph.build(d,path,launch)
+        for i in range(0 if graph else depth):
             folder=d/f"edge{i}"
             folder.mkdir()
             out=folder/"cut"

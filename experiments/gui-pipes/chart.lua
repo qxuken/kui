@@ -108,7 +108,7 @@ function view(env)
         label(m.mode=="stopped" and "Choose Follow 8 or Recall to resume" or (narrow and "Mint = picked   /   ? = unknown" or "Mint = selected    /    ? = unknown    /    Click a bar to pin and toggle"),12,"#cef3e8"),fill(),label("Newest",12,"#adbdca")}},
     column {width="grow",height=short and "fit" or "grow",gap=12,pad=18,
       (narrow and column or row) {width="grow",gap=8,cross_align="center",label(mode,18,ink,true),
-        label(m.note or (n.." selected   /   "..total.." B across "..known.." measured"),14,green,true)},
+        label(m.note or (n.." selected   /   "..total.." B across "..known.." with sizes"),14,green,true)},
       (narrow and column or row) {width="grow",gap=8,cross_align="center",
         row{gap=8,button("recent","Follow 8"),button("pin","Pin",not m.output),button("clear","Clear",not m.output)},
         row{gap=8,button("save","Save copy",not m.output),button("recall","Recall",not m.saved)}},
