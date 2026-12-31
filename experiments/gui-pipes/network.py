@@ -76,6 +76,7 @@ def graph(args, *, test=None, provider=None, panel=None):
                   for i in range(args.readers)]
 
         def start(role, entry, modules, options, hidden):
+            modules.update(session=HERE/"session.lua", occurrence_wire=HERE/"occurrence_wire.lua")
             app = stage(folder, role, HERE/entry, modules, delivery="poll")
             (app/".kui-network-watch").touch()
             (app/"options").write_text(json.dumps({k:v for k,v in dict(options, test=test).items() if v is not None}))

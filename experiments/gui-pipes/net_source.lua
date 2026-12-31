@@ -1,3 +1,4 @@
+local Wire=require("occurrence_wire")
 local net,P,S=assert(kui.__watch),require("pipe"),require("provider")
 local fs,json=kui.fs,kui.json
 local opt=json.decode(fs.read("options"))
@@ -41,7 +42,7 @@ end
 local function publish(m)
   m.seq=m.seq+1
   local t=kui.now()
-  m.pub:publish(sample(m.seq))
+  m.pub:publish(Wire.encode(net,sample(m.seq),opt.grants[1].scope))
   if opt.test then fs.append("times",("%d %.3f\n"):format(m.seq,t)) end
 end
 

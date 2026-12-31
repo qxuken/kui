@@ -23,7 +23,11 @@ use std::{
     time::{Duration, Instant},
 };
 
+const VERSION: &[u8; 4] = b"KW01";
 const MAX: usize = 128 * 1024;
+// Reserve space for the largest ticket, ordinal and envelope.
+const MAX_VALUE: usize = MAX - 64;
+use serde_bytes::ByteBuf;
 const LEASE: u64 = 5000;
 const TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -63,29 +67,7 @@ struct Credit {
     open: Option<Grant>,
 }
 #[derive(Serialize, Deserialize, Clone)]
-#[serde(deny_unknown_fields)]
-struct Row {
-    id: String,
-    ms: i64,
-    category: String,
-    label: String,
-    bytes: Option<u32>,
-}
-#[derive(Serialize, Deserialize, Clone)]
-#[serde(deny_unknown_fields)]
-struct Cut {
-    contract: String,
-    issuer: String,
-    dataset: String,
-    epoch: String,
-    revision: String,
-    coverage: String,
-    window: String,
-    path: String,
-    rows: Vec<Row>,
-}
-#[derive(Serialize, Deserialize, Clone)]
-enum Reply<T = Cut> {
+enum Reply<T = ByteBuf> {
     Replace(u64, u64, T),
     Confirm(u64, u64),
     Denied,
@@ -97,7 +79,8 @@ fn pack(value: &impl Serialize) -> io::Result<Vec<u8>> {
     if body.len() > MAX {
         return Err(invalid("record too large"));
     }
-    let mut buf = (body.len() as u32).to_be_bytes().to_vec();
+    let mut buf = VERSION.to_vec();
+    buf.extend((body.len() as u32).to_be_bytes());
     buf.extend(body);
     Ok(buf)
 }
@@ -105,6 +88,11 @@ fn read<T: serde::de::DeserializeOwned>(
     input: &mut impl Read,
     max: usize,
 ) -> io::Result<(T, usize)> {
+    let mut version = [0; 4];
+    input.read_exact(&mut version)?;
+    if &version != VERSION {
+        return Err(invalid("watch version"));
+    }
     let mut size = [0; 4];
     input.read_exact(&mut size)?;
     let n = u32::from_be_bytes(size) as usize;
@@ -118,7 +106,7 @@ fn read<T: serde::de::DeserializeOwned>(
     if cursor.position() != n as u64 {
         return Err(invalid("extra bytes"));
     }
-    Ok((value, n + 4))
+    Ok((value, n + 8))
 }
 fn configure(socket: &TcpStream) -> io::Result<()> {
     socket.set_nodelay(true)?;
@@ -132,7 +120,7 @@ fn provider() -> Arc<rustls::crypto::CryptoProvider> {
 #[derive(Default)]
 struct State {
     grants: Vec<Grant>,
-    latest: Option<Arc<Cut>>,
+    latest: Option<Arc<ByteBuf>>,
     ordinal: u64,
     fresh_until: u64,
     stopped: bool,
@@ -208,6 +196,30 @@ impl Hub {
     }
 }
 fn listen(grants: Vec<Grant>) -> io::Result<(Publisher, Vec<u8>)> {
+    let Some(first) = grants.first() else {
+        return Err(invalid("missing grant"));
+    };
+    if grants.len() > 8
+        || grants.iter().enumerate().any(|(i, g)| {
+            let a = &first.scope;
+            let b = &g.scope;
+            g.secret.len() < 32
+                || g.secret.len() > 128
+                || b.recipient.is_empty()
+                || b.until <= now()
+                || b.until > now() + 900000
+                || [&b.meaning, &b.issuer, &b.dataset, &b.epoch, &b.recipient]
+                    .iter()
+                    .any(|v| v.is_empty() || v.len() > 128)
+                || (&a.meaning, &a.issuer, &a.dataset, &a.epoch)
+                    != (&b.meaning, &b.issuer, &b.dataset, &b.epoch)
+                || grants[..i]
+                    .iter()
+                    .any(|other| other.secret == g.secret || other.scope.recipient == b.recipient)
+        })
+    {
+        return Err(invalid("invalid grants for a single watch source"));
+    }
     let pair = rcgen::generate_simple_self_signed(vec!["localhost".into()]).map_err(invalid)?;
     let cert = pair.cert.der().clone();
     let config = Arc::new(
@@ -273,22 +285,28 @@ impl Publisher {
 }
 impl UserData for Publisher {
     fn add_methods<M: UserDataMethods<Self>>(m: &mut M) {
-        m.add_method("publish", |lua, this, value: mlua::Value| {
-            let cut: Cut = lua.from_value(value)?;
+        m.add_method("publish", |_, this, value: mlua::LuaString| {
+            let bytes = value.as_bytes();
+            if bytes.is_empty() || bytes.len() > MAX_VALUE {
+                return Err(mlua::Error::runtime("invalid value size"));
+            }
             let mut s = this.0.state.lock().unwrap();
-            for grant in &s.grants {
-                let scope = &grant.scope;
-                if (&scope.issuer, &scope.dataset, &scope.epoch)
-                    != (&cut.issuer, &cut.dataset, &cut.epoch)
-                {
-                    return Err(mlua::Error::runtime("publisher identity changed"));
-                }
+            if s.stopped || s.grants.is_empty() {
+                return Err(mlua::Error::runtime("closed publisher"));
+            }
+            // A successful identical sample refreshes source freshness but
+            // spends no extra bandwidth or application revision.
+            s.fresh_until = now() + 2000;
+            if s.latest
+                .as_ref()
+                .is_some_and(|last| last.as_slice() == bytes.as_ref())
+            {
+                return Ok(false);
             }
             s.ordinal += 1;
-            s.latest = Some(Arc::new(cut));
-            s.fresh_until = now() + 2000;
+            s.latest = Some(Arc::new(ByteBuf::from(bytes.as_ref())));
             this.0.changed.notify_all();
-            Ok(())
+            Ok(true)
         });
         m.add_method("revoke", |_, this, name: String| {
             let mut state = this.0.state.lock().unwrap();
@@ -328,7 +346,7 @@ struct Delivery {
     ordinal: u64,
     expires: u64,
     size: usize,
-    cut: Option<Cut>,
+    cut: Option<ByteBuf>,
 }
 impl Inbox {
     fn put(&self, d: Delivery) {
@@ -414,7 +432,9 @@ impl Inbox {
                 Reply::Incompatible => return Ok("incompatible"),
                 Reply::Withdrawn => return Ok("withdrawn"),
                 Reply::Confirm(t, n) if t == ticket && n == seen && seen > 0 => ("confirm", None),
-                Reply::Replace(t, n, c) if t == ticket && n > seen => {
+                Reply::Replace(t, n, c)
+                    if t == ticket && n > seen && !c.is_empty() && c.len() <= MAX_VALUE =>
+                {
                     seen = n;
                     ("replace", Some(c))
                 }
@@ -472,12 +492,10 @@ impl UserData for Watch {
             let Some(d) = this.0.slot.lock().unwrap().take() else {
                 return Ok(None);
             };
-            let opts = mlua::serde::SerializeOptions::new()
-                .set_array_metatable(false)
-                .serialize_none_to_null(false);
-            let value = lua.to_value_with(&d.cut, opts)?;
             let row = lua.create_table()?;
-            row.set("cut", value)?;
+            if let Some(payload) = d.cut {
+                row.set("payload", lua.create_string(payload.as_slice())?)?;
+            }
             row.set("status", d.status)?;
             row.set("ticket", d.ticket)?;
             row.set("ordinal", d.ordinal)?;
@@ -494,6 +512,34 @@ impl UserData for Watch {
 }
 pub fn install(lua: &Lua, kui: &Table) -> mlua::Result<()> {
     let api = lua.create_table()?;
+    // Optional application codec. Transport and credit operate on opaque bytes.
+    api.set(
+        "encode",
+        lua.create_function(|lua, v: mlua::Value| {
+            let data: serde_json::Value = lua.from_value(v)?;
+            lua.create_string(rmp_serde::to_vec(&data).map_err(invalid)?)
+        })?,
+    )?;
+    api.set(
+        "decode",
+        lua.create_function(|lua, b: mlua::LuaString| {
+            let bytes = b.as_bytes();
+            if bytes.len() > MAX_VALUE {
+                return Err(mlua::Error::runtime("oversized payload"));
+            }
+            let mut cursor = io::Cursor::new(bytes.as_ref());
+            let mut de = rmp_serde::Deserializer::new(&mut cursor);
+            de.set_max_depth(12);
+            let value = serde_json::Value::deserialize(&mut de).map_err(invalid)?;
+            if cursor.position() != bytes.len() as u64 {
+                return Err(mlua::Error::runtime("extra payload bytes"));
+            }
+            lua.to_value_with(
+                &value,
+                mlua::serde::SerializeOptions::new().set_array_metatable(false),
+            )
+        })?,
+    )?;
     api.set("now", lua.create_function(|_, ()| Ok(now()))?)?;
     api.set(
         "listen",
@@ -544,15 +590,19 @@ mod tests {
             rmp_serde::to_vec("UnknownV2").unwrap(),
             vec![0xa6, b'D', b'e', b'n', b'i', b'e', b'd', 0],
         ] {
-            let mut input = (body.len() as u32).to_be_bytes().to_vec();
+            let mut input = VERSION.to_vec();
+            input.extend((body.len() as u32).to_be_bytes());
             input.extend(body);
             let err = read::<Reply>(&mut input.as_slice(), MAX).err().unwrap();
             assert_eq!(failure(err), "invalid");
         }
         for n in [0u32, MAX as u32 + 1] {
-            let err = read::<Reply>(&mut n.to_be_bytes().as_slice(), MAX)
-                .err()
-                .unwrap();
+            let err = read::<Reply>(
+                &mut [VERSION.as_slice(), &n.to_be_bytes()].concat().as_slice(),
+                MAX,
+            )
+            .err()
+            .unwrap();
             assert_eq!(failure(err), "invalid");
         }
         assert_eq!(failure(io::ErrorKind::UnexpectedEof.into()), "lost");

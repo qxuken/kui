@@ -3,7 +3,7 @@ local P=require("pipe")
 local C=require("holdout.panel")
 local clock,acks,opened=0,0,0
 local opt={link=2,grant={scope={issuer="lab",dataset="samples",epoch="A",["until"]=900000}}}
-local net={now=function() return clock end}
+local net={encode=function(x) return x end,decode=function(x) return x end,now=function() return clock end}
 function net.open(args)
   opened=opened+1
   local s={generation=args.generation}
@@ -23,8 +23,12 @@ local function value(rev)
      {id="b",label="unknown",ms=1,category="c"},
      {id="c",label="known",ms=2,bytes=1,category="c"}}}
 end
+local function wire(c)
+  if not c then return end
+  return require("occurrence_wire").encode(net,c,c)
+end
 local function deliver(cut,n,status)
-  m.socket.slot={status=status or "replace",ticket=m.ticket+1,ordinal=n or 1,cut=cut,expires=clock+5000}
+  m.socket.slot={status=status or "replace",ticket=m.ticket+1,ordinal=n or 1,payload=wire(cut),expires=clock+5000}
   return send("watch_ready")
 end
 local function hidden(reason)
@@ -46,7 +50,7 @@ clock=3000 send("clock")
 assert(old.closed and m.socket~=old and opened==2)
 local c=value()
 c.rows[1].label="different"
-m.socket.slot={status="replace",ticket=1,ordinal=1,cut=c,expires=8000}
+m.socket.slot={status="replace",ticket=1,ordinal=1,payload=wire(c),expires=8000}
 send("watch_ready",old.generation)
 send("stop",old.generation)
 assert(m.socket.slot and not m.data)
@@ -82,7 +86,7 @@ for _,bad in ipairs({"duplicate","replay","identity","projection","row","bad-con
   c=value("2")
   if bad=="identity" then c.issuer="other"
   elseif bad=="projection" then c.path=("x"):rep(384)
-  elseif bad=="row" then c.rows[2].bytes=-1
+  elseif bad=="row" then c.rows[2].bytes=-2
   elseif bad=="duplicate" then c.revision="1" end
   deliver(c,bad=="replay" and 1 or 2,bad=="bad-confirm" and "confirm" or "replace")
   hidden("invalid")
