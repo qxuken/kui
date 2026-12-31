@@ -23,7 +23,7 @@ Ctrl+5 also work.
 ## Split traffic and local Wasm
 
 ```sh
-python3 scripts/compare-remote.py --shop --split --drop-font --wasm --stats
+python3 scripts/compare-remote.py --shop --split --drop-font --wasm --stats --offline 20000
 ```
 
 This version needs Go and Rust's `wasm32-unknown-unknown` target. It drops

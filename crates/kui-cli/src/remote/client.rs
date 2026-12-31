@@ -454,28 +454,29 @@ impl Client {
             }
             return;
         }
-        let (code, physical, location, mods) = self.keys.translate(&event, self.mods);
-        if code == KeyCode::Unknown && physical == KeyCode::Unknown {
-            return;
+        for key in self.keys.translate(&event, self.mods) {
+            if key.code == KeyCode::Unknown && key.physical == KeyCode::Unknown {
+                continue;
+            }
+            let text = if down
+                && matches!(key.code, KeyCode::Char(_) | KeyCode::Space)
+                && !key.mods.ctrl
+                && !key.mods.super_key
+            {
+                event.text.as_deref().unwrap_or_default().to_owned()
+            } else {
+                String::new()
+            };
+            self.send(Input::Key {
+                name: key.code.name(),
+                physical: key.physical.name(),
+                location: key.location.name().into(),
+                text,
+                down,
+                repeat: key.repeat,
+                mods: key.mods.bits(),
+            });
         }
-        let text = if down
-            && matches!(code, KeyCode::Char(_) | KeyCode::Space)
-            && !self.mods.ctrl
-            && !self.mods.super_key
-        {
-            event.text.map(|s| s.to_string()).unwrap_or_default()
-        } else {
-            String::new()
-        };
-        self.send(Input::Key {
-            name: code.name(),
-            physical: physical.name(),
-            location: location.name().into(),
-            text,
-            down,
-            repeat: event.repeat,
-            mods: mods.bits(),
-        });
     }
 }
 

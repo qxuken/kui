@@ -17,14 +17,48 @@ impl WindowKeys {
         &mut self,
         event: &winit::event::KeyEvent,
         mods: KeyMods,
-    ) -> (KeyCode, KeyCode, KeyLocation, KeyMods) {
+    ) -> impl Iterator<Item = KeyPress> + use<> {
         let code = logical_code(&event.logical_key);
         let at = physical_code(event.physical_key);
-        let meaning = meaning_of(code, at);
-        let side = side_of(event.physical_key, meaning, location_of(event.location));
-        let pressed = event.state == winit::event::ElementState::Pressed;
-        let mods = modifier_after(&mut self.0, meaning, at, side, pressed, mods);
-        (code, at, side, mods)
+        let side = side_of(
+            event.physical_key,
+            meaning_of(code, at),
+            location_of(event.location),
+        );
+        let mut key = KeyPress::new(code, mods)
+            .with_physical(at)
+            .with_location(side);
+        key.repeat = event.repeat;
+        self.transition(
+            key,
+            event.state == winit::event::ElementState::Pressed,
+            cfg!(windows),
+        )
+    }
+
+    fn transition(
+        &mut self,
+        mut key: KeyPress,
+        pressed: bool,
+        windows: bool,
+    ) -> impl Iterator<Item = KeyPress> + use<> {
+        let at = key.physical;
+        let side = key.location;
+        let meaning = meaning_of(key.code, at);
+        key.repeat = pressed && is_repeat(key.repeat, &self.0, meaning, at, side);
+        let mut releases = Vec::new();
+        if windows && !pressed {
+            for (twin, location) in twins_let_go(&self.0, meaning, at, side) {
+                let mods = modifier_after(&mut self.0, meaning, twin, location, false, key.mods);
+                releases.push(
+                    KeyPress::new(meaning, mods)
+                        .with_physical(twin)
+                        .with_location(location),
+                );
+            }
+        }
+        key.mods = modifier_after(&mut self.0, meaning, at, side, pressed, key.mods);
+        releases.into_iter().chain(std::iter::once(key))
     }
 }
 
@@ -1258,6 +1292,27 @@ mod tests {
     /// is a repeat, and only the last let go is released. A modifier's
     /// repeat is one only while its key is held, and a Shift's release
     /// names the other still held.
+    #[test]
+    fn quads_normalizes_both_windows_shift_edges() {
+        let mut keys = WindowKeys::default();
+        let left = KeyPress::new(KeyCode::Shift, KeyMods::NONE).with_location(KeyLocation::Left);
+        let mut right = left.clone().with_location(KeyLocation::Right);
+        right.repeat = true;
+        for key in [left.clone(), right] {
+            let press = keys.transition(key, true, true).next().unwrap();
+            assert!(!press.repeat && press.mods.shift);
+        }
+        let ups: Vec<_> = keys
+            .transition(left, false, true)
+            .map(|k| (k.location, k.mods.shift))
+            .collect();
+        assert_eq!(
+            ups,
+            [(KeyLocation::Right, true), (KeyLocation::Left, false)]
+        );
+        assert!(keys.0.is_empty());
+    }
+
     #[test]
     fn windows_two_shifts_are_two_presses_and_two_releases() {
         let mut down: Vec<HeldModifier> = Vec::new();
