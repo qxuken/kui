@@ -281,13 +281,16 @@ def main():
             if transport:
                 controls += " F8 or Ctrl+8 blocks or restores UDP."
             print(controls, "Close all viewers or press Ctrl+C to stop.", flush=True)
-            while handoff or any(v.poll() is None for v in viewers):
-                switching = handoff and viewer.poll() == 0
+            while True:
+                statuses = [v.poll() for v in viewers]
+                if any(statuses) or any(s.poll() is not None for s in servers):
+                    raise SystemExit("A comparison process exited unexpectedly.")
+                switching = handoff and statuses[-1] == 0
                 if switching:
                     restart.touch()
                     handoff = False
-                if any(s.poll() is not None for s in servers) or any(v.poll() for v in viewers):
-                    raise SystemExit("A comparison process exited unexpectedly.")
+                elif None not in statuses:
+                    break
                 if sample in ("--chat", "--shop") and (fault.exists() or restart.exists()):
                     # The checkout fault suspends a transaction. F7 works independently.
                     # Only kill the child we launched. Leave the real viewer connected.

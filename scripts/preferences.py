@@ -38,6 +38,7 @@ async def log(reader, label):
 
 
 async def main(args):
+    args.state = args.state.resolve()
     args.state.mkdir(exist_ok=True, parents=True)
     pack = package(args.state)
     children, viewers, logs = [], [], []

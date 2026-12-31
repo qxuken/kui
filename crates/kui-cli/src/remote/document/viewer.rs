@@ -1488,6 +1488,38 @@ mod tests {
     }
 
     #[test]
+    fn malformed_outbox_cannot_match_an_untagged_page_or_be_overwritten() {
+        let tmp = tempfile::tempdir().unwrap();
+        let file = tmp.path().join("collection-1234-42.json");
+        let task = json!({"kind":"set","source":"tasks","id":1,"field":"done","value":true});
+        for queue in [
+            json!([task]),
+            json!({"2":task}),
+            json!([{"source":"tasks","op":"a","kind":"unknown"}]),
+        ] {
+            let contents = json!({"key":"tasks","views":{},"queue":queue}).to_string();
+            std::fs::write(&file, &contents).unwrap();
+            let (ext, _) = bridge().unwrap();
+            let lua = ext.lua();
+            install_outbox(lua, tmp.path().to_owned(), 1234).unwrap();
+            lua.load(
+                r#"
+                connected,stream_id,host_session=true,1,"42"
+                document={name="kui/collection", props={
+                    key="tasks",count=1,page_size=16,flags={done={}},
+                    reply={start=1,rows={{id=1,fields={done=false}}}}
+                },children={item={row{height=32}}}}
+                collection_apply()
+                on_event({id=1,intent={kind="toggle",field="done"}})
+            "#,
+            )
+            .exec()
+            .unwrap();
+            assert_eq!(std::fs::read_to_string(&file).unwrap(), contents);
+        }
+    }
+
+    #[test]
     fn collection_binds_literals_and_reconciles_assignments() {
         let (ext, intents) = bridge().unwrap();
         let lua = ext.lua();
@@ -1501,11 +1533,12 @@ mod tests {
                     key = "catalog", count = 1, page_size = 16, reply = reply,
                     on_collection = { action_id = 17 },
                     flags = { picked = { tally = "total" } },
-                    append = { inputs = { title = { required = true } } }
+                    append = { inputs = { title = { required = true, max_bytes = 100 } } }
                 }, children = {
                     layout = { column {
                         row { editor = "title", activate = {kind = "append"} },
-                        column { slot = "items" }, text("", { metric = "queued" })
+                        column { slot = "items" }, text("", { metric = "queued" }),
+                        text("", { metric = "status" })
                     } },
                     item = { row { height = 36, activate = {kind = "toggle", field = "picked"},
                         text("", { bind = "title" }), text("", { bind = "total" }) } }
@@ -1522,8 +1555,15 @@ mod tests {
             assert(view(env)[3].value == "0")
             on_event(click)
             local change = layout[1].on_change
+            change.change = {text = string.rep("x",101)}
+            on_event(change)
+            on_event(layout[1].on_submit)
+            local rejected = view(env)
+            assert(rejected[3].value == "1" and rejected[4].value:find("Offline"))
+            assert(rejected[4].value:find("Limit exceeded"))
             change.change = {text = "return 1 + 2"}
             on_event(change)
+            assert(not view(env)[4].value:find("Limit exceeded"))
             on_event(layout[1].on_submit)
             layout = view(env)
             assert(layout[1].value == "" and layout[3].value == "2")

@@ -51,6 +51,27 @@ local function checkpoint()
   d.disk_error = not pcall(save_outbox, d.session, data)
 end
 
+-- A missing ID could match an untagged page reply and erase an uncertain
+-- operation. Check the complete saved queue before accepting any receipt.
+local function valid_queue(queue, sent)
+  if type(queue) ~= "table" or #queue > 256 then return false end
+  local seen, count = {}, 0
+  for i, req in pairs(queue) do
+    if math.type(i) ~= "integer" or i < 1 or i > #queue or type(req) ~= "table"
+      or not d.views[req.source] or type(req.op) ~= "string" or req.op == "" or seen[req.op] then
+      return false
+    end
+    if req.kind == "set" then
+      if math.type(req.id) ~= "integer" or req.id < 1 or type(req.field) ~= "string"
+        or (type(req.value) ~= "string" and type(req.value) ~= "boolean") then return false end
+    elseif req.kind == "append" then
+      if type(req.values) ~= "table" then return false end
+    else return false end
+    seen[req.op], count = true, count + 1
+  end
+  return count == #queue and (sent == nil or (queue[1] and queue[1].op == sent))
+end
+
 local function open(p)
   local old = d
   d = { session = p.journal or host_session, key = p.key, queue = {}, views = {} }
@@ -75,13 +96,10 @@ local function open(p)
     if not ok then d.unreadable = true return end
     if data ~= nil then
       if type(data) ~= "table" or data.key ~= p.key or type(data.views) ~= "table"
-        or type(data.queue) ~= "table" then d.unreadable = true return end
+        or not valid_queue(data.queue, data.sent) then d.unreadable = true return end
       for key, saved in pairs(data.views) do
         if not d.views[key] or type(saved) ~= "table" or type(saved.inserts) ~= "table"
           or type(saved.errors) ~= "table" then d.unreadable = true return end
-      end
-      for _, req in ipairs(data.queue) do
-        if type(req) ~= "table" or not d.views[req.source] then d.unreadable = true return end
       end
       for key, saved in pairs(data.views) do
         local v = d.views[key]
@@ -140,7 +158,7 @@ local function receive(p, reply)
     return
   end
   local head = d.queue[1]
-  if head and head.source == v.key and r.op == head.op then
+  if head and r.op and head.source == v.key and r.op == head.op then
     if r.rollback then return end
     if p.shared and not r.receipt and r.unknown~="expired" then return end
     if r.unknown=="expired" then v.result=r.error end
@@ -649,7 +667,7 @@ function view(env)
   for _, rows in pairs(s.pages) do cached = cached + #rows end
   local status = s.hint or (not s.editing and s.result or nil)
   if not connected then
-    status = (s.target and "Unavailable offline" or "Offline") .. "   ·   " .. #d.queue .. " queued   ·   Reconnecting…"
+    status = (s.target and "Unavailable offline" or "Offline") .. "   ·   " .. #d.queue .. " queued   ·   " .. (s.hint or "Reconnecting…")
   elseif s.target then
     status = "Fetching #" .. s.target .. "…"
   elseif not status and s.loading then
