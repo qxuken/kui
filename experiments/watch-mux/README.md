@@ -53,9 +53,12 @@ Delay spans publication through Lua acceptance, pooled over completed replacemen
 
 ## Recheck
 
+Use Python 3.10 or newer, Lua 5.4 or newer and the repository's mdBook tool on PATH. Run commands from the repository root. The verifier builds both the preview and the book, executes the chapter listing as local Lua, checks the marker gate and compares the two ordinary-reader tables with the recorded data. Use only a trusted checkout.
+
 ```sh
 cargo test --locked -p kui-cli --features watch-preview --bin kui --test document
 (cd experiments/watch-mux && lua session_test.lua)
+python3 -B experiments/watch-mux/verify.py
 python3 -B experiments/watch-mux/check.py
 python3 -B experiments/watch-mux/bench.py > /tmp/kui-watch-runs.jsonl
 ```

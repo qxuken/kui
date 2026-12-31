@@ -46,3 +46,28 @@ The same twenty hats reviewed the implementation again and returned for follow-u
 - 11, 12. Distinct logout screen with live region on a container. Narrow keyboard sign-out and simulated app expiry pass. Screen reader announcement remains unverified.
 
 The CLI and document suites passed 141 tests with four ignored. Feature-enabled Clippy passed with warnings denied for the CLI, as did a default CLI check. Three native dashboard checks, the fake-clock suite and the session isolation run passed. In one authenticated mixed run the held reader was denied after 116 ms. The replacement connection was observed after 839 ms and all survivors had fresh values after 2,352 ms. For the silent-peer run the respective observations were 175, 5,553 and 8,135 ms. These are isolated observations, not latency guarantees.
+
+## Pass 2 · Reference and book
+
+All twenty reviewers read the [reference](../../docs/watch-protocol.md), [chapter](../../docs/book/src/watch.md) or related measurement notes through their original hats. They returned to check the revised material against source during verification. The top corrections were these.
+
+| Reviewers | Correction or check |
+|---|---|
+| 01, 02, 10 | Describe five seconds as a progress threshold. Queue and scheduling delays can extend it. Distinguish socket retry from reopening one read. |
+| 03, 04, 20 | Include enrollment expiry and listener-local revocation. Explicitly separate authenticated admission from grant-only mode. |
+| 05, 15, 17 | Refresh the synthetic source on every clock tick, and make the listing itself executable in verification. |
+| 06, 14 | State where queues are bounded and why synchronous Lua still matters. |
+| 07, 08, 09 | Clarify link shaping after setup, describe measured delay instead of inferred bandwidth allocation, and require a matching build. |
+| 11, 12 | Add a keyboard path through Stop and Open and verify it in the book's default session. |
+| 13, 16, 18, 19 | Keep a single small read in the chapter. Clarify prior lease cutoff during renewal and give all three link profiles. |
+
+## Pass 3 · Verification
+
+The same hats checked claims against source, tests, recorded measurements or rendered output. Author-run checks on macOS with mdBook 0.5.4, Python 3.14.8 and Lua 5.5.1 covered the following.
+
+- [verify.py](verify.py) built the release runner and the book, checked the table of contents, rendered Lua listing and local file targets, ran the listing in a temporary app and observed `Queue depth 4` with exit code zero. Removing the opt-in marker caused the expected refusal. The first checker looked for an unhashed toc.js file. The final check uses mdBook's toc.html.
+- Both ordinary-reader tables matched 44 recorded runs at displayed precision. Reviewer 08 demonstrated that changing a workload label could escape a positional check. Added exact label validation. Reviewer confirmed rejection of a changed label. Reviewer 09 checked the verifier's documented prerequisites and invocation.
+- [check.py](check.py) passed four UI scenarios including the default session, Tab to Stop 3, Enter twice, Resume 2, Revoke 4, Drop connection and End session. The enrolled client checks passed. Final fault repeat in session mode observed grant denial after 179 ms, replacement connection after 874 ms and full survivor recovery after 2,417 ms. The stall repeat observed 160 ms, 5,396 ms and 8,412 ms respectively.
+- Source review covers the retry jitter formula and inactivity threshold. The timed assertions check end behavior. The test injects app expiry instead of waiting 15 minutes, and separately runs actual short native session expiry. Inspected narrow and wide layouts. No physical screen reader, Linux runtime, production identity provider, WAN, packet-loss or adversarial peer validation.
+
+No open review blocker for the documented local scope. The earlier release limits and explicit gaps remain. This process does not certify safety for public deployment.
