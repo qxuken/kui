@@ -29,6 +29,8 @@ pub fn lock() -> io::Result<File> {
         ));
     }
     dir.try_lock().map_err(io::Error::other)?;
+    // Complete any interrupted rename before trusting this role’s files.
+    dir.sync_all()?;
     Ok(dir)
 }
 pub fn persist(path: &str, data: &[u8], replace: bool) -> io::Result<()> {

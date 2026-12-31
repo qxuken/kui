@@ -1,6 +1,6 @@
 //! Lab control connections carry one bounded request and response each.
 //! One-time pairing uses a pinned server. Renewals require a pinned device too.
-use super::{Key, care, state};
+use super::{Key, care, recovery::Head, state};
 use crate::simulator::{Lane, Profile};
 use rustls::{
     ClientConfig, ClientConnection, RootCertStore, ServerConfig, ServerConnection, StreamOwned,
@@ -18,15 +18,30 @@ use std::{
 
 const PAIR: &[u8] = b"kui-pair/1";
 const LEASE: &[u8] = b"kui-lease/1";
+const OBSERVE: &[u8] = b"kui-observe/1";
+const COMMIT: &[u8] = b"kui-commit/1";
 const WAIT: Duration = Duration::from_secs(12);
 const MAX: usize = 4096;
 #[derive(Serialize, Deserialize)]
 pub enum Request {
     Pair(ByteBuf, ByteBuf),
     Issue(ByteBuf),
+    Observe,
+    Commit([u8; 32], Head),
+}
+impl Request {
+    fn channel(&self) -> (&'static [u8], bool) {
+        match self {
+            Self::Pair(..) => (PAIR, false),
+            Self::Issue(..) => (LEASE, true),
+            Self::Observe => (OBSERVE, false),
+            Self::Commit(..) => (COMMIT, true),
+        }
+    }
 }
 #[derive(Serialize, Deserialize)]
 pub enum Answer {
+    Observed(Head),
     Paired,
     Granted {
         issuer: ByteBuf,
@@ -40,6 +55,7 @@ pub enum Answer {
 }
 pub struct Call {
     pub expires: Instant,
+    pub config: Arc<ServerConfig>,
     pub request: Request,
     pub device: Option<Vec<u8>>,
     pub reply: mpsc::SyncSender<Answer>,
@@ -113,17 +129,21 @@ fn endpoint(mut addr: SocketAddr, pair: bool) -> SocketAddr {
     addr.set_port(addr.port() + if pair { 1 } else { 2 });
     addr
 }
-pub fn exchange(addr: SocketAddr, link: u8, offset: i64, req: Request) -> io::Result<Answer> {
-    let pairing = matches!(req, Request::Pair(..));
-    let proto = if pairing { PAIR } else { LEASE };
-    let pin = state::read("registrar.der")?;
+pub fn exchange(
+    addr: SocketAddr,
+    link: u8,
+    offset: i64,
+    req: Request,
+    pin: &[u8],
+) -> io::Result<Answer> {
+    let (proto, authenticated) = req.channel();
     let mut roots = RootCertStore::empty();
-    roots.add(pin.clone().into()).map_err(io::Error::other)?;
+    roots.add(pin.to_vec().into()).map_err(io::Error::other)?;
     let cfg = ClientConfig::builder_with_provider(provider())
         .with_protocol_versions(&[&rustls::version::TLS13])
         .map_err(io::Error::other)?
         .with_root_certificates(roots);
-    let mut cfg = if pairing {
+    let mut cfg = if !authenticated {
         cfg.with_no_client_auth()
     } else {
         cfg.with_client_auth_cert(
@@ -138,7 +158,7 @@ pub fn exchange(addr: SocketAddr, link: u8, offset: i64, req: Request) -> io::Re
     let mut tls = ClientConnection::new(Arc::new(cfg), "localhost".try_into().unwrap())
         .map_err(io::Error::other)?;
     let mut tcp = socket(TcpStream::connect_timeout(
-        &endpoint(addr, pairing),
+        &endpoint(addr, !authenticated),
         Duration::from_secs(3),
     )?)?;
     tls.complete_io(&mut tcp)?;
@@ -147,19 +167,19 @@ pub fn exchange(addr: SocketAddr, link: u8, offset: i64, req: Request) -> io::Re
             .peer_certificates()
             .and_then(|c| c.first())
             .map(|c| c.as_ref())
-            != Some(pin.as_slice())
+            != Some(pin)
     {
-        return Err(care("registrar mismatch"));
+        return Err(care("control server mismatch"));
     }
     let mut stream = StreamOwned::new(tls, tcp);
     write(&mut stream, &req, link)?;
     read(&mut stream)
 }
-fn config(key: &Key, devices: Option<&[Vec<u8>]>) -> io::Result<Arc<ServerConfig>> {
+fn config(key: &Key, devices: Option<&[Vec<u8>]>, proto: &[u8]) -> io::Result<Arc<ServerConfig>> {
     let b = ServerConfig::builder_with_provider(provider())
         .with_protocol_versions(&[&rustls::version::TLS13])
         .map_err(io::Error::other)?;
-    let (b, proto) = if let Some(devices) = devices {
+    let b = if let Some(devices) = devices {
         let mut roots = RootCertStore::empty();
         for der in devices {
             roots.add(der.clone().into()).map_err(io::Error::other)?;
@@ -167,9 +187,9 @@ fn config(key: &Key, devices: Option<&[Vec<u8>]>) -> io::Result<Arc<ServerConfig
         let verifier = WebPkiClientVerifier::builder_with_provider(Arc::new(roots), provider())
             .build()
             .map_err(io::Error::other)?;
-        (b.with_client_cert_verifier(verifier), LEASE)
+        b.with_client_cert_verifier(verifier)
     } else {
-        (b.with_no_client_auth(), PAIR)
+        b.with_no_client_auth()
     };
     let mut cfg = b
         .with_single_cert(
@@ -184,15 +204,14 @@ fn config(key: &Key, devices: Option<&[Vec<u8>]>) -> io::Result<Arc<ServerConfig
 fn serve(
     tcp: TcpStream,
     link: u8,
-    pairing: bool,
     cfg: Arc<ServerConfig>,
     tx: mpsc::SyncSender<Call>,
 ) -> io::Result<()> {
     let mut tcp = socket(tcp)?;
     let expires = tcp.1;
-    let mut tls = ServerConnection::new(cfg).map_err(io::Error::other)?;
+    let mut tls = ServerConnection::new(cfg.clone()).map_err(io::Error::other)?;
     tls.complete_io(&mut tcp)?;
-    if tls.alpn_protocol() != Some(if pairing { PAIR } else { LEASE }) {
+    if tls.alpn_protocol() != Some(cfg.alpn_protocols[0].as_slice()) {
         return Err(care("wrong control ALPN"));
     }
     let device = tls
@@ -201,11 +220,13 @@ fn serve(
         .map(|c| c.to_vec());
     let mut stream = StreamOwned::new(tls, tcp);
     let request: Request = read(&mut stream)?;
-    if matches!(request, Request::Pair(..)) != pairing || pairing == device.is_some() {
+    let (protocol, authenticated) = request.channel();
+    if stream.conn.alpn_protocol() != Some(protocol) || authenticated != device.is_some() {
         return Err(care("wrong credential channel"));
     }
     let (reply, rx) = mpsc::sync_channel(1);
     tx.try_send(Call {
+        config: cfg,
         expires,
         device,
         request,
@@ -230,6 +251,7 @@ impl Listeners {
         addr: SocketAddr,
         link: u8,
         key: &Key,
+        writer: Option<Vec<u8>>,
         tx: mpsc::SyncSender<Call>,
     ) -> io::Result<Self> {
         let ports = [
@@ -241,18 +263,28 @@ impl Listeners {
         }
         Ok(Self {
             ports,
-            pair: config(key, None)?,
-            lease: None,
+            pair: config(key, None, if writer.is_some() { OBSERVE } else { PAIR })?,
+            lease: writer
+                .map(|w| config(key, Some(&[w]), COMMIT))
+                .transpose()?,
             active: Arc::new(()),
             tx,
             link,
         })
     }
+    pub fn current(&self, call: &Call) -> bool {
+        Arc::ptr_eq(&call.config, &self.pair)
+            || self
+                .lease
+                .as_ref()
+                .is_some_and(|c| Arc::ptr_eq(c, &call.config))
+    }
     pub fn pins(&mut self, key: &Key, devices: &[Vec<u8>]) -> io::Result<()> {
+        self.pair = config(key, None, PAIR)?;
         self.lease = if devices.is_empty() {
             None
         } else {
-            Some(config(key, Some(devices))?)
+            Some(config(key, Some(devices), LEASE)?)
         };
         Ok(())
     }
@@ -272,7 +304,7 @@ impl Listeners {
                 }
                 Err(e) => return Err(e),
             };
-            if Arc::strong_count(&self.active) > 8 {
+            if Arc::strong_count(&self.active) > (if i == 0 { 7 } else { 8 }) {
                 continue;
             }
             let pairing = i == 0;
@@ -286,7 +318,7 @@ impl Listeners {
             let (permit, link, tx) = (self.active.clone(), self.link, self.tx.clone());
             thread::Builder::new().spawn(move || {
                 let _permit = permit;
-                let _ = serve(tcp, link, pairing, cfg, tx);
+                let _ = serve(tcp, link, cfg, tx);
             })?;
         }
         Ok(())

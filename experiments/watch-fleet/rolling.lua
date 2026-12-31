@@ -26,11 +26,14 @@ function app.stage(pool,epoch,serial,count,instance)
     end)
   end
 end
-function app.deny()
+function app.reset()
   if active then print('gap '..elapsed()) end
   close(active)
   close(candidate)
   active,candidate,visible=nil,nil,nil
+end
+function app.deny()
+  app.reset()
   print("denied "..elapsed())
 end
 local function values(g)
@@ -51,10 +54,12 @@ function app.update(msg)
     print("gap "..elapsed())
     close(active)
     active,visible=nil,nil
+    app.lost=true
   end
   if new and (incarnation==candidate.instance or not active) and
      (incarnation~=candidate.instance or (new[1]>=floor[1] and new[2]>=floor[2])) and
      (not old or new[1]>=old[1] and new[2]>=old[2]) then
+    app.lost=false
     incarnation=candidate.instance
     local retired=active
     active,candidate,old=candidate,nil,new

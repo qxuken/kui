@@ -68,12 +68,24 @@ pub fn main() -> Result<()> {
     let _lock = state::lock()?;
     match args.as_slice() {
         [op] if op == "init" => state::generate()?,
-        [op] if op == "tickets" => rotation::setup()?,
+        [op] if op == "tickets" => rotation::setup(false)?,
+        [op] if op == "protected-tickets" => rotation::setup(true)?,
+        [op, port, link] if op == "witness" => rotation::witness(port.parse()?, link.parse()?)?,
+        [op, addr, link, port] if op == "protected-serve" => {
+            rotation::run(addr.parse()?, link.parse()?, None, 120, Some(port.parse()?))?
+        }
+        [op, addr, link, port, offset] if op == "protected-read" => rotation::run(
+            addr.parse()?,
+            link.parse()?,
+            Some(offset.parse()?),
+            0,
+            Some(port.parse()?),
+        )?,
         [op, addr, link, interval] if op == "auto-serve" => {
-            rotation::run(addr.parse()?, link.parse()?, None, interval.parse()?)?
+            rotation::run(addr.parse()?, link.parse()?, None, interval.parse()?, None)?
         }
         [op, addr, link, offset] if op == "auto-read" => {
-            rotation::run(addr.parse()?, link.parse()?, Some(offset.parse()?), 0)?
+            rotation::run(addr.parse()?, link.parse()?, Some(offset.parse()?), 0, None)?
         }
         [op, s] if op == "enroll" => state::enroll(s.parse()?)?,
         [op, addr, profile] if op == "serve" => run(addr.parse()?, profile.parse()?, None)?,
@@ -84,7 +96,10 @@ pub fn main() -> Result<()> {
             return Err(concat!(
                 "expected init | enroll ALICE_SECONDS | serve IP:PORT PROFILE | ",
                 "read IP:PORT PROFILE WALL_OFFSET_SECONDS | tickets | ",
-                    "auto-serve IP:PORT PROFILE ROTATION_SECONDS | auto-read IP:PORT PROFILE WALL_OFFSET_SECONDS"
+                "auto-serve IP:PORT PROFILE ROTATION_SECONDS | auto-read IP:PORT PROFILE WALL_OFFSET_SECONDS | ",
+                "protected-tickets | witness WITNESS_IP:BASE PROFILE | ",
+                "protected-serve IP:PORT PROFILE WITNESS_IP:BASE | ",
+                "protected-read IP:PORT PROFILE WITNESS_IP:BASE WALL_OFFSET_SECONDS"
             )
             .into());
         }

@@ -2,6 +2,7 @@
 use super::{Offset, auth, modules, ops, state, watch};
 use mlua::{Function, Lua, ObjectLike, Table};
 use serde::{Deserialize, Serialize};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::{
     io::{self, BufRead, Write},
     net::SocketAddr,
@@ -9,6 +10,8 @@ use std::{
     thread,
     time::{Duration, Instant},
 };
+mod recovery;
+pub use recovery::{Witness, serve as witness};
 mod server;
 mod wire;
 pub use server::setup;
@@ -65,14 +68,31 @@ enum Attempt {
     Pool(Pin, Key, u64, String),
     Conflict,
 }
-fn renew(addr: SocketAddr, link: u8, offset: i64) -> io::Result<Attempt> {
+fn renew(
+    addr: SocketAddr,
+    link: u8,
+    offset: i64,
+    witness: Option<Witness>,
+    fence: Arc<AtomicU64>,
+) -> io::Result<Attempt> {
     use wire::{Answer, Request, exchange};
+    let head = witness.map(|w| w.observe(offset)).transpose()?;
+    let registrar = if let Some(h) = &head {
+        fence.fetch_max(h.emergency, Ordering::Release);
+        if !h.remember()? {
+            println!("checkpoint rollback");
+            return Ok(Attempt::Conflict);
+        }
+        h.leaf.to_vec()
+    } else {
+        state::read("registrar.der")?
+    };
     if std::path::Path::new("invitation").try_exists()? {
         let req = Request::Pair(
             state::read("invitation")?.into(),
             state::read("local.der")?.into(),
         );
-        match exchange(addr, link, offset, req)? {
+        match exchange(addr, link, offset, req, &registrar)? {
             Answer::Paired => {
                 std::fs::remove_file("invitation")?;
                 std::fs::File::open(".")?.sync_all()?;
@@ -83,7 +103,13 @@ fn renew(addr: SocketAddr, link: u8, offset: i64) -> io::Result<Attempt> {
         }
     }
     let key = Key::new()?;
-    match exchange(addr, link, offset, Request::Issue(key.cert.clone().into()))? {
+    match exchange(
+        addr,
+        link,
+        offset,
+        Request::Issue(key.cert.clone().into()),
+        &registrar,
+    )? {
         Answer::Granted {
             issuer,
             epoch,
@@ -91,6 +117,11 @@ fn renew(addr: SocketAddr, link: u8, offset: i64) -> io::Result<Attempt> {
             instance,
             sources,
         } if epoch > 0 && (1..=2).contains(&sources) => {
+            if let Some(h) = head
+                && (h.epoch != epoch || h.issuer != issuer)
+            {
+                return Ok(Attempt::Later);
+            }
             let pin = Pin {
                 epoch,
                 sources,
@@ -119,8 +150,19 @@ fn renew(addr: SocketAddr, link: u8, offset: i64) -> io::Result<Attempt> {
 struct Client {
     job: Option<thread::JoinHandle<io::Result<Attempt>>>,
     next: u64,
+    witness: Option<Witness>,
+    fence: Arc<AtomicU64>,
+    seen: u64,
 }
 impl Client {
+    fn check_fence(&mut self, app: &Table) -> Result<()> {
+        let observed = self.fence.load(Ordering::Acquire);
+        if observed > self.seen {
+            app.call_function::<()>("reset", ())?;
+            self.seen = observed;
+        }
+        Ok(())
+    }
     fn tick(
         &mut self,
         lua: &Lua,
@@ -136,6 +178,7 @@ impl Client {
                 .unwrap()
                 .join()
                 .map_err(|_| "registrar job failed")?;
+            self.check_fence(app)?;
             self.next = watch::now() + 750;
             match outcome {
                 Ok(Attempt::Conflict) => {
@@ -167,7 +210,11 @@ impl Client {
             }
         }
         if self.job.is_none() && watch::now() >= self.next {
-            self.job = Some(thread::spawn(move || renew(addr, link, offset)));
+            let witness = self.witness;
+            let fence = self.fence.clone();
+            self.job = Some(thread::spawn(move || {
+                renew(addr, link, offset, witness, fence)
+            }));
         }
         Ok(())
     }
@@ -180,7 +227,13 @@ impl Drop for Client {
     }
 }
 
-pub fn run(addr: SocketAddr, link: u8, offset: Option<i64>, interval: u64) -> Result<()> {
+pub fn run(
+    addr: SocketAddr,
+    link: u8,
+    offset: Option<i64>,
+    interval: u64,
+    witness_addr: Option<SocketAddr>,
+) -> Result<()> {
     if !auth::lan(addr) || addr.port() > 65533 || link > 2 {
         return Err("expected private IPv4, port <=65533, link 0..2".into());
     }
@@ -200,7 +253,20 @@ pub fn run(addr: SocketAddr, link: u8, offset: Option<i64>, interval: u64) -> Re
         link,
     ))?;
     let mut authority = None;
-    let mut client = Client::default();
+    let witness = witness_addr.map(|addr| Witness { addr, link });
+    if witness.is_none()
+        && (std::path::Path::new("witness.der").try_exists()?
+            || std::path::Path::new("observed.json").try_exists()?)
+    {
+        return Err("protected directory requires witness".into());
+    };
+    let mut client = Client {
+        witness,
+        job: None,
+        next: 0,
+        seen: 0,
+        fence: Arc::default(),
+    };
     if offset.is_none() {
         use ring::rand::SecureRandom;
         let mut nonce = [0; 16];
@@ -221,7 +287,9 @@ pub fn run(addr: SocketAddr, link: u8, offset: Option<i64>, interval: u64) -> Re
             link,
             app.get("serve")?,
         )?;
-        authority = Some(server::Server::new(addr, link, live, interval, instance)?);
+        authority = Some(server::Server::new(
+            addr, link, live, interval, instance, witness,
+        )?);
     } else {
         lua.load(include_str!("../../rolling.lua")).call::<()>((
             app.clone(),
@@ -265,6 +333,9 @@ pub fn run(addr: SocketAddr, link: u8, offset: Option<i64>, interval: u64) -> Re
                         if c == "revoke" {
                             s.suspend()?;
                         }
+                        if c == "recover" {
+                            s.fence();
+                        }
                         queued = Some(c);
                     }
                     Err(mpsc::TryRecvError::Disconnected) => break,
@@ -280,6 +351,13 @@ pub fn run(addr: SocketAddr, link: u8, offset: Option<i64>, interval: u64) -> Re
                 s.tick(queued.is_some())?;
             }
             if let Some(delta) = offset {
+                client.check_fence(&app)?;
+                if witness.is_some() && app.get::<Option<bool>>("lost")? == Some(true) {
+                    app.set("lost", false)?;
+                    if client.job.is_none() && client.next != u64::MAX {
+                        client.next = 0
+                    }
+                }
                 client.tick(&lua, &app, addr, link, delta)?;
             }
             tick.call::<()>(())?;
@@ -287,6 +365,9 @@ pub fn run(addr: SocketAddr, link: u8, offset: Option<i64>, interval: u64) -> Re
         }
         ops.wait_any(next.saturating_duration_since(Instant::now()));
         for ops::Inbound::Dispatch(v) in ops.take().1 {
+            if offset.is_some() {
+                client.check_fence(&app)?;
+            }
             update.call::<()>(kui_core::lua::to_lua(&lua, &v)?)?;
         }
     }

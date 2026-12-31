@@ -1,5 +1,7 @@
 use super::{
-    Key, auth, care, state, watch,
+    Key, auth, care,
+    recovery::{Head, Witness},
+    state, watch,
     wire::{Answer, Call, Listeners, Request},
 };
 use ring::{
@@ -19,6 +21,16 @@ use std::{
 };
 
 const PATH: &str = "authority.json";
+const PENDING: &str = "authority.next";
+#[derive(Serialize, Deserialize, Clone)]
+#[serde(deny_unknown_fields)]
+struct Rotation {
+    key: Key,
+    generation: u64,
+    emergency: u64,
+    seq: u64,
+    previous: [u8; 32],
+}
 const LEASE_MS: u64 = 16000;
 #[derive(Serialize, Deserialize, Clone)]
 #[serde(deny_unknown_fields)]
@@ -30,7 +42,14 @@ struct Device {
 #[derive(Serialize, Deserialize, Clone)]
 #[serde(deny_unknown_fields)]
 struct Book {
-    registrar: Vec<u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    rotation: Option<Rotation>,
+    #[serde(skip)]
+    digest: [u8; 32],
+    // Retain the legacy on-disk field name. In protected mode this is
+    // the dedicated checkpoint writer, never the serving key.
+    #[serde(rename = "registrar")]
+    owner: Vec<u8>,
     issuer: Key,
     epoch: u64,
     recorded: u64,
@@ -46,7 +65,7 @@ fn valid(der: &[u8]) -> bool {
             .add(der.to_vec().into())
             .is_ok()
 }
-pub fn setup() -> io::Result<()> {
+pub fn setup(protected: bool) -> io::Result<()> {
     let now = state::wall()?;
     let invite = |i: usize| -> io::Result<Device> {
         let mut ticket = [0; 32];
@@ -60,21 +79,92 @@ pub fn setup() -> io::Result<()> {
             revoked: false,
         })
     };
-    let book = Book {
-        registrar: state::read("local.der")?,
+    let mut book = Book {
+        digest: [0; 32],
+        rotation: if protected {
+            Some(Rotation {
+                key: Key::new()?,
+                generation: 1,
+                emergency: 0,
+                seq: 1,
+                previous: [0; 32],
+            })
+        } else {
+            None
+        },
+        owner: state::read("local.der")?,
         issuer: Key::new()?,
         epoch: 1,
         recorded: now,
         expires: now + 840000,
         devices: [invite(0)?, invite(1)?],
     };
-    state::persist(PATH, &serde_json::to_vec(&book)?, false)
+    let data = serde_json::to_vec(&book)?;
+    state::persist(PATH, &data, false)?;
+    if protected {
+        book.digest = commitment(&data);
+        state::persist("bootstrap.json", &serde_json::to_vec(&book.head()?)?, false)?;
+    }
+    Ok(())
+}
+fn commitment(bytes: &[u8]) -> [u8; 32] {
+    digest::digest(&digest::SHA256, bytes)
+        .as_ref()
+        .try_into()
+        .unwrap()
+}
+fn promote() -> io::Result<()> {
+    std::fs::rename(PENDING, PATH)?;
+    std::fs::File::open(".")?.sync_all()
 }
 impl Book {
-    fn load(key: &Key) -> io::Result<Self> {
-        let book: Book = serde_json::from_slice(&state::read(PATH)?)?;
+    fn head(&self) -> io::Result<Head> {
+        let r = self
+            .rotation
+            .as_ref()
+            .ok_or_else(|| care("no checkpoint"))?;
+        Ok(Head {
+            seq: r.seq,
+            registrar: r.generation,
+            leaf: r.key.cert.clone().into(),
+            emergency: r.emergency,
+            epoch: self.epoch,
+            issuer: self.issuer.cert.clone().into(),
+            digest: self.digest,
+        })
+    }
+    fn load(key: &Key, witness: Option<Witness>) -> io::Result<Self> {
+        let mut book = Self::read(key, PATH)?;
+        if witness.is_some() != book.rotation.is_some() {
+            return Err(care("wrong authority mode"));
+        }
+        if let Some(w) = witness {
+            let head = w.observe(0)?;
+            if std::path::Path::new(PENDING).try_exists()? {
+                let pending = Self::read(key, PENDING)?;
+                let next = pending.head()?;
+                let prev = pending.rotation.as_ref().unwrap().previous;
+                if head != next {
+                    if head != book.head()? || prev != head.digest {
+                        return Err(care("registry rollback"));
+                    }
+                    w.commit(prev, next)?;
+                }
+                promote()?;
+                println!("recovered checkpoint {}", pending.head()?.seq);
+                book = pending;
+            } else if head != book.head()? {
+                return Err(care("registry rollback"));
+            }
+        }
+        Ok(book)
+    }
+    fn read(key: &Key, path: &str) -> io::Result<Self> {
+        let bytes = state::read(path)?;
+        let mut book: Book = serde_json::from_slice(&bytes)?;
+        book.digest = commitment(&bytes);
         let wall = state::wall()?;
-        if book.registrar != key.cert
+        if book.owner != key.cert
             || book.recorded > wall
             || book.expires <= wall
             || book.expires - wall > 840000
@@ -88,6 +178,9 @@ impl Book {
         {
             return Err(care("invalid or expired authority"));
         }
+        if let Some(r) = &book.rotation {
+            r.key.identity()?;
+        }
         book.issuer.identity()?;
         Ok(book)
     }
@@ -97,7 +190,7 @@ impl Book {
             .position(|d| !d.revoked && d.cert.as_deref() == Some(leaf))
     }
     fn pair(&mut self, ticket: &[u8], der: &[u8]) -> Option<(usize, bool)> {
-        if ticket.len() != 32 || !valid(der) || der == self.registrar || der == self.issuer.cert {
+        if ticket.len() != 32 || !valid(der) || der == self.owner || der == self.issuer.cert {
             return None;
         }
         let id = hash(ticket);
@@ -108,18 +201,43 @@ impl Book {
         if let Some(old) = &self.devices[i].cert {
             return (old == der).then_some((i, false));
         }
+        if self
+            .rotation
+            .as_ref()
+            .is_some_and(|r| r.emergency > 0 || der == r.key.cert)
+        {
+            return None;
+        }
         if self.devices.iter().any(|d| d.cert.as_deref() == Some(der)) {
             return None;
         }
         self.devices[i].cert = Some(der.to_vec());
         Some((i, true))
     }
-    fn save(mut self) -> io::Result<Self> {
+    fn save(mut self, witness: Option<Witness>, crash: bool) -> io::Result<Self> {
         self.recorded = state::wall()?;
         if std::env::var_os("KUI_LAB_SLOW_DISK").is_some() {
             thread::sleep(std::time::Duration::from_millis(2600));
         }
-        state::persist(PATH, &serde_json::to_vec(&self)?, true)?;
+        if let Some(w) = witness {
+            let r = self.rotation.as_mut().ok_or_else(|| care("wrong mode"))?;
+            r.previous = self.digest;
+            r.seq = r
+                .seq
+                .checked_add(1)
+                .ok_or_else(|| care("checkpoint limit"))?;
+            let data = serde_json::to_vec(&self)?;
+            state::persist(PENDING, &data, false)?;
+            let prev = self.digest;
+            self.digest = commitment(&data);
+            w.commit(prev, self.head()?)?;
+            if crash {
+                std::process::exit(86)
+            }
+            promote()?;
+        } else {
+            state::persist(PATH, &serde_json::to_vec(&self)?, true)?;
+        }
         Ok(self)
     }
 }
@@ -131,6 +249,9 @@ struct Lease {
 enum Change {
     Pair(usize, mpsc::SyncSender<Answer>),
     Rotate,
+    Registrar,
+    Recover,
+    Interrupt,
     Revoke,
 }
 type Commit = thread::JoinHandle<io::Result<Book>>;
@@ -150,6 +271,8 @@ pub struct Server {
     rotate_at: u64,
     suspended: bool,
     lose_reply: bool,
+    witness: Option<Witness>,
+    fences: u8,
 }
 impl Drop for Server {
     fn drop(&mut self) {
@@ -169,6 +292,7 @@ impl Server {
         live: auth::Live,
         seconds: u64,
         instance: String,
+        witness: Option<Witness>,
     ) -> io::Result<Self> {
         if !(5..=120).contains(&seconds) {
             return Err(care("rotation interval 5..120 s"));
@@ -176,9 +300,10 @@ impl Server {
         let boot = watch::now();
         let wall = state::wall()?;
         let key = Key::local()?;
-        let book = Book::load(&key)?;
+        let book = Book::load(&key, witness)?;
+        let key = book.rotation.as_ref().map(|r| r.key.clone()).unwrap_or(key);
         let (tx, incoming) = mpsc::sync_channel(8);
-        let ports = Listeners::new(addr, link, &key, tx)?;
+        let ports = Listeners::new(addr, link, &key, None, tx)?;
         let mut s = Self {
             key,
             book,
@@ -195,12 +320,17 @@ impl Server {
             rotate_at: boot + seconds * 1000,
             suspended: false,
             lose_reply: false,
+            witness,
+            fences: 0,
         };
         s.refresh()?;
         println!("authority {}", s.book.epoch);
         Ok(s)
     }
     fn refresh(&mut self) -> io::Result<()> {
+        if let Some(r) = &self.book.rotation {
+            self.key = r.key.clone();
+        }
         let devices: Vec<_> = self
             .book
             .devices
@@ -224,7 +354,12 @@ impl Server {
         self.live.publish(self.book.issuer.identity()?, peers)
     }
     fn begin(&mut self, candidate: Book, change: Change) {
-        self.pending = Some((thread::spawn(move || candidate.save()), change));
+        let witness = self.witness;
+        let crash = matches!(change, Change::Interrupt);
+        self.pending = Some((
+            thread::spawn(move || candidate.save(witness, crash)),
+            change,
+        ));
     }
     fn issue(&mut self, device: &[u8], leaf: Vec<u8>) -> io::Result<Answer> {
         let Some(slot) = self.book.device(device) else {
@@ -270,7 +405,12 @@ impl Server {
         if std::time::Instant::now() >= call.expires {
             return Ok(());
         }
+        if self.fences > 0 || (self.witness.is_some() && !self.ports.current(&call)) {
+            let _ = call.reply.send(Answer::Busy);
+            return Ok(());
+        }
         let answer = match call.request {
+            Request::Observe | Request::Commit(..) => Answer::Denied,
             Request::Pair(ticket, cert) => {
                 if operator_waiting || self.pending.is_some() {
                     Answer::Busy
@@ -303,6 +443,14 @@ impl Server {
     pub fn busy(&self) -> bool {
         self.pending.is_some()
     }
+    pub fn fence(&mut self) {
+        self.fences += 1;
+        for l in self.leases.drain(..) {
+            l.gate.store(0, Ordering::Release);
+        }
+        self.live.clear();
+        println!("fenced {}", self.fences);
+    }
     pub fn suspend(&mut self) -> io::Result<()> {
         self.suspended = true;
         for l in self.leases.iter().filter(|l| l.slot == 0) {
@@ -316,6 +464,34 @@ impl Server {
         }
         let mut next = self.book.clone();
         match cmd {
+            "registrar" | "recover" | "interrupt" => {
+                let r = next.rotation.as_mut().ok_or_else(|| care("no witness"))?;
+                r.key = Key::new()?;
+                r.generation = r
+                    .generation
+                    .checked_add(1)
+                    .ok_or_else(|| care("generation limit"))?;
+                let change = match cmd {
+                    "recover" => {
+                        if self.fences == 0 {
+                            return Err(care("recovery requires a fence"));
+                        }
+                        r.emergency = r
+                            .emergency
+                            .checked_add(1)
+                            .ok_or_else(|| care("recovery limit"))?;
+                        next.epoch = next
+                            .epoch
+                            .checked_add(1)
+                            .ok_or_else(|| care("epoch limit"))?;
+                        next.issuer = Key::new()?;
+                        Change::Recover
+                    }
+                    "interrupt" => Change::Interrupt,
+                    _ => Change::Registrar,
+                };
+                self.begin(next, change);
+            }
             "rotate" => {
                 next.epoch = next
                     .epoch
@@ -365,6 +541,12 @@ impl Server {
                     println!("paired {i}");
                     let _ = reply.send(Answer::Paired);
                 }
+                Change::Recover => {
+                    self.fences -= 1;
+                    println!("applied recover {}", self.book.head()?.registrar);
+                }
+                Change::Registrar => println!("applied registrar {}", self.book.head()?.registrar),
+                Change::Interrupt => return Err(care("missed crash point")),
                 Change::Rotate => {
                     self.rotate_at = now + self.interval;
                     println!("applied rotate {}", self.book.epoch);
@@ -395,7 +577,9 @@ mod tests {
             revoked: false,
         });
         let mut book = Book {
-            registrar: Key::new().unwrap().cert,
+            digest: [0; 32],
+            rotation: None,
+            owner: Key::new().unwrap().cert,
             issuer: Key::new().unwrap(),
             epoch: 1,
             recorded: 0,
@@ -411,6 +595,17 @@ mod tests {
         assert_eq!(saved.pair(&[2; 32], &a), None);
         assert_eq!(saved.pair(&[1; 32], &b), None);
         assert_eq!(saved.pair(&[2; 32], &b), Some((1, true)));
+        book.rotation = Some(Rotation {
+            key: Key::new().unwrap(),
+            generation: 2,
+            emergency: 1,
+            seq: 3,
+            previous: [0; 32],
+        });
+        // A lost pairing reply may still be acknowledged for a known device,
+        // but an unused ticket no longer binds anyone after an incident.
+        assert_eq!(book.pair(&[1; 32], &a), Some((0, false)));
+        assert_eq!(book.pair(&[2; 32], &b), None);
         saved.devices[0].revoked = true;
         assert_eq!(saved.device(&a), None);
         assert_eq!(saved.pair(&[1; 32], &a), None);
