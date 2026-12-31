@@ -20,6 +20,13 @@ var gate = flag.String("gate", "", "simulated UDP outage marker")
 var delay = flag.Duration("delay", 20*time.Millisecond, "IP one-way delay")
 var loss = flag.Bool("loss", false, "drop the first large font packet")
 
+// DOC1 uses externally tagged requests in JSON or named MessagePack.
+// KMB1 is followed by a single-entry map and a five-byte string key.
+func isFetch(payload []byte) bool {
+	return bytes.HasPrefix(payload, []byte(`{"Fetch":`)) ||
+		bytes.HasPrefix(payload, []byte("KMB1\x81\xa5Fetch"))
+}
+
 func record(src io.Reader) ([]byte, error) {
 	var size [4]byte
 	if _, err := io.ReadFull(src, size[:]); err != nil {
@@ -68,7 +75,7 @@ func (n *network) bridge(left, right net.Conn, lanes []pair, down bool, cancel c
 			if err != nil {
 				return
 			}
-			bulk := bytes.HasPrefix(frame[4:], []byte(`{"Fetch":`))
+			bulk := isFetch(frame[4:])
 			if down {
 				bulk = bytes.HasPrefix(frame[4:], []byte("KAR1"))
 				if *loss && bulk && len(frame) > 4000 && !armed {

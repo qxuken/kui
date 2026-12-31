@@ -402,6 +402,22 @@ mod tests {
             major,
         )
     }
+    #[test]
+    fn fetch_tags_match_the_shop_bridge_lanes() {
+        let request = Request::Fetch(Fetch {
+            index: 0,
+            major: 1,
+            digest: String::new(),
+            offset: 0,
+        });
+        assert!(request.encode().unwrap()[4..].starts_with(br#"{"Fetch":"#));
+        assert!(
+            super::super::packed(&request)
+                .unwrap()
+                .starts_with(b"KMB1\x81\xa5Fetch")
+        );
+    }
+
     fn block(server: &Server, c: &Client) -> Vec<u8> {
         let Request::Fetch(r) = c.request().unwrap() else {
             unreachable!()

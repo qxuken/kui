@@ -51,25 +51,67 @@ local function checkpoint()
   d.disk_error = not pcall(save_outbox, d.session, data)
 end
 
+local function dense(list, limit)
+  if type(list) ~= "table" or #list > limit then return false end
+  local n = 0
+  for i in pairs(list) do
+    if math.type(i) ~= "integer" or i < 1 or i > #list then return false end
+    n = n + 1
+  end
+  return n == #list
+end
+
+local function fields(values)
+  if type(values) ~= "table" then return false end
+  for key, value in pairs(values) do
+    if type(key) ~= "string" or type(value) ~= "string" then return false end
+  end
+  return true
+end
+
 -- A missing ID could match an untagged page reply and erase an uncertain
 -- operation. Check the complete saved queue before accepting any receipt.
-local function valid_queue(queue, sent)
-  if type(queue) ~= "table" or #queue > 256 then return false end
-  local seen, count = {}, 0
-  for i, req in pairs(queue) do
-    if math.type(i) ~= "integer" or i < 1 or i > #queue or type(req) ~= "table"
+local function valid_outbox(data, p)
+  if type(data) ~= "table" or data.key ~= p.key or type(data.views) ~= "table"
+    or not dense(data.queue, 256) then return false end
+  local seen, pending = {}, {}
+  for _, req in ipairs(data.queue) do
+    if type(req) ~= "table"
       or not d.views[req.source] or type(req.op) ~= "string" or req.op == "" or seen[req.op] then
       return false
     end
     if req.kind == "set" then
       if math.type(req.id) ~= "integer" or req.id < 1 or type(req.field) ~= "string"
+        or (req.base ~= nil and math.type(req.base) ~= "integer")
         or (type(req.value) ~= "string" and type(req.value) ~= "boolean") then return false end
     elseif req.kind == "append" then
-      if type(req.values) ~= "table" then return false end
+      if not p.append or not fields(req.values) then return false end
+      pending[req.op] = req
     else return false end
-    seen[req.op], count = true, count + 1
+    seen[req.op] = true
   end
-  return count == #queue and (sent == nil or (queue[1] and queue[1].op == sent))
+  for key, saved in pairs(data.views) do
+    if not d.views[key] or type(saved) ~= "table" or not dense(saved.inserts, 64)
+      or type(saved.errors) ~= "table" then return false end
+    local origins = {}
+    for _, item in ipairs(saved.inserts) do
+      if not p.append or type(item) ~= "table" or item.id ~= nil or type(item.origin) ~= "string"
+        or item.origin == "" or origins[item.origin] or not fields(item.values) then return false end
+      origins[item.origin] = true
+      if item.error == nil then
+        local req = pending[item.origin]
+        if not req or req.source ~= key then return false end
+        for k,v in pairs(req.values) do if item.values[k] ~= v then return false end end
+        for k,v in pairs(item.values) do if req.values[k] ~= v then return false end end
+        pending[item.origin] = nil
+      elseif type(item.error) ~= "string" then return false end
+    end
+    for id, failure in pairs(saved.errors) do
+      if type(id) ~= "string" or not id:match("^[1-9]%d*$") or type(failure) ~= "table"
+        or type(failure.message) ~= "string" or type(failure.value) ~= "string" then return false end
+    end
+  end
+  return not next(pending) and (data.sent == nil or (data.queue[1] and data.queue[1].op == data.sent))
 end
 
 local function open(p)
@@ -95,12 +137,7 @@ local function open(p)
     local ok, data = pcall(load_outbox, d.session)
     if not ok then d.unreadable = true return end
     if data ~= nil then
-      if type(data) ~= "table" or data.key ~= p.key or type(data.views) ~= "table"
-        or not valid_queue(data.queue, data.sent) then d.unreadable = true return end
-      for key, saved in pairs(data.views) do
-        if not d.views[key] or type(saved) ~= "table" or type(saved.inserts) ~= "table"
-          or type(saved.errors) ~= "table" then d.unreadable = true return end
-      end
+      if not valid_outbox(data, p) then d.unreadable = true return end
       for key, saved in pairs(data.views) do
         local v = d.views[key]
         v.inserts, v.errors = saved.inserts, saved.errors
@@ -171,6 +208,7 @@ local function receive(p, reply)
     end
     d.sent, d.recover = nil, nil
     table.remove(d.queue, 1)
+    if v.waiting_edit == head.op then v.waiting_edit = nil end
     if head.kind == "append" then
       for i, item in ipairs(v.inserts) do
         if item.origin == head.op then
@@ -262,8 +300,8 @@ local function assigned(item, field)
     local q = d.queue[i]
     if q.source == s.key and q.kind == "set" and q.id == item.id and q.field == field then
       -- The reattached snapshot may already contain a later writer's revision.
-      if q.op == d.recover and q.base and item.revision > q.base then return item.fields[field], true end
-      return q.value, true
+      if q.op == d.recover and q.base and item.revision > q.base then return item.fields[field], true, q.op end
+      return q.value, true, q.op
     end
   end
   return item.fields[field], false
@@ -329,6 +367,7 @@ function on_event(msg)
   if not s or not msg.intent then return forward(msg) end
   if msg.source and msg.source ~= s.key then return end
   local action = msg.intent
+  s.waiting_edit = nil
   if d.unreadable and (action.kind == "append" or action.kind == "toggle"
     or action.kind == "discard" or action.kind == "edit") then return end
   if action.kind == "input" then
@@ -347,8 +386,8 @@ function on_event(msg)
     local item = get(s, msg.id)
     if not item or not (d.props.editable or {})[action.field] then return end
     if s.editing then s.hint = "Finish the current edit first" return end
-    local value, pending = assigned(item, action.field)
-    if pending then s.hint = "Waiting for the previous edit" return end
+    local value, pending, op = assigned(item, action.field)
+    if pending then s.waiting_edit, s.hint = op, nil return end
     local failed = s.errors[tostring(item.id)]
     s.editing = { field = action.field, item = item, base = item.revision, value = failed and failed.value or value }
     s.hint = nil
@@ -665,9 +704,10 @@ function view(env)
   s.list = window(env, p)
   local cached = 0
   for _, rows in pairs(s.pages) do cached = cached + #rows end
-  local status = s.hint or (not s.editing and s.result or nil)
+  local hint = s.hint or (s.waiting_edit and "Waiting for the previous edit")
+  local status = hint or (not s.editing and s.result or nil)
   if not connected then
-    status = (s.target and "Unavailable offline" or "Offline") .. "   ·   " .. #d.queue .. " queued   ·   " .. (s.hint or "Reconnecting…")
+    status = (s.target and "Unavailable offline" or "Offline") .. "   ·   " .. #d.queue .. " queued   ·   " .. (hint or "Reconnecting…")
   elseif s.target then
     status = "Fetching #" .. s.target .. "…"
   elseif not status and s.loading then

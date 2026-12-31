@@ -1492,12 +1492,27 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let file = tmp.path().join("collection-1234-42.json");
         let task = json!({"kind":"set","source":"tasks","id":1,"field":"done","value":true});
-        for queue in [
-            json!([task]),
-            json!({"2":task}),
-            json!([{"source":"tasks","op":"a","kind":"unknown"}]),
+        for (queue, views) in [
+            (json!([task]), json!({})),
+            (json!({"2":task}), json!({})),
+            (
+                json!([{"source":"tasks","op":"a","kind":"unknown"}]),
+                json!({}),
+            ),
+            (
+                json!([]),
+                json!({"tasks":{"inserts":[{"origin":"x","error":"expired"}],"errors":{}}}),
+            ),
+            (
+                json!([]),
+                json!({"tasks":{"inserts":{"x":{"values":{},"error":"expired"}},"errors":{}}}),
+            ),
+            (
+                json!([]),
+                json!({"tasks":{"inserts":[],"errors":{"1":"failed"}}}),
+            ),
         ] {
-            let contents = json!({"key":"tasks","views":{},"queue":queue}).to_string();
+            let contents = json!({"key":"tasks","views":views,"queue":queue}).to_string();
             std::fs::write(&file, &contents).unwrap();
             let (ext, _) = bridge().unwrap();
             let lua = ext.lua();
@@ -1506,7 +1521,7 @@ mod tests {
                 r#"
                 connected,stream_id,host_session=true,1,"42"
                 document={name="kui/collection", props={
-                    key="tasks",count=1,page_size=16,flags={done={}},
+                    key="tasks",count=1,page_size=16,flags={done={}},append={inputs={title={}}},
                     reply={start=1,rows={{id=1,fields={done=false}}}}
                 },children={item={row{height=32}}}}
                 collection_apply()
@@ -1633,7 +1648,7 @@ mod tests {
                     layout = {column {
                         row {activate = {kind="select",key="a"}}, row {activate = {kind="select",key="b"}},
                         row {editor="title", activate={kind="append"}}, column {slot="items"},
-                        text("", {metric="queued"})
+                        text("", {metric="queued"}), text("", {metric="status"})
                     }},
                     item = {column {activate={kind="edit",field="title"},
                         text("", {bind="title",height=32}), text("Review", {height=24,conflict=true})}}
@@ -1689,6 +1704,8 @@ mod tests {
             assert(view(env)[3].value == "revised B")
             on_event(view(env)[3].on_submit)
             pending_height = view(env)[4][1].height
+            on_event(view(env)[4][1][1].on_click)
+            assert(view(env)[6].value == "Waiting for the previous edit")
         "#).exec().unwrap();
         let retry = intents.try_recv().unwrap().data;
         lua.globals()
@@ -1697,7 +1714,23 @@ mod tests {
         lua.load(
             r#"
             local b = publish({op=op, source="b", error="Review", unknown="expired"})
-            assert(b[4][1].height == pending_height + 24)
+            assert(b[4][1].height == pending_height + 24 and b[6].value == "Review")
+            on_event(b[4][1][1].on_click)
+            on_event(view(env)[3].on_submit)
+            on_event(view(env)[4][1][1].on_click)
+            assert(view(env)[6].value == "Waiting for the previous edit")
+        "#,
+        )
+        .exec()
+        .unwrap();
+        let accepted = intents.try_recv().unwrap().data;
+        lua.globals()
+            .set("op", accepted["op"].as_str().unwrap())
+            .unwrap();
+        lua.load(
+            r#"
+            local b = publish({op=op,source="b",receipt={op=op,decision="accepted"}})
+            assert(b[6].value:find("accepted") and b[5].value=="0")
         "#,
         )
         .exec()
