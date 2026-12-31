@@ -49,6 +49,13 @@ template can opt another value setter into offline recovery with
 between these settings and online-only commands.
 The session number distinguishes app restarts and conveys no authority.
 
+For ordinary document actions, `ack` reports the last input processed. An
+optional `last_rejected` sequence on a snapshot identifies the latest stale
+or invalid action the host ignored since the previous publication. It
+survives coalescing when frame credit runs out. The viewer warns that some
+changes were rejected. This hint is connection-local and can be lost on
+disconnect. It cannot confirm an app-level save or replace a durable receipt.
+
 The native viewer sends `Follow` to receive [incremental updates](../kui-cli/src/remote/document/patch.rs).
 It receives a full root at connection start. Later changes can update
 existing properties, replace a subtree, edit children by index, or prepend one row and optionally expire

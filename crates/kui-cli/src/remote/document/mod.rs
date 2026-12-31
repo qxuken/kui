@@ -70,6 +70,8 @@ struct Snapshot<T = Node> {
     session: u64,
     id: u64,
     ack: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    last_rejected: Option<u64>,
     stamp: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     offer: Option<Value>,
@@ -160,7 +162,7 @@ impl<T: Serialize + serde::de::DeserializeOwned> Snapshot<T> {
 // ends check the current declaration. App-specific validation stays in Lua.
 enum ValueDomain {
     Choices(Vec<Value>),
-    Slider(kui_core::slider::SliderRange),
+    Slider(Option<kui_core::slider::SliderRange>),
 }
 
 impl ValueDomain {
@@ -187,13 +189,14 @@ impl ValueDomain {
                 let lo = number("min", 0.);
                 let hi = number("max", 1.);
                 let step = number("step", (hi - lo) / 100.) as f32;
-                kui_core::slider::SliderRange::of(&kui_core::spec::AccessSpec {
-                    value_min: Some(lo as f32),
-                    value_max: Some(hi as f32),
-                    value_step: (step.is_finite() && step > 0.).then_some(step),
-                    ..kui_core::spec::AccessSpec::EMPTY
-                })
-                .map(Self::Slider)
+                Some(Self::Slider(kui_core::slider::SliderRange::of(
+                    &kui_core::spec::AccessSpec {
+                        value_min: Some(lo as f32),
+                        value_max: Some(hi as f32),
+                        value_step: (step.is_finite() && step > 0.).then_some(step),
+                        ..kui_core::spec::AccessSpec::EMPTY
+                    },
+                )))
             }
             _ => None,
         }
@@ -201,7 +204,8 @@ impl ValueDomain {
     fn accepts(&self, value: &Value) -> bool {
         match self {
             Self::Choices(items) => items.contains(value),
-            Self::Slider(range) => value.as_f64().is_some_and(|v| range.snap(v) == v),
+            Self::Slider(None) => false,
+            Self::Slider(Some(range)) => value.as_f64().is_some_and(|v| range.snap(v) == v),
         }
     }
 }

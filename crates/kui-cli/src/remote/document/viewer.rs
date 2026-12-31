@@ -33,6 +33,7 @@ pub(super) struct Mount {
     actions: BTreeMap<ActionId, Action>,
     disabled: BTreeSet<ActionId>,
     domains: BTreeMap<ActionId, super::ValueDomain>,
+    dependent: BTreeMap<ActionId, (&'static str, Value)>,
     values: BTreeMap<ActionId, Value>,
     targets: BTreeMap<ActionId, Table>,
 }
@@ -146,6 +147,16 @@ impl Mount {
                     n.props.get(&b.property).cloned().unwrap_or_default(),
                 );
                 self.targets.insert(action.id, props.clone());
+                let derived = match &n.kind {
+                    Kind::Component(s) if s == "kit/slider" => Some("value_label"),
+                    Kind::Component(s) if s == "kit/checkbox" => Some("mixed"),
+                    _ => None,
+                };
+                if let Some(key) = derived
+                    && let Some(original) = n.props.get(key)
+                {
+                    self.dependent.insert(action.id, (key, original.clone()));
+                }
                 if b.field == "value"
                     && let Some(domain) = super::ValueDomain::of(n)
                 {
@@ -252,6 +263,16 @@ impl Mount {
                     &self.values[&id]
                 };
                 t.set(b.property.as_str(), lua.to_value(value)?)?;
+                // A pending numeric value cannot reuse a label formatted
+                // for the old value. A predicted checkbox is no longer mixed.
+                if let Some((key, original)) = self.dependent.get(&id) {
+                    let prop = if optimistic && (*key == "mixed" || value != &self.values[&id]) {
+                        mlua::Value::Nil
+                    } else {
+                        lua.to_value(original)?
+                    };
+                    t.set(*key, prop)?;
+                }
             }
         }
         Ok(())
@@ -737,6 +758,13 @@ impl Viewer {
         if snapshot.id != expected || snapshot.ack > self.seq {
             return Err(invalid("bad document sequence"));
         }
+        if let Some(seq) = snapshot.last_rejected {
+            if seq == 0 || seq > snapshot.ack {
+                return Err(invalid("invalid rejected sequence"));
+            }
+            eprintln!("kui connect: host rejected action {seq}");
+            self.draft_warning = Some(Instant::now() + Duration::from_secs(8));
+        }
         let restarted = self
             .snapshot
             .as_ref()
@@ -1131,7 +1159,7 @@ fn connection_notice(ui: &mut Ui<'_>, online: bool, pending: usize, rejected: bo
             n => format!("Offline · {n} local drafts · Reconnecting…"),
         }
     } else if rejected {
-        "Couldn’t restore all drafts · Check your edits".into()
+        "Some changes were rejected · Check your edits".into()
     } else {
         return;
     };
@@ -1361,7 +1389,7 @@ impl App for Viewer {
                 "Edit too large · Kept the last value (16 KiB request limit)",
             );
         } else if guest_warning.is_some() {
-            connection_status(ui, "Embedded app · Couldn’t restore all drafts");
+            connection_status(ui, "Embedded app · Some changes were rejected");
         } else if self.snapshot.is_some() && !self.collection() {
             connection_notice(
                 ui,
@@ -1394,6 +1422,51 @@ impl App for Viewer {
 mod tests {
     use super::*;
     use kui_native::{Core, testing::Drive};
+
+    #[test]
+    fn predicted_values_drop_incompatible_display_props_until_confirmation() {
+        let lua = Lua::new();
+        for (kind, property, field, old, new, key, display) in [
+            (
+                "kit/checkbox",
+                "checked",
+                "checked",
+                json!(false),
+                json!(true),
+                "mixed",
+                json!(true),
+            ),
+            (
+                "kit/slider",
+                "value",
+                "value",
+                json!(0),
+                json!(0.5),
+                "value_label",
+                json!("Unlimited"),
+            ),
+        ] {
+            let node:Node=serde_json::from_value(json!({
+                "kind":{"Component":kind},"props":{(property):old,(key):display},
+                "events":{"change":{"id":1,"binding":{"property":property,"field":field,"draft":false}}}
+            })).unwrap();
+            let mut mount = Mount::default();
+            let props = mount
+                .node(&lua, &node, true)
+                .unwrap()
+                .get::<Table>("props")
+                .unwrap();
+            let mut state = LocalState::default();
+            assert!(state.write(&mount.actions[&1], &old, &json!({(field):new}), 1, true));
+            mount.overlay(&lua, &state, true).unwrap();
+            assert!(!props.contains_key(key).unwrap());
+            mount.overlay(&lua, &state, false).unwrap();
+            assert_eq!(
+                lua.from_value::<Value>(props.get(key).unwrap()).unwrap(),
+                display
+            );
+        }
+    }
 
     #[test]
     fn disabled_fields_on_reconnect_cannot_silently_consume_a_draft() {
@@ -1533,6 +1606,7 @@ mod tests {
             session: 1,
             id: 1,
             ack: 0,
+            last_rejected: None,
             stamp: 0,
             offer: None,
             root: serde_json::from_value(json!({"kind":"Row"})).unwrap(),
@@ -1553,7 +1627,7 @@ mod tests {
         child.input_warning = Some(Instant::now());
         child.draft_warning = Some(Instant::now() + Duration::from_secs(8));
         d.frame(&mut parent);
-        assert!(d.texts_under(key)[0].contains("restore"));
+        assert!(d.texts_under(key)[0].contains("rejected"));
         parent.embedded.as_mut().unwrap().draft_warning = Some(Instant::now());
         d.frame(&mut parent);
         assert!(d.key_of(key).is_none());
@@ -1582,7 +1656,7 @@ mod tests {
         assert!(rect.w > 100.0 && rect.x >= 0.0 && rect.x + rect.w <= 420.0);
         assert!(d.texts_under(key)[0].contains("1 local draft"));
         d.frame(&mut Screen(true, 0, true));
-        assert!(d.texts_under(key)[0].contains("restore"));
+        assert!(d.texts_under(key)[0].contains("rejected"));
         d.frame(&mut Screen(true, 0, false));
         assert!(d.key_of(key).is_none());
         assert!(d.warnings().is_empty());

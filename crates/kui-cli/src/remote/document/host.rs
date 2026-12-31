@@ -447,6 +447,7 @@ impl Publisher {
                             sent: 0,
                             applied: 0,
                             ack: 0,
+                            last_rejected: None,
                             stamp: 0,
                             published: None,
                             follow: false,
@@ -507,6 +508,7 @@ struct Peer<'a> {
     sent: u64,
     applied: u64,
     ack: u64,
+    last_rejected: Option<u64>,
     stamp: u64,
     published: Option<(u64, u64)>,
     last: Instant,
@@ -668,6 +670,8 @@ impl Peer<'_> {
                             .map_err(invalid)?;
                         kui_lua::root_moved(lua);
                     } else {
+                        // Keep through coalescing while the publication window is full.
+                        self.last_rejected = Some(seq);
                         eprintln!("kui serve: ignored stale or invalid action {id}")
                     }
                     // Rebuild bindings before interpreting the next action.
@@ -779,6 +783,7 @@ impl Peer<'_> {
                 session: self.session,
                 id: self.sent,
                 ack,
+                last_rejected: self.last_rejected.take(),
                 stamp,
                 root: body,
             }))
@@ -805,6 +810,11 @@ mod tests {
         assert!(accepts(0.1, 0.3));
         assert!(accepts(3., 10.));
         assert!(!accepts(3., 10.1));
+        let flat = serde_json::from_value(json!({
+            "kind":{"Component":"kit/slider"},"props":{"min":0,"max":0}
+        }))
+        .unwrap();
+        assert!(!ValueDomain::of(&flat).unwrap().accepts(&json!(5)));
     }
 
     #[test]
@@ -902,6 +912,7 @@ mod tests {
             session: 1,
             id: 1,
             ack: 0,
+            last_rejected: None,
             stamp: 0,
             root: state.root.clone().unwrap(),
         };

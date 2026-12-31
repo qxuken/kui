@@ -160,6 +160,7 @@ pub(in crate::remote::document) fn run(
             Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(()),
             result => result?,
         };
+        let mut last_rejected = None;
         let (ack, stamp) = match Request::decode(&bytes)? {
             Request::FollowSlots if id == 0 => (0, 0),
             Request::Invoke {
@@ -171,6 +172,8 @@ pub(in crate::remote::document) fn run(
                 if let Some(msg) = state.message(action, data) {
                     env.get::<Function>("update")?
                         .call::<()>(lua.to_value(&msg)?)?;
+                } else {
+                    last_rejected = Some(seq);
                 }
                 (seq, stamp)
             }
@@ -185,6 +188,7 @@ pub(in crate::remote::document) fn run(
                 session,
                 id,
                 ack,
+                last_rejected,
                 stamp,
                 offer: None,
                 root,

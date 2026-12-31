@@ -24,6 +24,7 @@ struct Snapshot {
     session: u64,
     id: u64,
     ack: u64,
+    last_rejected: Option<u64>,
     root: Node,
 }
 
@@ -132,6 +133,30 @@ fn preferences_keeps_edits_across_connections_and_routes_only_current_actions() 
     let saved = receive(&mut sock);
     assert!(find(&saved.root, "save").is_none());
     assert!(config.is_file());
+    assert_eq!(saved.last_rejected, None);
+    // Fill the four-frame window without acknowledging any frames.
+    // Even when a subsequent accepted edit supersedes the stale Save,
+    // the coalesced snapshot must still identify the rejection.
+    for seq in 4..=9 {
+        let (id, data) = if seq == 8 {
+            (save, json!(null))
+        } else {
+            (action.id, json!({"text":"sync"}))
+        };
+        send(
+            &mut sock,
+            json!({"Invoke":{"seq":seq,"id":id,"stamp":seq,"data":data}}),
+        );
+    }
+    let mut rejected = None;
+    loop {
+        let frame = receive(&mut sock);
+        rejected = frame.last_rejected.or(rejected);
+        if frame.ack == 9 {
+            break;
+        }
+    }
+    assert_eq!(rejected, Some(8));
 }
 
 fn chat_server() -> (Server, SocketAddr) {

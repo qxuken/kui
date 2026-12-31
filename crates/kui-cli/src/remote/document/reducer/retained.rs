@@ -155,6 +155,7 @@ impl WorkerState {
                 session: 1,
                 id,
                 ack: id,
+                last_rejected: None,
                 stamp: 0,
                 offer: None,
                 root: body,

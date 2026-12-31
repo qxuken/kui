@@ -178,6 +178,7 @@ impl Snapshot<Body> {
             offer: self.offer,
             id: self.id,
             ack: self.ack,
+            last_rejected: self.last_rejected,
             stamp: self.stamp,
             root,
         })
@@ -209,6 +210,7 @@ mod tests {
             session: 1,
             id: 2,
             ack: 0,
+            last_rejected: None,
             stamp: 0,
             offer: None,
             root,
@@ -260,6 +262,7 @@ mod tests {
                     session: u64::MAX,
                     id: base + 1,
                     ack: base,
+                    last_rejected: None,
                     stamp: 0,
                     offer: None,
                     root: Body::next(old, node, base, true),
@@ -330,6 +333,7 @@ mod tests {
                 offer: None,
                 id: base + 1,
                 ack: base,
+                last_rejected: None,
                 stamp: 0,
                 root: body,
             }

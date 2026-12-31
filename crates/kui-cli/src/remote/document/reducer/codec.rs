@@ -107,6 +107,7 @@ impl Update {
                 session: 1,
                 id: self.seq,
                 ack: self.seq,
+                last_rejected: None,
                 stamp: 0,
                 offer: None,
                 root,
