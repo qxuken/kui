@@ -16,7 +16,7 @@ use kui_native::{App, InputEvent, KeyCode, Ui, Waker};
 use mlua::{Lua, LuaSerdeExt, Table};
 use serde_json::{Value, json};
 use std::{
-    collections::{BTreeMap, VecDeque},
+    collections::{BTreeMap, BTreeSet, VecDeque},
     io,
     sync::mpsc::{self, Receiver, SyncSender},
     time::{Duration, Instant},
@@ -31,6 +31,7 @@ pub(super) struct Mount {
     selector: Option<ActionId>,
     submit_changes: BTreeMap<ActionId, ActionId>,
     actions: BTreeMap<ActionId, Action>,
+    disabled: BTreeSet<ActionId>,
     values: BTreeMap<ActionId, Value>,
     targets: BTreeMap<ActionId, Table>,
 }
@@ -145,6 +146,11 @@ impl Mount {
                 );
                 self.targets.insert(action.id, props.clone());
             }
+            // Use the authoritative prop, not the temporary offline UI.
+            if n.props.get("disabled") == Some(&Value::Bool(true)) {
+                self.disabled.insert(action.id);
+                continue;
+            }
             let local =
                 event == "change" && n.props.get("local_selector") == Some(&Value::Bool(true));
             if local {
@@ -180,6 +186,17 @@ impl Mount {
         }
         Ok(t)
     }
+    fn reconcile(&mut self, state: &mut LocalState, ack: u64, reconnect: bool) -> Vec<ActionId> {
+        // A disabled handler cannot accept replay. Keep a matching value
+        // for reconciliation in case only its acknowledgement was lost.
+        for id in &self.disabled {
+            if state.get(*id) != self.values.get(id) {
+                self.values.remove(id);
+            }
+        }
+        state.reconcile(&self.values, ack, reconnect)
+    }
+
     fn command(
         &self,
         state: &LocalState,
@@ -716,15 +733,17 @@ impl Viewer {
                 eprintln!("kui resources: {}", self.assets.summary());
             }
         }
-        let (mount, root) = self.materialize(&snapshot.root, true)?;
+        let (mut mount, root) = self.materialize(&snapshot.root, true)?;
         if restarted && self.state.pending() > 0 {
             self.state = LocalState::default();
             self.draft_warning = Some(Instant::now() + Duration::from_secs(8));
             eprintln!("kui connect: new app session, cleared local drafts");
         }
-        for id in self.state.reconcile(&mount.values, snapshot.ack, first) {
+        for id in mount.reconcile(&mut self.state, snapshot.ack, first) {
             self.draft_warning = Some(Instant::now() + Duration::from_secs(8));
-            eprintln!("kui connect: field {id} changed or disappeared while offline");
+            eprintln!(
+                "kui connect: field {id} changed, disappeared or became disabled while offline"
+            );
         }
         mount
             .overlay(&self.lua, &self.state, self.optimistic)
@@ -779,6 +798,9 @@ impl Viewer {
             let Some(action) = self.mount.actions.get(&id) else {
                 continue;
             };
+            if self.mount.disabled.contains(&id) {
+                continue;
+            }
             if self.mount.selector == Some(id) {
                 if let Some(key) = data.get("value").and_then(Value::as_str) {
                     let begin = Instant::now();
@@ -1355,6 +1377,38 @@ impl App for Viewer {
 mod tests {
     use super::*;
     use kui_native::{Core, testing::Drive};
+
+    #[test]
+    fn disabled_fields_on_reconnect_cannot_silently_consume_a_draft() {
+        let lua = Lua::new();
+        for (remote, rejected) in [("old", vec![1]), ("edited", vec![])] {
+            let mut node: Node = serde_json::from_value(json!({
+                "kind":{"Component":"kit/text_field"}, "props":{"value":"old"},
+                "events":{"change":{"id":1,"binding":{"field":"text","property":"value","draft":true}}}
+            })).unwrap();
+            let mut cached = Mount::default();
+            cached.node(&lua, &node, false).unwrap();
+            let mut state = LocalState::default();
+            assert!(state.write(
+                &cached.actions[&1],
+                &cached.values[&1],
+                &json!({"text":"edited"}),
+                1,
+                false
+            ));
+            node.props.insert("disabled".into(), json!(true));
+            node.props.insert("value".into(), json!(remote));
+            let mut live = Mount::default();
+            let props = live
+                .node(&lua, &node, true)
+                .unwrap()
+                .get::<Table>("props")
+                .unwrap();
+            assert!(!props.contains_key("on_change").unwrap());
+            assert_eq!(live.reconcile(&mut state, 0, true), rejected);
+            assert!(state.outgoing(true).is_empty());
+        }
+    }
 
     #[test]
     fn disconnect_disables_app_menu_shortcuts_until_resume() {
