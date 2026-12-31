@@ -34,6 +34,21 @@ pub(super) struct Mount {
     values: BTreeMap<ActionId, Value>,
     targets: BTreeMap<ActionId, Table>,
 }
+// Keep the bar mounted across link changes. Disable its declared
+// shortcuts and submenus without altering the platform standard menus.
+fn disable_menus(value: &mut Value) {
+    if let Some(entries) = value.as_array_mut() {
+        for entry in entries {
+            if let Some(fields) = entry.as_object_mut() {
+                fields.insert("enabled".into(), Value::Bool(false));
+                if let Some(children) = fields.get_mut("items") {
+                    disable_menus(children);
+                }
+            }
+        }
+    }
+}
+
 impl Mount {
     pub(super) fn node(&mut self, lua: &Lua, n: &Node, online: bool) -> mlua::Result<Table> {
         // Project only an empty placement. Never forward remote props,
@@ -90,7 +105,13 @@ impl Mount {
             {
                 return Err(mlua::Error::runtime("reserved document property"));
             }
-            props.set(key.as_str(), lua.to_value(v)?)?;
+            if !online && n.kind == Kind::MenuBar && key == "menu" {
+                let mut menu = v.clone();
+                disable_menus(&mut menu);
+                props.set("menu", lua.to_value(&menu)?)?;
+            } else {
+                props.set(key.as_str(), lua.to_value(v)?)?;
+            }
         }
         if !online
             && matches!(n.kind, Kind::Text)
@@ -1334,6 +1355,29 @@ impl App for Viewer {
 mod tests {
     use super::*;
     use kui_native::{Core, testing::Drive};
+
+    #[test]
+    fn disconnect_disables_app_menu_shortcuts_until_resume() {
+        let node: Node = serde_json::from_value(json!({
+            "kind":"MenuBar", "props":{"standard_menus":true, "menu":[{"label":"File",
+                "items":[{"label":"Save","id":"save","accel":"mod+s"},{"label":"Revert","enabled":false}]}]},
+            "events":{"menu":{"id":1,"binding":null}}
+        })).unwrap();
+        let lua = Lua::new();
+        for online in [false, true] {
+            let bar = Mount::default().node(&lua, &node, online).unwrap();
+            assert!(bar.get::<bool>("standard_menus").unwrap());
+            assert_eq!(bar.contains_key("on_menu").unwrap(), online);
+            let menus: Value = lua.from_value(bar.get("menu").unwrap()).unwrap();
+            let file = &menus[0];
+            assert_eq!(file["enabled"].as_bool().unwrap_or(true), online);
+            assert_eq!(
+                file["items"][0]["enabled"].as_bool().unwrap_or(true),
+                online
+            );
+            assert_eq!(file["items"][1]["enabled"], false);
+        }
+    }
 
     #[test]
     fn submit_uses_pending_change_and_checks_the_whole_request() {

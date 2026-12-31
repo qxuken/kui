@@ -27,3 +27,15 @@ for i, name in ipairs({ "select", "slider", "radio_group", "segmented" }) do
     if offline then assert(node.opacity == "$disabledOpacity", name) end
   end
 end
+
+function children(slot) return { slot = slot } end
+local layout = require("layout")
+for _, axis in ipairs({ "row", "column" }) do
+  for _, offline in ipairs({ true, false }) do
+    local split = layout.split({ inst = 5, s = { skin = {} } }, { axis = axis, disabled = offline })
+    assert(not split[1].disabled and not split[3].disabled)
+    for _, key in ipairs({ "hover_bg", "cursor", "on_drag" }) do
+      assert((split[2][key] == nil) == offline, key)
+    end
+  end
+end
