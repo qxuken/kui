@@ -255,26 +255,34 @@ fn validate(grants: &[Grant]) -> io::Result<()> {
     }
     Ok(())
 }
-fn server_config() -> io::Result<(Arc<ServerConfig>, Vec<u8>)> {
+fn server_config(
+    verifier: Option<Arc<dyn rustls::server::danger::ClientCertVerifier>>,
+) -> io::Result<(ServerConfig, Vec<u8>)> {
     let pair = rcgen::generate_simple_self_signed(vec!["localhost".into()]).map_err(invalid)?;
     let cert = pair.cert.der().clone();
-    let config = Arc::new(
-        ServerConfig::builder_with_provider(provider())
-            .with_safe_default_protocol_versions()
-            .map_err(invalid)?
-            .with_no_client_auth()
-            .with_single_cert(
-                vec![cert.clone()],
-                rustls::pki_types::PrivatePkcs8KeyDer::from(pair.signing_key.serialize_der())
-                    .into(),
-            )
-            .map_err(invalid)?,
-    );
+    let server = ServerConfig::builder_with_provider(provider());
+    let builder = if verifier.is_some() {
+        server.with_protocol_versions(&[&rustls::version::TLS13])
+    } else {
+        server.with_safe_default_protocol_versions()
+    }
+    .map_err(invalid)?;
+    let builder = match verifier {
+        Some(verifier) => builder.with_client_cert_verifier(verifier),
+        None => builder.with_no_client_auth(),
+    };
+    let config = builder
+        .with_single_cert(
+            vec![cert.clone()],
+            rustls::pki_types::PrivatePkcs8KeyDer::from(pair.signing_key.serialize_der()).into(),
+        )
+        .map_err(invalid)?;
     Ok((config, cert.to_vec()))
 }
 fn listen(grants: Vec<Grant>) -> io::Result<(Publisher, Vec<u8>)> {
     validate(&grants)?;
-    let (config, cert) = server_config()?;
+    let (config, cert) = server_config(None)?;
+    let config = Arc::new(config);
     let listener = TcpListener::bind("127.0.0.1:0")?;
     let addr = listener.local_addr()?;
     let hub = Arc::new(Hub::default());
@@ -397,6 +405,7 @@ struct Delivery {
     ticket: u64,
     ordinal: u64,
     expires: u64,
+    limit: Option<u64>,
     size: usize,
     cut: Option<ByteBuf>,
 }
@@ -525,6 +534,7 @@ impl Inbox {
                 ticket,
                 ordinal: seen,
                 expires,
+                limit: None,
                 size,
                 cut,
             });
@@ -600,6 +610,7 @@ impl Watch {
                     ticket: 0,
                     ordinal: 0,
                     expires: 0,
+                    limit: None,
                     size: 0,
                     cut: None,
                 });
@@ -667,6 +678,7 @@ impl UserData for Watch {
             row.set("ordinal", d.ordinal)?;
             row.set("size", d.size)?;
             row.set("expires", d.expires)?;
+            row.set("limit", d.limit)?;
             Ok(Some(row))
         });
         m.add_method("ack", |_, this, t: u64| {

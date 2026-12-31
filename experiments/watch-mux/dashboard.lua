@@ -4,6 +4,12 @@ local function label(s,size,c,bold) return text(s,{size=size,color=c or ink,bold
 local names={live="Live",opening="Connecting",lost="Reconnecting",stopped="Stopped",
   denied="Reader denied",expired="Lease expired",ended="Grant expired",withdrawn="Withdrawn"}
 return function(m,env,mux,link)
+  if m.signedOut then
+    return column{window_title="Kui  /  Watch lab",width="grow",height="grow",bg="#EEF4F5",
+      pad=20,gap=12,scroll_y=true,
+      column{key="session-status",live="polite",width="grow",text("Session ended",{size=24,color=ink,bold=true})},
+      label("All watches stopped. Relaunch Watch lab for a new session.",16,muted)}
+  end
   local narrow,tiny=env.viewport_w<870,env.viewport_w<490
   local profiles={"Local","5 Mbps","256 kbps"}
   local list={key="watches",width="grow",height="grow",scroll_y=true,pad=narrow and 12 or 24,gap=10}
@@ -22,8 +28,9 @@ return function(m,env,mux,link)
     row{width="grow"},text(("%d / %d live"):format(active,#m.rows),{size=16,color=green,bold=true})}
   list[2]=column{width="grow",gap=9,pad=16,radius=11,bg="#15343B",
     (tiny and column or row){width="grow",gap=8,cross_align="center",
-      label((mux and "Shared TLS" or "Separate TLS").."    /    "..profiles[link+1],17,"#FFFFFF",true),
-      mux and button("Drop connection","cut") or nil},
+      label((m.client and "Mutual TLS" or mux and "Shared TLS" or "Separate TLS").."    /    "..profiles[link+1],17,"#FFFFFF",true),
+      mux and button("Drop connection","cut") or row{},
+      m.client and button("End session","logout") or nil},
     label(mux and ("TLS sessions accepted since launch    "..m.server:accepted().."     ·     Automatic reconnect")
       or "One data socket and one control socket per watch",14,"#B9E3DB")}
   list[3]=label("Synthetic feeds at 10 Hz. Age is time since sampling. Delay is time to delivery. Skips reset on reopen.",14,muted)

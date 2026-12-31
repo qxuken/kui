@@ -42,13 +42,34 @@ t.it("Independent controls",function()
   wait("model.server:accepted()==2 and model.rows[1].w.status=='live'")
   assert(t.eval("model.rows[2].opens==1"))
 end)
+t.it("End the authenticated session",function()
+  t.start({args={"session","8","0","mixed"}})
+  t.resize(320,540)
+  t.wait_for(function() return t.eval("model.rows[2].pending~=nil") end,5000)
+  t.key("tab")
+  t.key("tab")
+  t.key("enter")
+  t.frames(4)
+  assert(t.eval("model.signedOut and not model.pool and not model.server and #model.rows==0"))
+end)
+t.it("Clean up at the app deadline",function()
+  t.start({args={"session","2","0","small"}})
+  t.wait_for(function() return t.eval("model.rows[1].w.status=='live'") end,5000)
+  t.eval("model.until_ms=0")
+  t.wait_for(function() return t.eval("model.signedOut==true") end,2000)
+  assert(t.eval("not model.pool and not model.server and #model.rows==0"))
+end)
 """)
     subprocess.run([KUI,"test",app,"--output",app/"results"],check=True,timeout=30)
 
-for action in ("test","stall"):
+    (app/"native_test.lua").unlink()
+    shutil.copyfile(HERE/"auth_check.lua",app/"main.lua")
+    subprocess.run([KUI,"run",app,"--headless","--no-rename"],check=True,timeout=15)
+
+for mode, action in (("mux","test"),("session","test"),("session","stall")):
     run = subprocess.run([KUI,"run",HERE,"--headless","--no-rename","--",
-                          "mux","8","2","mixed","15",action],
+                          mode,"8","2","mixed","15",action],
                          check=True,timeout=23,capture_output=True,text=True)
     result = json.loads(run.stdout)
     assert result["test"]=="passed"
-    print(json.dumps(dict(action=action,**result)))
+    print(json.dumps(dict(mode=mode,action=action,**result)))

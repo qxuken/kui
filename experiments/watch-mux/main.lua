@@ -2,6 +2,8 @@
 local net=assert(kui.__watch,"build with --features watch-preview")
 local Session=require("session")
 local mode,count,link,shape,seconds,action=table.unpack(kui.args)
+mode=mode or "session"
+assert(mode=="session" or mode=="mux" or mode=="current","expected session, mux or current")
 local testing=action=="test" or action=="stall"
 local mux=mode~="current"
 count,link=tonumber(count) or 8,tonumber(link) or 2
@@ -57,8 +59,17 @@ local function create()
     grants[i]={secret=random(),scope={issuer="lab",dataset="gauge-"..i,epoch=random(),
       meaning="lab/signal@1",recipient="Panel "..i,["until"]=net.now()+900000}}
   end
+  m.until_ms=grants[1].scope["until"]
   local pubs,addr
-  if mux then
+  if mode=="session" then
+    local identity=net.identity()
+    local sources={}
+    for i=1,count do sources[i]=i end
+    m.client=identity:certificate()
+    m.server,pubs,addr,m.der=net.listen_authenticated(grants,link,{
+      {der=m.client,sources=sources,until_ms=m.until_ms}})
+    m.pool=identity:pool(addr,m.der,link)
+  elseif mux then
     m.server,pubs,addr,m.der=net.listen_many(grants,link)
     m.pool=net.pool(addr,m.der,link)
   end
@@ -145,6 +156,16 @@ end
 
 function update(msg)
   local m=model
+  if m.signedOut then return end
+  if net.now()>=m.until_ms or (msg.kind=="logout" and m.client) then
+    if m.client then m.server:end_session(m.client) end
+    for _,r in ipairs(m.rows) do r.w.close("ended") r.pub:withdraw() end
+    if m.pool then m.pool:cut() m.server:shutdown() end
+    m.server,m.client,m.pool,m.rows,m.der=nil,nil,nil,{},nil
+    m.signedOut=true
+    timer:cancel()
+    return
+  end
   if msg.kind=="clock" then
     local now=net.now()
     if now>=m.next then

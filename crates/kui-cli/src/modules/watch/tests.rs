@@ -52,6 +52,7 @@ fn no_payload_after_close() {
         ticket: 1,
         ordinal: 1,
         expires: 0,
+        limit: None,
         size: 0,
         cut: None,
     });

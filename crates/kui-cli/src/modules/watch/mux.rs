@@ -1,6 +1,7 @@
 //! KM01. A single viewer to one loopback authority. One credit per
 //! registration; the scheduler interleaves fragments, never app values.
 use super::*;
+mod auth;
 use std::collections::BTreeMap;
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
@@ -307,16 +308,17 @@ impl Scheduler {
 async fn serve(
     mut rx: Incoming<Request>,
     mut link: Link,
-    sources: Arc<Vec<Arc<Hub>>>,
+    access: auth::Access,
     mut changed: watch::Receiver<()>,
 ) -> io::Result<()> {
     let mut schedule = Scheduler::default();
+    let sources = &access.sources;
     let mut idle = Instant::now();
     loop {
         // Give control work a bounded turn even on an unshaped link.
         for _ in 0..8 {
             let Ok(msg) = rx.try_recv() else { break };
-            if let Some(end) = schedule.request(msg?.0, &sources)? {
+            if let Some(end) = schedule.request(msg?.0, sources)? {
                 link.send(end).await?;
             }
         }
@@ -326,11 +328,22 @@ async fn serve(
             return Ok(());
         }
 
+        if let Some(session) = &access.session
+            && !session.active()
+        {
+            // Zero is connection control. Give queued denial a bounded drain.
+            link.send(Response::End(0, End::Denied)).await?;
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            return Ok(());
+        }
         if let Some(end) = schedule.terminal() {
             link.send(end).await?;
             continue;
         }
         let mut wake = Instant::now() + Duration::from_millis(900);
+        if let Some(session) = &access.session {
+            wake = wake.min(Instant::now() + session.remaining());
+        }
         if Instant::now() >= link.free {
             if let Some(msg) = schedule.next() {
                 link.send(msg).await?;
@@ -343,39 +356,55 @@ async fn serve(
             wake = wake.min(link.free);
         }
         tokio::select! {
-            Some(msg)=rx.recv()=>if let Some(end)=schedule.request(msg?.0,&sources)?{link.send(end).await?;},
+            Some(msg)=rx.recv()=>if let Some(end)=schedule.request(msg?.0,sources)?{link.send(end).await?;},
             _=changed.changed()=>{},
             _=sleep_until(wake.into())=>{},
         }
     }
 }
 
-struct Server(
-    Option<oneshot::Sender<()>>,
-    watch::Sender<bool>,
-    Arc<AtomicUsize>,
-);
+struct Server {
+    stop: Option<oneshot::Sender<()>>,
+    cut: watch::Sender<bool>,
+    accepted: Arc<AtomicUsize>,
+    policy: auth::Policy,
+    changed: watch::Sender<()>,
+}
 impl UserData for Server {
     fn add_methods<M: UserDataMethods<Self>>(m: &mut M) {
+        m.add_method("end_session", |_, this, der: mlua::LuaString| {
+            let ended = this.policy.revoke(&der.as_bytes());
+            if ended {
+                this.changed.send_replace(());
+            }
+            Ok(ended)
+        });
+        m.add_method_mut("shutdown", |_, this, ()| {
+            this.stop.take();
+            Ok(())
+        });
         m.add_method("disconnect", |_, this, ()| {
-            this.1.send_replace(false);
+            this.cut.send_replace(false);
             Ok(())
         });
         m.add_method("stall", |_, this, ()| {
-            this.1.send_replace(true);
+            this.cut.send_replace(true);
             Ok(())
         });
-        m.add_method("accepted", |_, this, ()| Ok(this.2.load(Ordering::Relaxed)));
+        m.add_method("accepted", |_, this, ()| {
+            Ok(this.accepted.load(Ordering::Relaxed))
+        });
     }
 }
 impl Drop for Server {
     fn drop(&mut self) {
-        self.0.take();
+        self.stop.take();
     }
 }
 fn listen_many(
     grants: Vec<Grant>,
     link: u8,
+    policy: auth::Policy,
 ) -> io::Result<(Server, Vec<Publisher>, SocketAddr, Vec<u8>)> {
     let p = profile(link)?;
     if !(1..=LIMIT).contains(&grants.len()) {
@@ -387,8 +416,11 @@ fn listen_many(
             return Err(invalid("duplicate grant"));
         }
     }
-    let (config, cert) = server_config()?;
-    let accept = TlsAcceptor::from(config);
+    let (mut config, cert) = server_config(policy.verifier(grants.len())?)?;
+    config.alpn_protocols = vec![auth::protocol(policy.private()).to_vec()];
+    config.send_tls13_tickets = 0;
+    let accept = TlsAcceptor::from(Arc::new(config));
+    let access = policy.clone();
     let listener = TcpListener::bind("127.0.0.1:0")?;
     listener.set_nonblocking(true)?;
     let addr = listener.local_addr()?;
@@ -434,12 +466,32 @@ fn listen_many(
                 let mut disconnected = epoch.clone();
                 disconnected.borrow_and_update();
                 let count = counter.clone();
+                let policy = access.clone();
                 tokio::spawn(async move {
                     let _permit = permit;
                     let _ = socket.set_nodelay(true);
-                    if let Ok(Ok(stream)) = timeout(TIMEOUT, accept.accept(socket)).await {
+                    if let Ok(Ok(mut stream)) = timeout(TIMEOUT, accept.accept(socket)).await {
+                        let Ok(allowed) = policy.bind(stream.get_ref().1, sources) else {
+                            return;
+                        };
+                        if let Some(session) = &allowed.session {
+                            let admission = session.admission();
+                            let Ok(bytes) = frame(MAGIC, &admission, FRAME) else {
+                                return;
+                            };
+                            let sent = timeout(TIMEOUT, async {
+                                stream.write_all(&bytes).await?;
+                                stream.flush().await
+                            })
+                            .await;
+                            if !matches!(sent, Ok(Ok(())))
+                                || matches!(admission, auth::Admission::Denied)
+                            {
+                                return;
+                            }
+                        }
                         count.fetch_add(1, Ordering::Relaxed);
-                        let run = duplex(stream, p, |rx, link| serve(rx, link, sources, changed));
+                        let run = duplex(stream, p, |rx, link| serve(rx, link, allowed, changed));
                         tokio::pin!(run);
                         tokio::select! {
                             _=disconnected.changed()=>{
@@ -455,7 +507,18 @@ fn listen_many(
             }
         })
     })?;
-    Ok((Server(Some(stop), cut, accepted), publishers, addr, cert))
+    Ok((
+        Server {
+            stop: Some(stop),
+            cut,
+            accepted,
+            policy,
+            changed: tx,
+        },
+        publishers,
+        addr,
+        cert,
+    ))
 }
 
 #[derive(Default)]
@@ -508,6 +571,7 @@ fn finish(inbox: &Inbox, status: &'static str) {
         ticket: 0,
         ordinal: 0,
         expires: 0,
+        limit: None,
         size: 0,
         cut: None,
     });
@@ -556,6 +620,7 @@ impl Reader {
             ticket: self.ticket,
             ordinal: self.assembly.seen,
             expires: self.expires,
+            limit: Some(self.until),
             size: std::mem::take(&mut self.framed),
             cut,
         });
@@ -581,11 +646,18 @@ impl Port {
 }
 
 #[derive(Default)]
-struct Clients(BTreeMap<Id, Reader>);
+struct Clients(BTreeMap<Id, Reader>, Option<u64>);
 impl Clients {
+    fn failure_status(&self, reason: &'static str) -> &'static str {
+        if self.1.is_some_and(|until| now() >= until) {
+            "denied"
+        } else {
+            reason
+        }
+    }
     fn retire(&mut self, id: Id, status: &'static str) {
         if let Some(s) = self.0.remove(&id) {
-            finish(&s.inbox, status);
+            finish(&s.inbox, self.failure_status(status));
         }
     }
     fn command(&mut self, c: Command) -> Option<Request> {
@@ -598,10 +670,10 @@ impl Clients {
                     finish(&inbox, "invalid");
                     return None;
                 }
-                let until = opt.grant.scope.until;
+                let until = opt.grant.scope.until.min(self.1.unwrap_or(u64::MAX));
                 let expires = (opt.started + LEASE).min(until);
                 if now() >= expires {
-                    finish(&inbox, "expired");
+                    finish(&inbox, self.failure_status("expired"));
                     return None;
                 }
 
@@ -650,6 +722,9 @@ impl Clients {
         let mut progress = now() + LEASE;
         loop {
             let t = now();
+            if self.1.is_some_and(|limit| t >= limit) {
+                return Err(io::ErrorKind::PermissionDenied.into());
+            }
             if t >= progress {
                 return Err(io::ErrorKind::TimedOut.into());
             }
@@ -663,6 +738,7 @@ impl Clients {
             if t >= deadline {
                 return Ok(());
             }
+            deadline = deadline.min(self.1.unwrap_or(u64::MAX));
             let mut ended = Vec::new();
             for (&id, s) in &self.0 {
                 if s.inbox.closed.load(Ordering::Acquire) || t >= s.deadline {
@@ -682,6 +758,7 @@ impl Clients {
             tokio::select! {
                 Some(msg)=responses.recv()=>{
                     let (msg,size)=msg?;
+                    if matches!(msg,Response::End(0,End::Denied)){return Err(io::ErrorKind::PermissionDenied.into());}
                     let id=match &msg{Response::End(i,_)|Response::Confirm(i,..)|Response::Part(i,..)=>*i};
                     if self.0.contains_key(&id) {progress=now()+LEASE;}
                     if let Some(s)=self.0.get_mut(&id) && let Err(status)=s.reply(msg,size){
@@ -709,6 +786,7 @@ impl Pool {
         let (tx, mut rx) = queue::channel::<Command>(LIMIT * 4);
         let (cancel, mut cut) = watch::channel(false);
         let addr = self.addr;
+        let expected = self.config.alpn_protocols[0].clone();
         let connector = TlsConnector::from(self.config.clone());
         let p = profile(self.link)?;
         let rt = runtime()?;
@@ -716,23 +794,32 @@ impl Pool {
             rt.block_on(async move {
                 let mut clients = Clients::default();
                 let run = async {
-                    let stream = timeout(TIMEOUT, async {
-                        let socket = Socket::connect(addr).await?;
+                    let stream=timeout(TIMEOUT,async {
+                        let socket=Socket::connect(addr).await?;
                         socket.set_nodelay(true)?;
-                        connector
-                            .connect("localhost".try_into().unwrap(), socket)
-                            .await
-                    })
-                    .await??;
+                        let mut stream=connector.connect("localhost".try_into().unwrap(),socket).await?;
+                        if stream.get_ref().1.alpn_protocol()!=Some(expected.as_slice()){
+                            return Err(invalid("watch protocol mismatch"));
+                        }
+                        if expected==auth::protocol(true){
+                            let (admission,_)=packet::<auth::Admission>(&mut stream).await?;
+                            match admission{
+                                auth::Admission::Accepted(until) if until>now() && until<=now()+auth::MAX_SESSION_MS=>clients.1=Some(until),
+                                _=>return Err(io::ErrorKind::PermissionDenied.into())
+                            }
+                        }
+                        Ok(stream)
+                    }).await??;
                     duplex(stream, p, |responses, link| {
                         clients.run(&mut rx, responses, link)
                     })
                     .await
                 };
                 let status = tokio::select! {
-                    r=run=>r.err().map(failure).unwrap_or("lost"),
+                    r=run=>match r {Err(e) if e.kind()==io::ErrorKind::PermissionDenied=>"denied",Err(e)=>failure(e),Ok(())=>"lost"},
                     _=cut.changed()=>"lost",
                 };
+                let status=clients.failure_status(status);
                 rx.close();
                 for s in clients.0.values() {
                     finish(&s.inbox, status);
@@ -805,46 +892,34 @@ impl UserData for Pool {
         m.add_method("connections", |_, this, ()| Ok(this.connections));
     }
 }
+fn listen_lua(
+    lua: &Lua,
+    v: mlua::Value,
+    link: u8,
+    policy: auth::Policy,
+) -> mlua::Result<(Server, Table, String, mlua::LuaString)> {
+    let (server, pubs, addr, cert) = listen_many(lua.from_value(v)?, link, policy)?;
+    Ok((
+        server,
+        lua.create_sequence_from(pubs)?,
+        addr.to_string(),
+        lua.create_string(&cert)?,
+    ))
+}
 pub(super) fn install(lua: &Lua, api: &Table) -> mlua::Result<()> {
     api.set(
         "listen_many",
         lua.create_function(|lua, (v, link): (mlua::Value, u8)| {
-            let (server, pubs, addr, cert) = listen_many(lua.from_value(v)?, link)?;
-            Ok((
-                server,
-                lua.create_sequence_from(pubs)?,
-                addr.to_string(),
-                lua.create_string(&cert)?,
-            ))
+            listen_lua(lua, v, link, auth::Policy::default())
         })?,
     )?;
     api.set(
         "pool",
-        lua.create_function(|_, (addr, cert, link): (String, mlua::LuaString, u8)| {
-            let addr: SocketAddr = addr.parse().map_err(invalid)?;
-            if !addr.ip().is_loopback() || cert.as_bytes().len() > 16384 {
-                return Err(invalid("invalid pool").into());
-            }
-            profile(link)?;
-            let mut roots = RootCertStore::empty();
-            roots
-                .add(cert.as_bytes().to_vec().into())
-                .map_err(invalid)?;
-            let config = ClientConfig::builder_with_provider(provider())
-                .with_safe_default_protocol_versions()
-                .map_err(invalid)?
-                .with_root_certificates(roots)
-                .with_no_client_auth();
-            Ok(Pool {
-                addr,
-                config: Arc::new(config),
-                link,
-                current: None,
-                connections: 0,
-            })
+        lua.create_function(|_, (addr, der, link): (String, mlua::LuaString, u8)| {
+            Ok(auth::pool(&addr, &der.as_bytes(), link, None)?)
         })?,
     )?;
-    Ok(())
+    auth::install(lua, api)
 }
 
 #[cfg(test)]

@@ -1,6 +1,6 @@
 # Watch lab
 
-**Decision from the KM01 experiment.** Keep multiplexing for groups of replaceable watches in the same trust domain. The clearest gain is memory. Small interactive values can also get through while a large transfer is running. The largest transfers pay for this. Keep the working KW02 path for comparison. These are private same-host prototypes.
+**Decision from the KM01 experiment.** Keep multiplexing for groups of replaceable watches in the same trust domain. The clearest gain is memory. Small interactive values can also get through while a large transfer is running. The largest transfers pay for this. Keep the working KW02 path for comparison. These are private prototypes. Run both endpoints on the same host with the same build. Multiplexed clients require matching ALPN even in grant-only mode.
 
 [Source](../../crates/kui-cli/src/modules/watch/mux.rs) · [Dashboard](dashboard.lua) · [Review](REVIEW.md) · [Prior trial](../gui-pipes/WATCH-PREVIEW.md)
 
@@ -13,6 +13,8 @@ cargo build --release --locked -p kui-cli --features watch-preview
 target/release/kui run experiments/watch-mux --no-rename --size 1024x870
 ```
 
+The default is `session`. One trusted app generates an ephemeral client identity and enrolls its certificate with the local publisher. Choose End session to clear the model and shut down both endpoints. Relaunch to generate a new identity. No account login or permanent key store is involved.
+
 Eight independent synthetic feeds share one connection. Row 1 is 32 KiB. Row 2 starts slow. Resume it, stop and reopen another, revoke one and drop the connection. Watch the TLS count, model age, delay and sample numbers. A revoked row masks immediately here because this one demo controls both endpoints. The test times the actual reader denial separately. New grants require relaunch after 15 minutes.
 
 ```sh
@@ -20,9 +22,9 @@ target/release/kui run experiments/watch-mux --no-rename --size 1024x870 -- curr
 target/release/kui run experiments/watch-mux --no-rename --size 1024x870 -- mux 32 2 small
 ```
 
-Arguments are mode (`current` or `mux`), count (1–64), profile (0 local, 1 home, 2 poor) and workload. The separate socket demo has no shared drop button. Both run one Lua event loop, native publisher and viewer workers, real loopback TCP and TLS. No UI code crosses the connection.
+Arguments are mode (`session` for mutual TLS, `mux` for grant-only multiplexing, `current` for KW02), count (1–64), profile (0 local, 1 home, 2 poor) and workload. The separate socket demo has no shared drop button. Both run one Lua event loop, native publisher and viewer workers, real loopback TCP and TLS. No UI code crosses the connection.
 
-## Paired measurements
+## Paired measurements before mutual TLS
 
 [32 release runs](results.jsonl) · [Harness](bench.py). Apple M3 Pro. Two six-second windows per configuration after 2.5 s warm-up, first current then mux, reversed on repeat. Each cell gives the range of the two observations, KW02 → KM01. Each ordinary feed publishes an independent 256-byte value about ten times a second. Slow holds one credit for 1.2 s. Mixed also replaces one ordinary feed with a 32 KiB value. Overload has two 131,008-byte values and six ordinary feeds. Latency and arrivals columns below cover **ordinary readers only**.
 
@@ -47,7 +49,7 @@ The benchmark compares complete implementations. KW02 requires one listener and 
 
 Both use the existing simulator with one serialization budget each way, 256 kbps and 100 ± 35 ms per direction on poor. Charge framed plaintext. KW02 schedules an entire reply on arrival. KM01 schedules fragments before writing, recovering up to 2 ms of pacing skew. Fragmentation changes the deterministic jitter sequence. Future reservations can outlast a stopped KW02 socket. A new KM01 socket starts fresh. TLS setup, TCP headers, kernel congestion and packet loss are outside this model.
 
-Delay spans publication through Lua acceptance, pooled over completed replacements. Exclude pre-window publications and censor pending work at the end. Age samples the latest available value roughly every 50 ms on the publisher timer. This can align with publication. Missing values are counted separately. Timestamps use the same wall clock with a 20 ms drift check against elapsed monotonic time at the endpoints. Headless view is empty. No inference about paint, input or expensive callback isolation. Background work, including test activity, was possible. Ranges are exploratory. The matrix preceded final idle and socket timeout handling, review fixes and the optional session work. A discarded pilot had warm-up arrivals crossing the window.
+Delay spans publication through Lua acceptance, pooled over completed replacements. Exclude pre-window publications and censor pending work at the end. Age samples the latest available value roughly every 50 ms on the publisher timer. This can align with publication. Missing values are counted separately. Timestamps use the same wall clock with a 20 ms drift check against elapsed monotonic time at the endpoints. Headless view is empty. No inference about paint, input or expensive callback isolation. Background work, including test activity, was possible. Ranges are exploratory. The grant-only matrix at the first milestone (211ff50) preceded final idle and socket timeout handling, review fixes and the optional session work. A discarded pilot had warm-up arrivals crossing the window.
 
 ## Recheck
 
@@ -59,3 +61,18 @@ python3 -B experiments/watch-mux/bench.py > /tmp/kui-watch-runs.jsonl
 ```
 
 The last command uses Darwin process counters. The native check covers keyboard Stop and Open, buttons, a narrow window, a real server drop and a silent peer. The fault runs first release one delayed credit, hold the next through denial, reopen one sibling, require another to advance and stop a third. Every surviving watch must clear and receive a newer value with a fresh registration. The denied read must still fail on explicit retry. See [review](REVIEW.md) for results.
+
+## Repeat with client authentication
+
+[12 additional runs](session-results.jsonl) used the same 2.5 s warm-up, six-second window and poor link. Run `python3 -B experiments/watch-mux/bench.py --session` on macOS. Order was current, mux, session, then the reverse. Both multiplexed modes used one accepted connection each run. The table shows two measurements in chronological order per mode. Counts, latency and age refer to ordinary feeds. Every ordinary reader had a value at every age sample.
+
+| Load | Mode | MiB | CPU % | Arrivals | Lowest count | p95 ms | Worst age p95 ms |
+|---|---|---|---|---|---|---|---|
+| 8 mixed | current | 23.27 / 23.30 | 0.83 / 1.13 | 28 / 20 | 4 / 3 | 1264 / 1229 | 2348 / 2332 |
+| 8 mixed | mux | 8.42 / 8.52 | 0.82 / 2.60 | 139 / 142 | 22 / 22 | 223 / 226 | 452 / 456 |
+| 8 mixed | session | 8.49 / 8.42 | 1.89 / 2.39 | 138 / 141 | 21 / 22 | 237 / 237 | 455 / 459 |
+| 32 small | current | 69.31 / 69.32 | 5.40 / 4.08 | 651 / 647 | 20 / 20 | 286 / 275 | 526 / 525 |
+| 32 small | mux | 8.55 / 8.49 | 5.04 / 3.28 | 571 / 563 | 17 / 17 | 236 / 233 | 520 / 520 |
+| 32 small | session | 8.56 / 8.63 | 4.51 / 3.00 | 566 / 561 | 17 / 17 | 237 / 235 | 512 / 515 |
+
+These are steady-state checks. They do not measure key creation or handshake overhead. The admission preface bypasses link shaping. Server acceptance counts successful local setup before watch authorization. Revocation has no guaranteed delivery time. The one-second drain for ending a session starts after enqueue. If the link fails, the reader relies on its lease.

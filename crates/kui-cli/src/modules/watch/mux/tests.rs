@@ -295,3 +295,18 @@ fn pinned_value_then_latest_after_ack() {
     r.reply(s.next().unwrap(), 30).unwrap();
     assert_eq!(a.slot.lock().unwrap().as_ref().unwrap().status, "confirm");
 }
+
+#[test]
+fn session_expiry_before_first_payload_is_final() {
+    let mut c = Clients::default();
+    let (a, opt) = reader(1);
+    c.1 = Some(now());
+    assert!(c.command(Command::Open(1, a.clone(), opt)).is_none());
+    assert_eq!(a.slot.lock().unwrap().as_ref().unwrap().status, "denied");
+    let (b, opt) = reader(2);
+    c.1 = Some(now() + 1000);
+    c.command(Command::Open(2, b.clone(), opt));
+    c.1 = Some(now());
+    c.retire(2, "expired");
+    assert_eq!(b.slot.lock().unwrap().as_ref().unwrap().status, "denied");
+}

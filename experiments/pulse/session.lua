@@ -32,6 +32,7 @@ function W.new(net,opt,accept)
   function m.check()
     local t=net.now()
     if t>=scope["until"] and m.status~="ended" then retire("ended") end
+    if m.limit and t>=m.limit and m.limit<scope["until"] and (m.socket or m.retry) then retire("denied") end
     if m.socket and m.socket.terminal then
       local status=m.socket:terminal()
       if status then
@@ -55,6 +56,10 @@ function W.new(net,opt,accept)
       return retire(r.status,retry and 750 or nil)
     end
     if r.ticket~=m.ticket+1 or r.expires>scope["until"] then return retire("invalid") end
+    if r.limit then
+      m.limit=r.limit
+      if net.now()>=m.limit then return m.check() end
+    end
     if r.status=="replace" then
       if r.ordinal<=m.ordinal then return retire("invalid") end
       local ok,value=pcall(accept,r.payload,m.data,r.ordinal)

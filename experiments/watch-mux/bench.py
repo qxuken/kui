@@ -42,6 +42,8 @@ def measure(mode, n, link, shape, seconds):
                 proc.kill()
     rows = out["rows"]
     assert len(rows)==n and out["duration"]>=seconds*1000
+    if mode!="current":
+        assert out["accepted"]==out["attempts"]==1
     groups = {}
     for i,row in enumerate(rows):
         group = "large" if row["size"]>256 else (
@@ -72,10 +74,15 @@ if __name__=="__main__":
     parser=argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--seconds", type=int, default=6)
     parser.add_argument("--repeat", type=int, default=2)
+    parser.add_argument("--session",action="store_true",help="repeat two workloads including mutual TLS")
     opts=parser.parse_args()
     assert opts.seconds>=2
+    modes=["current","mux"]
+    if opts.session:
+        CASES=[(8,2,"mixed"),(32,2,"small")]
+        modes.append("session")
     for rep in range(opts.repeat):
         for n,link,shape in CASES:
-            for mode in (["current","mux"] if rep%2==0 else ["mux","current"]):
+            for mode in (modes if rep%2==0 else reversed(modes)):
                 result=measure(mode,n,link,shape,opts.seconds)
                 print(json.dumps(dict(rep=rep,**result)),flush=True)

@@ -33,3 +33,16 @@ Final pre-session release run of [check.py](check.py) on poor link, milliseconds
 | Ten seconds silent | 110 | 5472 | 8080 | 2 |
 
 The denial precedes each fault. Both runs ended at two total accepted TLS connections. An individual reader can expire before the connection watchdog. GUI controls, fake-time tests and the prior Pulse, GUI pipes, control and process fault checks ran separately. The Rust CLI and document suites passed 140 tests with four ignored. Earlier explicit client-cut trials were superseded by server-side faults. A keyboard test that mixed pointer selection and Enter timed out. The final test uses actual Tab and Enter for Stop and Open.
+
+## Pass 1 · Authenticated sessions
+
+The same twenty hats reviewed the implementation again and returned for follow-ups. Decisions and limits by reviewer number from the table above follow. Reviewers mostly inspected the source. The integrated checks ran separately.
+
+- 01, 03, 04, 10, 16. An expiring session could leave a stale reader live. Added the admission preface, capped each lease, propagated the limit through Lua and made session cutoff terminal even before first delivery. The pre-delivery unit test exercises the state transitions. A transport loss before first value can cause a fresh admission attempt.
+- 02, 07, 18. Inactive clients used to enter the scheduler. Deny before opening, close a revoked connection after bounded drain, use one client setup timeout and include session expiry in idle wakes. Enqueue and TCP delivery remain unbounded by the one-second drain.
+- 05, 17. Distinct source IDs, count callback entry before decoding, require frozen counters during the stall and validate sibling progress before it. The test uses three enrolled identities and two separate data sources. It also tries an unlisted identity, missing credentials, wrong server certificate and an excluded source with a real grant.
+- 06, 13, 15, 19. Use one native signing resolver per identity, share the maximum enrollment lifetime constant, clean up at logout and expiry, and ignore queued UI events. Asynchronous teardown and garbage collection offer no memory-erasure promise.
+- 08, 09, 14, 20. Both endpoints need matching builds. The session server requires TLS 1.3. Kept the first measurements separately and repeated two workloads with sessions. No setup or frame performance inference. Documented the change in default.
+- 11, 12. Distinct logout screen with live region on a container. Narrow keyboard sign-out and simulated app expiry pass. Screen reader announcement remains unverified.
+
+The CLI and document suites passed 141 tests with four ignored. Feature-enabled Clippy passed with warnings denied for the CLI, as did a default CLI check. Three native dashboard checks, the fake-clock suite and the session isolation run passed. In one authenticated mixed run the held reader was denied after 116 ms. The replacement connection was observed after 839 ms and all survivors had fresh values after 2,352 ms. For the silent-peer run the respective observations were 175, 5,553 and 8,135 ms. These are isolated observations, not latency guarantees.
