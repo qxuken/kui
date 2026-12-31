@@ -84,7 +84,7 @@ kit.search({ key = "query", value = m.query, placeholder = "Search settings", la
 
 The [handler](../addons/kit/samples/preferences/main.lua) sets `m.query = msg.change.text`. In document mode the owner sends a control declaration, binding and opaque action ID. The viewer holds the edited value until the owner acknowledges its sequence. An earlier reply must not erase later typing. Losing the field can strand a draft. Tell the user and offer recovery where possible. No Lua source crosses the page connection. A locally supplied worker pack has a separate installation path.
 
-**Try it on a trusted machine.** Run these from the repository root in separate terminals after `cargo build --release -p kui-cli`. Use an unused loopback port. Keep the same runner build on both sides. The experimental page connection is unencrypted and unauthenticated. Anyone who can reach it can operate the app.
+**Try it on a trusted machine.** Run these from the repository root in separate terminals after `cargo build --locked --release -p kui-cli --target-dir target`. Use an unused loopback port. Keep the same runner build on both sides. The experimental page connection is unencrypted and unauthenticated. Anyone who can reach it can operate the app.
 
 ```sh
 target/release/kui serve addons/kit/samples/preferences --mode document --listen 127.0.0.1:7878 -- --config target/networking-demo.toml
