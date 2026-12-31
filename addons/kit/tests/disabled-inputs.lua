@@ -39,3 +39,19 @@ for _, axis in ipairs({ "row", "column" }) do
     end
   end
 end
+
+-- A toast whose dismissal cannot be delivered must get a fresh timer
+-- after reconnect, even when the text and duration stayed unchanged.
+local overlays = require("overlays")
+local starts, stops = 0, 0
+local c = { inst = 6, s = { skin = {} }, env = {
+  is_group_hovered = function() return false end,
+  after = function() starts = starts + 1 end,
+  cancel_timer = function() stops = stops + 1 end,
+} }
+for _, offline in ipairs({ false, true, true, false, false }) do
+  local toast = overlays.toast(c, { message = "Reverted", action = "Undo", disabled = offline })
+  local buttons = toast[2]
+  assert(buttons[3].disabled == offline and buttons[4].disabled == offline)
+end
+assert(starts == 2 and stops == 1)

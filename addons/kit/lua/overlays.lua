@@ -207,11 +207,11 @@ function M.toast(c, p)
    local env = c.env
    local st = ctx.state(c, function() return {} end)
    local group = "kit.toast." .. tostring(c.inst)
-   local hovered = env.is_group_hovered(group)
+   local paused = p.disabled == true or env.is_group_hovered(group)
    local ms = (p.duration or TOAST_MS)
-   if st.message ~= message or st.duration ~= ms or st.hovered ~= hovered then
-      st.message, st.duration, st.hovered = message, ms, hovered
-      if ms > 0 and not hovered then
+   if st.message ~= message or st.duration ~= ms or st.paused ~= paused then
+      st.message, st.duration, st.paused = message, ms, paused
+      if ms > 0 and not paused then
          env.after("expire", ms, act(c, "toast.expire"))
       else
          env.cancel_timer("expire")
@@ -251,12 +251,16 @@ escape = true, } or nil,
       row({ width = "grow", live = "polite", ctx.text(c, message, { wrap = "word" }) }),
 
       str(p.action) and row({
+         disabled = p.disabled == true,
+         opacity = p.disabled == true and "$disabledOpacity" or nil,
          key = "action", hover_group = group, role = "button", label = str(p.action_name) or str(p.action), height = "$kitCtl", min_width = "fit",
          pad = { x = 8 }, cross_align = "center", radius = "$kitRadius", hover_bg = ref(c, "raised_hover"),
          pressed_bg = ref(c, "raised_press"), cursor = "pointer", on_click = act(c, "toast.action"),
          ctx.caption(c, str(p.action), { color = ref(c, "fg") }),
       }) or nil,
       row({
+         disabled = p.disabled == true,
+         opacity = p.disabled == true and "$disabledOpacity" or nil,
          key = "dismiss", hover_group = group, role = "button", label = "Dismiss", width = 20, height = 20, main_align = "center",
          cross_align = "center", radius = "$kitRadius", hover_bg = ref(c, "hover"), cursor = "pointer",
          on_click = act(c, "toast.dismiss"),
