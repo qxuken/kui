@@ -458,20 +458,11 @@ impl Client {
             if key.code == KeyCode::Unknown && key.physical == KeyCode::Unknown {
                 continue;
             }
-            let text = if down
-                && matches!(key.code, KeyCode::Char(_) | KeyCode::Space)
-                && !key.mods.ctrl
-                && !key.mods.super_key
-            {
-                event.text.as_deref().unwrap_or_default().to_owned()
-            } else {
-                String::new()
-            };
             self.send(Input::Key {
                 name: key.code.name(),
                 physical: key.physical.name(),
                 location: key.location.name().into(),
-                text,
+                text: key.text.unwrap_or_default(),
                 down,
                 repeat: key.repeat,
                 mods: key.mods.bits(),
@@ -656,7 +647,9 @@ impl ApplicationHandler<Event> for Client {
                 let now = Instant::now();
                 let clicks = match (self.last_click, self.cursor) {
                     (Some((at, (a, b), n)), Some((x, y)))
-                        if now - at < Duration::from_millis(400)
+                        if down
+                            && button == 0
+                            && now - at < Duration::from_millis(400)
                             && (x - a).abs() < 4.
                             && (y - b).abs() < 4. =>
                     {

@@ -18,7 +18,7 @@ impl WindowKeys {
         event: &winit::event::KeyEvent,
         mods: KeyMods,
     ) -> impl Iterator<Item = KeyPress> + use<> {
-        let code = logical_code(&event.logical_key);
+        let (code, text) = layout_key(event, mods, false);
         let at = physical_code(event.physical_key);
         let side = side_of(
             event.physical_key,
@@ -29,6 +29,9 @@ impl WindowKeys {
             .with_physical(at)
             .with_location(side);
         key.repeat = event.repeat;
+        if event.state == winit::event::ElementState::Pressed {
+            key.text = text;
+        }
         self.transition(
             key,
             event.state == winit::event::ElementState::Pressed,
@@ -59,6 +62,39 @@ impl WindowKeys {
         }
         key.mods = modifier_after(&mut self.0, meaning, at, side, pressed, key.mods);
         releases.into_iter().chain(std::iter::once(key))
+    }
+}
+
+// Chords bind to the unmodified layout key (macOS ⌥o → o), while
+// text keeps the platform's composition (ø). The quads window uses
+// winit's default Option behavior. Native panes may opt into Alt.
+fn layout_key(
+    event: &winit::event::KeyEvent,
+    mods: KeyMods,
+    option_alt: bool,
+) -> (KeyCode, Option<String>) {
+    use winit::platform::modifier_supplement::KeyEventExtModifierSupplement;
+    let logical = if mods.alt {
+        &event.key_without_modifiers()
+    } else {
+        &event.logical_key
+    };
+    let typing = typing_mode(mods, cfg!(target_os = "macos") && !option_alt);
+    (
+        logical_code(logical),
+        press_text(logical, event.text.as_deref(), typing),
+    )
+}
+
+fn typing_mode(mods: KeyMods, option_composes: bool) -> Typing {
+    if mods.ctrl || mods.super_key {
+        Typing::Chord
+    } else if !mods.alt {
+        Typing::Plain
+    } else if option_composes {
+        Typing::Option
+    } else {
+        Typing::Chord
     }
 }
 
@@ -765,30 +801,8 @@ impl DynShell<'_> {
         // an edit widget holds focus instead. Everything below this block
         // is the editor path, which is press-only.
         let kmods = self.panes[i].kmods();
-        let plain = !kmods.ctrl && !kmods.alt && !kmods.super_key;
-        // With Alt held the logical key is the composed character on some
-        // layouts (macOS ⌥o → "ø"); chords want the layout key, so report
-        // the modifier-stripped one instead.
-        let logical = if kmods.alt {
-            use winit::platform::modifier_supplement::KeyEventExtModifierSupplement;
-            event.key_without_modifiers()
-        } else {
-            event.logical_key.clone()
-        };
-        // Where the key *is*, which no layout moves.
+        let (logical_code, ktext) = layout_key(&event, kmods, option_alt);
         let physical = physical_code(event.physical_key);
-        let logical_code = logical_code(&logical);
-        // A Mac's Option types unless the window made it Alt (backlog
-        // F195): an app's own editor on a key sink gets the `–` kui's
-        // editor inserts.
-        let typing = if plain {
-            Typing::Plain
-        } else if cfg!(target_os = "macos") && !kmods.ctrl && !kmods.super_key && !option_alt {
-            Typing::Option
-        } else {
-            Typing::Chord
-        };
-        let ktext = press_text(&logical, event.text.as_deref(), typing);
         // `KeyPress::from_layout` resolves the two into the code a keymap
         // binds against — the layout's key while it speaks ASCII, the
         // US-QWERTY key at that position as Shift prints it when it does
@@ -1153,6 +1167,20 @@ mod tests {
         assert_eq!(location_of(L::Right), KeyLocation::Right);
         assert_eq!(location_of(L::Standard), KeyLocation::Standard);
         assert_eq!(named_code(&NamedKey::AltGraph), KeyCode::Alt, "RG96");
+    }
+
+    #[test]
+    fn alt_chords_only_type_under_composing_option() {
+        let mut mods = KeyMods {
+            alt: true,
+            shift: true,
+            ..Default::default()
+        };
+        let key = WinitKey::Character("x".into());
+        assert_eq!(press_text(&key, Some("X"), typing_mode(mods, false)), None);
+        assert_eq!(typing_mode(mods, true), Typing::Option);
+        mods.ctrl = true;
+        assert_eq!(typing_mode(mods, true), Typing::Chord);
     }
 
     /// A press's text is what the platform composed, which a dead key

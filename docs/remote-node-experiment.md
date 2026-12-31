@@ -43,7 +43,7 @@ With a change every frame, the extra time for a full Preferences revision ranged
 
 Average cost can hide a stall. At one revision every ten frames in the 200-row feed, the median run p95 was 0.841 ms for full documents, 0.357 ms for edits and 0.384 ms locally. The full-document path had a lower average than local because it reused nine frames, yet its slowest frames took longer.
 
-- **Local** calls [Ctx.frame](../packages/kui/index.js#L247) with a prebuilt JS tree. This includes normal option handling and encoding. It excludes constructing the app view.
+- **Local** calls [Ctx.frame](../packages/kui/index.js#L357) with a prebuilt JS tree. This includes normal option handling and encoding. It excludes constructing the app view.
 - **Cached** encodes a prebuilt tree only when the revision changes. Each layout still calls `frameBinary`.
 - **Document** inflates compressed JSON on each revision, parses and translates the tree, then uses the same cache. This is an experimental JS adapter for the fixtures.
 - **Edit** inflates a synthetic keyed change to one visible chat message. It updates the indexed row in memory and still re-encodes the whole local tree. This format exists only in the benchmark. The production of edits, gaps, replay and conflict handling are outside the measurement.
@@ -54,7 +54,7 @@ The timer covers synchronous work through the native frame call. Socket I/O, ser
 
 ### Consequences for the addon
 
-The [windowed addon](../crates/kui-node/src/lib.rs#L2685) already retains the binary view for redraws such as hover and resize. The headless cache comparison shows the cost of repeated JS submission. A window already reusing its tree cannot claim that saving again.
+The [windowed addon](../crates/kui-node/src/lib.rs#L2375) already retains the binary view for redraws such as hover and resize. The headless cache comparison shows the cost of repeated JS submission. A window already reusing its tree cannot claim that saving again.
 
 Keep the binary API for local applications. A useful addition would be an optional document adapter at the JS element boundary. On a Node server, keep callbacks in a host registry. On a viewer, validate provider and property schemas, apply shared draft rules, then submit only changed views. This experiment exercises Node as a viewer. A Node producer and shared reconciliation are still proposals.
 

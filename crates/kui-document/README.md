@@ -146,7 +146,7 @@ See the
 
 The [Node experiment](../../docs/remote-node-experiment.md) renders real
 Preferences documents, sends search input back to the Lua host and measures
-updates against the existing addon. The [binary decoder](../kui-node/src/binary.rs#L1542)
+updates against the existing addon. The [binary decoder](../kui-node/src/binary.rs#L1548)
 already handles component names, properties and named child groups. Keep its
 direct frame path for ordinary local rendering.
 
