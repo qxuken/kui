@@ -36,6 +36,7 @@ The last two measurements used headless receipt times. They cannot establish poi
 Commands below ran on an Apple M3 Pro, macOS 27.3.1, using the local Cargo and uv caches and Lua 5.5.1. Run from the repository root. Remove offline flags if preparing a new development environment.
 
 ```sh
+export CARGO_TARGET_DIR="$PWD/target"
 cargo test --offline --locked -p kui-document
 cargo test --offline --locked -p kui-cli --features surface-wasm --test document durable_
 CARGO_NET_OFFLINE=true uv run --offline scripts/probe-preferences.py
