@@ -1,6 +1,6 @@
 # GUI pipes · a held-out consumer
 
-Try [the network watch](NETWORK.md) for the shared specimen pipeline over loopback TLS with independent native readers.
+Try [Pulse](../pulse/README.md) to monitor file size directly in Kui. See [the network watch](NETWORK.md) for the shared specimen pipeline over loopback TLS with independent native readers.
 
 [Networking proposal](../../docs/kui-networking.md) · [Local watch counterexample](watch_model_test.lua) · [Experiment notes](../../docs/kui-networking-evidence.md)
 

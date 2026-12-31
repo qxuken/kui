@@ -1,0 +1,13 @@
+{"link": "local", "control": false, "revoke": true, "ms": 4775, "result": "expired"}
+{"link": "poor", "control": false, "revoke": true, "ms": 4605, "result": "expired"}
+{"link": "poor", "control": true, "revoke": false, "ms": 4604, "result": "expired"}
+{"link": "local", "control": true, "revoke": true, "ms": 22, "result": "denied"}
+{"link": "poor", "control": true, "revoke": true, "ms": 100, "result": "denied"}
+{"link": "local", "control": true, "revoke": true, "ms": 46, "result": "denied"}
+{"link": "poor", "control": true, "revoke": true, "ms": 100, "result": "denied"}
+{"link": "local", "control": true, "revoke": true, "ms": 46, "result": "denied"}
+{"link": "poor", "control": true, "revoke": true, "ms": 102, "result": "denied"}
+{"link": "local", "control": true, "revoke": true, "ms": 25, "result": "denied"}
+{"link": "poor", "control": true, "revoke": true, "ms": 103, "result": "denied"}
+{"link": "local", "control": true, "revoke": true, "ms": 22, "result": "denied"}
+{"link": "poor", "control": true, "revoke": true, "ms": 94, "result": "denied"}

@@ -1,5 +1,5 @@
 local Wire=require("occurrence_wire")
-local net,P,S=assert(kui.__watch),require("pipe"),require("provider")
+local net,P,S=assert(kui.__watch,"Build kui-cli with --features watch-preview"),require("pipe"),require("provider")
 local fs,json=kui.fs,kui.json
 local opt=json.decode(fs.read("options"))
 local start=os.time()*1000

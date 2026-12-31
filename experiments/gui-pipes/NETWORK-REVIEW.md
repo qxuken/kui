@@ -1,6 +1,8 @@
 # Network watch review
 
-Twenty reviewers received separate roles and reviewed the working tree. All twenty returned to assess fixes or scope decisions. Their checks included code inspection and targeted tests. The author ran the complete [fault suite](network_test.py), [native interaction test](network_ui.py), [state tests](watch_test.lua), [Rust checks](../../crates/kui-cli/src/remote/watch.rs) and [measurements](NETWORK.md). Review covered this trusted Mac experiment. It establishes no general security, interoperability or accessibility guarantee.
+This ledger covers the first, single-connection version. [The follow-up](WATCH-PREVIEW.md) records changes after this review.
+
+Twenty reviewers received separate roles and reviewed the working tree. All twenty returned to assess fixes or scope decisions. Their checks included code inspection and targeted tests. The author ran the complete [fault suite](network_test.py), [native interaction test](network_ui.py), [state tests](watch_test.lua), [Rust checks](../../crates/kui-cli/src/modules/watch.rs) and [measurements](NETWORK.md). Review covered this trusted Mac experiment. It establishes no general security, interoperability or accessibility guarantee.
 
 | Hat | Finding | Decision and verification |
 |---|---|---|
@@ -27,6 +29,6 @@ Twenty reviewers received separate roles and reviewed the working tree. All twen
 
 ## What is still open
 
-The next technical challenge is independent withdrawal when a connection is stalled. The trial bounds authority with local expiry and a managed view. It cannot revoke a screenshot or guarantee the instant a sleeping OS replaces a surface. Concurrent teardown was reviewed by inspection. A general transport would need stronger scheduling, allocation and admission tests. The trial also leaves independent authorship, broader assistive technology coverage and comparative user testing against files, links and direct integrations open.
+The next technical challenge at review time was independent withdrawal when a connection was stalled. The trial bounds authority with local expiry and a managed view. It cannot revoke a screenshot or guarantee the instant a sleeping OS replaces a surface. Concurrent teardown was reviewed by inspection. A general transport would need stronger scheduling, allocation and admission tests. The trial also leaves independent authorship, broader assistive technology coverage and comparative user testing against files, links and direct integrations open.
 
 The first reverse measurement stopped after four completed cases because a reader appended another post-window delivery between snapshots of the source and recipient logs. [The interrupted run](network-interrupted.jsonl) is retained separately. The harness now ignores observations from publications after the measured window. The full reverse sweep was repeated. No incomplete pair contributes to the reported results.

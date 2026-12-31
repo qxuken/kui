@@ -1,4 +1,4 @@
-local net,W=assert(kui.__watch),require("watch")
+local net,W=assert(kui.__watch,"Build kui-cli with --features watch-preview"),require("watch")
 local C,I,kit=require("consumer"),require("inspector"),require("kit.ui")
 local opt=kui.json.decode(kui.fs.read("options"))
 opt.der=kui.fs.read(opt.cert)
