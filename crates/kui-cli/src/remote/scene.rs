@@ -163,6 +163,23 @@ pub(super) fn layout(core: &Core) -> u64 {
         hit.key.hash(&mut h);
         rect(hit.rect).map(f32::to_bits).hash(&mut h);
         rect(hit.clip).map(f32::to_bits).hash(&mut h);
+        // Node rectangles are in local space. A transform alone can put
+        // a different target under a stationary pointer.
+        if let Some(turn) = &hit.turn {
+            let Transform {
+                angle,
+                scale,
+                tx,
+                ty,
+                sx,
+                sy,
+                shear,
+            } = turn.transform;
+            [angle, scale, tx, ty, sx, sy, shear]
+                .map(f32::to_bits)
+                .hash(&mut h);
+            rect(turn.inner).map(f32::to_bits).hash(&mut h);
+        }
     }
     h.finish()
 }
@@ -433,6 +450,26 @@ mod tests {
         height: 200,
         scale: 1.0,
     };
+    #[test]
+    fn moving_cards_without_reflow_invalidates_the_press_guard() {
+        let mut core = Core::new();
+        let mut cards = |dx: f32| {
+            let mut ui = core.frame(Size::new(320., 200.), 1.);
+            ui.configure_root(NodeSpec::row().fill());
+            for (name, offset) in [("first", dx), ("second", -dx)] {
+                ui.leaf_keyed(
+                    name,
+                    NodeSpec::row().size(40., 20.).dx(offset).on_click(name),
+                );
+            }
+            ui.finish();
+            layout(&core)
+        };
+        let initial = cards(0.);
+        assert_ne!(initial, cards(40.));
+        assert_eq!(initial, cards(0.));
+    }
+
     #[test]
     fn round_trip_skips_unpublished_frames_and_resets_the_atlas() {
         let mut core = Core::new();

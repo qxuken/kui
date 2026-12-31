@@ -43,7 +43,7 @@ proof of authorship.
    The adapter supplies optional services through handles or functions.
 
 The save is one replaceable 1 KiB blob, no pathname argument. The launcher
-stores it in `target/shop-saves/<sha256>`. A different build gets a new
+stores it in `${CARGO_TARGET_DIR:-target}/shop-saves/<sha256>`. A different build gets a new
 slot if any byte changes. Grants are per launch. Cross-version migration,
 per-user profiles and origin separation are future work. This demo uses
 synchronous disk I/O for the tiny slot.

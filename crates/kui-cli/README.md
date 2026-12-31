@@ -241,7 +241,11 @@ local input-to-screen latency.
 
 When started separately, closing the viewer leaves the session running. Stop `serve` with Ctrl+C to
 end it. Restarting the server loses unsaved state. Quads mode supports
-one window, a headless clipboard and no sprite batches. For another port,
+one window and no sprite batches. The headless clipboard serves app
+requests only. Quads does not forward the system clipboard or implement
+the editor shortcuts for Copy, Cut and Paste. Select All, Undo and Redo
+work in stock editors. Use document mode for native text interaction.
+For another port,
 pass `--listen 127.0.0.1:7879` to `serve` and `127.0.0.1:7879` to `connect`.
 Run `kui connect --help` for the remaining options.
 

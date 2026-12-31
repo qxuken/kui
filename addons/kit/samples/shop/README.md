@@ -87,7 +87,7 @@ The launcher packs Solar Shift locally into a temporary `.kui`. The shop
 supplies only a slot ID. **Play Solar Shift** shows the required permissions.
 Decline leaves the game unloaded. Play without saves keeps it in memory.
 Allow saves & play enables one 1 KiB high score file per pack digest in
-`target/shop-saves`. Stop ends that grant. The next launch asks again.
+`${CARGO_TARGET_DIR:-target}/shop-saves`. Stop ends that grant. The next launch asks again.
 The default pack now runs in a child process. **Revoke saves** stops
 persistence mid-flight. **Hang** spins the child until its 500 ms deadline.
 **Heap limit** requests more than the allowed 24 MiB of Lua memory. Try

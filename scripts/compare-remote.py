@@ -140,6 +140,7 @@ def main():
         if i + 1 == len(flags) or flags[i + 1].startswith("-"):
             raise SystemExit("--ledger requires a database path")
         ledger = Path(flags[i + 1]).resolve()
+        ledger.parent.mkdir(parents=True, exist_ok=True)
         del flags[i:i + 2]
     paired = sample in ("--chat", "--shop") and "--restore-pair" in flags
     if paired:
