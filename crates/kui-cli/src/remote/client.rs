@@ -455,7 +455,7 @@ impl Client {
             return;
         }
         for key in self.keys.translate(&event, self.mods) {
-            if key.code == KeyCode::Unknown && key.physical == KeyCode::Unknown {
+            if key.code == KeyCode::Unknown && key.text.is_none() {
                 continue;
             }
             self.send(Input::Key {

@@ -214,8 +214,14 @@ mod tests {
             root,
         };
         let overhead = serde_json::to_vec(&node(String::new())).unwrap().len();
-        let exact = node("a".repeat(MAX_DOCUMENT - overhead));
-        let previous = frame(Body::Full(exact)).expand(None).unwrap();
+        // Each escaped backslash saves one byte in MessagePack.
+        // Leave room for the snapshot header while hitting the root limit.
+        let exact = node("\\".repeat(1024) + &"a".repeat(MAX_DOCUMENT - overhead - 2048));
+        assert_eq!(serde_json::to_vec(&exact).unwrap().len(), MAX_DOCUMENT);
+        let wire = frame(Body::Full(exact)).binary(false).unwrap();
+        let payload =
+            crate::remote::read_packet(&mut wire.as_slice(), super::super::PACKED_LIMIT).unwrap();
+        let previous = decoder()(&payload).unwrap();
         let large = node("\\".repeat(MAX_DOCUMENT / 2));
         let wire = frame(Body::Full(large.clone())).binary(false).unwrap();
         assert!(decoder()(&wire[4..]).is_err());

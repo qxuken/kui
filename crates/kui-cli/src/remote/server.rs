@@ -231,7 +231,17 @@ fn edit_event(key: &KeyPress, platform: kui_core::Platform) -> Option<InputEvent
         };
         return Some(InputEvent::Key(command, Default::default()));
     }
-    key.edit_event_on(platform)
+    key.edit_event_on(platform).or_else(|| {
+        // Option-Space may carry a composed non-breaking space even
+        // though the editor correctly ignores a bare Alt-Space chord.
+        let text = key.text.as_ref()?;
+        (key.code == KeyCode::Space
+            && key.mods.alt
+            && !key.mods.ctrl
+            && !key.mods.super_key
+            && text.chars().any(|c| !c.is_control()))
+        .then(|| InputEvent::Text(text.clone()))
+    })
 }
 
 fn dispatch(input: &HeadlessInput, platform: kui_core::Platform, event: Input) -> io::Result<()> {
@@ -286,7 +296,11 @@ fn dispatch(input: &HeadlessInput, platform: kui_core::Platform, event: Input) -
             }
             if down {
                 let edit = edit_event(&key, platform);
-                input.send(InputEvent::KeyDown(key));
+                // A layout can compose text at an unnamed physical
+                // position. Only the editor channel sees that press.
+                if key.code != KeyCode::Unknown {
+                    input.send(InputEvent::KeyDown(key));
+                }
                 if let Some(ev) = edit {
                     input.send(ev)
                 }
@@ -387,6 +401,26 @@ mod tests {
     use super::super::{MAX_FRAME, packet, scene::Scene};
     use super::*;
     use kui_native::{Color, NodeSpec, Ui, UiEvent};
+
+    #[test]
+    fn unnamed_keys_and_option_space_preserve_composed_text() {
+        for (code, alt, text) in [
+            (KeyCode::Unknown, false, "¥"),
+            (KeyCode::Space, true, "\u{a0}"),
+        ] {
+            let key = KeyPress::new(
+                code,
+                KeyMods {
+                    alt,
+                    ..Default::default()
+                },
+            )
+            .with_text(text);
+            assert!(
+                matches!(edit_event(&key, kui_core::Platform::MacOs), Some(InputEvent::Text(t)) if t == text)
+            );
+        }
+    }
 
     #[test]
     fn primary_editor_chords_follow_the_preceding_click() {

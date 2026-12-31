@@ -239,7 +239,7 @@ echoed input when a frame is applied. Document mode reports the time from
 sending a semantic action to applying the server response. Neither measures
 local input-to-screen latency.
 
-Quads drops the connection after 30 seconds without progress while waiting
+Both network modes disconnect after 30 seconds without progress while waiting
 for setup or a frame acknowledgment. At 1 kbps even a 32 KB first frame
 takes about 256 seconds. If the viewer keeps reconnecting, press F3 to
 switch profiles or raise `--kbps`. Document snapshots and deltas have a

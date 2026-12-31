@@ -40,6 +40,7 @@ impl Worker {
         pack: Arc<[u8]>,
         wake: Option<kui_native::Waker>,
         limit: usize,
+        reply_limit: usize,
         config: Option<std::ffi::OsString>,
     ) -> Self {
         let (tx, inputs) = mpsc::sync_channel::<(Instant, Vec<u8>, bool, bool)>(1);
@@ -69,7 +70,7 @@ impl Worker {
                             }
                             timer.send(Watch::Running).map_err(invalid)?;
                             input.write_all(&packet(&bytes, limit)?)?;
-                            let reply = read_packet(&mut output, FRAME)?;
+                            let reply = read_packet(&mut output, reply_limit)?;
                             if limit == SEMANTIC && reply == super::reducer::retained::FAULT {
                                 eprintln!("kui worker: injecting crash before edit reply");
                                 timer.send(Watch::Stop).map_err(invalid)?;
@@ -170,6 +171,7 @@ pub(super) fn install(lua: &Lua, pack: Arc<[u8]>) -> mlua::Result<()> {
                 pack.clone(),
                 lua.app_data_ref::<kui_native::Waker>().map(|v| v.clone()),
                 TICK,
+                FRAME,
                 None,
             ))
         })?,
@@ -185,6 +187,7 @@ pub(super) fn semantic(lua: &Lua, pack: Arc<[u8]>) -> mlua::Result<Function> {
             pack.clone(),
             lua.app_data_ref::<kui_native::Waker>().map(|w| w.clone()),
             SEMANTIC,
+            FRAME,
             None,
         ))
     })
@@ -527,6 +530,7 @@ impl Document {
                 pack,
                 wake,
                 super::MAX_INPUT,
+                super::PACKED_LIMIT,
                 std::env::var_os("KUI_DOCUMENT_CONFIG"),
             ),
             queued: Default::default(),

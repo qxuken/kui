@@ -84,6 +84,7 @@ pub(super) fn valid_client(name: &str) -> bool {
 }
 
 const PACKED: &[u8] = b"KMB1";
+const PACKED_LIMIT: usize = MAX_DOCUMENT + PACKED.len();
 const DEFLATED: &[u8] = b"KMZ1";
 
 fn packed<T: Serialize>(value: &T) -> io::Result<Vec<u8>> {
@@ -122,7 +123,7 @@ impl<T: Serialize + serde::de::DeserializeOwned> Snapshot<T> {
         if compress {
             Self::compress(&bytes[PACKED.len()..], DEFLATED)
         } else {
-            packet(&bytes, MAX_DOCUMENT + PACKED.len())
+            packet(&bytes, PACKED_LIMIT)
         }
     }
     fn compress(raw: &[u8], prefix: &[u8]) -> io::Result<Vec<u8>> {
