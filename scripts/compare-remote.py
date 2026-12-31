@@ -172,9 +172,10 @@ def main():
         flags.remove(sample)
         flags = ["--size", "680x670" if pair else sizes[sample], "--latency", "350", "--offline", "12000", *flags]
     features = ["--features", "surface-wasm"] if wasm else []
-    subprocess.run(["cargo", "build", "--locked", "--release", "-p", "kui-cli", *features],
-                   cwd=ROOT, check=True)
     target = ROOT / os.environ.get("CARGO_TARGET_DIR", "target")
+    subprocess.run(["cargo", "build", "--locked", "--release", "-p", "kui-cli",
+                    "--target-dir", target, *features],
+                   cwd=ROOT, check=True)
     kui = target / "release" / ("kui.exe" if os.name == "nt" else "kui")
     if lab:
         helper = target / "shop-link"

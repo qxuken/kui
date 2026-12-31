@@ -29,7 +29,7 @@ def package(folder):
 
 def build():
     subprocess.run(["cargo", "build", "--locked", "--release", "-p", "kui-cli",
-                    "--features", "surface-wasm"], cwd=ROOT, check=True)
+                    "--features", "surface-wasm", "--target-dir", TARGET], cwd=ROOT, check=True)
 
 
 async def log(reader, label):

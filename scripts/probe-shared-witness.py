@@ -142,7 +142,7 @@ if __name__ == "__main__":
                                         "observation_gap", "--", "--ignored", "--nocapture"],
                                        env=dict(os.environ, **env), cwd=folio.ROOT, check=True)
             elif app == "folio":
-                subprocess.run(["cargo", "build", *cargo], cwd=folio.ROOT, check=True)
+                subprocess.run(["cargo", "build", *cargo, "--target-dir", folio.TARGET], cwd=folio.ROOT, check=True)
                 with mailbox(folder, args.engine, "KUI_SERVICE_RELAY") as env:
                     if args.fast:
                         env["KUI_PREFETCH"] = "1"

@@ -599,7 +599,7 @@ if __name__ == "__main__":
                                "folio-documents" if args.full_sync else
                                "folio-incremental" if args.cursor_only else "folio-witness")
     print("ABI", args.abi, args.codec if args.abi == 3 else "legacy", "retained" if args.retained else "stateless", flush=True)
-    subprocess.run(["cargo", "build", "--locked", "--release", "-p", "kui-cli", "--features", "surface-wasm"],
+    subprocess.run(["cargo", "build", "--locked", "--release", "-p", "kui-cli", "--features", "surface-wasm", "--target-dir", TARGET],
                    cwd=ROOT, check=True)
     try:
         with tempfile.TemporaryDirectory() as tmp:

@@ -87,7 +87,7 @@ The [handler](../addons/kit/samples/preferences/main.lua) sets `m.query = msg.ch
 **Try it on a trusted machine.** Run these from the repository root in separate terminals after `cargo build --locked --release -p kui-cli --target-dir target`. Use an unused loopback port. Keep the same runner build on both sides. The experimental page connection is unencrypted and unauthenticated. Anyone who can reach it can operate the app.
 
 ```sh
-target/release/kui serve addons/kit/samples/preferences --mode document --listen 127.0.0.1:7878 -- --config target/networking-demo.toml
+target/release/kui serve addons/kit/samples/preferences --mode document --listen 127.0.0.1:7878 -- --config "$PWD/target/networking-demo.toml"
 ```
 
 ```sh
