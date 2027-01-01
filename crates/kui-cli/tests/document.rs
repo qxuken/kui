@@ -394,3 +394,10 @@ fn subscription_and_receipt_survive_a_lost_reply_and_a_later_writer() {
 mod operations;
 #[path = "../src/simulator.rs"]
 mod simulator;
+
+#[cfg(all(
+    feature = "document-sessions",
+    any(windows, target_os = "linux", target_os = "macos")
+))]
+#[path = "document/sessions.rs"]
+mod sessions;

@@ -105,6 +105,24 @@ fn build_pool(addr: SocketAddr, der: &[u8], link: u8, mode: Mode<'_>) -> io::Res
         return Err(invalid("invalid pool"));
     }
     profile(link)?;
+    let mut config = client_tls(der, identity, alpn)?;
+    if let Some(clock) = clock {
+        config.time_provider = clock;
+    }
+    Ok(Pool {
+        addr,
+        pin,
+        config: Arc::new(config),
+        link,
+        current: None,
+        connections: 0,
+    })
+}
+pub(crate) fn client_tls(
+    der: &[u8],
+    identity: Option<&Identity>,
+    alpn: &[u8],
+) -> io::Result<ClientConfig> {
     let mut roots = RootCertStore::empty();
     roots.add(der.to_vec().into()).map_err(invalid)?;
     let builder = ClientConfig::builder_with_provider(provider())
@@ -115,20 +133,41 @@ fn build_pool(addr: SocketAddr, der: &[u8], link: u8, mode: Mode<'_>) -> io::Res
         Some(id) => builder.with_client_cert_resolver(id.signer.clone()),
         None => builder.with_no_client_auth(),
     };
-    if let Some(clock) = clock {
-        config.time_provider = clock;
-    }
     config.alpn_protocols = vec![alpn.to_vec()];
     config.resumption = rustls::client::Resumption::disabled();
-    Ok(Pool {
-        addr,
-        pin,
-        config: Arc::new(config),
-        link,
-        current: None,
-        connections: 0,
-    })
+    Ok(config)
 }
+
+pub(crate) fn pairing_tls(id: &Identity, alpn: &[u8]) -> io::Result<ServerConfig> {
+    let mut config = ServerConfig::builder_with_provider(provider())
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .map_err(invalid)?
+        .with_no_client_auth()
+        .with_cert_resolver(id.signer.clone());
+    config.alpn_protocols = vec![alpn.to_vec()];
+    config.send_tls13_tickets = 0;
+    Ok(config)
+}
+
+pub(crate) fn server_tls(
+    id: &Identity,
+    verifier: Arc<dyn ClientCertVerifier>,
+) -> io::Result<ServerConfig> {
+    let mut config = ServerConfig::builder_with_provider(provider())
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .map_err(invalid)?
+        .with_client_cert_verifier(verifier)
+        .with_cert_resolver(id.signer.clone());
+    config.send_tls13_tickets = 0;
+    Ok(config)
+}
+
+pub(crate) fn client_verifier(roots: RootCertStore) -> io::Result<Arc<dyn ClientCertVerifier>> {
+    WebPkiClientVerifier::builder_with_provider(Arc::new(roots), provider())
+        .build()
+        .map_err(invalid)
+}
+
 pub(super) fn protocol(private: bool) -> &'static [u8] {
     if private { PROTOCOL } else { BASIC }
 }
@@ -219,11 +258,7 @@ impl Policy {
     pub(super) fn listener(&self, count: usize) -> io::Result<(ServerConfig, Vec<u8>, SocketAddr)> {
         let verifier = self.verifier(count)?;
         if let Some((addr, id)) = &self.1 {
-            let config = ServerConfig::builder_with_provider(provider())
-                .with_protocol_versions(&[&rustls::version::TLS13])
-                .map_err(invalid)?
-                .with_client_cert_verifier(verifier.ok_or_else(|| invalid("missing fleet policy"))?)
-                .with_cert_resolver(id.signer.clone());
+            let config = server_tls(id, verifier.ok_or_else(|| invalid("missing fleet policy"))?)?;
             Ok((config, id.cert.to_vec(), *addr))
         } else {
             let (config, cert) = server_config(verifier)?;
@@ -251,10 +286,7 @@ impl Policy {
             }
             roots.add(s.spec.der.to_vec().into()).map_err(invalid)?;
         }
-        let verifier = WebPkiClientVerifier::builder_with_provider(Arc::new(roots), provider())
-            .build()
-            .map_err(invalid)?;
-        Ok(Some(verifier))
+        Ok(Some(client_verifier(roots)?))
     }
     // Never let the peer select a session by sending a name or index.
     pub(super) fn bind(
@@ -318,7 +350,7 @@ impl Peer {
     }
 }
 
-pub(super) fn check_pin(pin: &[u8], certs: Option<&[CertificateDer<'_>]>) -> io::Result<()> {
+pub(crate) fn check_pin(pin: &[u8], certs: Option<&[CertificateDer<'_>]>) -> io::Result<()> {
     if certs.and_then(|chain| chain.first()).map(|c| c.as_ref()) != Some(pin) {
         return Err(invalid("wrong issuer"));
     }

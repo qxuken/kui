@@ -1,15 +1,17 @@
 pub(super) mod local;
-use super::super::{WINDOW, invalid, server::Transport};
+mod personal;
+use super::super::{WINDOW, channel, invalid, server::Transport};
 use super::{Request, Snapshot, VERSION, patch::Body, resources, supported};
 use kui_document::{Action, ActionId, Binding, Kind, Node};
 use kui_native::{App, HeadlessRunner};
 use mlua::{Function, Lua, LuaSerdeExt, Table};
+use personal::Personal;
 use serde_json::Value;
 use std::{
     cell::RefCell,
     collections::HashMap,
     io,
-    net::{SocketAddr, TcpListener},
+    net::SocketAddr,
     rc::Rc,
     sync::mpsc::TryRecvError,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
@@ -303,6 +305,15 @@ impl State {
     }
 
     fn capture(&mut self, lua: &Lua, table: Table) -> mlua::Result<()> {
+        self.capture_interaction(lua, table, None)
+    }
+
+    fn capture_interaction(
+        &mut self,
+        lua: &Lua,
+        table: Table,
+        interaction: Option<Value>,
+    ) -> mlua::Result<()> {
         let mut b = Builder {
             lua,
             old: &self.registry,
@@ -311,7 +322,13 @@ impl State {
                 ..Default::default()
             },
         };
-        let root = b.node(table, "root", 0)?;
+        let mut root = b.node(table, "root", 0)?;
+        // Only native authority can attach interaction metadata. Include it
+        // in the comparison even when the app's entire tree is unchanged.
+        root.props.remove("kui_interaction");
+        if let Some(prompt) = interaction {
+            root.props.insert("kui_interaction".into(), prompt);
+        }
         self.registry = b.new;
         if self.root.as_ref() != Some(&root) {
             self.revision += 1;
@@ -387,27 +404,42 @@ impl Publisher {
         self,
         mut runner: HeadlessRunner<A>,
         addr: SocketAddr,
+        enrolled: Option<channel::Listener>,
     ) -> Result<(), String> {
-        let listener = TcpListener::bind(addr).map_err(|e| e.to_string())?;
-        listener.set_nonblocking(true).map_err(|e| e.to_string())?;
+        let secure = enrolled.is_some();
+        let listener = match enrolled {
+            Some(l) => l,
+            None => channel::Listener::local(addr).map_err(|e| e.to_string())?,
+        };
         let session = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
             .as_micros() as u64;
-        eprintln!(
-            "kui serve: trusted local demo. Open with kui connect {} --mode document",
-            listener.local_addr().unwrap()
-        );
-        let assets = std::env::var_os("KUI_RESOURCE_DIR").and_then(|dir| {
-            resources::Server::load(std::path::Path::new(&dir))
-                .map_err(|e| eprintln!("kui serve: resources unavailable: {e}"))
-                .ok()
-        });
+        let assets = std::env::var_os("KUI_RESOURCE_DIR")
+            .filter(|_| !secure)
+            .and_then(|dir| {
+                resources::Server::load(std::path::Path::new(&dir))
+                    .map_err(|e| eprintln!("kui serve: resources unavailable: {e}"))
+                    .ok()
+            });
+        let visitors = listener.visitors();
+        if visitors
+            && ["session_view", "session_update"]
+                .iter()
+                .any(|key| self.lua.globals().get::<Function>(*key).is_err())
+        {
+            return Err("visitor sites require session_view and session_update".into());
+        }
+        let mut views = personal::Cache::default();
         let mut peers: Vec<Peer> = Vec::new();
         loop {
-            if peers.is_empty() || (peers.len() < 8 && self.state.borrow().shared()) {
-                match listener.accept() {
-                    Ok((s, _)) => {
+            let ready = !secure || self.state.borrow().root.is_some();
+            if ready
+                && (peers.is_empty()
+                    || (peers.len() < 8 && (visitors || self.state.borrow().shared())))
+            {
+                match listener.accept(|name| peers.iter().any(|p| p.client == name)) {
+                    Ok((s, grant)) => {
                         // Pin the response encoding to the first request on this connection.
                         let binary = std::sync::Arc::new(std::sync::OnceLock::new());
                         let choice = binary.clone();
@@ -431,10 +463,19 @@ impl Publisher {
                             },
                         )
                         .map_err(|e| e.to_string())?;
+                        let personal = grant
+                            .as_ref()
+                            .filter(|g| g.visitor())
+                            .map(|g| views.open(g.actor(), session));
+                        let session = personal.as_ref().map_or(session, |p| p.borrow().epoch);
                         peers.push(Peer {
-                            history: std::env::var_os("KUI_DEMO_HISTORY").map(Into::into),
+                            personal,
+                            history: std::env::var_os("KUI_DEMO_HISTORY")
+                                .filter(|_| !secure)
+                                .map(Into::into),
                             blocked: None,
-                            client: "Local".into(),
+                            client: grant.as_ref().map_or("Local", channel::Grant::actor).into(),
+                            grant,
                             assets: assets.as_ref(),
                             replies: Default::default(),
                             watch: None,
@@ -479,6 +520,9 @@ impl Publisher {
             if let Some(e) = state.error.take() {
                 return Err(e);
             }
+            if state.root.is_some() {
+                listener.check(state.shared())?;
+            }
             peers.retain_mut(|p| match p.publish(&state, &self.lua) {
                 Ok(keep) => keep,
                 Err(e) => {
@@ -491,6 +535,8 @@ impl Publisher {
 }
 
 struct Peer<'a> {
+    personal: Option<Rc<RefCell<Personal>>>,
+    grant: Option<channel::Grant>,
     history: Option<std::path::PathBuf>,
     blocked: Option<&'static str>,
     assets: Option<&'a resources::Server>,
@@ -528,7 +574,24 @@ impl Peer<'_> {
             return Err(invalid("viewer stalled"));
         }
         for _ in 0..128 {
+            if let Some(g) = &self.grant
+                && !g.active()
+            {
+                return Err(invalid("session ended"));
+            }
             match self.io.requests.try_recv() {
+                Ok(Request::Join { ref client } | Request::Resume { ref client, .. })
+                    if self.grant.is_some() && client != &self.client =>
+                {
+                    return Err(invalid("session actor mismatch"));
+                }
+                Ok(
+                    Request::Attach
+                    | Request::Follow
+                    | Request::FollowSlots
+                    | Request::FollowLeased
+                    | Request::Witness(_),
+                ) if self.grant.is_some() => return Err(invalid("expected a bound document join")),
                 Ok(Request::Witness(point)) if !self.attached => {
                     self.blocked = match &self.history {
                         Some(path) => super::witness::check(path, &point)?,
@@ -567,10 +630,14 @@ impl Peer<'_> {
                     watch,
                 }) if !self.attached
                     && super::valid_client(&client)
+                    && self.personal.is_none()
                     && host.state.borrow().shared() =>
                 {
                     self.attached = true;
                     self.follow = true;
+                    if self.grant.is_some() {
+                        self.lease = Some(Instant::now());
+                    }
                     self.client = client;
                     if host
                         .state
@@ -619,6 +686,9 @@ impl Peer<'_> {
                 Ok(Request::Join { client }) if !self.attached && super::valid_client(&client) => {
                     self.attached = true;
                     self.follow = true;
+                    if self.grant.is_some() {
+                        self.lease = Some(Instant::now());
+                    }
                     self.client = client;
                 }
                 Ok(Request::Fetch(fetch)) if self.attached && self.sent > 0 => {
@@ -640,6 +710,15 @@ impl Peer<'_> {
                 }) if self.attached && seq > self.ack => {
                     self.ack = seq;
                     self.stamp = stamp;
+                    if let Some(p) = &self.personal {
+                        let mut p = p.borrow_mut();
+                        if let Some(msg) = p.state.message(id, data) {
+                            p.update(&host.lua, self.grant.as_ref().unwrap(), msg)?;
+                        } else {
+                            self.last_rejected = Some(seq)
+                        }
+                        return Ok(false);
+                    }
                     let msg = host.state.borrow().message(id, data);
                     if host.state.borrow().shared() {
                         // Keep each peer's replies isolated. An operation can
@@ -696,6 +775,20 @@ impl Peer<'_> {
     }
 
     fn publish(&mut self, state: &State, lua: &Lua) -> io::Result<bool> {
+        if let Some(p) = self.personal.clone() {
+            if !self.attached {
+                return Ok(true);
+            }
+            let mut p = p.borrow_mut();
+            p.refresh(lua, self.grant.as_ref().unwrap(), state.revision)?;
+            return self.publish_state(&p.state, lua);
+        }
+        self.publish_state(state, lua)
+    }
+    fn publish_state(&mut self, state: &State, lua: &Lua) -> io::Result<bool> {
+        if self.grant.as_ref().is_some_and(|g| !g.active()) {
+            return Ok(false);
+        }
         let Some(root) = &state.root else {
             return Ok(true);
         };
@@ -769,6 +862,9 @@ impl Peer<'_> {
         let body = Body::next(self.previous.as_ref(), root, self.sent, self.slots);
         if self.follow {
             self.previous = Some(root.clone());
+        }
+        if self.grant.as_ref().is_some_and(|g| !g.active()) {
+            return Ok(false);
         }
         self.sent += 1;
         self.published = Some((state.revision, ack));
@@ -894,6 +990,31 @@ mod tests {
                 assert_eq!(props.contains_key("on_submit").unwrap(), online);
             }
         }
+    }
+
+    #[test]
+    fn only_native_prompts_change_the_interaction_revision() {
+        let lua = Lua::new();
+        let mut state = State::default();
+        let root: Table = lua.load(r#"return {type="component", name="kit/search", props={key="q",kui_interaction="reserved"}}"#).eval().unwrap();
+        state.capture(&lua, root.clone()).unwrap();
+        assert!(
+            !state
+                .root
+                .as_ref()
+                .unwrap()
+                .props
+                .contains_key("kui_interaction")
+        );
+        let start = state.revision;
+        for _ in 0..2 {
+            state
+                .capture_interaction(&lua, root.clone(), Some(json!({"kind":"sign-in"})))
+                .unwrap();
+            assert_eq!(state.revision, start + 1);
+        }
+        state.capture(&lua, root).unwrap();
+        assert_eq!(state.revision, start + 2);
     }
 
     #[test]

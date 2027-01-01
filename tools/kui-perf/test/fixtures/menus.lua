@@ -184,3 +184,121 @@ test.it("Trace search takes typing and navigation does not rewrite preferences",
   test.expect(test.eval("return model.ins.name")):to_be("layout")
   test.expect(test.eval("return not kui.data_dir or pref_writes > 0")):to_be(true)
 end)
+
+test.it("Desktop opens only a named document profile without saving it", function()
+  test.mock_process { op = "spawn", response = { code = 1, stderr = "private diagnostics" } }
+  test.start()
+  test.eval([[
+    kui.name = "Kui"
+    kui.args = { "--document-sessions" }
+    update({kind="document_url",change={text="kui://studio?secret=x"}})
+  ]])
+  test.frames(1)
+  test.click("Connect")
+  test.frames(1)
+  test.expect(#test.calls("process")):to_be(0)
+  test.eval([[update({kind="document_url",change={text=""}})]])
+  test.frames(1)
+  test.click("Document URL for a server or saved session")
+  test.type("kui://studio")
+  test.expect(test.model().url):to_be("kui://studio")
+  test.key("enter")
+  test.frames(3)
+  local calls = test.calls("process")
+  test.expect(#calls):to_be(1)
+  test.expect(calls[1].args.args):to_equal({ "connect", "kui://studio" })
+  test.expect(test.model().connection_error):to_be("Could not open viewer. Check your session profile.")
+  test.expect(test.model().prefs.url):to_be(nil)
+end)
+
+test.it("Desktop enrolls only after approval and reopens the exact address", function()
+  test.mock_process { op = "spawn", response = { code = 0 } }
+  test.mock_process { op = "spawn", response = { code = 0 } }
+  test.start()
+  test.eval([[
+    kui.name = "Kui"
+    kui.args = { "--document-sessions" }
+    for _,url in ipairs({"kui://10.0.0.1:0","kui://10.0.0.1:65536","kui://192.168.256.4:443","kui://1.1.1.1:443"}) do
+      update({kind="document_url",change={text=url}})
+      update({kind="connect"})
+    end
+    model.viewers["kui://chat.example:43965"] = true
+    update({kind="document_url",change={text="KUI://CHAT.Example:43965/"}})
+    update({kind="connect"})
+    assert(model.connection_error == "This profile already has a viewer open")
+    local u = "kui://192.168.2.1:43965"
+    update({kind="document_url",change={text=u}})
+    update({kind="invited",name=u,files={paths={"/tmp/one.kui-invite"}}})
+    update({kind="document_url",change={text="kui://10.0.0.1:443"}})
+    assert(model.invitation == nil)
+    update({kind="invited",name=u,files={paths={"/tmp/stale.kui-invite"}}})
+    assert(model.invitation == nil)
+    update({kind="document_url",change={text=u}})
+    update({kind="invited",name=u,files={paths={"/tmp/a file.kui-invite"}}})
+  ]])
+  test.frames(2)
+  test.expect(#test.calls("process")):to_be(0)
+  test.click("Enroll and connect")
+  test.frames(8)
+  local calls = test.calls("process")
+  local url = "kui://192.168.2.1:43965"
+  test.expect(#calls):to_be(2)
+  test.expect(calls[1].args.args):to_equal({"session","enroll",url,"/tmp/a file.kui-invite"})
+  test.expect(calls[2].args.args):to_equal({"connect",url})
+  test.expect(test.model().invitation):to_be(nil)
+  test.expect(test.model().prefs.url):to_be(nil)
+end)
+
+test.it("Desktop server link prefills and clears previous consent without dialing", function()
+  test.start()
+  test.eval([[
+    kui.name = "Kui"
+    kui.args = { "--document-sessions" }
+    model.url,model.invitation = "kui://localhost:1", "/tmp/previous.kui-invite"
+    update({kind="documents", open={paths={"kui://chat.example:43965"}}})
+    assert(model.url == "kui://chat.example:43965" and not model.invitation)
+    for _,v in ipairs({"kui://studio", "kui://chat.lan:2?a", "kui://a..b:4","kui://127.1:4"}) do
+      update({kind="documents", open={paths={v}}})
+      assert(model.url == "kui://chat.example:43965")
+    end
+  ]])
+  test.frames(3)
+  test.expect(#test.calls("process")):to_be(0)
+end)
+
+test.it("Guest browsing, device enrollment and approval each need their own action", function()
+  for _=1,3 do test.mock_process { op = "spawn", response = { code = 0 } } end
+  test.start()
+  test.eval([[
+    kui.name = "Kui"
+    kui.args = { "--document-sessions" }
+    model.invitation = "/tmp/previous.kui-invite"
+    update({kind="documents",open={paths={"kui://shop.lan:4#sha256="..string.rep("a",64)}}})
+    assert(model.invitation == nil)
+  ]])
+  test.frames(3)
+  test.expect(#test.calls("process")):to_be(0)
+  test.click("Browse as guest")
+  test.frames(8)
+  test.eval([[
+    model.viewers[model.url] = true
+    update({kind="invited",name=model.url,files={paths={"/tmp/device.kui-invite"}}})
+  ]])
+  test.frames(3)
+  test.click("Enroll device")
+  test.frames(8)
+  test.expect(#test.calls("process")):to_be(2)
+  test.eval([[
+    update({kind="approval_code",change={text="0123456789ab"}})
+  ]])
+  test.frames(3)
+  test.click("Approve sign-in")
+  test.frames(8)
+  local calls = test.calls("process")
+  local url = "kui://shop.lan:4#sha256="..string.rep("a",64)
+  test.expect(#calls):to_be(3)
+  test.expect(calls[1].args.args):to_equal({"connect",url})
+  test.expect(calls[2].args.args):to_equal({"session","enroll",url,"/tmp/device.kui-invite"})
+  test.expect(calls[3].args.args):to_equal({"session","approve",url,"0123456789ab"})
+  test.expect(test.model().approval):to_be(nil)
+end)

@@ -35,6 +35,11 @@ mod project;
 mod release;
 mod remote;
 mod rename;
+#[cfg(all(
+    feature = "document-sessions",
+    any(windows, target_os = "macos", target_os = "linux")
+))]
+mod session;
 mod shell_env;
 mod simulator;
 mod snapshot;
@@ -82,6 +87,7 @@ usage:
   kui run [path] [options]   run the app at path (a .lua or .tl file, or a folder; default .)
   kui serve [path]           serve one local app window (kui serve --help)
   kui surface <pack.kui>     open a trusted local surface without a server
+  kui session --help         provision authenticated document profiles
   kui connect [addr]         open the native viewer (kui connect --help)
   kui play [topic] [options] open the gallery or a topic (playground, minColumn, kit.table)
   kui test [path]            test apps; --ui opens the inspector, --debug pauses a visible run
@@ -89,6 +95,7 @@ usage:
   kui new <dir>              start an app in dir
   kui types [path]           write editor declarations (LuaLS, Teal) into path/.kui/types
   kui desktop [file]         inspect a .kuitrace or review a .kui app before running it
+  kui desktop kui://HOST:PORT  prepare a private document connection
   kui perf [recording]       open a .kuitrace in kui-perf, the trace inspector (run options apply)
   kui perf <query> ...       explore or compare recordings without a window (kui perf --help)
   kui docs [query]           search this kui's docs; alone, open the book (see kui docs --help)
@@ -130,6 +137,7 @@ An app defines view(env) and, to hear its events and kui.dispatch, update(msg).
 struct Args {
     cmd: String,
     serve: Option<std::net::SocketAddr>,
+    session: Option<String>,
     mode: remote::Mode,
     path: PathBuf,
     watch: bool,
@@ -161,6 +169,7 @@ fn parse(argv: Vec<String>) -> Result<Args, String> {
     let mut a = Args {
         cmd: "run".into(),
         serve: None,
+        session: None,
         mode: remote::Mode::Quads,
         path: PathBuf::from("."),
         watch: false,
@@ -201,6 +210,7 @@ fn parse(argv: Vec<String>) -> Result<Args, String> {
         _ => {}
     }
     let mut path = None;
+    let mut listen = false;
     while let Some(arg) = it.next() {
         match arg.as_str() {
             "--" => {
@@ -215,7 +225,11 @@ fn parse(argv: Vec<String>) -> Result<Args, String> {
             "--mode" if a.serve.is_some() => {
                 a.mode = it.next().ok_or("--mode needs quads or document")?.parse()?
             }
+            "--session" if a.serve.is_some() && a.session.is_none() => {
+                a.session = Some(it.next().ok_or("--session needs a profile")?);
+            }
             "--listen" if a.serve.is_some() => {
+                listen = true;
                 a.serve = Some(remote::address(
                     &it.next().ok_or("--listen needs IP:PORT")?,
                 )?);
@@ -363,6 +377,14 @@ fn parse(argv: Vec<String>) -> Result<Args, String> {
     {
         return Err("--size needs positive dimensions".into());
     }
+    if a.session.is_some() {
+        if !remote::channel::ENABLED {
+            return Err(remote::channel::UNAVAILABLE.into());
+        }
+        if listen || a.mode != remote::Mode::Document {
+            return Err("use --session NAME with --mode document and omit --listen".into());
+        }
+    }
     if a.serve.is_some() && (a.shot.is_some() || a.export.is_some() || a.watch || a.devtools) {
         return Err("serve is incompatible with --shot, --export, --watch and --devtools".into());
     }
@@ -400,6 +422,20 @@ fn main() -> ExitCode {
         return exit(packed.and_then(run_packed));
     }
     let mut argv: Vec<String> = std::env::args().skip(1).collect();
+    // Desktop scheme activation has a closed argument shape. Never feed
+    // additional arguments or an arbitrary file to the regular CLI parser.
+    if argv.first().is_some_and(|s| s == "--open-url") {
+        let [_, url] = argv.as_slice() else {
+            return exit(Err("expected one Kui URL".into()));
+        };
+        if !desktop::is_launcher() {
+            return exit(Err("expected Kui Desktop".into()));
+        }
+        match remote::channel::desktop_url(url) {
+            Ok(url) => argv = vec![url],
+            Err(e) => return exit(Err(e)),
+        }
+    }
     if argv.first().is_some_and(|cmd| cmd == "surface") {
         const HELP: &str =
             "Usage: kui surface <pack.kui>\nOpen a trusted local surface without a server.";
@@ -436,7 +472,7 @@ fn main() -> ExitCode {
     if desktop::is_launcher()
         && !matches!(
             argv.first().map(String::as_str),
-            Some("run" | "perf" | "-V" | "--version")
+            Some("run" | "perf" | "connect" | "session" | "-V" | "--version")
         )
     {
         argv.insert(0, "desktop".into());
@@ -452,6 +488,22 @@ fn main() -> ExitCode {
             print!("{}", remote::HELP);
             return ExitCode::SUCCESS;
         }
+        #[cfg(all(
+            feature = "document-sessions",
+            any(windows, target_os = "macos", target_os = "linux")
+        ))]
+        Some("session") => {
+            return exit(
+                session::command(&argv[1..])
+                    .map(|_| 0)
+                    .map_err(|e| e.to_string()),
+            );
+        }
+        #[cfg(not(all(
+            feature = "document-sessions",
+            any(windows, target_os = "macos", target_os = "linux")
+        )))]
+        Some("session") => return exit(Err(remote::channel::UNAVAILABLE.into())),
         Some("connect") => return exit(remote::connect(&argv[1..])),
         Some("test") => return exit(testing::command(&argv[1..])),
         Some("__test-file") => return exit(testing::child(&argv[1..])),
@@ -495,13 +547,33 @@ fn main() -> ExitCode {
             if a.cmd == "desktop" {
                 a.no_rename = true;
             }
-            if a.path.as_os_str() != "." {
+            #[cfg(target_os = "macos")]
+            if a.cmd == "desktop" && remote::channel::ENABLED {
+                kui_native::desktop_link_filter(|input| remote::channel::desktop_url(input).ok());
+            }
+            let input = a.path.to_string_lossy();
+            if a.cmd == "desktop"
+                && input
+                    .get(..6)
+                    .is_some_and(|prefix| prefix.eq_ignore_ascii_case("kui://"))
+            {
+                a.rest = vec![
+                    "--document-sessions".into(),
+                    remote::channel::desktop_url(&input)?,
+                ];
+            } else if a.path.as_os_str() != "." {
                 let rec = std::path::absolute(&a.path).unwrap_or(a.path.clone());
                 a.rest.insert(0, rec.to_string_lossy().into_owned());
+            }
+            if a.cmd == "desktop" && a.rest.is_empty() && remote::channel::ENABLED {
+                a.rest.push("--document-sessions".into());
             }
             a.path = dir;
             run(&a, None)
         }),
+        _ if args.session.is_some() && !args.path.is_dir() => {
+            Err("enrolled documents require an app directory".into())
+        }
         // `kui run app.kui`: an archive `kui pack` wrote, run as packed.
         _ if args
             .path
@@ -550,6 +622,13 @@ fn run_packed(p: packed::Packed) -> Result<i32, String> {
 }
 
 fn run(args: &Args, packed: Option<&packed::Packed>) -> Result<i32, String> {
+    // Resolve trusted host configuration before loading an app or its .env.
+    let enrolled = args
+        .session
+        .as_deref()
+        .map(|name| remote::channel::Prepared::load(name, &args.path))
+        .transpose()
+        .map_err(|e| e.to_string())?;
     let mut project =
         project::find_with_entry(&args.path, packed.and_then(|p| p.entry.as_deref()))?;
     if args.cmd == "desktop" {
@@ -574,6 +653,10 @@ fn run(args: &Args, packed: Option<&packed::Packed>) -> Result<i32, String> {
         kui_native::set_runner(exe);
     }
     project::load_dotenv(&project.dir);
+    let enrolled = enrolled
+        .map(remote::channel::Listener::enrolled)
+        .transpose()
+        .map_err(|e| e.to_string())?;
     let mut app_args = args.rest.clone();
     if args.export.is_some() {
         let (w, h) = args.size.unwrap_or(project.size);
@@ -744,7 +827,7 @@ fn run(args: &Args, packed: Option<&packed::Packed>) -> Result<i32, String> {
         modules::input::set(&shared, headless.input());
         if let Some(addr) = args.serve {
             if let Some(publisher) = publisher {
-                publisher.serve(headless, addr)?;
+                publisher.serve(headless, addr, enrolled)?;
             } else {
                 remote::serve(headless, addr)?;
             }

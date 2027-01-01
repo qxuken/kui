@@ -47,6 +47,9 @@ mod macos_menu;
 /// The documents the Finder, the Dock and `open -a` hand the app.
 #[cfg(target_os = "macos")]
 mod macos_open;
+#[cfg(target_os = "macos")]
+#[doc(hidden)]
+pub use macos_open::desktop_link_filter;
 /// The palette's and dictation's inserts, which winit's view drops.
 #[cfg(target_os = "macos")]
 mod macos_text_input;

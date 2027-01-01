@@ -304,6 +304,8 @@ jobs:
         shell: pwsh
         run: |
           if (!(Test-Path "${env:ProgramFiles(x86)}\NSIS\makensis.exe")) { choco install nsis -y --no-progress }
+          cargo test --locked --release --target x86_64-pc-windows-msvc -p kui-cli --features document-sessions --test document sessions::
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cargo xtask pack-desktop win32-x64 "target/${{ matrix.target }}/release/kui.exe" --out "$env:RUNNER_TEMP/desktop"
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           $installer = Get-Item "$env:RUNNER_TEMP/desktop/kui-desktop-*-win32-x64.exe"

@@ -80,6 +80,13 @@ local record state
   end
 
   record Model
+    url: string
+    invitation: string
+    approval: string
+    approval_status: string
+    enrolling: string
+    viewers: {string:boolean}
+    connection_error: string
     path: string
     error: string
     bundle: string

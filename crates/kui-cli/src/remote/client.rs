@@ -20,9 +20,11 @@ use winit::{
 };
 
 pub(super) struct Options {
+    pub interaction: Option<String>,
     pub binary: bool,
     pub mode: super::Mode,
     pub addr: SocketAddr,
+    pub session: Option<super::channel::Client>,
     pub size: (u32, u32),
     pub profile: Profile,
     pub offline: Duration,
@@ -39,9 +41,11 @@ pub(super) struct Options {
 impl Default for Options {
     fn default() -> Self {
         Self {
+            interaction: None,
             binary: false,
             mode: super::Mode::Quads,
             addr: DEFAULT_ADDR,
+            session: None,
             size: (1040, 760),
             profile: Profile::default(),
             offline: Duration::from_secs(3),
@@ -61,6 +65,8 @@ impl Default for Options {
 fn parse(args: &[String]) -> Result<Option<Options>, String> {
     let mut options = Options::default();
     let mut has_addr = false;
+    let mut profile = None;
+    let mut mode = false;
     let mut iter = args.iter();
     while let Some(flag) = iter.next() {
         let mut value = || {
@@ -76,7 +82,10 @@ fn parse(args: &[String]) -> Result<Option<Options>, String> {
         };
         match flag.as_str() {
             "-h" | "--help" => return Ok(None),
-            "--mode" => options.mode = value()?.parse()?,
+            "--mode" => {
+                mode = true;
+                options.mode = value()?.parse()?
+            }
             "--size" => {
                 let (w, h) = value()?.split_once('x').ok_or("--size expects WxH")?;
                 let dim = |s: &str| {
@@ -131,8 +140,26 @@ fn parse(args: &[String]) -> Result<Option<Options>, String> {
             "--resource-cache" => options.resource_cache = Some(value()?.into()),
             "--layout-major" => options.layout_major = number(2)? as u32,
             "--binary" => options.binary = true,
+            "--interaction-stdio" => {
+                let label = value()?;
+                if label.is_empty()
+                    || label.len() > 128
+                    || !label.bytes().all(|b| b.is_ascii_graphic())
+                {
+                    return Err("invalid local provider label".into());
+                }
+                options.interaction = Some(label.clone());
+            }
             "--stats" => options.stats = true,
             "--outbox-dir" => options.outbox_dir = Some(value()?.into()),
+            s if s
+                .get(..6)
+                .is_some_and(|prefix| prefix.eq_ignore_ascii_case("kui://"))
+                && !has_addr =>
+            {
+                profile = Some(&s[6..]);
+                has_addr = true;
+            }
             s if !s.starts_with('-') && !has_addr => {
                 options.addr = address(s)?;
                 if options.addr.port() == 0 {
@@ -142,6 +169,35 @@ fn parse(args: &[String]) -> Result<Option<Options>, String> {
             }
             _ => return Err(format!("unexpected argument {flag}\n{HELP}")),
         }
+    }
+    if let Some(name) = profile {
+        if (mode && options.mode != super::Mode::Document)
+            || options.client.is_some()
+            || options.resource_cache.is_some()
+            || options.resource_lock.is_some()
+            || options.outbox_dir.is_some()
+            || options.surface.is_some()
+            || options.local_app.is_some()
+            || std::env::var_os("KUI_DEMO_UDP").is_some()
+            || std::env::var_os("KUI_DEMO_RESTART").is_some()
+        {
+            return Err("session profiles select the document and identity. Local packs, resource, outbox and demo adapters are disabled".into());
+        }
+        let client = super::channel::Client::load(name)
+            .map_err(|e| format!("cannot open document profile: {e}"))?;
+        options.mode = super::Mode::Document;
+        options.addr = client.addr;
+        options.client = Some(client.actor.clone());
+        options.session = Some(client);
+    }
+    if options.interaction.is_some()
+        && (!options.session.as_ref().is_some_and(|c| c.is_guest())
+            || std::io::IsTerminal::is_terminal(&std::io::stdout())
+            || std::io::IsTerminal::is_terminal(&std::io::stdin()))
+    {
+        return Err(
+            "interaction launcher requires a pinned guest link and private stdin/stdout".into(),
+        );
     }
     if options.binary && options.mode != super::Mode::Document {
         return Err("--binary requires --mode document".into());

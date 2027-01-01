@@ -36,6 +36,12 @@ fn invalid(e: impl std::fmt::Display) -> io::Error {
 }
 
 // Local deadlines include sleep. Only the loopback profiles share a clock.
+#[cfg(windows)]
+pub(crate) fn now() -> u64 {
+    // SAFETY: no pointers or preconditions. Includes time spent asleep.
+    unsafe { windows_sys::Win32::System::SystemInformation::GetTickCount64() }
+}
+#[cfg(unix)]
 pub(crate) fn now() -> u64 {
     let mut ts = libc::timespec {
         tv_sec: 0,

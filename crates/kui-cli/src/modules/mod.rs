@@ -25,10 +25,11 @@ pub mod secrets;
 pub mod sqlite;
 pub mod timer;
 #[cfg(all(
-    feature = "watch-preview",
-    any(target_os = "macos", target_os = "linux")
+    feature = "document-sessions",
+    any(windows, target_os = "macos", target_os = "linux")
 ))]
-mod watch;
+#[cfg_attr(any(windows, not(feature = "watch-preview")), allow(dead_code))]
+pub(crate) mod watch;
 pub mod worker;
 
 /// What every module of one Lua state reaches: kept as the state's app

@@ -299,6 +299,71 @@ To share an app with someone who has Kui Desktop, run
 `kui pack tasks --format kui`. To launch the archive directly from a
 terminal, use `kui run path/to/app.kui`. The CLI runs it immediately.
 
+## Connect to a document server
+
+Kui Desktop on macOS, Linux and Windows registers `kui://` links. A link
+such as `kui://chat.lan:43965` fills in **Document URL**. Check the address
+before connecting. Follow the
+[server setup](https://github.com/qxuken/kui/blob/main/docs/document-sessions.md)
+in the matching checkout. For a disposable local server, build the release
+preview and run the following from the repository root.
+
+```bash
+cargo build --release --locked --target-dir target -p kui-cli --features document-sessions
+python3 -B experiments/watch-fleet/documents.py --direct --desktop
+```
+
+The trial fills in the server address and prints the invitation file path.
+Select **Choose invitation…**, pick that file and press **Enroll and connect**.
+The viewer opens separately. Closing Desktop removes this trial's profiles
+and stops the server.
+
+For a private document, open the host's link or enter the same address by hand.
+Ask the administrator for a private `.kui-invite` file for that exact
+hostname and port. They create it with `kui session invite` and transfer it
+separately using a verified, confidential channel. It pins the server
+and lets the first device to present it claim the account within 15 minutes.
+Keep it confidential and delete it after enrollment. Your device key stays
+on this machine. For later visits, enter the address and press **Connect**
+or run `kui connect kui://chat.lan:43965`. Manually paired profiles
+such as `kui://studio` still work. Browser links require an explicit port. DNS must
+resolve to private IPv4 or loopback. A CLI build alone does not install a
+system URL handler.
+
+A guest shop link includes a server fingerprint beginning with `#sha256=`.
+Use the complete link from a trusted source. Select **Browse as guest**
+to start without an invitation. This visit is remembered on your device.
+To try checkout with a disposable enrolled account, run the following
+after the release build above.
+
+```bash
+python3 -B experiments/watch-fleet/documents.py --shop --desktop --demo-device
+```
+
+Pick a quantity, select **Review order**, then **Sign in** and **Use this
+device as Viewer**. Check the account and quote before placing the demo
+order. An operator can also verify your identity separately. The grant
+applies only to the current quote.
+
+A guest link can also offer **Continue in browser**. Desktop opens the
+site's sign-in page in your browser. Compare the site and request reference
+with Kui before approving. Switch back to Kui if it stays behind the browser.
+The grant applies to the current quote. Placing the order takes a separate
+click.
+
+The [Keycloak trial](https://github.com/qxuken/kui/blob/main/docs/document-auth-pipe.md)
+uses a disposable local issuer, a trusted server adapter and the same
+Desktop viewer. No sign-in code or local browser launcher is needed.
+Use only the documented test accounts in that realm.
+
+F3 cycles link profiles.
+Press F4 to disconnect and watch the viewer reconnect. Private sessions
+authenticate both peers. Guest sessions pin the server and reuse a visitor
+key. Persistence
+of edits and receipts depends on the app. Bare numeric loopback commands
+without `kui://` remain unencrypted and unauthenticated. A [watch](watch.md)
+read grant does not give permission to operate a document.
+
 ## Shipping it
 
 Each desktop package bundles the native runner and your Lua project.

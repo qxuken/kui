@@ -602,9 +602,16 @@ and `gio` (Debian's `libglib2.0-bin`). Windows requires NSIS. For a local Apple 
 build, run these commands from the workspace root.
 
 ```sh
-cargo build --locked --release -p kui-cli
+cargo build --locked --release -p kui-cli --features document-sessions
 cargo xtask pack-desktop darwin-arm64 target/release/kui
 ```
+
+The release runner enables `document-sessions`. Packaging checks that
+`kui session --help` identifies the session commands before registering `kui://`. Verify a cold
+and warm browser link opens the address form without dialing. Keep the
+existing file handlers for traces and archives. Linux also checks the
+scheme with GIO and Windows checks per-user registry values on install
+and uninstall. See [the browser trial](document-sessions.md).
 
 To check the Windows installer and notarize a real macOS app and DMG
 without publishing, dispatch the release workflow on the branch under test.
@@ -624,14 +631,14 @@ release checks for all four desktop files before writing `SHA256SUMS`.
 | `kui-desktop-<version>-win32-x64.exe` | Run the per-user installer | Use Installed apps |
 | `kui-desktop-<version>-linux-{x64,arm64}.tar.gz` | Extract and run `Kui/install.sh` | Run `Kui/install.sh --uninstall` |
 
-All installers advertise Kui for `.kuitrace` and `.kui`. On macOS, Finder
+All installers advertise Kui for `.kuitrace`, `.kui` and `kui://`. On macOS, Finder
 reads the exported document types from Kui.app. The Windows installer
 registers Open With and Default Apps entries for the current user. The
-Linux installer registers both MIME types and the desktop entry under
+Linux installer registers the file types and a separate hidden URL entry under
 `XDG_DATA_HOME`. Install `shared-mime-info` and `desktop-file-utils` to
 refresh those associations immediately.
 
-The Linux packaging check queries both handlers before and after uninstall.
+The Linux packaging check queries all three handlers before and after uninstall.
 The Windows release job runs the installer silently on a clean runner,
 checks the file commands and registrations, then uninstalls the app.
 Verify a cold start and an already-open window with a `.kuitrace` from

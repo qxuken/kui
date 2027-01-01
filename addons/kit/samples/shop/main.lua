@@ -14,6 +14,7 @@ local ledger = require("ledger")
 local opts = kui.parse_args({
   name = "shop",
   options = {
+    visitors = { default=false, help="Private visitor projections and approval at checkout" },
     db = { default = kui.data_dir .. "/shop-prototype.sqlite", value = "path", help = "Demo order ledger" },
     fault = { value = "path", help = "Private crash marker for the demo supervisor" },
   },
@@ -60,7 +61,7 @@ end
 local function restore()
   run("restore", function() return ledger.open(opts.db) end)
 end
-restore()
+if not opts.visitors then restore() end
 
 local function price(cart)
   local lines = {}
@@ -76,6 +77,22 @@ local function price(cart)
   local saving = bags >= 3 and cheapest or 0
   return { cart = cart, lines = lines, bags = bags, subtotal = sum, saving = saving, total = sum - saving }
 end
+
+local function edit(m,msg)
+  if msg.kind=="style" then
+    local choice=msg.change.value
+    if choice=="Shelf" or choice=="Shell" or choice=="Bulk" then m.style=choice end
+    return true
+  elseif m.phase=="cart" and msg.kind=="quantity" and m.cart[msg.sku] then
+    local n=tonumber(msg.change.value)
+    if n and math.type(n)=="integer" and n>=0 and n<=4 then
+      m.cart[msg.sku],m.error=n,nil
+    end
+    return true
+  end
+end
+
+if opts.visitors then require("visitors")(opts.db,render,lots,price,edit) end
 
 function update(msg)
   local m = model
@@ -108,16 +125,10 @@ function update(msg)
       m.busy = "Checking saved orders…"
       restore()
     end
-  elseif msg.kind == "style" then
-    local choice = msg.change.value
-    if choice == "Shelf" or choice == "Shell" or choice == "Bulk" then m.style = choice end
+  elseif edit(m,msg) then
+    return
   elseif m.phase == "cart" then
-    if msg.kind == "quantity" and m.cart[msg.sku] then
-      local n = tonumber(msg.change.value)
-      if n and math.type(n) == "integer" and n >= 0 and n <= 4 then
-        m.cart[msg.sku], m.error = n, nil
-      end
-    elseif msg.kind == "review" then
+    if msg.kind == "review" then
       local q = price(m.cart)
       if q.bags == 0 then
         m.error = "Choose a quantity above zero to start."
@@ -147,5 +158,6 @@ function update(msg)
 end
 
 function view()
+  if opts.visitors then return column {} end
   return render(model, lots, model.quote or price(model.cart))
 end

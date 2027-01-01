@@ -16,6 +16,17 @@ on the window. The viewer displays one recording at a time. If loading
 fails, the previous recording stays available. On compact windows, open
 **Filters** to change the visible frames, durations and origins.
 
+A [guest shop link](../../docs/document-sessions.md#guest-shop-and-checkout)
+includes a public server fingerprint. Select **Browse as guest** to start.
+Use the original Desktop window for optional device enrollment. At checkout,
+choose **Sign in** in the viewer. A site may offer an enrolled device or
+[browser sign-in](../../docs/document-auth-pipe.md). Approval applies to one quote.
+
+The packaged Desktop also handles [private document links](../../docs/document-sessions.md).
+Open `kui://chat.lan:43965` in a browser or enter the address in **Document URL**.
+Ask the administrator for a private invitation on the first visit. Later visits
+need only the address and saved device identity.
+
 An app archive from `kui pack --format kui` contains executable code. The
 viewer asks before running it in a separate process with your permissions.
 Cancel or press Escape to keep inspecting the trace. The viewer never adds

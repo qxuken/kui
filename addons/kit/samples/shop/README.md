@@ -1,11 +1,23 @@
 # Port Roast
 
+Try [guest checkout](../../../../docs/document-sessions.md#guest-shop-and-checkout)
+with a matching release build from the repository root.
+
+```sh
+python3 -B experiments/watch-fleet/documents.py --shop --desktop --demo-device
+```
+
+This variant uses a separate visitor ledger. You can browse without an
+account. A saved visitor key lets the server remember your basket.
+Sign-in applies to one quote. The experiments below
+use the original single-shopper ledger.
+
 The [bounded receipt demo](../../../../docs/remote-receipts.md) retains 64 decisions by default. Use `KUI_RECEIPT_LIMIT=0` for immediate expiry and `--rollback` to toggle a stale database with Ctrl+7. Keep the ledger’s `.witness` file with the live service.
 
 Can a shop change its visual identity and pricing rules without changing the
 native viewer? This prototype takes [Terminal Shop's](https://www.terminal.shop/)
 idea of buying coffee through a command and tries it with Kui. All names,
-products, artwork and prices here are fictional. No accounts, payments,
+products, artwork and prices here are fictional. No real accounts, payments,
 customer details or shipping.
 
 ```sh

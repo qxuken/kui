@@ -39,6 +39,8 @@ Use capabilities for **additional resource budgets**. A pack could request a lar
 
 ## Addresses and transport
 
+The following was a proposal for public addresses. The [implemented private LAN protocol](document-sessions.md) requires an explicit port and supports no resource path.
+
 Use `kui://notes.example.org/workspaces/team` for an application entry point, with an explicit port override for development. Treat the origin as scheme, host and effective port. The path locates a resource within that origin. A link grants neither execution nor a service connection. The document service, guest pack publisher and sync service can be three different identities. Do not put bearer secrets in links.
 
 For an initial public deployment I would try TLS on 443 with a dedicated, negotiated application protocol where the operator controls the listener. [RFC 7301](https://www.rfc-editor.org/rfc/rfc7301) describes the ALPN mechanism. Test proxy compatibility separately. Keep explicit ports for private deployments. Defer a dedicated port and OS registration. The [IANA URI scheme registry](https://www.iana.org/assignments/uri-schemes/uri-schemes.xhtml) had no Kui entry at review time. Review [RFC 7595](https://www.rfc-editor.org/rfc/rfc7595) before distributing links and [RFC 6335](https://www.rfc-editor.org/rfc/rfc6335) before requesting a port. The prototype does not implement URI resolution or ALPN negotiation.

@@ -1,3 +1,4 @@
+use super::channel;
 use super::{
     Input, MAX_INPUT, Request, VERSION, Viewport, WINDOW, invalid, read_packet,
     scene::{Encoder, Frame},
@@ -6,12 +7,12 @@ use kui_native::{
     App, HeadlessInput, HeadlessRunner, InputEvent, KeyCode, KeyMods, KeyPress, MouseButton, Vec2,
 };
 use std::io::{self, Read, Write};
-use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
+use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::sync::mpsc::{self, Receiver, SyncSender, TryRecvError};
 use std::time::{Duration, Instant};
 
 pub(super) struct Transport<I, O> {
-    socket: TcpStream,
+    socket: channel::Socket,
     pub requests: Receiver<I>,
     pub frames: SyncSender<O>,
 }
@@ -36,23 +37,19 @@ struct Peer {
 
 impl<I, O> Drop for Transport<I, O> {
     fn drop(&mut self) {
-        let _ = self.socket.shutdown(Shutdown::Both);
+        self.socket.close();
     }
 }
 
 impl<I: Send + 'static, O: Send + 'static> Transport<I, O> {
     pub fn start(
-        socket: TcpStream,
+        socket: channel::Socket,
         version: &'static [u8; 8],
         decode: impl Fn(&[u8]) -> io::Result<I> + Send + 'static,
         encode: impl Fn(&O) -> io::Result<Vec<u8>> + Send + 'static,
     ) -> io::Result<Self> {
-        // macOS can inherit O_NONBLOCK from the listener. The two socket
-        // threads use blocking read_exact/write_all.
-        socket.set_nonblocking(false)?;
-        socket.set_nodelay(true)?;
-        let mut reader = socket.try_clone()?;
-        let mut writer = socket.try_clone()?;
+        let mut reader = socket.duplicate()?;
+        let mut writer = socket.duplicate()?;
         let (tx, requests) = mpsc::sync_channel(128);
         let (frames, rx) = mpsc::sync_channel::<O>(WINDOW as usize);
         std::thread::spawn(move || {
@@ -73,7 +70,7 @@ impl<I: Send + 'static, O: Send + 'static> Transport<I, O> {
             for frame in rx {
                 if let Err(e) = encode(&frame).and_then(|packet| writer.write_all(&packet)) {
                     eprintln!("kui serve: {e}");
-                    let _ = writer.shutdown(Shutdown::Both);
+                    writer.close();
                     break;
                 }
             }
@@ -90,7 +87,7 @@ impl Peer {
     fn start(socket: TcpStream) -> io::Result<Self> {
         Ok(Self {
             io: Transport::start(
-                socket,
+                Box::new(channel::plain(socket)?),
                 VERSION,
                 |bytes| postcard::from_bytes(bytes).map_err(invalid),
                 Frame::encode,
