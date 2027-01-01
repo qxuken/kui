@@ -1,0 +1,17 @@
+Synchronous save, sample of TRACE output. First column is relative to each role launch.
+2.833 alice watch 2 live 2817 61 3 53979
+3.139 alice watch 1 live 3123 61 3 53979
+3.232 bob watch 1 live 3105 61 3 826055
+3.256 alice watch 2 live 3240 61 3 53979
+3.539 alice watch 1 live 3523 61 3 53979
+3.646 bob watch 1 live 3518 61 3 826055
+3.68 alice watch 2 live 3664 61 3 53979
+3.924 alice watch 1 withdrawn 3908 0 4 53979
+3.924 alice watch 2 withdrawn 3908 0 4 53979
+4.047 bob watch 1 live 3919 61 3 826055
+4.049 bob watch 1 withdrawn 3921 0 4 826055
+6.279 issuer applied renew 120
+issuer applied renew 120
+
+Background save before early suspension, stream 1 clearance metric.
+PASS LAN profile 2 first_ms 175 178 drop_to_live_ms 1223 991 revoke_to_clear_ms 3094

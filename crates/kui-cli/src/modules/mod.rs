@@ -17,10 +17,18 @@ pub mod fs;
 pub mod http;
 pub mod input;
 pub mod log;
+pub(crate) mod operations;
+#[cfg(target_os = "macos")]
+mod pipe_events;
 pub mod process;
 pub mod secrets;
 pub mod sqlite;
 pub mod timer;
+#[cfg(all(
+    feature = "watch-preview",
+    any(target_os = "macos", target_os = "linux")
+))]
+mod watch;
 pub mod worker;
 
 /// What every module of one Lua state reaches: kept as the state's app
@@ -467,12 +475,24 @@ pub fn install(lua: &Lua, shared: Arc<Shared>) -> mlua::Result<()> {
     secrets::install(lua, &kui)?;
     fs::install(lua, &kui)?;
     timer::install(lua, &kui)?;
+    #[cfg(target_os = "macos")]
+    if shared.worker.is_none() && shared.dir.join(".kui-native-pipes").is_file() {
+        pipe_events::install(lua, &kui)?;
+    }
+    #[cfg(all(
+        feature = "watch-preview",
+        any(target_os = "macos", target_os = "linux")
+    ))]
+    if shared.worker.is_none() && shared.dir.join(".kui-network-watch").is_file() {
+        watch::install(lua, &kui)?;
+    }
     process::install(lua, &kui)?;
     http::install(lua, &kui)?;
     input::install(lua, &kui)?;
     audio::install(lua, &kui)?;
     crate::testing::ui::install(lua, &kui)?;
     sqlite::install(lua, &kui)?;
+    operations::install(lua, &kui)?;
     worker::install(lua, &kui)?;
     // `kui.trace` (ADR 0075): a recording as channels; a watched file's
     // move hands `update` the message `open` was given, or rings the loop.

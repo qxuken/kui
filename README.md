@@ -54,7 +54,7 @@ Hunspell, Fontconfig and FreeType. On Debian and Ubuntu these are
 
 Linux apps using the default accessibility features from crates.io
 should also apply the [AccessKit patch](third_party/accesskit/README.md#using-kui-from-cratesio)
-in their workspace root to use zbus 6.9 or later.
+in their workspace root to use zbus 6.12 or later.
 
 A window also loads `libxkbcommon` (plus
 `libxkbcommon-x11` on X11), the X11 client libraries (`libX11`,
@@ -159,6 +159,8 @@ CI uses the same files in locked mode.
 - **[docs/guide.md](docs/guide.md)**: testing without a window, the
   devtools panel, the same app from Node, Lua and C, and the reference
   documents in detail.
+- [Kui networking design](docs/kui-networking.md) explores native interaction,
+  composable data and reconnects on the prototype branch.
 - **[docs/design.md](docs/design.md)**: the design notes (one schema for
   every binding, events, focus, modals, transitions, text, windows,
   audio, the C ABI) and the layout solver pass by pass.

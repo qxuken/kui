@@ -1,0 +1,59 @@
+witness ready witness 1
+issuer ready 10731882 0 2 0
+alice ready 156257539 50400 2 0
+alice enrolled
+alice switch 3675 1 1 141 141
+bob ready 10817639 -39600 2 0
+bob enrolled
+bob switch 4248 1 2 313 0
+issuer applied registrar 2
+alice observed 4 2 1 0
+issuer issued 0 1 4
+alice switch 15334 1 4 605 609
+issuer applied recover 3
+alice gap 15425
+alice observed 5 3 2 1
+alice switch 19653 2 5 777 777
+bob ready 10839119 -39600 2 0
+bob observed 5 3 2 1
+bob switch 768 2 6 1029 0
+witness checkpoint 6
+issuer ready 10764373 0 2 0
+issuer applied revoke 2
+bob ready 10853501 -39600 2 0
+bob observed 7 4 2 1
+bob switch 717 2 1 273 0
+registry rollback refused before ready
+witness ready witness 6
+witness rollback refused before ready
+issuer ready 10778572 0 2 0
+bob ready 10860677 -39600 2 0
+bob checkpoint rollback
+bob denied 235
+witness ready witness 7
+issuer ready 10781497 0 2 0
+alice ready 156307176 50400 2 0
+alice observed 7 4 2 1
+alice denied 422
+bob ready 10864080 -39600 2 0
+bob switch 709 2 1 45 0
+bob ready 10864898 -39600 2 0
+bob switch 714 2 2 77 0
+bob retry ConnectionRefused
+bob sample 5877 2 2 285 0
+bob gap 16138
+witness ready witness 7
+bob switch 20077 2 3 849 0
+Error: Os { code: 111, kind: ConnectionRefused, message: "Connection refused" }
+outage reader live ms 15424 retries 18
+witness absent, candidate retained
+witness ready witness 7
+issuer ready 10807942 0 2 0
+witness checkpoint 8
+issuer fenced 2
+issuer applied recover 6
+issuer applied recover 7
+bob ready 10898444 -39600 2 0
+bob observed 10 7 4 3
+bob switch 724 4 1 281 0
+PASS {'mode': 'lan', 'faults': True, 'link': 2, 'alice_first_ms': 3675, 'registrar_ms': 2756, 'clear_ms': 91, 'recover_ms': 2915, 'alice_gap_ms': 4228, 'max_interval_ms': [276, 277], 'offline_ms': 17010, 'bob_resume_ms': 768}

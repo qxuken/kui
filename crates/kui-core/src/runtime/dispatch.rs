@@ -17,6 +17,45 @@ pub(super) struct HeldKey {
 }
 
 impl Core {
+    /// Abandon transient input when a driver loses its input stream.
+    /// Cancel primary gestures without a click or drag end. Release paired
+    /// keys and non-primary captures so retained handlers never stay held.
+    /// Keep editor focus and changes the app has already accepted.
+    pub fn cancel_input(&mut self) {
+        self.release_held_keys();
+        self.tab_armed = None;
+        self.pressed_mods = None;
+        self.press_opened = None;
+        self.interaction.primary_press_frame = 0;
+        self.edit.dragging = None;
+        self.select_dragging = None;
+        self.press_slop = None;
+        self.drag_follow = None;
+        self.interaction.scrollbar_drag = None;
+        self.interaction.lent_drag = None;
+        let mut discarded = Vec::new();
+        self.interaction.release_primary(&mut discarded);
+        let mut releases = Vec::new();
+        let n = self.interaction.release_buttons(&mut releases);
+        self.attach_pointer(&mut releases, n);
+        self.pending.append(&mut releases);
+        self.scroll_latch = Default::default();
+        self.pinch_latch = Default::default();
+        self.wheel_turns = [None; 2];
+        if let Some(key) = self.edit.focused()
+            && self.edit.preedit(key).is_some()
+        {
+            self.edit_with_fonts(|edit, fs| edit.set_preedit(key, "", None, fs));
+        }
+        // Retained handlers need the transition too. Replaying an already
+        // empty cursor or modifiers on reconnect cannot produce it again.
+        self.interaction
+            .handle(InputEvent::Modifiers(Default::default()), &mut self.pending);
+        self.interaction
+            .handle(InputEvent::CursorLeft, &mut self.pending);
+        self.request_frame();
+    }
+
     /// Starts a primary press from a completed tap at the current cursor.
     /// A button can use what was typed into the focused editor, so it sees
     /// the marked text as a committed change before it gets the click.

@@ -61,6 +61,8 @@ end
 | Command | What |
 | --- | --- |
 | `kui run [path]` | Runs the app at `path`: a `.lua` or `.tl` file, or a folder (its `kui.config.lua` names the entry, else `main.lua`, `main.tl`, `app.lua`). `kui <path>` is the same. |
+| `kui serve [path]` | Runs one headless app for a [native remote window](#native-remote-window). |
+| `kui connect [IP:PORT]` | Opens a native viewer with optional network simulation. |
 | `kui play [topic]` | Opens the built-in Kit gallery, with live components, source, guides, themes and an editable layout playground. Try `kui play minColumn` or `kui play kit.table`. Run options apply. |
 | `--watch` | Reloads when the app's files change, keeping `model`; a load that fails keeps the old code and shows the error over the window. |
 | `--headless` | No window: a server, a script, a test. |
@@ -93,6 +95,169 @@ When saving or replaying a frame in `kui test`, the runner allows 64 MiB
 of uncompressed drawing metadata and a separate 64 MiB of uncompressed
 sprite geometry. Draws that use identical sprite data count only once
 toward the geometry limit.
+
+## Native remote window
+
+See [the networking proposal](../../docs/kui-networking.md) for ownership, reconnects and the limits of these experiments.
+
+The prototype uses unencrypted, unauthenticated TCP on loopback.
+Only shared collection apps support multiple viewers. Use matching builds on a trusted machine with an app you trust.
+Anyone who can reach the port can operate the app.
+
+### Try a virtual chat timeline
+
+Run `python3 scripts/compare-remote.py --chat --pair --offline 25000` for
+[the Nightshift conflict and recovery walkthrough](../../addons/kit/samples/chat/README.md).
+Both windows use the same server. When connecting by hand, give each
+viewer a distinct name with `kui connect ADDRESS --mode document --client NAME`.
+Names scope demo reactions and receipts. Anyone can claim a name.
+
+Run `python3 scripts/compare-remote.py --chat` for one larger window.
+Jump to a message by ID, press F4, send two messages and react to a third.
+The installed collection component queues the operations and retries them
+when the same server reconnects. The sample README covers the optional
+`--outbox-dir DIR` setting for recovering after a viewer restart.
+Use a separate directory per service and one viewer per identity. With
+`--client NAME`, the viewer keeps the outbox and witness together under
+`DIR/client.<hex bytes of NAME>`, so `Alice` and `alice` stay separate.
+The default identity, also written `--client Local`, uses `DIR` directly.
+If the viewer detects a legacy name directory, stop the viewers and verify
+its owner. Copy the contents, including the witness, into the indicated
+location in a fresh directory. Keep the original offline. An unreadable
+outbox pauses collection writes until you repair it and restart the viewer.
+
+Run `python3 scripts/compare-remote.py --checklist` to try the same
+[collection operations](../kui-document/README.md#collection-experiment)
+with fixed-height tasks and a two-field form. Press F4, add a task
+and toggle an existing task.
+
+### Try optimistic settings
+
+Run `python3 scripts/compare-remote.py --console` to open the
+[Harbor prototype](../../addons/kit/samples/server-console) with a
+temporary server workspace, live log and read-only file browser.
+Open `config/monitor.toml` and change a setting. F5 switches between
+immediate local feedback and waiting for confirmation. Try a batch
+size of 8 for a rejection or press F4 to edit offline for 12 seconds.
+
+### Compare document placements
+
+Run `python3 scripts/preferences.py` to open the same Preferences app on a
+server, in a local worker and embedded in a remote page. Ctrl+4 cuts the
+focused page's link for 12 seconds. See the [placement experiment](../../docs/remote-unified.md)
+for the binary wire option and measured patch sizes.
+
+### Compare document and quads
+
+From the repository root, run the [comparison launcher](../../scripts/compare-remote.py).
+
+```sh
+python3 scripts/compare-remote.py --stats
+```
+
+It builds the release CLI and opens two independent copies of Preferences
+on separate loopback ports. Both start at 100 ± 35 ms each way and 256 kbps.
+F4 disconnects the active window for eight seconds. Close both windows or
+press Ctrl+C in the launcher's terminal to stop the pair and remove their
+temporary settings files. Pass viewer flags to change both profiles.
+`--binary` selects MessagePack for the document viewer only.
+Quads supports up to 8192 physical pixels per side. On a 2× display that
+means 4096 logical pixels. Reduce the window size to resume a paused view.
+
+Try typing `sync`, resizing and scrolling in each window. Press F4, select
+the search text and type `proxy`. The document viewer shows an amber offline
+notice with a count of local drafts. Check the title bar for pending edits
+and the active profile. F3 changes only the focused viewer.
+
+| Mode | Runs in the viewer | During an outage |
+| --- | --- | --- |
+| `--mode quads` (default) | Draw the server's display list, glyphs, images and shaders | Keep the last frame and gate input |
+| `--mode document` | Run local Core and bundled Kit on data-only declarations, lay out the window, route input and apply bindings | Resize, scroll cached content, hover, select and edit text. Server actions wait for connectivity and must be triggered again. |
+
+In document mode, the server owns search results, validation, navigation
+and saves. The viewer shows the latest local draft while waiting. On reconnect,
+a matching server value retires the draft. The viewer retries a different
+value only when the field remains mounted and enabled in the same session,
+the proposed value is still allowed and the server value matches the base
+or last sent edit. Conflicts, removed or unavailable fields and new sessions
+discard the affected drafts. Drafts live only in the viewer process. If a
+draft cannot be restored, the viewer shows a warning for eight seconds and
+logs the reason.
+
+The [document prototype](../kui-document) supports the Preferences subset of
+Kit and ordinary rows, columns, text and menu bars. The Sync folder field
+allows typing a host path. Its Choose button is omitted until a picker can
+specify which machine owns the directory. The viewer loads no Lua source or
+bytecode from the server. Both sides use their installed runtimes.
+
+### Run one mode
+
+From the repository root, start the existing Kit Preferences sample with a
+temporary settings file so you can try saving changes safely.
+
+```sh
+export CARGO_TARGET_DIR="$PWD/target"
+cargo build --locked -p kui-cli
+target/debug/kui serve addons/kit/samples/preferences -- --config "$(mktemp -d)/tidewater.toml"
+```
+
+In a second terminal at the same root, open the viewer.
+
+```sh
+target/debug/kui connect --stats
+```
+
+For document mode, add `--mode document` to both commands, before the
+server's `--` separator. Match the ports and modes on both sides.
+
+Change a toggle, leave it unsaved, type `sync` in search, then scroll.
+Try the same actions on each profile. Cut the connection while dragging a
+slider. In quads mode the window keeps the last frame and ignores app input until a fresh
+frame arrives. The server cancels pointer capture and keeps changes it has
+already processed. Check that your pending change and search are still there.
+
+| Viewer key | Effect |
+| --- | --- |
+| F1 / F2 | Decrease / increase one-way latency by 25 ms. |
+| F3 | Cycle through local, 40 ± 10 ms at 5,000 kbps, and 100 ± 35 ms at 256 kbps. |
+| F4 | Close the socket, wait three seconds by default, then reconnect. |
+| F5 / Ctrl+5 | In document mode, toggle prediction for switches and value controls. Text editing and split drags stay local. |
+| F6 / Ctrl+6 | Arm or cancel a one-shot disconnect on the next accepted shared collection write. Its receipt is dropped. |
+
+Ctrl+1 through Ctrl+4 do the same. For a repeatable test, close the viewer,
+leave `serve` running and launch this viewer instead.
+
+```sh
+target/debug/kui connect --stats --latency 100 --jitter 35 --kbps 256 \
+  --disconnect-after 5000 --offline 2000
+```
+
+The timer starts when the first frame is shown or document installed and cuts the connection once.
+The simulator schedules ordered messages in both directions. Latency and
+jitter are in milliseconds each way. Bandwidth is in kilobits per second per
+direction, with zero for unlimited. It models queueing and outages, without
+packet-level loss or retransmission. Quads mode reports the age of the latest
+echoed input when a frame is applied. Document mode reports the time from
+sending a semantic action to applying the server response. Neither measures
+local input-to-screen latency.
+
+Both network modes disconnect after 30 seconds without progress while waiting
+for setup or a frame acknowledgment. At 1 kbps even a 32 KB first frame
+takes about 256 seconds. If the viewer keeps reconnecting, press F3 to
+switch profiles or raise `--kbps`. Document snapshots and deltas have a
+4 MiB uncompressed record limit and a 4 MiB limit on the reconstructed
+root measured as compact JSON.
+
+When started separately, closing the viewer leaves the session running. Stop `serve` with Ctrl+C to
+end it. Restarting the server loses unsaved state. Quads mode supports
+one window and no sprite batches. The headless clipboard serves app
+requests only. Quads does not forward the system clipboard or implement
+the editor shortcuts for Copy, Cut and Paste. Key events omit Caps Lock
+and Num Lock state and the viewer uses the platform default for Option. Select All, Undo and Redo
+work in stock editors. Use document mode for native text interaction.
+For another port,
+pass `--listen 127.0.0.1:7879` to `serve` and `127.0.0.1:7879` to `connect`.
+Run `kui connect --help` for the remaining options.
 
 ## App subcommands
 

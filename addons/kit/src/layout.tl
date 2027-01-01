@@ -126,6 +126,9 @@ function M.split(c: Ctx, p: P): kui.Node
     cursor = column_axis and "nsResize" or "ewResize",
     on_drag = act(c, "split.drag", { column = column_axis, min = (p.min or 80) as number }),
   }
+  if p.disabled == true then
+    handle.hover_bg, handle.cursor, handle.on_drag = nil, nil, nil
+  end
   local first: kui.Props = { key = "first", clip = true, children("first") }
   local second: kui.Props = { key = "second", clip = true, children("second") }
   if column_axis then

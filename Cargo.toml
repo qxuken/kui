@@ -4,6 +4,7 @@ exclude = ["third_party/winit", "third_party/accesskit"]
 members = [
     "xtask",
     "crates/kui-value",
+    "crates/kui-document",
     "crates/kui-channel",
     "crates/kui-core",
     "crates/kui-derive",
@@ -24,6 +25,7 @@ members = [
     "crates/kui-addon-schema",
     # The `kui` runner (ADR 0064).
     "crates/kui-cli",
+    "experiments/watch-fleet",
     "crates/kui-runner",
     # Kit's embedded extension and generated typed wrappers.
     "addons/kit",
@@ -62,6 +64,7 @@ categories = ["gui"]
 # they publish (cargo xtask publish-crates), and crates.io refuses a
 # dependency from any other registry.
 kui-value = { path = "crates/kui-value", version = "0.1.0-alpha.95" }
+kui-document = { path = "crates/kui-document", version = "0.1.0-alpha.95" }
 kui-channel = { path = "crates/kui-channel", version = "0.1.0-alpha.95" }
 kui-core = { path = "crates/kui-core", version = "0.1.0-alpha.95" }
 kui-derive = { path = "crates/kui-derive", version = "0.1.0-alpha.95" }

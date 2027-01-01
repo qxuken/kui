@@ -1,0 +1,9 @@
+{"mode": "baseline", "app": "shop", "blocked_ms": 1387, "checkout_ms": 809, "live_receipts": 1, "mailbox_ms": 666, "stale_receipts": 0, "unpublished_receipts": 1}
+{"mode": "baseline", "app": "chat", "blocked_ms": 1385, "checkout_ms": null, "live_receipts": 2, "mailbox_ms": 663, "stale_receipts": 0, "unpublished_receipts": 1}
+{"mode": "baseline", "cold_ms": 1409.137291, "offline_ms": null, "resume_ms": 1407.431208, "role": "writer", "update_ms": 1099.25425, "app": "folio"}
+{"mode": "baseline", "app": "folio", "blocked_ms": 1361.827917, "cold_ms": 1414.566792, "draft": true, "stale_receipts": 0, "unpublished_receipts": 1, "recovered": true}
+{"mode": "prefetch-and-confirm", "app": "mailbox", "cut_held": true, "fallback_ms": 661, "old_point_after_ms": 676}
+{"mode": "prefetch-and-confirm", "app": "chat", "blocked_ms": 718, "checkout_ms": null, "live_receipts": 2, "mailbox_ms": 0, "stale_receipts": 0, "unpublished_receipts": 1, "waiting_for_push_ms": 0}
+{"mode": "prefetch-and-confirm", "cold_ms": 1407.929375, "offline_ms": null, "resume_ms": 742.682208, "role": "writer", "update_ms": 1101.927292, "app": "folio"}
+{"mode": "prefetch-and-confirm", "app": "folio", "blocked_ms": 704.8506249999999, "cold_ms": 1410.832792, "draft": true, "stale_receipts": 0, "unpublished_receipts": 1, "recovered": true}
+{"mode": "prefetch-and-confirm", "app": "shop", "checkout_ms": 1457, "killed_before_publish": true, "lost_ack": true, "orders": 3, "stale_receipts": 0}

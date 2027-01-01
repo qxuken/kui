@@ -1,0 +1,12 @@
+{"runtime": "lua", "codec": "msgpack", "size": 32, "up": 246, "down": 258, "p50_us": 33.896, "p95_us": 159.167, "count": 500}
+{"runtime": "lua", "codec": "retained", "size": 32, "up": 176, "down": 139, "p50_us": 34.8125, "p95_us": 90.041, "count": 500}
+{"runtime": "lua", "codec": "msgpack", "size": 2048, "up": 4280, "down": 4292, "p50_us": 49.854, "p95_us": 100.875, "count": 500}
+{"runtime": "lua", "codec": "retained", "size": 2048, "up": 180, "down": 143, "p50_us": 49.7915, "p95_us": 128.667, "count": 500}
+{"runtime": "lua", "codec": "msgpack", "size": 60000, "up": 120181, "down": 120193, "p50_us": 841.521, "p95_us": 2264.875, "count": 200}
+{"runtime": "lua", "codec": "retained", "size": 60000, "up": 177, "down": 139, "p50_us": 292.60400000000004, "p95_us": 718.0, "count": 200}
+{"runtime": "wasm", "codec": "msgpack", "size": 32, "up": 246, "down": 258, "p50_us": 40.166, "p95_us": 66.834, "count": 500}
+{"runtime": "wasm", "codec": "retained", "size": 32, "up": 176, "down": 139, "p50_us": 39.4585, "p95_us": 75.083, "count": 500}
+{"runtime": "wasm", "codec": "msgpack", "size": 2048, "up": 4280, "down": 4292, "p50_us": 49.6045, "p95_us": 120.292, "count": 500}
+{"runtime": "wasm", "codec": "retained", "size": 2048, "up": 180, "down": 143, "p50_us": 37.4375, "p95_us": 103.166, "count": 500}
+{"runtime": "wasm", "codec": "msgpack", "size": 60000, "up": 120181, "down": 120193, "p50_us": 996.167, "p95_us": 1392.417, "count": 200}
+{"runtime": "wasm", "codec": "retained", "size": 60000, "up": 177, "down": 139, "p50_us": 511.021, "p95_us": 1231.25, "count": 200}

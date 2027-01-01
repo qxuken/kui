@@ -1,0 +1,4 @@
+{"fault": "restore-pair", "cold_ms": 749.4, "input_ack_ms": 1114.6, "resume_ms": 683.9, "reader_resume_ms": 689.3, "offline_ms": 689.2, "race_bytes": 245, "requests": 2, "responses": 2}
+{"fault": "unseen", "cold_ms": 756.1, "input_ack_ms": 1117.0, "resume_ms": 686.3, "reader_resume_ms": 686.7, "offline_ms": 2840.7, "race_bytes": 858, "requests": 4, "responses": 4}
+{"fault": "expired", "cold_ms": 750.8, "input_ack_ms": 1117.5, "resume_ms": 684.9, "reader_resume_ms": 688.3, "offline_ms": 2056.6, "race_bytes": 620, "requests": 3, "responses": 2}
+{"fault": "rollback", "cold_ms": 753.5, "input_ack_ms": 1108.1, "resume_ms": 688.8, "reader_resume_ms": 687.2, "offline_ms": 2050.2, "race_bytes": 346, "requests": 3, "responses": 2}

@@ -1,0 +1,7 @@
+# Moment scrubber · precommit
+
+I want to inspect the context around one occurrence without losing my place as the feed moves. Follow the latest visible instant by default. Step backward or forward by distinct timestamp, hold the current occurrence, or resume following. Choose just that moment or include one or two observed moments on either side. Send those same rows onward. Entries tied in time travel together. Within ties, use the first visible ID as the anchor when choosing a moment.
+
+I assume only scoped identity, ordered UTC milliseconds and a bounded replacement. A hold tracks the chosen occurrence across corrections and reordering. If it leaves the cut, show the loss and publish nothing until it returns or I resume. Context is recomputed from each replacement. Nearby observations can be far apart in time and missing observations are unknowable. Report present zero bytes separately from absent measurements. No history, elapsed-time playback, inferred causal relationships or recording.
+
+This fails if stepping splits a tie, a hold silently jumps on eviction, selected context diverges from what the panel describes, or the controls fail to change output on a multi-moment sample. A feed with only one distinct instant offers no useful scrubbing. Test empty, tied, shifted and corrected inputs, zero and absent bytes, and render the neutral fixture. The output cannot convey the cursor or context rule, only the selected occurrences.

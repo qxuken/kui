@@ -20,6 +20,8 @@ pub use headless::{HeadlessInput, HeadlessRunner};
 mod dx11;
 mod icon;
 mod keys;
+#[doc(hidden)]
+pub use keys::WindowKeys;
 /// A `Blur` backdrop asked of a Linux compositor.
 #[cfg(not(any(target_os = "macos", target_os = "windows")))]
 mod linux_blur;

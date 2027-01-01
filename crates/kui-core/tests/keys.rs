@@ -356,6 +356,20 @@ fn focus_moving_releases_what_the_old_sink_held() {
 }
 
 #[test]
+fn interrupted_keys_are_released_only_once() {
+    let mut core = Core::new();
+    frame(&mut core, true);
+    drive(&mut core, &[press(KeyCode::Char('w'))]);
+    core.cancel_input();
+    core.cancel_input();
+    assert_eq!(
+        keys(&core.take_pending_events()),
+        [("up".into(), "w".into())]
+    );
+    assert!(keys(&drive(&mut core, &[release(KeyCode::Char('w'))])).is_empty());
+}
+
+#[test]
 fn losing_the_keyboard_releases_held_keys() {
     let mut core = Core::new();
     let (left, _) = frame(&mut core, true);

@@ -308,6 +308,7 @@ needs it; the corpus already proves the four bindings lower alike.
 | [`widgets/table.tsx`](node/widgets/table.tsx) | `<box dir="table">`: rows whose cells line up, each column as wide as its widest cell and the `grow` one taking the rest; clickable rows, a right-aligned number, headers that sort | ✓ |
 | [`tools/types.tsx`](node/tools/types.tsx) | The shipped `.d.ts` exercised: a typed drive over every app-facing type, run as code under `--headless` | ✓ |
 | [`tools/bench.mjs`](node/tools/bench.mjs) | The JSX/Node side of `lua/tools/bench.rs` | |
+| [`tools/document-bench.mjs`](node/tools/document-bench.mjs) | Compares local layout paths and checks a round trip to the loopback Preferences document server | [Release commands and results](../docs/remote-node-experiment.md) |
 | [`tools/canvas-cost.mjs`](node/tools/canvas-cost.mjs) | Compares a chart built with JSX, a new drawing per frame and a cached drawing | `node tools/canvas-cost.mjs` checks identical pixels before timing |
 | [`tools/smoke.mjs`](node/tools/smoke.mjs) | `npm run smoke`: every example in package.json's `kui.headless` roster, driven `--headless` in turn — the one list the shell round reads too | |
 

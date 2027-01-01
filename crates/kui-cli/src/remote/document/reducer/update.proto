@@ -1,0 +1,26 @@
+// KPB1. This documents the prost derives in codec.rs. No protoc build step.
+syntax = "proto3";
+package kui.prototype.v1;
+
+message Effects {
+  double wake = 1;
+  bytes save = 2;
+  bytes session = 3;
+  bytes send = 4;
+  uint32 version = 5;
+}
+
+message Set {
+  repeated uint32 path = 1;
+  string property = 2;
+  string value = 3;
+}
+
+message Update {
+  uint64 seq = 1;
+  uint64 base = 2;
+  repeated Set changes = 3;
+  Effects effects = 4;
+  // When set, this carries the general KMB1 document body instead of changes.
+  bytes general = 5;
+}

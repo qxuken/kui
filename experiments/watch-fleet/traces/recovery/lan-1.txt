@@ -1,0 +1,40 @@
+witness ready witness 1
+issuer ready 10562109 0 1 0
+alice ready 156087696 50400 1 0
+alice enrolled
+alice switch 6236 1 1 249 249
+bob ready 10650377 -39600 1 0
+bob enrolled
+bob switch 5298 1 2 461 0
+issuer applied registrar 2
+alice observed 4 2 1 0
+issuer issued 0 1 4
+alice switch 17317 1 4 689 689
+issuer applied recover 3
+alice gap 17373
+alice observed 5 3 2 1
+alice switch 20659 2 5 821 821
+bob ready 10664821 -39600 1 0
+bob observed 5 3 2 1
+bob switch 290 2 6 841 0
+witness checkpoint 6
+issuer ready 10591097 0 1 0
+issuer applied revoke 2
+bob ready 10677867 -39600 1 0
+bob observed 7 4 2 1
+bob switch 347 2 1 153 0
+registry rollback refused before ready
+witness ready witness 6
+witness rollback refused before ready
+issuer ready 10602275 0 1 0
+bob ready 10684282 -39600 1 0
+bob checkpoint rollback
+bob denied 113
+witness ready witness 7
+issuer ready 10604499 0 1 0
+alice ready 156130089 50400 1 0
+alice observed 7 4 2 1
+alice denied 257
+bob ready 10686819 -39600 1 0
+bob switch 299 2 1 25 0
+PASS {'link': 1, 'alice_first_ms': 6236, 'registrar_ms': 3282, 'clear_ms': 56, 'recover_ms': 3078, 'alice_gap_ms': 3286, 'max_interval_ms': [128, 117], 'offline_ms': 9054, 'bob_resume_ms': 290}

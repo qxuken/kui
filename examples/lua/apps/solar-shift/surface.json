@@ -1,0 +1,8 @@
+{
+  "format": 1,
+  "id": "Solar-Shift",
+  "runtime": "lua-source",
+  "abi": { "major": 1, "minor": 0 },
+  "required": ["input.pointer"],
+  "optional": ["storage.private"]
+}

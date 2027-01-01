@@ -23,6 +23,7 @@
 
 # How-to guides
 
+- [Follow a changing value over a local connection (preview)](watch.md)
 - [Run a KUI app on iOS and Android](mobile.md)
 - [Package a macOS app from Linux](pack-macos.md)
 

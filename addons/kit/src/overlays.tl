@@ -177,7 +177,7 @@ local TONE_BAR: {string:string} = { ok = "ok", warn = "warn", danger = "danger",
 local record Shown
   message: string
   duration: number
-  hovered: boolean
+  paused: boolean
 end
 
 -- How long a toast stays when the host says nothing, in ms.
@@ -201,16 +201,16 @@ function M.toast(c: Ctx, p: P): kui.Node
   local message = str(p.message) or ""
   local role = (tone == "ok" or tone == "warn" or tone == "danger") and tone
     or (tone == "accent" and "accent_text" or (tone == "info" and "focus" or "muted"))
-  -- Hover cancels expiry. Leaving starts a fresh duration, as does
+  -- Hover and unavailable callbacks pause expiry. Resuming starts a fresh duration, as does
   -- changing the message. An ordinary redraw keeps the same deadline.
   local env = c.env
   local st = ctx.state(c, function(): Shown return {} end)
   local group = "kit.toast." .. tostring(c.inst)
-  local hovered = env.is_group_hovered(group)
+  local paused = p.disabled == true or env.is_group_hovered(group)
   local ms = (p.duration or TOAST_MS) as number
-  if st.message ~= message or st.duration ~= ms or st.hovered ~= hovered then
-    st.message, st.duration, st.hovered = message, ms, hovered
-    if ms > 0 and not hovered then
+  if st.message ~= message or st.duration ~= ms or st.paused ~= paused then
+    st.message, st.duration, st.paused = message, ms, paused
+    if ms > 0 and not paused then
       env.after("expire", ms, act(c, "toast.expire"))
     else
       env.cancel_timer("expire")
@@ -250,12 +250,16 @@ function M.toast(c: Ctx, p: P): kui.Node
     row { width = "grow", live = "polite", ctx.text(c, message, { wrap = "word" }) },
     -- One action on what just happened (Undo), quiet beside the message.
     str(p.action) and row {
+      disabled = p.disabled == true,
+      opacity = p.disabled == true and "$disabledOpacity" or nil,
       key = "action", hover_group = group, role = "button", label = str(p.action_name) or str(p.action), height = "$kitCtl", min_width = "fit",
       pad = { x = 8 }, cross_align = "center", radius = "$kitRadius", hover_bg = ref(c, "raised_hover"),
       pressed_bg = ref(c, "raised_press"), cursor = "pointer", on_click = act(c, "toast.action"),
       ctx.caption(c, str(p.action), { color = ref(c, "fg") }),
     } or nil,
     row {
+      disabled = p.disabled == true,
+      opacity = p.disabled == true and "$disabledOpacity" or nil,
       key = "dismiss", hover_group = group, role = "button", label = "Dismiss", width = 20, height = 20, main_align = "center",
       cross_align = "center", radius = "$kitRadius", hover_bg = ref(c, "hover"), cursor = "pointer",
       on_click = act(c, "toast.dismiss"),

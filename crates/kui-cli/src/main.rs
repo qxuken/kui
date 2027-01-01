@@ -33,8 +33,10 @@ mod perf;
 mod perf_query;
 mod project;
 mod release;
+mod remote;
 mod rename;
 mod shell_env;
+mod simulator;
 mod snapshot;
 mod teal;
 mod testing;
@@ -78,6 +80,9 @@ kui — run a Lua or Teal app with Kit and a standard library
 
 usage:
   kui run [path] [options]   run the app at path (a .lua or .tl file, or a folder; default .)
+  kui serve [path]           serve one local app window (kui serve --help)
+  kui surface <pack.kui>     open a trusted local surface without a server
+  kui connect [addr]         open the native viewer (kui connect --help)
   kui play [topic] [options] open the gallery or a topic (playground, minColumn, kit.table)
   kui test [path]            test apps; --ui opens the inspector, --debug pauses a visible run
   kui check [path]           type-check the app's .tl files
@@ -124,6 +129,8 @@ An app defines view(env) and, to hear its events and kui.dispatch, update(msg).
 
 struct Args {
     cmd: String,
+    serve: Option<std::net::SocketAddr>,
+    mode: remote::Mode,
     path: PathBuf,
     watch: bool,
     headless: bool,
@@ -153,6 +160,8 @@ fn parse(argv: Vec<String>) -> Result<Args, String> {
     let mut it = argv.into_iter().peekable();
     let mut a = Args {
         cmd: "run".into(),
+        serve: None,
+        mode: remote::Mode::Quads,
         path: PathBuf::from("."),
         watch: false,
         headless: false,
@@ -173,6 +182,11 @@ fn parse(argv: Vec<String>) -> Result<Args, String> {
         tooling: project::Tooling::default(),
     };
     match it.peek().map(String::as_str) {
+        Some("serve") => {
+            a.cmd = it.next().unwrap();
+            a.serve = Some(remote::DEFAULT_ADDR);
+            a.headless = true;
+        }
         Some("run" | "play" | "check" | "new" | "types" | "perf" | "desktop") => {
             a.cmd = it.next().unwrap()
         }
@@ -197,6 +211,14 @@ fn parse(argv: Vec<String>) -> Result<Args, String> {
                 let value = it.next().ok_or_else(|| format!("{arg} needs a value"))?;
                 perf_query::validate_focus(&arg, &value)?;
                 a.rest.extend([arg, value]);
+            }
+            "--mode" if a.serve.is_some() => {
+                a.mode = it.next().ok_or("--mode needs quads or document")?.parse()?
+            }
+            "--listen" if a.serve.is_some() => {
+                a.serve = Some(remote::address(
+                    &it.next().ok_or("--listen needs IP:PORT")?,
+                )?);
             }
             "--watch" => a.watch = true,
             "--devtools" => a.devtools = true,
@@ -341,6 +363,9 @@ fn parse(argv: Vec<String>) -> Result<Args, String> {
     {
         return Err("--size needs positive dimensions".into());
     }
+    if a.serve.is_some() && (a.shot.is_some() || a.export.is_some() || a.watch || a.devtools) {
+        return Err("serve is incompatible with --shot, --export, --watch and --devtools".into());
+    }
     if let Some(p) = path {
         if a.cmd == "play" {
             let topic = p.to_string_lossy();
@@ -375,6 +400,32 @@ fn main() -> ExitCode {
         return exit(packed.and_then(run_packed));
     }
     let mut argv: Vec<String> = std::env::args().skip(1).collect();
+    if argv.first().is_some_and(|cmd| cmd == "surface") {
+        const HELP: &str =
+            "Usage: kui surface <pack.kui>\nOpen a trusted local surface without a server.";
+        return match &argv[1..] {
+            [arg] if matches!(arg.as_str(), "-h" | "--help") => {
+                println!("{HELP}");
+                ExitCode::SUCCESS
+            }
+            [path] => exit(remote::document::worker::standalone(std::path::Path::new(
+                path,
+            ))),
+            _ => exit(Err(HELP.into())),
+        };
+    }
+    if argv == ["__surface-worker"] {
+        return exit(
+            remote::document::worker::child()
+                .map(|_| 0)
+                .map_err(|e| e.to_string()),
+        );
+    }
+    if let [cmd, path] = argv.as_slice()
+        && cmd == "__surface-bench"
+    {
+        return exit(remote::document::worker::bench(std::path::Path::new(path)));
+    }
     if let [cmd, dir] = argv.as_slice()
         && cmd == "__stage-desktop"
     {
@@ -392,6 +443,16 @@ fn main() -> ExitCode {
     }
 
     match argv.first().map(String::as_str) {
+        Some("serve")
+            if argv[1..]
+                .iter()
+                .take_while(|arg| arg.as_str() != "--")
+                .any(|arg| matches!(arg.as_str(), "-h" | "--help")) =>
+        {
+            print!("{}", remote::HELP);
+            return ExitCode::SUCCESS;
+        }
+        Some("connect") => return exit(remote::connect(&argv[1..])),
         Some("test") => return exit(testing::command(&argv[1..])),
         Some("__test-file") => return exit(testing::child(&argv[1..])),
         Some("pack") => return exit(pack_cmd(&argv[1..])),
@@ -615,6 +676,11 @@ fn run(args: &Args, packed: Option<&packed::Packed>) -> Result<i32, String> {
             .recording(args.record)
             .fixed_time(args.capture_time)
     });
+    let publisher = if args.mode == remote::Mode::Document {
+        Some(remote::document::Publisher::install(ext.lua()).map_err(|e| e.to_string())?)
+    } else {
+        None
+    };
     let (runner, extensions) = host::Runner::new(
         (ext, kit),
         shared.clone(),
@@ -643,7 +709,7 @@ fn run(args: &Args, packed: Option<&packed::Packed>) -> Result<i32, String> {
     // The devtools are on in every runner app, hidden until F12 (or the
     // macOS View menu) brings them up at the Log tab (ADR 0068, decision
     // 21); `--devtools` or the manifest's `devtools` opens with them shown.
-    if args.devtools || project.devtools {
+    if args.serve.is_none() && (args.devtools || project.devtools) {
         launcher = launcher.devtools(true);
     } else if project.devtools_reachable && !args.headless {
         launcher = launcher.setup_core(|core| {
@@ -653,7 +719,7 @@ fn run(args: &Args, packed: Option<&packed::Packed>) -> Result<i32, String> {
     }
     // F12 unless the manifest leaves it to the app (`devtools_key = false`,
     // the core's own Ctrl+Shift+I then) or names another chord.
-    if project.devtools_reachable {
+    if args.serve.is_none() && project.devtools_reachable {
         let key = match &project.devtools_key {
             project::DevtoolsKey::F12 => kui_core::Accel::parse("f12"),
             project::DevtoolsKey::Core => None,
@@ -676,7 +742,15 @@ fn run(args: &Args, packed: Option<&packed::Packed>) -> Result<i32, String> {
     if args.headless {
         let headless = launcher.open_headless(runner, w as f32, h as f32, args.scale);
         modules::input::set(&shared, headless.input());
-        headless.run();
+        if let Some(addr) = args.serve {
+            if let Some(publisher) = publisher {
+                publisher.serve(headless, addr)?;
+            } else {
+                remote::serve(headless, addr)?;
+            }
+        } else {
+            headless.run();
+        }
     } else {
         launcher.size(w, h).run(runner).map_err(|e| e.to_string())?;
     }

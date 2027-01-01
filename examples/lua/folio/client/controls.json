@@ -1,0 +1,23 @@
+{
+  "kind":"column","gap":13,"pad":18,"bg":"#f9f9f3","children":[
+    {"kind":"row","children":[
+      {"kind":"label","text":"FOLIO    /    01","size":12,"bold":true,"color":"#106955"},
+      {"kind":"space"},{"kind":"label","bind":"status","bold":true,"color":"#106955"}
+    ]},
+    {"kind":"label","text":"Field notes","bold":true,"size":26},
+    {"kind":"column","show":"conflict","bg":"#f5dfbf","pad":10,"gap":8,"children":[
+      {"kind":"label","bind":"conflict","bold":true,"color":"#733a21"},
+      {"kind":"scroll","height":54,"children":[{"kind":"label","bind":"shared","size":14}]},
+      {"kind":"row","gap":8,"children":[
+        {"kind":"button","action":"keep","text":"Keep mine"},
+        {"kind":"button","action":"use","text":"Use shared"},
+        {"kind":"button","action":"both","text":"Keep both"}
+      ]}
+    ]},
+    {"kind":"edit","bind":"value","text":"Field notes","placeholder":"Write something here…"},
+    {"kind":"row","children":[
+      {"kind":"label","bind":"$save","color":"#59706e"},{"kind":"space"},
+      {"kind":"label","bind":"detail","color":"#59706e"}
+    ]}
+  ]
+}

@@ -319,7 +319,7 @@ local function browse_button(c: Ctx, p: P, value: string): kui.Node
     st.browse = false
     local dir = value:match("^/") and value or nil
     pcall(c.env.request_files, {
-      mode = mode,
+      mode = mode as kui.FileDialogMode,
       title = str(p.label),
       directory = mode ~= "save" and dir or nil,
       file_name = mode == "save" and (value:match("[^/]+$")) or nil,
@@ -498,10 +498,11 @@ function M.text_area(c: Ctx, p: P): kui.Node
 end
 
 function M.search(c: Ctx, p: P): kui.Node
-  focus_request(c, p)
-  local focused = c.env.is_focused("edit")
+  if p.disabled ~= true then focus_request(c, p) end
+  local focused = p.disabled ~= true and c.env.is_focused("edit")
   local value = str(p.value) or ""
   local box: kui.Props = {
+    opacity = p.disabled == true and "$disabledOpacity" or nil,
     height = "$kitCtl",
     width = "grow",
     gap = 6,
@@ -509,7 +510,7 @@ function M.search(c: Ctx, p: P): kui.Node
     cross_align = "center",
     icons.node(c, "search", 13, "muted"),
     edit {
-      key = "edit",
+      key = "edit", disabled = p.disabled == true,
       value = value,
       placeholder = str(p.placeholder) or "Search",
       label = str(p.label) or str(p.placeholder) or "Search",
@@ -526,6 +527,7 @@ function M.search(c: Ctx, p: P): kui.Node
   if str(p.count) then box[#box + 1] = ctx.data(c, p.count as string, { size = "$kitSizeLabel", color = ref(c, "muted") }) end
   if value ~= "" then
     box[#box + 1] = row {
+      disabled = p.disabled == true,
       role = "button", label = "Clear", width = 18, height = 18, main_align = "center",
       cross_align = "center", radius = "$kitRadius", hover_bg = ref(c, "hover"), cursor = "pointer",
       on_click = act(c, "search.clear"),
@@ -572,6 +574,7 @@ end
 function M.select(c: Ctx, p: P): kui.Node
   local options = (p.options or {}) as {P}
   local st = ctx.state(c, function(): Open return { open = false } end)
+  if p.disabled == true then st.open = false; st.hand = nil end
   if st.hand then
     if st.hand == "prev" then c.env.focus_prev() else c.env.focus_next() end
     st.hand = nil
@@ -580,6 +583,8 @@ function M.select(c: Ctx, p: P): kui.Node
   local before, after = neighbours(options, p.value)
   local field = pressable(c, "default", {
     label = (str(p.label) or "choice") .. ": " .. (current or "none"),
+    disabled = p.disabled == true,
+    opacity = p.disabled == true and "$disabledOpacity" or nil,
     expanded = st.open and "expanded" or "collapsed",
     pad = { x = 8 },
     gap = 6,
@@ -915,8 +920,8 @@ function M.radio_group(c: Ctx, p: P): kui.Node
       role = "radio",
       label = o.label as string,
       checked = here,
-      disabled = o.disabled == true,
-      opacity = o.disabled == true and "$disabledOpacity" or nil,
+      disabled = p.disabled == true or o.disabled == true,
+      opacity = (p.disabled == true or o.disabled == true) and "$disabledOpacity" or nil,
       height = "$kitRow",
       gap = 8,
       cross_align = "center",
@@ -958,7 +963,8 @@ function M.segmented(c: Ctx, p: P): kui.Node
       role = "radio",
       label = o.label as string,
       checked = here,
-      disabled = o.disabled == true,
+      disabled = p.disabled == true or o.disabled == true,
+      opacity = (p.disabled == true or o.disabled == true) and "$disabledOpacity" or nil,
       height = "grow",
       min_width = "fit",
       pad = { x = 10 },
@@ -1012,6 +1018,8 @@ function M.slider(c: Ctx, p: P): kui.Node
     key = "track",
     hover_group = group,
     role = "slider",
+    disabled = p.disabled == true,
+    opacity = p.disabled == true and "$disabledOpacity" or nil,
     label = str(p.label),
     value_now = v,
     value_text = str(p.value_label),

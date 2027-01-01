@@ -94,6 +94,30 @@ fn ready() -> (Core, App) {
 }
 
 #[test]
+fn cancelled_press_cannot_pick_a_menu_item_on_release() {
+    let (mut core, mut app) = ready();
+    app.hear(press(&mut core, FIELD));
+    app.frame(&mut core);
+    assert!(app.open);
+    core.cancel_input();
+    app.hear(hover(&mut core, TWO));
+    app.frame(&mut core);
+    app.hear(release(&mut core));
+    assert_eq!(app.picked, None);
+}
+
+#[test]
+fn a_cancelled_press_needs_no_release_before_the_next_click() {
+    let (mut core, mut app) = ready();
+    app.hear(press(&mut core, FIELD));
+    app.frame(&mut core);
+    core.cancel_input();
+    app.frame(&mut core);
+    app.hear(click(&mut core, ONE));
+    assert_eq!(app.picked.as_deref(), Some("One"));
+}
+
+#[test]
 fn press_drag_and_release_picks_the_option() {
     let (mut core, mut app) = ready();
     let out = press(&mut core, FIELD);

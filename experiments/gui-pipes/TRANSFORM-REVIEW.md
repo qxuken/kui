@@ -1,0 +1,28 @@
+# Transform and notification review
+
+Twenty reviewers used distinct roles. Each got a return pass. Most rechecks used inspection. The integrating author also ran the [native, live, failure and benchmark checks](TRANSFORMS.md). The following decisions distinguish repairs from limits of this prototype.
+
+| Hat | Challenge | Result of fix and re-review |
+|---|---|---|
+| M01 · macOS event engineer | A replaced directory could leave the helper watching the wrong vnode. | Compare directory identity after kqueue registration and before the initial read. Restart on mismatch. Reviewed by inspection. |
+| M02 · Herbarium curator | Counts could imply complete scan history. | Show sized attempts over attempts in view. The [300-sample oracle](group_test.lua) includes withdrawals and older attempts returning. |
+| M03 · Distributed identity researcher | An outage changed row keys depending on whether a reader saw the gap. A stream called offline could mask expiry. | Retain scope through an outage, rotate the publication session and compare input presence separately. Native tests cover recovery, a genuine epoch change and the name collision. |
+| M04 · Reliability engineer | A live relay heartbeat could keep expired data fresh. | Both modes cap forwarded timestamps at the source timestamp. Pins and saved copies have independent lifetimes. Live death tests check propagation. |
+| M05 · Performance scientist | Five seconds was too short for CPU accounting. | Repeated with 60 seconds for the main idle comparison. The four-hop event chain includes ten processes with combined rounding uncertainty up to about 0.17 percentage points. |
+| M06 · API designer | A held specimen moves in time on rescan. | Deliberate identity choice. A held accession follows the latest visible attempt. An immutable moment requires pinning a copy. Tested same-key movement and eviction. |
+| M07 · Process supervisor | A hanging watcher could miss restored input indefinitely. | Watcher liveness independent of publication, five-second watchdog, reap before restart. [Live fault injection](event_test.py) suspended a helper, checked a single replacement and saw new data. |
+| M08 · Data analyst | The planner denominator shrinks and all eligible rows share a category. | Native check pins 99,079,210 B across the two fully sized groups. Preserve uncertainty, document the loss of diversity. No imputation. |
+| M09 · Experimental skeptic | The first implementation only allowed transformations before selection. | Allow a mapper after a panel. Scrub first, then group and plan. The [native comparison](transform_test.py) asserts A006, 1/3 sized and ≥24,854,556 B. |
+| M10 · Desktop UX designer | Unknown bars hid known subtotals. | Show a lower bound in partial labels while withholding the numeric total. Narrow readers can still clip the name. |
+| M11 · Transport engineer | Shared directory events wake unrelated listeners. | Isolate live stages in separate edge directories. High reader fan-out is unmeasured. Probe taps can still wake their own directory watchers. |
+| M12 · Consent designer | Transform sees all upstream rows, even with chart output stopped. | Launcher prints resolved paths, access scope and immediate predecessors. The source-only route has no chart Stop. The warning lives in the launcher to preserve unchanged consumers. No enforcement for untrusted modules. |
+| M13 · Event protocol engineer | Acknowledging enqueue does not guarantee a completed render. | One outstanding helper signal, a pending flag until the next read, latest replacement semantics. An incidental read can clear the flag before a queued poll runs. Redundant wakeups are possible. No per-frame delivery guarantee. |
+| M14 · QA automation engineer | Injecting already grouped rows would miss mapper errors. | Feed raw twin maples through a live mapper, Hold and inspector. Exact inspector model IDs, counts, sums, disappearance and return checked. No pixel assertion for this test. |
+| M15 · Interoperability maintainer | Appending metadata could reject a legal 512-byte label. | Truncate the name at a UTF-8 boundary after reserving summary space. The reviewer checked Japanese and emoji boundaries. |
+| M16 · Lua runtime maintainer | Inherited fields could validate and then disappear during encoding. | Reject metatables on result array and rows. A native malformed mapper check expects unavailable. |
+| M17 · Offline workspace architect | Concurrent saves could split a replay across readers. | Read one bounded saved snapshot per launch for all readers. Checked by inspection. No concurrent workspace stress test. |
+| M18 · Lineage analyst | Two upstream providers could produce identical paths. | Include issuer, dataset, epoch, stream and input revision in the display path. Still bounded to 384 bytes. This is unauthenticated metadata. |
+| M19 · Product simplicity advocate | A local totals display doesn't require a process. | Transforms remain optional. Use them for shared outputs. Directly transforming an editable chart selection requires an intervening panel with this launcher. |
+| M20 · Release gatekeeper | A clean screenshot process could hide failed notifications. | Require the live helpers to report startup. [Smoke test](launch_test.py) intentionally breaks one and verifies event failure and polling startup. Checked live failure behavior in both modes. |
+
+The outstanding engineering tradeoff is per-reader process and memory cost. Other limits include macOS-specific notification delivery, synthetic accession semantics, non-exhaustive race and accessibility coverage, and the absence of authenticated data flow. No reviewer vote is treated as proof of production readiness.

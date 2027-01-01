@@ -1,0 +1,59 @@
+issuer ready 1158358 0 2 1798732962165
+alice ready 146686803 50400 2 0
+bob ready 1243360 -39600 2 0
+alice watch 1 live 178 5 1 54059 1
+alice watch 2 live 284 5 1 54059 1
+bob watch 1 live 181 13 1 826046 1
+bob watch 2 denied 287 0 2 0 0
+next ready 146687316 50400 2 0
+next watch 1 denied 11 0 2 0 0
+next watch 2 denied 11 0 2 0 0
+issuer applied drop 21
+alice watch 1 lost 568 0 2 54059 2
+alice watch 1 live 1558 61 3 54075 3
+bob watch 1 lost 351 0 2 826046 1
+bob watch 1 live 1309 57 3 826058 2
+alice watch 2 live 1666 61 3 54075 3
+issuer applied renew 120 1798733029209 129
+alice watch 1 denied 3408 0 4 54075 11
+alice watch 2 denied 3408 0 4 54075 11
+next ready 146690260 50400 2 0
+next watch 1 live 176 141 1 117010 1
+next watch 2 live 283 145 1 117010 1
+bob watch 1 live 1718 65 3 826058 3
+bob watch 1 live 2129 85 3 826058 5
+bob watch 1 live 2542 101 3 826058 7
+bob watch 1 live 2960 117 3 826058 9
+bob watch 1 live 3374 133 3 826058 11
+next watch 1 lost 297 0 2 117010 1
+bob watch 1 lost 3537 0 4 826058 12
+issuer ready 1166545 0 2 1798733029209
+next watch 1 live 6110 85 7 117073 2
+bob watch 1 live 9430 89 9 826138 13
+alice ready 146696461 50400 2 0
+alice watch 1 denied 11 0 2 0 0
+alice watch 2 denied 11 0 2 0 0
+next ready 146696538 50400 2 0
+next watch 1 live 176 97 1 110797 1
+next watch 2 live 285 101 1 110797 1
+issuer applied revoke 1798733029209 185
+next watch 1 denied 402 0 2 110797 2
+next watch 2 denied 402 0 2 110797 1
+bob watch 1 live 9846 97 9 826138 14
+bob watch 1 live 10265 113 9 826138 16
+bob watch 1 live 10682 129 9 826138 18
+bob watch 1 live 11112 149 9 826138 20
+bob watch 1 live 11539 165 9 826138 22
+bob watch 1 live 11966 181 9 826138 24
+bob watch 1 live 12374 201 9 826138 26
+bob watch 1 lost 12442 0 10 826138 26
+issuer ready 1174204 0 2 1798733029209
+bob watch 1 live 18283 105 15 826226 27
+alice ready 146705314 50400 2 0
+alice watch 1 denied 11 0 2 0 0
+alice watch 2 denied 11 0 2 0 0
+next ready 146705369 50400 2 0
+next watch 1 denied 11 0 2 0 0
+next watch 2 denied 11 0 2 0 0
+issuer applied revoke 113
+PASS LAN profile 2 first_ms 178 181 drop_to_live_ms 1012 980 revoke_to_clear_ms 117 durable_ms 1988

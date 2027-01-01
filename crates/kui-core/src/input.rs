@@ -3044,6 +3044,79 @@ impl Interaction {
         &self.hits
     }
 
+    /// Compare the pointer geometry used by this frame and a delayed
+    /// presentation. Local to one process. Does not identify handler data.
+    #[doc(hidden)]
+    pub fn hit_geometry_stamp(&self) -> u64 {
+        use std::hash::{DefaultHasher, Hash, Hasher};
+        let mut h = DefaultHasher::new();
+        let rect = |r: Rect| [r.x, r.y, r.w, r.h].map(f32::to_bits);
+        self.hits.len().hash(&mut h);
+        for hit in &self.hits {
+            (
+                hit.key,
+                hit.origin,
+                hit.press_to,
+                rect(hit.rect),
+                rect(hit.clip),
+            )
+                .hash(&mut h);
+            // The node rectangle is in local space. A transform alone can
+            // put a different target under a stationary pointer.
+            hit.turn
+                .as_deref()
+                .map(|turn| {
+                    let crate::geom::Transform {
+                        angle,
+                        scale,
+                        tx,
+                        ty,
+                        sx,
+                        sy,
+                        shear,
+                    } = turn.transform;
+                    (
+                        [angle, scale, tx, ty, sx, sy, shear].map(f32::to_bits),
+                        rect(turn.inner),
+                    )
+                })
+                .hash(&mut h);
+            std::mem::discriminant(&hit.shape).hash(&mut h);
+            match hit.shape {
+                HitShape::Rect => (),
+                HitShape::Rounded(radii) => radii.map(f32::to_bits).hash(&mut h),
+                HitShape::Segments { first, len, width } => {
+                    (first, len, width.to_bits()).hash(&mut h)
+                }
+                HitShape::Polygon { first, len } => (first, len).hash(&mut h),
+                HitShape::Path {
+                    first,
+                    len,
+                    rule,
+                    stroke,
+                } => (first, len, rule as u8, stroke.to_bits()).hash(&mut h),
+            }
+        }
+        self.shape_points.len().hash(&mut h);
+        for p in &self.shape_points {
+            (p.x.to_bits(), p.y.to_bits()).hash(&mut h);
+        }
+        for bar in &self.scrollbars {
+            (
+                bar.key,
+                bar.axis as u8,
+                bar.above,
+                bar.inert,
+                rect(bar.thumb),
+                rect(bar.track),
+                bar.bar_len.to_bits(),
+                bar.max.to_bits(),
+            )
+                .hash(&mut h);
+        }
+        h.finish()
+    }
+
     pub(crate) fn set_cursor(&mut self, key: Key, shape: Option<CursorShape>) -> bool {
         let mut found = false;
         for hit in &mut self.hits {
@@ -3446,6 +3519,8 @@ impl Interaction {
         }
         self.pressed = None;
         self.pressed_group = None;
+        self.clicked_on_press = false;
+        self.press_via = None;
         n
     }
 

@@ -145,7 +145,7 @@ Hunspell, Fontconfig and FreeType. On Debian and Ubuntu these are
 
 Linux apps using the default accessibility features from crates.io
 should also apply the [AccessKit patch](https://github.com/qxuken/kui/blob/main/third_party/accesskit/README.md#using-kui-from-cratesio)
-in their workspace root to use zbus 6.9 or later.
+in their workspace root to use zbus 6.12 or later.
 
 A window also loads `libxkbcommon`
 (and `libxkbcommon-x11` on X11); `libX11`, `libXcursor`, `libXrandr` and

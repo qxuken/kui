@@ -1,4 +1,8 @@
 -- Solar Shift. Move vertically to catch crystals and avoid mines.
+-- Optional viewer capability. An ordinary runner or a transient play
+-- session never reads or writes a save.
+local save = kui.storage
+local best = save and tonumber(save.read()) or 0
 local pose = kui.args[1] == "--pose"
 local bench = pose or kui.args[1] == "--bench"
 local count = math.floor(math.max(0, math.min(100000, tonumber(kui.args[2]) or 180)))
@@ -94,6 +98,10 @@ local function advance(s, frame)
         if not bench then s.phase="lost" end
       else
         s.score=s.score+1
+        if save and s.score>best then
+          best=s.score
+          save.write(tostring(best))
+        end
         item.taken=true
       end
     end
@@ -267,6 +275,7 @@ function view(env)
   return column {width="grow",height="grow",bg=0x100e24ff,
     row {width="grow",height=56,pad={x=22},cross_align="center",gap=12,
       label("SOLAR",white,21),label("SHIFT",pink,21),column{width="grow"},
+      save and w>560 and label(("BEST %03d   /"):format(best),white) or nil,
       label("CRYSTALS",mint),label(("%03d"):format(s.score),white,20)},
     canvas {key="flight",width="grow",height="grow",layers={sky,drawing(actors)},
       hoverable=true,on_click={kind="toggle"},label="Flight area. Move the pointer to steer, click to play or pause."},

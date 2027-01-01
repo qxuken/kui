@@ -7,6 +7,137 @@
 use super::*;
 use kui_core::LayoutScript;
 
+/// Native key identity and modifier transitions for the quads window.
+#[doc(hidden)]
+#[derive(Default)]
+pub struct WindowKeys {
+    held: Vec<HeldModifier>,
+    script: LayoutScript,
+}
+
+impl WindowKeys {
+    pub fn translate(
+        &mut self,
+        event: &winit::event::KeyEvent,
+        mods: KeyMods,
+    ) -> impl Iterator<Item = KeyPress> + use<> {
+        let (code, text) = layout_key(event, mods, false);
+        let at = physical_code(event.physical_key);
+        let side = side_of(
+            event.physical_key,
+            meaning_of(code, at),
+            location_of(event.location),
+        );
+        let pressed = event.state == winit::event::ElementState::Pressed;
+        if pressed {
+            self.script = script_after(self.script, code, at);
+        }
+        // Only the viewer has access to the active keyboard layout.
+        let mut key = KeyPress::from_layout_in(code, at, mods, layout_script(self.script))
+            .with_location(side);
+        key.repeat = event.repeat;
+        if pressed {
+            key.text = text;
+        }
+        self.transition(key, pressed, cfg!(windows))
+    }
+
+    fn transition(
+        &mut self,
+        mut key: KeyPress,
+        pressed: bool,
+        windows: bool,
+    ) -> impl Iterator<Item = KeyPress> + use<> {
+        let at = key.physical;
+        let side = key.location;
+        let meaning = meaning_of(key.code, at);
+        key.repeat = pressed && is_repeat(key.repeat, &self.held, meaning, at, side);
+        let mut releases = Vec::new();
+        if windows && !pressed {
+            for (twin, location) in twins_let_go(&self.held, meaning, at, side) {
+                let mods = modifier_after(&mut self.held, meaning, twin, location, false, key.mods);
+                releases.push(
+                    KeyPress::new(meaning, mods)
+                        .with_physical(twin)
+                        .with_location(location),
+                );
+            }
+        }
+        key.mods = modifier_after(&mut self.held, meaning, at, side, pressed, key.mods);
+        releases.into_iter().chain(std::iter::once(key))
+    }
+}
+
+// Chords bind to the unmodified layout key (macOS ⌥o → o), while
+// text keeps the platform's composition (ø). The quads window uses
+// winit's default Option behavior. Native panes may opt into Alt.
+fn layout_key(
+    event: &winit::event::KeyEvent,
+    mods: KeyMods,
+    option_alt: bool,
+) -> (KeyCode, Option<String>) {
+    use winit::platform::modifier_supplement::KeyEventExtModifierSupplement;
+    let logical = if mods.alt {
+        &event.key_without_modifiers()
+    } else {
+        &event.logical_key
+    };
+    let typing = typing_mode(mods, cfg!(target_os = "macos") && !option_alt);
+    (
+        logical_code(logical),
+        press_text(logical, event.text.as_deref(), typing),
+    )
+}
+
+fn typing_mode(mods: KeyMods, option_composes: bool) -> Typing {
+    if mods.ctrl || mods.super_key {
+        Typing::Chord
+    } else if !mods.alt {
+        Typing::Plain
+    } else if option_composes {
+        Typing::Option
+    } else {
+        Typing::Chord
+    }
+}
+
+fn logical_code(logical: &WinitKey) -> KeyCode {
+    match logical {
+        WinitKey::Character(s) => KeyCode::Char(s.chars().next().unwrap_or('\u{fffd}')),
+        WinitKey::Named(n) => match n {
+            NamedKey::Space => KeyCode::Space,
+            NamedKey::ArrowLeft => KeyCode::Left,
+            NamedKey::ArrowRight => KeyCode::Right,
+            NamedKey::ArrowUp => KeyCode::Up,
+            NamedKey::ArrowDown => KeyCode::Down,
+            NamedKey::Home => KeyCode::Home,
+            NamedKey::End => KeyCode::End,
+            NamedKey::PageUp => KeyCode::PageUp,
+            NamedKey::PageDown => KeyCode::PageDown,
+            NamedKey::Backspace => KeyCode::Backspace,
+            NamedKey::Delete => KeyCode::Delete,
+            NamedKey::Enter => KeyCode::Enter,
+            NamedKey::Tab => KeyCode::Tab,
+            NamedKey::Escape => KeyCode::Escape,
+            NamedKey::Insert => KeyCode::Insert,
+            NamedKey::F1 => KeyCode::F(1),
+            NamedKey::F2 => KeyCode::F(2),
+            NamedKey::F3 => KeyCode::F(3),
+            NamedKey::F4 => KeyCode::F(4),
+            NamedKey::F5 => KeyCode::F(5),
+            NamedKey::F6 => KeyCode::F(6),
+            NamedKey::F7 => KeyCode::F(7),
+            NamedKey::F8 => KeyCode::F(8),
+            NamedKey::F9 => KeyCode::F(9),
+            NamedKey::F10 => KeyCode::F(10),
+            NamedKey::F11 => KeyCode::F(11),
+            NamedKey::F12 => KeyCode::F(12),
+            other => named_code(other),
+        },
+        _ => KeyCode::Unknown,
+    }
+}
+
 /// The US-QWERTY key at a physical position, in kui's own vocabulary (see
 /// [`kui_core::KeyPress::physical`]). Letters and digits are their US
 /// characters, punctuation the character US-QWERTY prints there, and the
@@ -673,63 +804,8 @@ impl DynShell<'_> {
         // an edit widget holds focus instead. Everything below this block
         // is the editor path, which is press-only.
         let kmods = self.panes[i].kmods();
-        let plain = !kmods.ctrl && !kmods.alt && !kmods.super_key;
-        // With Alt held the logical key is the composed character on some
-        // layouts (macOS ⌥o → "ø"); chords want the layout key, so report
-        // the modifier-stripped one instead.
-        let logical = if kmods.alt {
-            use winit::platform::modifier_supplement::KeyEventExtModifierSupplement;
-            event.key_without_modifiers()
-        } else {
-            event.logical_key.clone()
-        };
-        // Where the key *is*, which no layout moves.
+        let (logical_code, ktext) = layout_key(&event, kmods, option_alt);
         let physical = physical_code(event.physical_key);
-        let logical_code = match &logical {
-            WinitKey::Character(s) => KeyCode::Char(s.chars().next().unwrap_or('\u{fffd}')),
-            WinitKey::Named(n) => match n {
-                NamedKey::Space => KeyCode::Space,
-                NamedKey::ArrowLeft => KeyCode::Left,
-                NamedKey::ArrowRight => KeyCode::Right,
-                NamedKey::ArrowUp => KeyCode::Up,
-                NamedKey::ArrowDown => KeyCode::Down,
-                NamedKey::Home => KeyCode::Home,
-                NamedKey::End => KeyCode::End,
-                NamedKey::PageUp => KeyCode::PageUp,
-                NamedKey::PageDown => KeyCode::PageDown,
-                NamedKey::Backspace => KeyCode::Backspace,
-                NamedKey::Delete => KeyCode::Delete,
-                NamedKey::Enter => KeyCode::Enter,
-                NamedKey::Tab => KeyCode::Tab,
-                NamedKey::Escape => KeyCode::Escape,
-                NamedKey::Insert => KeyCode::Insert,
-                NamedKey::F1 => KeyCode::F(1),
-                NamedKey::F2 => KeyCode::F(2),
-                NamedKey::F3 => KeyCode::F(3),
-                NamedKey::F4 => KeyCode::F(4),
-                NamedKey::F5 => KeyCode::F(5),
-                NamedKey::F6 => KeyCode::F(6),
-                NamedKey::F7 => KeyCode::F(7),
-                NamedKey::F8 => KeyCode::F(8),
-                NamedKey::F9 => KeyCode::F(9),
-                NamedKey::F10 => KeyCode::F(10),
-                NamedKey::F11 => KeyCode::F(11),
-                NamedKey::F12 => KeyCode::F(12),
-                other => named_code(other),
-            },
-            _ => KeyCode::Unknown,
-        };
-        // A Mac's Option types unless the window made it Alt (backlog
-        // F195): an app's own editor on a key sink gets the `–` kui's
-        // editor inserts.
-        let typing = if plain {
-            Typing::Plain
-        } else if cfg!(target_os = "macos") && !kmods.ctrl && !kmods.super_key && !option_alt {
-            Typing::Option
-        } else {
-            Typing::Chord
-        };
-        let ktext = press_text(&logical, event.text.as_deref(), typing);
         // `KeyPress::from_layout` resolves the two into the code a keymap
         // binds against — the layout's key while it speaks ASCII, the
         // US-QWERTY key at that position as Shift prints it when it does
@@ -1096,6 +1172,20 @@ mod tests {
         assert_eq!(named_code(&NamedKey::AltGraph), KeyCode::Alt, "RG96");
     }
 
+    #[test]
+    fn alt_chords_only_type_under_composing_option() {
+        let mut mods = KeyMods {
+            alt: true,
+            shift: true,
+            ..Default::default()
+        };
+        let key = WinitKey::Character("x".into());
+        assert_eq!(press_text(&key, Some("X"), typing_mode(mods, false)), None);
+        assert_eq!(typing_mode(mods, true), Typing::Option);
+        mods.ctrl = true;
+        assert_eq!(typing_mode(mods, true), Typing::Chord);
+    }
+
     /// A press's text is what the platform composed, which a dead key
     /// that did not combine makes differ from the logical key (backlog
     /// RG127) — winit's readings on Windows with German, driven by
@@ -1233,6 +1323,27 @@ mod tests {
     /// is a repeat, and only the last let go is released. A modifier's
     /// repeat is one only while its key is held, and a Shift's release
     /// names the other still held.
+    #[test]
+    fn quads_normalizes_both_windows_shift_edges() {
+        let mut keys = WindowKeys::default();
+        let left = KeyPress::new(KeyCode::Shift, KeyMods::NONE).with_location(KeyLocation::Left);
+        let mut right = left.clone().with_location(KeyLocation::Right);
+        right.repeat = true;
+        for key in [left.clone(), right] {
+            let press = keys.transition(key, true, true).next().unwrap();
+            assert!(!press.repeat && press.mods.shift);
+        }
+        let ups: Vec<_> = keys
+            .transition(left, false, true)
+            .map(|k| (k.location, k.mods.shift))
+            .collect();
+        assert_eq!(
+            ups,
+            [(KeyLocation::Right, true), (KeyLocation::Left, false)]
+        );
+        assert!(keys.held.is_empty());
+    }
+
     #[test]
     fn windows_two_shifts_are_two_presses_and_two_releases() {
         let mut down: Vec<HeldModifier> = Vec::new();

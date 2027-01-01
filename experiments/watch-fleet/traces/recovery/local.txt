@@ -1,0 +1,59 @@
+witness ready witness 1
+issuer ready 156215977 0 2 0
+alice ready 156216178 50400 2 0
+alice enrolled
+alice switch 1217 1 1 37 37
+bob ready 156217406 -39600 2 0
+bob enrolled
+bob switch 1226 1 2 81 0
+issuer applied registrar 2
+alice observed 4 2 1 0
+issuer issued 0 1 3
+alice switch 6955 1 3 237 237
+issuer applied recover 3
+alice gap 7070
+alice observed 5 3 2 1
+alice switch 7832 2 4 265 269
+bob ready 156235751 -39600 2 0
+bob observed 5 3 2 1
+bob switch 705 2 5 701 0
+witness checkpoint 6
+issuer ready 156236807 0 2 0
+issuer applied revoke 2
+bob ready 156237276 -39600 2 0
+bob observed 7 4 2 1
+bob switch 707 2 1 29 0
+registry rollback refused before ready
+witness ready witness 6
+witness rollback refused before ready
+issuer ready 156238532 0 2 0
+bob ready 156238742 -39600 2 0
+bob checkpoint rollback
+bob denied 203
+witness ready witness 7
+issuer ready 156239082 0 2 0
+alice ready 156239301 50400 2 0
+alice observed 7 4 2 1
+alice denied 431
+bob ready 156239795 -39600 2 0
+bob switch 697 2 1 37 0
+bob ready 156240527 -39600 2 0
+bob switch 724 2 2 61 0
+bob retry ConnectionRefused
+bob sample 5987 2 2 249 0
+bob gap 16170
+witness ready witness 7
+bob switch 20048 2 3 701 0
+outage reader live ms 15446 retries 17
+Error: Os { code: 61, kind: ConnectionRefused, message: "Connection refused" }
+witness absent, candidate retained
+witness ready witness 7
+issuer ready 156260831 0 2 0
+witness checkpoint 8
+issuer fenced 2
+issuer applied recover 6
+issuer applied recover 7
+bob ready 156261883 -39600 2 0
+bob observed 10 7 4 3
+bob switch 726 4 1 37 0
+PASS {'mode': 'local', 'faults': True, 'link': 2, 'alice_first_ms': 1217, 'registrar_ms': 255, 'clear_ms': 115, 'recover_ms': 274, 'alice_gap_ms': 762, 'max_interval_ms': [272, 274], 'offline_ms': 17005, 'bob_resume_ms': 705}
