@@ -23,7 +23,7 @@ accesskit_atspi_common = { version = "0.21.2", path = "../atspi-common" }
 atspi = { git = "https://github.com/odilia-app/atspi", rev = "baee30c0a9b35b85339eacb744562e3d6b80084e", default-features = false, features = ["proxies"] }
 futures-lite = "2.3"
 serde = "1.0"
-zbus = { version = "6.9.0", default-features = false, features = ["default-rt", "proxy", "service"] }
+zbus = { version = "6.12.0", default-features = false, features = ["default-rt", "proxy", "service"] }
 
 # async-io support
 async-channel = { version = "2.1.1", optional = true }

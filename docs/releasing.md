@@ -578,7 +578,7 @@ builds need Fontconfig and FreeType development files. Check the Linux
 release artifacts on a clean system with both runtime libraries installed.
 
 The [temporary AccessKit Unix patch](../third_party/accesskit/README.md)
-keeps workspace builds on zbus 6.9 or later. Cargo only applies patches
+keeps workspace builds on zbus 6.12 or later. Cargo only applies patches
 from the root workspace. Before a Linux release, check a fresh crates.io
 consumer using the [downstream instructions](../third_party/accesskit/README.md#using-kui-from-cratesio).
 

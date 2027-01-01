@@ -3,7 +3,9 @@
 For the separate macOS scroll area fix, see the [AppKit adapter](macos/README.md).
 
 [RUSTSEC-2026-0724](https://rustsec.org/advisories/RUSTSEC-2026-0724.html)
-requires zbus 6.9.0 or later. The released AccessKit Unix adapter and its
+prompted the move to zbus 6.9. The workspace now requires zbus 6.12.0
+or later for [RUSTSEC-2026-0740](https://rustsec.org/advisories/RUSTSEC-2026-0740.html)
+and [RUSTSEC-2026-0752](https://rustsec.org/advisories/RUSTSEC-2026-0752.html). The released AccessKit Unix adapter and its
 AT-SPI dependencies require zbus 5. The workspace patches `accesskit_unix`
 for both `kui-access` and `accesskit_winit` to keep Unix accessibility enabled.
 
@@ -12,7 +14,7 @@ for both `kui-access` and `accesskit_winit` to keep Unix accessibility enabled.
 Cargo only reads patches from the root manifest of the application being
 built. A Linux app using `kui-native` 0.1.0-alpha.93 with default features
 can therefore resolve zbus 5.19 through `accesskit_winit`, even though
-this repository uses zbus 6.9. The same issue affects the Unix platform
+this repository uses zbus 6.12. The same issue affects the Unix platform
 bridge in `kui-access`.
 
 Add this entry to your application's **workspace root** `Cargo.toml`.
@@ -25,16 +27,19 @@ accesskit_unix = { git = "https://github.com/qxuken/kui", rev = "f1bcf5311e34c0a
 ```
 
 Refresh the lockfile and check the dependency tree for your Linux target.
+The older adapter revision allows zbus 6.9, so update the resolved zbus
+version too if your lockfile still selects it.
 
 ```sh
 cargo update -p accesskit_unix
+cargo update -p zbus@6
 cargo tree --locked --target x86_64-unknown-linux-gnu -i zbus
 cargo audit
 ```
 
 Use your actual target triple when building for another architecture.
 Check that the adapter comes from the pinned Kui revision and that every
-zbus version is at least 6.9.0. If Cargo reports several versions, use
+zbus version is at least 6.12.0. If Cargo reports several versions, use
 `-i zbus@<version>` for each to identify its users. Another dependency
 may need a separate upgrade. Commit the updated `Cargo.lock`.
 
