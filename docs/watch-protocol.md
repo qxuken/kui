@@ -8,6 +8,8 @@ The [rolling credentials trial](../experiments/watch-fleet/ROTATION.md) adds sep
 
 The [registrar recovery experiment](../experiments/watch-fleet/RECOVERY.md) gives the same headless readers an independent witness pin. A planned registrar change keeps active watches. An emergency closes old admissions and requires fresh watch leases. Protected startup compares the registry with a separately retained checkpoint. Restoring both stores together can fool readers that missed the newer state. The witness endpoints are experimental and leave the watch frames unchanged.
 
+[Authenticated documents](document-sessions.md) reuse native identity and TLS code with a distinct protocol identifier. An enrolled read-only watch cannot operate a document.
+
 ## Choose a boundary
 
 Use one pool per endpoint, pinned server identity, client identity, simulation profile and trust domain. A chart and a log panel can use separate watches over that pool. Either can stop requesting data. A shared connection also shares congestion, failure and a scheduling budget. The source of truth remains with the publisher.

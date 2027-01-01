@@ -96,7 +96,7 @@ end
 
 local function button(label, kind, q, secondary)
   return kit.button({ key = kind, label = label, variant = secondary and "ghost" or "primary",
-    on_press = { kind = kind, quote = q and q.id, op = q and q.op } })
+    on_press = { kind = kind, quote = q and q.id, op = q and q.op, proof = q and q.proof } })
 end
 
 local function summary(m, q)
@@ -107,6 +107,16 @@ local function summary(m, q)
         t(m.error or (q.saving > 0 and ("One bag free. You save " .. amount(q.saving) .. ".")
           or "Buy 3 or more. The cheapest bag is free."), 14, m.error and "#9e2610" or ink) },
       gap(), code(amount(q.total) .. " USD", ink, 20), button("Review order", "review") } }
+end
+
+local function access(m,q)
+  return column { width="grow",gap=12,
+    t(m.error or (m.locked and "Order saved. Sign in to see the receipt." or "Sign in for this order. Your basket stays here."),16,ink,true),
+    m.pending and button("Cancel sign-in","cancel",q,true)
+    or m.auth_busy and t("Sign-in is busy. Waiting for a slot…",15,ink)
+    or m.can_sign_in and button("Sign in","signin",q)
+    or t("Sign-in unavailable.",15,ink),
+    m.locked and button("New basket","reset",q,true) or button("Edit basket","back",q,true) }
 end
 
 local function checkout(m, q)
@@ -125,7 +135,7 @@ local function checkout(m, q)
     note = (m.duplicate and "Retry matched the original receipt." or
       m.rebuilt and "Receipt expired. Verified from the order." or
       m.recovered and "Receipt recovered after restart." or "Order saved.") ..
-      "   ·   " .. m.saved .. " saved in total   ·   " .. m.placed .. " UTC"
+      (m.saved and "   ·   " .. m.saved .. " saved in total" or "") .. "   ·   " .. m.placed .. " UTC"
   elseif m.recovered then
     note = "Recovered quote. No order was saved for this quote. You can confirm it again."
   end
@@ -134,17 +144,18 @@ local function checkout(m, q)
     status.offline_text = "Offline. If you confirmed, wait for the saved order status on reconnect."
   end
   return column { width = "grow", gap = 16, bg = "#f1f0e6", pad = 22, radius = 7,
-    code(done and string.format("DEMO RECEIPT   /   PR-%04d     ·     QUOTE %d", m.receipt, q.id) or "SERVER QUOTE   /   " .. q.id, dim),
-    title(done and "Demo order placed." or "Review your order", 34),
+    code(done and string.format("DEMO RECEIPT   /   PR-%04d     ·     QUOTE %s", m.receipt, tostring(q.id)) or "SERVER QUOTE   /   " .. q.id, dim),
+    title(done and "Demo order placed." or m.locked and "Order saved" or "Review your order", 34),
     t(count(q.bags) .. " of whole bean coffee   ·   250 g each", 15, dim),
     rule(), column { width = "grow", gap = 12, table.unpack(rows) }, rule(),
     line("Total", amount(q.total) .. " USD", true),
     status,
-    q.op and code("OP  " .. q.op, dim, 12) or row {},
-    not m.busy and row { gap = 16, when = collapse,
+    m.visiting and (m.account and code("SIGNED IN   /   "..m.account,ink) or row {}) or (q.op and code("OP  " .. q.op, dim, 12) or row {}),
+    m.visiting and not m.account and access(m,q) or not m.busy and row { gap = 16, when = collapse,
       button(done and "Order again" or "Place demo order", done and "again" or "confirm", q),
       button(done and "New basket" or "Edit basket", done and "reset" or "back", q, true),
-      done and button("Retry same operation", "retry", q, true) or row {} } or row {},
+      done and not m.visiting and button("Retry same operation", "retry", q, true) or
+      m.visiting and button("Sign out","cancel",q,true) or row {} } or row {},
     (not m.busy and not done and m.faults) and row { gap = 12, cross_align = "center", when = collapse,
       code("KILL HOST", dim, 12), button("Before commit", "before", q, true),
       button("After commit, before receipt", "after", q, true) } or row {} }
@@ -193,7 +204,7 @@ return function(m, lots, q)
         row { gap = 11, cross_align = "center",
           row { width = 37, height = 37, radius = 7, main_align = "center", cross_align = "center",
             resource_component = remote_document and "print/seal", bg = accent, code(">_", cream, 19) }, t("Port Roast", 23, ink, true) },
-        gap(), kit.segmented({ key = "style", local_selector = remote_document, label = "Storefront", value = m.style,
+        gap(), m.visiting and code(m.account or "Guest",dim,13) or row {}, kit.segmented({ key = "style", local_selector = remote_document, label = "Storefront", value = m.style,
           options = { { label = "Shelf", value = "Shelf" }, { label = "Shell", value = "Shell" },
             { label = "Bulk", value = "Bulk" } }, on_change = { kind = "style" } }) },
       row { width = "grow", height = 1, bg = "#d2d3c7", local_surface = remote_document and "Solar-Shift" },

@@ -100,7 +100,22 @@ toward the geometry limit.
 
 See [the networking proposal](../../docs/kui-networking.md) for ownership, reconnects and the limits of these experiments.
 
-The prototype uses unencrypted, unauthenticated TCP on loopback.
+A [guest shop link](../../docs/document-sessions.md#guest-shop-and-checkout)
+includes a public server fingerprint. Select **Browse as guest** to start.
+Use the original Desktop window for optional device enrollment. At checkout,
+choose **Sign in** in the viewer. The site may offer device or
+[browser approval](../../docs/document-auth-pipe.md) for one quote.
+
+For a private LAN, see [authenticated document sessions](../../docs/document-sessions.md).
+Build with `document-sessions` on macOS, Linux or Windows and open
+`kui desktop kui://192.168.1.20:43965` with your server's private address.
+Choose a private invitation from the trusted host and approve enrollment.
+Reconnect with `kui connect kui://192.168.1.20:43965`. Manually paired
+profiles such as `kui://studio` also work. Install Kui Desktop for browser links.
+For a DNS address, issue the invitation with `--host chat.lan` and use
+`kui://chat.lan:43965` on the client.
+
+The original numeric address commands use unencrypted, unauthenticated TCP on loopback.
 Only shared collection apps support multiple viewers. Use matching builds on a trusted machine with an app you trust.
 Anyone who can reach the port can operate the app.
 

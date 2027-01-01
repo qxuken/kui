@@ -1,3 +1,4 @@
+mod interaction;
 use super::super::{
     WINDOW,
     client::Options,
@@ -100,6 +101,9 @@ impl Mount {
             (t.clone(), t.clone())
         };
         for (key, v) in &n.props {
+            if key == "kui_interaction" {
+                continue;
+            }
             if key.starts_with("on_")
                 || matches!(
                     key.as_str(),
@@ -550,7 +554,12 @@ fn viewer(options: Options, kit: OriginId, lua: Lua, intents: Receiver<Intent>) 
         options.layout_major,
     );
     Viewer {
-        prefetch: super::shared::Prefetch::start(super::shared::DOC),
+        interaction: Default::default(),
+        prefetch: if options.session.is_none() {
+            super::shared::Prefetch::start(super::shared::DOC)
+        } else {
+            Default::default()
+        },
         pin: Default::default(),
         embedded: None,
         pack: None,
@@ -574,6 +583,7 @@ fn viewer(options: Options, kit: OriginId, lua: Lua, intents: Receiver<Intent>) 
         started: now,
         cut: None,
         retry: Some(now),
+        denied: false,
         draft_warning: None,
         input_warning: None,
         generation: 1,
@@ -599,7 +609,38 @@ struct Pulse {
     waiting: bool,
 }
 
+impl Pulse {
+    fn new(now: Instant) -> Self {
+        Self {
+            next: now,
+            progress: now,
+            sent: 0,
+            echoed: 0,
+            waiting: false,
+        }
+    }
+
+    fn probe(
+        &mut self,
+        now: Instant,
+        profile: link::Profile,
+        secure: bool,
+    ) -> io::Result<(u64, bool)> {
+        let margin = Duration::from_millis(2 * (profile.latency + profile.jitter));
+        let silent = now.duration_since(self.progress);
+        if silent > margin + Duration::from_secs(if secure { 30 } else { 6 }) {
+            return Err(invalid("no host echo"));
+        }
+        let warn = !self.waiting && silent > margin + Duration::from_secs(2);
+        self.waiting |= warn;
+        self.sent += 1;
+        self.next = now + Duration::from_secs(1);
+        Ok((self.sent, warn))
+    }
+}
+
 struct Viewer {
+    interaction: interaction::Panel,
     prefetch: super::shared::Prefetch,
     pin: super::witness::Pin,
     embedded: Option<Box<Viewer>>,
@@ -624,6 +665,7 @@ struct Viewer {
     started: Instant,
     cut: Option<Instant>,
     retry: Option<Instant>,
+    denied: bool,
     draft_warning: Option<Instant>,
     input_warning: Option<Instant>,
     generation: u64,
@@ -656,6 +698,33 @@ impl Viewer {
         (offer == id).then_some((id, dir))
     }
 
+    fn waiting(&self) -> bool {
+        self.pulse.as_ref().is_some_and(|p| p.waiting)
+    }
+
+    fn check_room(&self, incoming: &Frame) -> io::Result<()> {
+        // One echo per second can queue behind a large shaped document.
+        // Keep it in order, separately bounded from the document credit.
+        let echo = matches!(incoming, Frame::Echo(_));
+        let limit = if echo {
+            if self.pulse.is_none() {
+                return Err(invalid("unexpected probe"));
+            }
+            38 // 30s silence + up to 6s propagation margin + boundary ticks
+        } else {
+            WINDOW as usize + 1
+        };
+        if self
+            .pending
+            .iter()
+            .filter(|(_, _, f)| matches!(**f, Frame::Echo(_)) == echo)
+            .count()
+            >= limit
+        {
+            return Err(invalid("document backlog"));
+        }
+        Ok(())
+    }
     fn collection(&self) -> bool {
         self.snapshot.as_ref().is_some_and(
             |s| matches!(&s.root.kind, Kind::Component(name) if name == "kui/collection"),
@@ -663,6 +732,7 @@ impl Viewer {
     }
 
     fn detach(&mut self, delay: Duration) {
+        self.interaction.cancel_launch();
         self.generation += 1;
         self.net = None;
         self.worker = None;
@@ -693,7 +763,7 @@ impl Viewer {
         } else {
             base
         };
-        let usable = online && !self.pulse.as_ref().is_some_and(|p| p.waiting);
+        let usable = online && !self.waiting();
         let table = mount.node(&self.lua, display, usable).map_err(invalid)?;
         Ok((mount, table))
     }
@@ -830,6 +900,12 @@ impl Viewer {
             )
         }
         let id = snapshot.id;
+        if self
+            .interaction
+            .update(&self.options, snapshot.root.props.get("kui_interaction"))
+        {
+            core.focus_window(kui_core::WindowId::MAIN);
+        }
         self.snapshot = Some(snapshot);
         self.send(Request::Applied(id))?;
         if first {
@@ -898,6 +974,9 @@ impl Viewer {
                     continue;
                 };
                 self.flush(true)?;
+                // A document command may cancel or replace the active request.
+                // Drop late browser replies immediately, before the round trip.
+                self.interaction.cancel_launch();
                 self.send(command)?;
                 self.inflight = self.seq;
             }
@@ -918,19 +997,25 @@ impl Viewer {
             } else {
                 let wake = self.wake.clone().unwrap();
                 let tx = self.tx.clone();
-                let prefetch = self.prefetch.clone();
+                let prefetch = self
+                    .options
+                    .session
+                    .is_none()
+                    .then(|| self.prefetch.clone());
                 let binary = self.options.binary;
                 let profile = self.options.profile;
                 link::open_with(
                     self.options.addr,
+                    self.options.session.clone(),
                     self.generation,
                     VERSION,
                     resources::decoder(),
                     move |mut e| {
                         if let Event::Connected(g, net) = &mut e
-                            && let Err(error) = send_shared_point(&prefetch, net, binary, profile)
+                            && let Some(ref prefetch) = prefetch
+                            && let Err(error) = send_shared_point(prefetch, net, binary, profile)
                         {
-                            let _ = tx.send(Event::Closed(*g, error.to_string()));
+                            let _ = tx.send(Event::Closed(*g, error));
                             wake.wake();
                             return false;
                         }
@@ -985,36 +1070,28 @@ impl Viewer {
                                 client: name.clone(),
                             },
                             None if self.gate.is_some() => {
-                                self.pulse = Some(Pulse {
-                                    next: now,
-                                    progress: now,
-                                    sent: 0,
-                                    echoed: 0,
-                                    waiting: false,
-                                });
+                                self.pulse = Some(Pulse::new(now));
                                 Request::FollowLeased
                             }
                             None if self.options.binary => Request::FollowSlots,
                             None => Request::Follow,
                         }
                     };
-                    if let Some(point) = self.pin.seen() {
+                    if self.options.session.is_some() {
+                        self.pulse = Some(Pulse::new(now));
+                    } else if let Some(point) = self.pin.seen() {
                         self.send(Request::Witness(point))?;
                     }
                     self.send(join)?;
                 }
                 Event::Closed(g, e) if g == self.generation => {
-                    if e.starts_with("shared history unavailable") {
+                    if e.to_string().starts_with("shared history unavailable") {
                         self.pin.blocked = Some("Shared history unavailable · Writes paused");
                     }
-                    return Err(invalid(e));
+                    return Err(e);
                 }
                 Event::Frame(g, time, len, snap) if g == self.generation => {
-                    if self.pending.len()
-                        > WINDOW as usize + if self.pulse.is_some() { 10 } else { 0 }
-                    {
-                        return Err(invalid("document backlog"));
-                    }
+                    self.check_room(&snap)?;
                     let due = self.down.due(time, len, self.options.profile);
                     self.pending.push_back((due, len, snap));
                 }
@@ -1066,23 +1143,16 @@ impl Viewer {
                 self.detach(self.options.offline);
                 break;
             }
-            self.pin.accept(&snap.root.props)?;
+            if self.options.session.is_none() {
+                self.pin.accept(&snap.root.props)?;
+            }
             self.apply(snap, bytes, core)?;
         }
         if let Some(p) = self.pulse.as_mut().filter(|p| p.next <= now) {
-            let profile = self.options.profile;
-            let margin = Duration::from_millis(2 * (profile.latency + profile.jitter));
-            let silent = now.duration_since(p.progress);
-            if silent > margin + Duration::from_secs(6) {
-                return Err(invalid("no host echo"));
-            }
-            let warn = !p.waiting && silent > margin + Duration::from_secs(2);
-            p.waiting |= warn;
-            p.sent += 1;
-            p.next = now + Duration::from_secs(1);
-            let seq = p.sent;
+            let (seq, warn) = p.probe(now, self.options.profile, self.options.session.is_some())?;
             self.send(Request::Probe(seq))?;
             if warn {
+                self.interaction.cancel_launch();
                 self.remount()?;
             }
         }
@@ -1133,7 +1203,7 @@ impl Viewer {
             {
                 eprintln!("kui connect: {e}");
             }
-        } else if n == 4 {
+        } else if n == 4 && !self.denied {
             eprintln!(
                 "kui connect: cutting connection for {:?}",
                 self.options.offline
@@ -1233,6 +1303,12 @@ impl App for Viewer {
     }
     fn on_event(&mut self, ev: kui_core::UiEvent) {
         if ev.origin == OriginId::HOST
+            && let Some(action) = ev.message::<String>()
+        {
+            self.interaction
+                .click(&self.options, self.online && !self.waiting(), &action);
+        }
+        if ev.origin == OriginId::HOST
             && ev.message::<String>().as_deref() == Some("play-installed")
             && self.child.is_none()
             && let Some((_, dir)) = self.offered_app()
@@ -1257,8 +1333,14 @@ impl App for Viewer {
             }
         }
         if let Err(e) = self.advance(core) {
-            eprintln!("kui connect: {e}, retrying");
-            self.detach(Duration::from_secs(1))
+            self.detach(Duration::from_secs(1));
+            if self.options.session.is_some() && e.kind() == io::ErrorKind::PermissionDenied {
+                self.denied = true;
+                self.retry = None;
+                eprintln!("kui connect: {e}");
+            } else {
+                eprintln!("kui connect: {e}, retrying");
+            }
         }
         // Only an actual placement starts the installed worker. A page cut
         // leaves the mount intact, including its independent action table.
@@ -1272,6 +1354,8 @@ impl App for Viewer {
     fn view(&mut self, ui: &mut Ui<'_>) {
         ui.configure_root(NodeSpec::column().fill());
         crate::kit::seed(ui, self.kit);
+        self.interaction
+            .view(ui, &self.options, self.online && !self.waiting());
         if self.child.is_some() {
             ui.request_frame_at(ui.now() + 0.5);
         }
@@ -1310,11 +1394,13 @@ impl App for Viewer {
             );
         }
         let p = self.options.profile;
-        let status = if let Some(reason) = self.pin.blocked {
+        let status = if self.denied {
+            "Access denied"
+        } else if let Some(reason) = self.pin.blocked {
             reason
         } else if self.drop_receipt {
             "F6 · Drop next receipt"
-        } else if self.pulse.as_ref().is_some_and(|p| p.waiting) {
+        } else if self.waiting() {
             "Waiting for host"
         } else if self.online {
             "Live"
@@ -1344,7 +1430,9 @@ impl App for Viewer {
         } else {
             "Confirmed"
         };
-        let title = if self.embedded.is_some() {
+        let title = if let Some(profile) = &self.options.session {
+            format!("kui://{} · {}", profile.name, profile.label())
+        } else if self.embedded.is_some() {
             "Kui  /  Embedded worker".to_owned()
         } else if self.collection() {
             self.options.client.as_ref().map_or_else(
@@ -1404,7 +1492,13 @@ impl App for Viewer {
         if guest_warning.is_some() {
             messages.push("Embedded app · Some changes were rejected");
         }
-        let show_offline = self.pin.blocked.is_none()
+        if self.denied {
+            messages.push("Access denied · Check enrollment and reopen the viewer");
+        } else if self.options.session.is_some() && !self.online && self.generation > 1 {
+            messages.push("Session unavailable · Check the network and enrollment · Retrying…");
+        }
+        let show_offline = !self.denied
+            && self.pin.blocked.is_none()
             && self.snapshot.is_some()
             && !self.collection()
             && !self.online;
@@ -1439,6 +1533,34 @@ impl App for Viewer {
 mod tests {
     use super::*;
     use kui_native::{Core, testing::Drive};
+
+    #[test]
+    fn shaped_documents_leave_room_for_heartbeats_until_silence_timeout() {
+        let (ext, rx) = bridge().unwrap();
+        let mut app = viewer(local_options(), OriginId::HOST, ext.lua().clone(), rx);
+        let now = Instant::now();
+        let mut p = Pulse::new(now);
+        let mut profile = link::Profile::default();
+        profile.adjust(3);
+        profile.adjust(3);
+        let due = Lane::default().due(now, 600 * 1024, profile);
+        assert!(due > now + Duration::from_secs(19));
+        app.pulse = Some(Pulse::new(now));
+        for t in 0..=30 {
+            let (seq, warn) = p
+                .probe(now + Duration::from_secs(t), profile, true)
+                .unwrap();
+            assert_eq!(warn, t == 3);
+            let frame = Box::new(Frame::Echo(seq));
+            app.check_room(&frame).unwrap();
+            app.pending.push_back((due, 16, frame));
+        }
+        assert!(
+            p.probe(now + Duration::from_secs(31), profile, true)
+                .is_err()
+        );
+        app.check_room(&Frame::Chunk(vec![])).unwrap();
+    }
 
     #[test]
     fn predicted_values_drop_incompatible_display_props_until_confirmation() {

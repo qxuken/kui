@@ -28,9 +28,8 @@
 //! window's core, which the app hears as `{kind="open", paths}` on the
 //! root. A list that arrives before the main window has opened — the
 //! launch-time one, always — waits in the queue for the first turn after
-//! it has. A URL that is not a file (a scheme the app registers) is left
-//! out; the event's payload has room for a `urls` beside `paths` when an
-//! app asks for one.
+//! it has. Only the Desktop launcher opts into validated server links.
+//! Other runners and packed apps continue to receive file paths only.
 //!
 //! **Added, not replaced.** There is no winit implementation to wrap. A
 //! delegate class that already answers one of the three selectors — a
@@ -67,6 +66,14 @@ struct State {
 
 thread_local! {
     static STATE: RefCell<State> = RefCell::new(State::default());
+}
+
+type LinkFilter = fn(&str) -> Option<String>;
+static DESKTOP_LINK: OnceLock<LinkFilter> = OnceLock::new();
+
+/// Set by the Desktop command before starting its event loop.
+pub fn desktop_link_filter(filter: LinkFilter) {
+    let _ = DESKTOP_LINK.set(filter);
 }
 
 static INSTALLED: OnceLock<bool> = OnceLock::new();
@@ -157,6 +164,16 @@ fn paths_of(urls: &AnyObject) -> Vec<String> {
         let url: Retained<AnyObject> = unsafe { msg_send![urls, objectAtIndex: i] };
         let file: Bool = unsafe { msg_send![&*url, isFileURL] };
         if !file.as_bool() {
+            if let Some(filter) = DESKTOP_LINK.get() {
+                // SAFETY: absoluteString is an NSString property on NSURL.
+                let raw: Option<Retained<NSString>> = unsafe { msg_send![&*url, absoluteString] };
+                if let Some(raw) = raw
+                    && raw.len() <= 338
+                    && let Some(link) = filter(&raw.to_string())
+                {
+                    paths.push(link);
+                }
+            }
             continue;
         }
         let path: Option<Retained<NSString>> = unsafe { msg_send![&*url, path] };

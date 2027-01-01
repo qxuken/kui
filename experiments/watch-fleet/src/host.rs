@@ -42,8 +42,13 @@ pub(crate) mod ops {
     }
 }
 use modules::watch::{self, mux::auth};
+#[path = "document.rs"]
+mod document;
 #[path = "rotation/mod.rs"]
 mod rotation;
+#[allow(dead_code)]
+#[path = "../../../crates/kui-cli/src/session.rs"]
+mod session;
 #[path = "state.rs"]
 mod state;
 use mlua::{Function, ObjectLike};
@@ -65,6 +70,19 @@ impl rustls::time_provider::TimeProvider for Offset {
 }
 pub fn main() -> Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    if let [op, rest @ ..] = args.as_slice() {
+        if op == "session" {
+            let started = Instant::now();
+            session::command(rest)?;
+            if rest.first().is_some_and(|s| s == "enroll") {
+                println!("enrollment_ms {}", started.elapsed().as_millis());
+            }
+            return Ok(());
+        }
+        if op == "document" {
+            return document::run(rest);
+        }
+    }
     let _lock = state::lock()?;
     match args.as_slice() {
         [op] if op == "init" => state::generate()?,

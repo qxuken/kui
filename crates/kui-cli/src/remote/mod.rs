@@ -1,6 +1,7 @@
 //! A single trusted app and viewer. Each connection starts a new drawing
 //! stream or declarative document. Neither protocol carries Lua code.
 mod atlas;
+pub(crate) mod channel;
 mod client;
 pub(crate) mod document;
 mod link;
@@ -37,6 +38,12 @@ Native remote window experiment. Use matching builds on a trusted local machine.
   kui serve [path] [--mode quads|document] [--listen 127.0.0.1:7878] [--appearance dark|light] [-- APP_ARGS]
   kui connect [127.0.0.1:7878] [--mode quads|document] [options]
 Use the same mode on both sides (default quads).
+Authenticated private LAN documents (document-sessions, macOS/Linux/Windows):
+  kui session --help
+  kui serve APP --mode document --session NAME
+  kui desktop kui://HOST:PORT          prefill the address and choose a private invitation
+  kui connect kui://HOST:PORT [options] open a previously enrolled LAN server
+  kui connect kui://NAME [options]    open a manual client profile
 
 Viewer options:
   --size WxH             initial logical window size (default 1040x760)

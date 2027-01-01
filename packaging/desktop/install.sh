@@ -4,12 +4,13 @@ set -eu
 data=${XDG_DATA_HOME:-"$HOME/.local/share"}
 app=$data/dev.qxuken.kui
 entry=$data/applications/dev.qxuken.kui.desktop
+link=$data/applications/dev.qxuken.kui-url.desktop
 types=$data/mime/packages/dev.qxuken.kui.xml
 icon=$data/icons/hicolor/256x256/apps/dev.qxuken.kui.png
 
 case "${1:-}" in
   --uninstall)
-    rm -f "$app/kui-desktop" "$app/install.sh" "$entry" "$types" "$icon"
+    rm -f "$app/kui-desktop" "$app/install.sh" "$entry" "$link" "$types" "$icon"
     rmdir "$app" 2>/dev/null || true
     ;;
   "")
@@ -30,6 +31,17 @@ Icon=dev.qxuken.kui
 Terminal=false
 Categories=Development;Profiling;
 MimeType=application/x-kuitrace;application/x-kui;
+EOF
+    # Keep local file opens on %f. The scheme handler accepts one URL only.
+    cat > "$link" <<EOF
+[Desktop Entry]
+Type=Application
+Name=Kui
+NoDisplay=true
+Exec="$exe" --open-url %u
+Icon=dev.qxuken.kui
+Terminal=false
+MimeType=x-scheme-handler/kui;
 EOF
     install -m 755 install.sh "$app/install.sh"
     echo "Installed Kui. To remove, run \"$app/install.sh\" --uninstall"

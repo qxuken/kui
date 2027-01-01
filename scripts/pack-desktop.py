@@ -39,6 +39,9 @@ def mac_info(version):
                 CFBundleGetInfoString="Kui " + version,
                 **plistlib.loads((FILES / "runner-info.plist").read_bytes()),
                 NSHighResolutionCapable=True, LSApplicationCategoryType="public.app-category.developer-tools",
+                NSLocalNetworkUsageDescription="Connect to the Kui document server you select on your local network.",
+                CFBundleURLTypes=[dict(CFBundleURLName="dev.qxuken.kui.document",
+                                       CFBundleTypeRole="Viewer", CFBundleURLSchemes=["kui"])],
                 CFBundleDocumentTypes=docs, UTExportedTypeDeclarations=types)
 
 
@@ -70,7 +73,13 @@ def linux(stage, asset):
         data = Path(tmp) / "data with spaces"
         env = dict(os.environ, XDG_DATA_HOME=str(data), XDG_CONFIG_HOME=tmp)
         entry = data / "applications/dev.qxuken.kui.desktop"
+        link = entry.with_name("dev.qxuken.kui-url.desktop")
+
         def check_handlers(expected):
+            schemes = subprocess.check_output(["gio", "mime", "x-scheme-handler/kui"],
+                                              env=env, text=True)
+            if (link.name in schemes) != expected:
+                raise RuntimeError(f"Unexpected kui:// registration: {schemes}")
             for ext in ("kui", "kuitrace"):
                 types = subprocess.check_output(["gio", "mime", f"application/x-{ext}"],
                                                 env=env, text=True)
@@ -79,13 +88,13 @@ def linux(stage, asset):
 
         installer = Path(tmp) / "Kui" / "install.sh"
         subprocess.run([installer], env=env, check=True)
-        run("desktop-file-validate", entry)
+        run("desktop-file-validate", entry, link)
         check_handlers(True)
         installed = data / "dev.qxuken.kui"
         run(installed / "kui-desktop", "-V")
         subprocess.run([installed / "install.sh", "--uninstall"], env=env, check=True)
         check_handlers(False)
-        if installed.exists() or entry.exists():
+        if installed.exists() or entry.exists() or link.exists():
             raise RuntimeError("Uninstall left the app behind")
 
 
@@ -102,6 +111,11 @@ def main():
     parser.add_argument("--sign", action="store_true", help="Use release signing on macOS")
     args = parser.parse_args()
     runner = args.runner.resolve(strict=True)
+    # Register a URL handler only with a runner that can actually use it.
+    # Pre-session runners can exit successfully with global help.
+    lines = subprocess.check_output([runner, "session", "--help"], text=True).splitlines()
+    if "kui session init NAME" not in lines:
+        parser.error("runner does not support document sessions")
     version = subprocess.check_output([runner, "-V"], text=True).split()[1]
     args.out.mkdir(parents=True, exist_ok=True)
     base = args.out.resolve() / f"kui-desktop-{version}-{args.platform}"

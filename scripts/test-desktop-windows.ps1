@@ -7,7 +7,7 @@ $app = "$classes\Applications\kui-desktop.exe"
 $caps = 'Software\Kui\Capabilities'
 $registered = 'HKCU:\Software\RegisteredApplications'
 
-if ((Test-Path $dir) -or (Test-Path $app) -or (Test-Path "HKCU:\$caps")) {
+if ((Test-Path "$classes\kui") -or (Test-Path "$classes\Kui.DocumentURL") -or (Test-Path $dir) -or (Test-Path $app) -or (Test-Path "HKCU:\$caps")) {
     throw 'Run this test on a clean runner without Kui installed.'
 }
 
@@ -28,6 +28,12 @@ try {
     $exe = Join-Path $dir 'kui-desktop.exe'
     if (!(Test-Path $exe)) { throw "Missing $exe" }
     $command = '"{0}" "%1"' -f $exe
+    $linkCommand = '"{0}" --open-url "%1"' -f $exe
+    Assert-Value "HKCU:\$caps\URLAssociations" 'kui' 'Kui.DocumentURL'
+    foreach ($scheme in 'kui', 'Kui.DocumentURL') {
+        Assert-Value "$classes\$scheme" 'URL Protocol' ''
+        Assert-Value "$classes\$scheme\shell\open\command" '' $linkCommand
+    }
     Assert-Value $registered 'Kui' $caps
     Assert-Value "$app\shell\open\command" '' $command
     foreach ($ext in 'kui', 'kuitrace') {
@@ -39,6 +45,6 @@ try {
 } finally {
     Invoke-Setup (Join-Path $dir 'Uninstall.exe')
 }
-foreach ($path in $exe, $app, "HKCU:\$caps", "$classes\Kui.kui", "$classes\Kui.kuitrace") {
+foreach ($path in $exe, $app, "HKCU:\$caps", "$classes\Kui.kui", "$classes\Kui.kuitrace", "$classes\kui", "$classes\Kui.DocumentURL") {
     if (Test-Path $path) { throw "Uninstall left $path behind" }
 }

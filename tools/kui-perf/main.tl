@@ -22,6 +22,10 @@ local PREFS = kui.data_dir and (kui.data_dir .. "/prefs.json") or nil
 local RECENT = 8
 local DESKTOP = kui.name == "Kui"
 
+local function sessions(): boolean
+  return kui.name == "Kui" and kui.args[1] == "--document-sessions"
+end
+
 local function load_prefs(): Prefs
   local p: Prefs = { recent = {}, lanes = {} }
   if not PREFS then return p end
@@ -70,6 +74,7 @@ local function open(m: Model, path: string)
   -- A bundle contains arbitrary code, including its manifest. Never
   -- inspect it, even for a title or icon, before the user consents.
   if m.bundle then return end
+  m.invitation = nil
   if path:lower():match("%.kui$") then
     m.bundle, m.help, m.error = path, false, nil
     return
@@ -87,16 +92,24 @@ local function open(m: Model, path: string)
   save_prefs(m)
 end
 
-local function run_bundle(m: Model, path: string)
-  local file = kui.fs.stat(path)
-  if not file or not file.file or not kui.process.executable then
-    m.error = "Cannot run " .. path
-    return
-  end
+local function launch(m: Model, command: string, target: string)
   -- Keep the inspector and its session alive. No shell, even for paths
   -- with spaces, and never depend on a CLI being installed on PATH.
-  local ok, result = kui.process.try_spawn(kui.process.executable, { "run", path }, { detach = true })
-  if not ok then m.error = tostring(result) return end
+  local argv: {string} = { command, target }
+  if command == "approve" then
+    argv = { "session", "approve", target, m.approval }
+  elseif command == "enroll" then
+    -- Only a local path goes through the launcher. The native session code
+    -- reads the invitation and validates its endpoint before any dial.
+    argv = { "session", "enroll", target, m.invitation }
+  end
+  local ok, result = kui.process.try_spawn(kui.process.executable, argv, { detach = true })
+  if not ok then
+    if command ~= "run" then m.connection_error = "Could not start viewer" else m.error = tostring(result) end
+    return
+  end
+  if command == "connect" then m.viewers[target] = true end
+  if command == "enroll" or command == "approve" then m.enrolling = target end
   local child = result as kui.Process
   child:close()
   -- Drain both pipes throughout the run so log output cannot pile up.
@@ -107,16 +120,91 @@ local function run_bundle(m: Model, path: string)
     local last: string
     for line in child:lines("stderr") do last = line end
     local done, code = child:try_wait()
+    if command == "approve" then
+      kui.dispatch({kind="approval_done", name=target, value=(done and code == 0) and
+        "Approved. Return to the viewer to continue." or "Could not approve. Check the code and device enrollment."})
+      return
+    end
+    if command == "enroll" then
+      local message = "Could not enroll. Check the server and local network access, then retry with the same file."
+      if last == "kui: invitation declined" then message = "Invitation declined. Ask the host for a new one."
+      elseif last == "kui: cannot resolve enrolled host" then message = "No matching local address. Check DNS and local network access, then retry."
+      elseif last == "kui: invitation address or version mismatch" then message = "The invitation does not match this address."
+      elseif last == "kui: existing enrollment differs" then message = "This address is already bound to another identity." end
+      kui.dispatch({kind="enroll_done", name=target, value=(done and code == 0) and "" or message})
+      return
+    end
+    if command == "connect" then kui.dispatch({kind="viewer_done", name=target}) end
     if not done or code ~= 0 then
-      kui.dispatch({kind="bundle_error", name=last or ("Could not run " .. path)})
+      if command == "connect" then
+        kui.dispatch({kind="viewer_error", name=target})
+      else
+        kui.dispatch({kind="bundle_error", name=last or ("Could not run " .. target)})
+      end
     end
   end)
 end
 
+local function run_bundle(m: Model, path: string)
+  local file = kui.fs.stat(path)
+  if not file or not file.file or not kui.process.executable then
+    m.error = "Cannot run " .. path
+    return
+  end
+  launch(m, "run", path)
+end
+
+local function public_link(url: string): boolean
+  local pin = url:match("#sha256=([0-9a-f]+)$")
+  return pin ~= nil and #pin == 64
+end
+
+local function direct(url: string): boolean
+  if #url > 338 then return false end
+  if public_link(url) then url = url:sub(1,-73) end
+  local host, port = url:lower():match("^kui://([a-zA-Z0-9%.%-]+):([1-9]%d*)/?$")
+  if not host or #host > 253 or #port > 5 or tonumber(port) > 65535 then return false end
+  if not host:match("^%d+%.%d+%.%d+%.%d+$") then
+    local named = false
+    for part in (host .. "."):gmatch("([^%.]*)%.") do
+      if #part == 0 or #part > 63 or part:match("^%-") or part:match("%-$") then return false end
+      if not part:match("^%d+$") and not part:match("^0[xX]%x*$") then named = true end
+    end
+    return named
+  end
+  local octets: {number} = {}
+  for part in url:gmatch("%d+") do
+    local n = tonumber(part)
+    if not n or tostring(n) ~= part or n > (#octets == 4 and 65535 or 255) then return false end
+    octets[#octets+1] = n
+  end
+  local a, b = octets[1], octets[2]
+  return octets[5] > 0 and (a == 127 or a == 10 or (a == 192 and b == 168) or (a == 172 and b >= 16 and b <= 31))
+end
+
+local function connect(m: Model)
+  local url = m.url or ""
+  if m.enrolling then return end
+  if not (direct(url) or (#url <= 54 and url:match("^kui://[a-z][a-z0-9%-]*$"))) then
+    m.connection_error = "Use kui://chat.lan:43965 or a saved profile"
+    return
+  end
+  if direct(url) then
+    url = url:lower():gsub("/$", ""):gsub("/#", "#")
+    m.url = url
+  end
+  if m.viewers[url] and not (public_link(url) and m.invitation) then
+    m.connection_error = "This profile already has a viewer open"
+    return
+  end
+  m.connection_error = nil
+  launch(m, (m.invitation and direct(url)) and "enroll" or "connect", url)
+end
+
 global function init(): Model
-  local m: Model = { live = true, waiting = 0, prefs = load_prefs() }
+  local m: Model = { live = true, waiting = 0, prefs = load_prefs(), viewers = {} }
   local path = kui.args[1]
-  if path then open(m, path) end
+  if sessions() then m.url = kui.args[2] elseif path then open(m, path) end
   if m.ins and #kui.args > 1 then
     local ok, err = pcall(function(): boolean
       if #kui.args ~= 3 then error("choose one focus selector and its value") end
@@ -168,6 +256,37 @@ local preferences: {string:boolean} = {
 global function update(msg: Msg)
   local m = model
   local k = msg.kind
+  if k == "documents" then
+    local link = first_path(msg.open)
+    if link and link:match("^kui:") then
+      if not direct(link) then return end
+      if sessions() and not m.ins and not m.bundle and not m.enrolling then
+        m.approval, m.approval_status = nil, nil
+        m.url, m.invitation, m.connection_error = link, nil, nil
+        m.help, m.error = false, nil
+      elseif kui.name == "Kui" and not m.enrolling then
+        -- Leave the inspector and its current trace intact.
+        launch(m, "--open-url", link)
+      end
+      return
+    end
+  end
+  if k == "approval_done" and m.enrolling == msg.name then
+    m.enrolling, m.approval, m.approval_status = nil, nil, msg.value as string
+    return
+  end
+  if k == "enroll_done" and m.enrolling == msg.name then
+    m.enrolling = nil
+    if m.url == msg.name and not m.ins and not m.bundle then
+      if msg.value == "" then
+        m.invitation = nil
+        if public_link(msg.name) then m.approval_status = "Device enrolled. Request sign-in in your viewer."
+        else launch(m, "connect", msg.name) end
+      else m.connection_error = msg.value as string end
+    end
+    return
+  end
+  if k == "viewer_done" then m.viewers[msg.name] = nil return end
   if k == "bundle_error" then m.error = msg.name return end
   if m.bundle and k ~= "moved" and k ~= "ins_restat" then
     if k == "bundle_run" then
@@ -178,6 +297,46 @@ global function update(msg: Msg)
       m.bundle = nil
     end
     return
+  end
+  if sessions() and not m.ins and not m.help then
+    if k == "document_url" then
+      if m.enrolling then return end
+      m.invitation = nil
+      m.approval, m.approval_status = nil, nil
+      m.url = msg.change.text as string
+      m.connection_error = nil
+      return
+    elseif k == "approval_code" and not m.enrolling then
+      m.approval, m.approval_status = msg.change.text as string, nil
+      return
+    elseif k == "approve" and not m.enrolling then
+      if direct(m.url) and public_link(m.url) and m.approval and #m.approval==12 and m.approval:match("^%x+$") then
+        launch(m,"approve",m.url)
+      else m.approval_status = "Enter the 12 characters shown in your own viewer." end
+      return
+    elseif k == "invite" and not m.enrolling then
+      local target = m.url or ""
+      if not direct(target) then m.connection_error = "Enter the server address first" return end
+      kui.next_frame(function(env: kui.Env)
+        env.request_files({mode="open", title="Choose a private Kui invitation", filters={{name="Kui invitation",extensions={"kui-invite"}}}, tag={kind="invited",name=target}})
+      end)
+      return
+    elseif k == "invited" and msg.name == m.url and not m.enrolling then
+      local path = first_path(msg.files)
+      if path and path:match("%.kui%-invite$") then
+        m.invitation, m.connection_error = path, nil
+      elseif path then m.connection_error = "Choose a .kui-invite file" end
+      return
+    elseif k == "clear_invite" then
+      m.invitation, m.connection_error = nil, nil
+      return
+    elseif k == "connect" then
+      connect(m)
+      return
+    elseif k == "viewer_error" and m.url == msg.name then
+      m.connection_error = public_link(msg.name) and "Could not open this guest link. Check the server and address." or direct(msg.name) and "Check the address. For first use choose an invitation from the host." or "Could not open viewer. Check your session profile."
+      return
+    end
   end
   if m.ins and inspector.update(m.ins, msg) then
     if preferences[k] then save_prefs(m) end
@@ -299,13 +458,14 @@ local function status(m: Model): kui.Node
       parts[#parts + 1] = kit.badge({ key = "filtered", label = ("filtered: %d spans, %d frames shown"):format(#st.rec.spans, #st.rec.frames), tone = "accent" })
     end
   else
-    parts[1] = text("Record a session in Devtools → Perf or set KUI_PERF_TRACE.",
+    parts[1] = text(sessions() and "Guest visits use pinned TLS. Account approval uses mutual TLS." or "Record a session in Devtools → Perf or set KUI_PERF_TRACE.",
       { size = "$kitSizeLabel", family = "$kitUi", color = "$kitMuted", max_lines = 1, ellipsis = true } as kui.text)
   end
   return kit.statusbar({ key = "status" }, parts)
 end
 
 local function welcome(m: Model): kui.Node
+  local guest = public_link(m.url or "") and direct(m.url)
   local recent: kui.Props = { key = "recents", width = "grow", gap = 4,
     text("Recent recordings", { size = "$kitSizeLabel", family = "$kitUi", bold = true, color = "$kitMuted" } as kui.text) }
   for i, path in ipairs(m.prefs.recent) do
@@ -323,11 +483,35 @@ local function welcome(m: Model): kui.Node
   return column { key = "welcome", width = "grow", height = "grow", scroll_y = true, pad = 24,
     main_align = "center", cross_align = "center", gap = 18,
     column { width = "grow", max_width = 480, gap = 14,
-      text(m.error and "Could not open file" or (DESKTOP and "Open a trace or app" or "Inspect a performance trace"),
+      text(m.error and "Could not open file" or (sessions() and "Open a file or connect" or DESKTOP and "Open a trace or app" or "Inspect a performance trace"),
         { size = 20, family = "$kitUi", color = "$kitFg", bold = true, wrap = "word" } as kui.text),
       text(m.error or "Drop a .kuitrace here to inspect frames and spans. For .kui apps, Kui asks before running any code.",
         { size = "$kitSize", family = "$kitUi", color = m.error and "$kitDanger" or "$kitMuted", wrap = "word" } as kui.text),
       kit.button({ key = "open-big", label = "Choose file…", icon = "folder", shortcut = open_key(), variant = "primary", on_press = { kind = "open" } }),
+      sessions() and column { width = "grow", gap = 10,
+        row { width = "grow", height = "$kitHair", bg = "$kitRule" },
+        text("Document URL", { size = "$kitSizeLabel", family = "$kitUi", bold = true, color = "$kitFg" } as kui.text),
+        kit.text_field({ key = "document-url", label = "Document URL for a server or saved session", hide_label = true, value = m.url or "",
+          placeholder = "kui://chat.lan:43965", disabled = m.enrolling ~= nil, mono = true, spellcheck = false, error = m.connection_error,
+          on_change = { kind = "document_url" }, on_submit = { kind = "connect" } }),
+        text(guest and m.invitation and "Save this device for future sign-in? Only enroll with a trusted invitation." or guest and ("Guest visit to " .. (m.url:match("^.-://([^/#]+)") or "") .. ". Only open links from a trusted source. This device remembers your visit.") or m.enrolling and "Enrolling this device…" or (m.invitation and
+          "Trust this server and save this device? Only use an invitation from a host you trust." or
+          "First visit? Ask the server admin for a private .kui-invite file. It expires in 15 minutes. Next time, just connect."),
+          { size = "$kitSizeLabel", family = "$kitUi", color = "$kitMuted", wrap = "word" } as kui.text),
+        m.invitation and text(m.invitation:match("[^/\\\\]+$") or "Invitation selected",
+          { size = "$kitSizeLabel", family = "$kitData", color = "$kitFg", max_lines = 1, ellipsis = true } as kui.text) or nil,
+        row { width = "grow", gap = 8,
+          kit.button({ key = "connect", label = guest and (m.invitation and "Enroll device" or "Browse as guest") or m.invitation and "Enroll and connect" or "Connect", disabled = m.enrolling ~= nil,
+            variant = "primary", on_press = { kind = "connect" } }),
+          kit.button({ key = "invitation", label = m.invitation and "Remove" or "Choose invitation…", disabled = m.enrolling ~= nil,
+            on_press = { kind = m.invitation and "clear_invite" or "invite" } }) or nil },
+        guest and column {width="grow",gap=8,
+          text("Sign in from the viewer. For manual device approval, use only your own request code.", {size="$kitSizeLabel",color="$kitMuted",wrap="word"} as kui.text),
+          row {width="grow",gap=8,
+            kit.text_field({key="approval-code",label="Request code",hide_label=true,placeholder="12-character request code",
+              value=m.approval or "",disabled=m.enrolling~=nil,spellcheck=false,mono=true,on_change={kind="approval_code"}}),
+            kit.button({key="approve",label="Approve sign-in",disabled=m.enrolling~=nil,on_press={kind="approve"}}) },
+          m.approval_status and text(m.approval_status,{size="$kitSizeLabel",color="$kitFg",wrap="word"} as kui.text) or nil } or nil } or nil,
       #m.prefs.recent > 0 and row { width = "grow", height = "$kitHair", bg = "$kitRule" } or nil,
       #m.prefs.recent > 0 and column(recent) or nil },
   }

@@ -89,6 +89,35 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: bash scripts/ci-tested-tree.sh ci.yml Cargo.lock rust-toolchain.toml .github/workflows/ci.yml
 
+  # Run the per-user protocol installer on a fresh native PR runner.
+  desktop-windows:
+    if: github.event_name == 'pull_request'
+    runs-on: windows-2025
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup-tools
+        with:
+          tools: rust
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          save-if: 'false'
+      - name: Test native document sessions and desktop controls
+        run: cargo test --locked -p kui-cli --features document-sessions --bin kui --test document -- session interaction
+      - name: Exercise the Windows scheme registration and uninstall
+        shell: pwsh
+        run: |
+          if (!(Test-Path "${env:ProgramFiles(x86)}\NSIS\makensis.exe")) {
+            choco install nsis -y --no-progress
+            if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          }
+          python scripts/pack-desktop.py win32-x64 target/debug/kui.exe --out "$env:RUNNER_TEMP/desktop"
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          $installer = Get-Item "$env:RUNNER_TEMP/desktop/kui-desktop-*-win32-x64.exe"
+          ./scripts/test-desktop-windows.ps1 -Installer $installer.FullName
+
   check:
     needs: previous
     if: ${{ !cancelled() && needs.previous.outputs.tested != 'true' }}
@@ -159,7 +188,8 @@ jobs:
           set -eu
           missing=()
           for pkg in fonts-dejavu-core pkg-config libasound2-dev libhunspell-dev \
-            libfontconfig-dev libfreetype-dev mesa-vulkan-drivers libvulkan1 clang libglfw3-dev libx11-dev; do
+            libfontconfig-dev libfreetype-dev mesa-vulkan-drivers libvulkan1 clang libglfw3-dev libx11-dev \
+            desktop-file-utils shared-mime-info libglib2.0-bin xvfb xauth xdotool; do
             if [[ "$(dpkg-query -W -f='${Status}' "$pkg" 2>/dev/null)" != 'install ok installed' ]]; then
               missing+=("$pkg")
             fi
@@ -225,6 +255,22 @@ jobs:
       # only this runner's fonts reach is a round trip apiece.
       - name: Test
         run: cargo test --workspace --no-fail-fast
+
+      # Default builds omit the authenticated session path. Keep both
+      # configurations tested, including the packaged Linux URL handler.
+      - name: Document sessions and desktop activation
+        run: |
+          cargo clippy --locked -p kui-cli --features document-sessions --all-targets -- -D warnings
+          cargo test --locked -p kui-cli --features document-sessions --bin kui --test document
+          cargo build --locked -p kui-cli -p kui-watch-fleet --features document-sessions
+          python3 scripts/pack-desktop.py linux-x64 target/debug/kui --out "$RUNNER_TEMP/desktop"
+          xvfb-run -a bash scripts/test-desktop-linux.sh "$RUNNER_TEMP"/desktop/kui-desktop-*-linux-x64.tar.gz
+
+      - name: Guest checkout and native browser handoff with disposable accounts
+        timeout-minutes: 5
+        run: |
+          npm ci --ignore-scripts --prefix experiments/watch-fleet/oidc
+          python3 -B experiments/watch-fleet/documents.py --debug --shop --oidc
 
       # The book (docs/book, ADR 0039) includes its code from the tutorial
       # steps by anchor, so a step whose anchor moved or went missing is a

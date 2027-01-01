@@ -2160,6 +2160,7 @@ dependencies = [
  "wasmi",
  "webpki-roots",
  "windows-native-keyring-store",
+ "windows-sys 0.61.2",
  "winit",
  "yaml-rust2",
  "zbus-secret-service-keyring-store",
@@ -2449,6 +2450,8 @@ dependencies = [
 name = "kui-watch-fleet"
 version = "0.1.0-alpha.95"
 dependencies = [
+ "base64 0.22.1",
+ "flate2",
  "kui-value",
  "libc",
  "mlua",

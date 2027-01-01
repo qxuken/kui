@@ -36,9 +36,14 @@ pub fn build(artifact: Artifact, p: Platform) -> Result<()> {
                 .args(["-p", "kui-node"]);
         }
         Artifact::Runner => {
-            build
-                .arg(if linux { "rustc" } else { "build" })
-                .args(["-p", "kui-cli", "--bin", "kui"]);
+            build.arg(if linux { "rustc" } else { "build" }).args([
+                "-p",
+                "kui-cli",
+                "--bin",
+                "kui",
+                "--features",
+                "document-sessions",
+            ]);
         }
     }
     build.args(["--locked", "--release", "--target", &target]);

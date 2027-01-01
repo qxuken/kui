@@ -51,8 +51,13 @@ mimalloc = { version = "=0.1.48", optional = true }
 # option by its number in this version's mimalloc.h.
 libmimalloc-sys = { version = "=0.1.44", optional = true, default-features = false }
 
+rcgen = { version = "0.14", optional = true }
+tokio = { version = "1", features = ["rt", "time", "io-util", "net", "macros", "sync"], optional = true }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"], optional = true }
+
 [features]
-watch-preview = ["dep:rcgen", "mlua/serde", "dep:tokio", "dep:tokio-rustls"]
+watch-preview = ["document-sessions"]
+document-sessions = ["dep:rcgen", "mlua/serde", "dep:tokio", "dep:tokio-rustls"]
 default = ["mimalloc"]
 surface-wasm = ["dep:wasmi"]
 # mimalloc as the runner's global allocator, the Lua heaps' too: mlua
@@ -70,9 +75,6 @@ socket2 = "0.6"
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
-rcgen = { version = "0.14", optional = true }
-tokio = { version = "1", features = ["rt", "time", "io-util", "net", "macros", "sync"], optional = true }
-tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"], optional = true }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 block2 = "0.6"
@@ -80,6 +82,7 @@ dispatch2 = "0.3"
 apple-native-keyring-store = { version = "1", features = ["keychain"] }
 
 [target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Security_Cryptography", "Win32_System_SystemInformation", "Win32_Foundation"] }
 windows-native-keyring-store = { version = "1", default-features = false }
 
 # The Secret Service uses the same zbus 6 as the Unix accessibility bridge.
