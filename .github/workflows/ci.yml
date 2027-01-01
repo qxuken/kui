@@ -189,6 +189,7 @@ jobs:
           missing=()
           for pkg in fonts-dejavu-core pkg-config libasound2-dev libhunspell-dev \
             libfontconfig-dev libfreetype-dev mesa-vulkan-drivers libvulkan1 clang libglfw3-dev libx11-dev \
+            libxkbcommon-x11-0 libxcursor1 libxrandr2 libxi6 \
             desktop-file-utils shared-mime-info libglib2.0-bin xvfb xauth xdotool; do
             if [[ "$(dpkg-query -W -f='${Status}' "$pkg" 2>/dev/null)" != 'install ok installed' ]]; then
               missing+=("$pkg")
