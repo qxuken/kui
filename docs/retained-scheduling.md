@@ -10,6 +10,8 @@ The native workspace requests `adaptive` as before. The [host](../crates/kui-cli
 - Start with the usual four 3 KiB blocks. Four consecutive individual acknowledgements within 40 ms for blocks of at least 3 KiB allow the host to raise the size to the previous estimate. This can happen again during the short lifetime of the hint. After a rate cut, all four observations must come from blocks sent after the cut. Spaced feedback uses the ordinary [delay controller](adaptive-scheduling.md). The 16 KiB block and four-credit ceilings still apply. Network buffering can compress acknowledgements. This heuristic cannot guarantee available capacity or prevent the first edit from queueing.
 - The host hands a ready data frame directly to an available writer if the control FIFO is empty. The local driver skips expired sleep deadlines and reserves room for small probe replies behind slow data without increasing its four-data-frame queue.
 
+See the [separate connection trial](split-transfers.md) for a follow-up on abrupt slowdowns and the unshaped LAN regression.
+
 ## Compare
 
 Use the [workspace setup](adaptive-scheduling.md#reproduce). **F6** starts the transfer. After completion press **F6** again. Use **F3** between or during downloads to change the link. **F4** cuts the connection and discards the estimate.

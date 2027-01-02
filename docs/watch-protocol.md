@@ -8,7 +8,7 @@ The [rolling credentials trial](../experiments/watch-fleet/ROTATION.md) adds sep
 
 The [registrar recovery experiment](../experiments/watch-fleet/RECOVERY.md) gives the same headless readers an independent witness pin. A planned registrar change keeps active watches. An emergency closes old admissions and requires fresh watch leases. Protected startup compares the registry with a separately retained checkpoint. Restoring both stores together can fool readers that missed the newer state. The witness endpoints are experimental and leave the watch frames unchanged.
 
-[Authenticated documents](document-sessions.md) reuse native identity and TLS code with a distinct protocol identifier. An enrolled read-only watch cannot operate a document.
+[Authenticated documents](document-sessions.md) reuse native identity and TLS code with a distinct protocol identifier. An enrolled read-only watch cannot operate a document. The [local replica experiment](local-replicas.md) uses DOC1 subscriptions alongside an independently authorized request export.
 
 ## Choose a boundary
 

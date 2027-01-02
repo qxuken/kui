@@ -12,7 +12,7 @@ impl Cache {
         let p = if let Some(i) = self.views.iter().position(|(k, _)| k == id) {
             self.views.remove(i).unwrap().1
         } else {
-            // Only eight active connections are possible. Drop idle trees
+            // Only eight primary peers can hold views. Drop idle trees
             // first and change the epoch on a miss to prevent stale replay.
             if self.views.len() >= 16
                 && let Some(i) = self

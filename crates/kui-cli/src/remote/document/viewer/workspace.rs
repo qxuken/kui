@@ -298,6 +298,12 @@ impl App for Workspace {
             self.transfer = None;
             if self.main.options.stats {
                 eprintln!("kui connect: {}", self.outcome);
+                if let Some(origin) = self.origin() {
+                    eprintln!(
+                        "kui connect: workspace bulk connections opened {}",
+                        origin.bulk_dials()
+                    );
+                }
             }
         }
     }

@@ -272,6 +272,8 @@ jobs:
         run: |
           npm ci --ignore-scripts --prefix experiments/watch-fleet/oidc
           node --test experiments/watch-fleet/oidc/gateway.test.mjs
+          target/debug/kui run experiments/replica --headless -- --checks
+          python3 -B experiments/watch-fleet/replicas.py --debug --link 2
           python3 -B experiments/watch-fleet/site_test.py
           python3 -B experiments/watch-fleet/documents.py --debug --shop --oidc
           python3 -B experiments/watch-fleet/documents.py --debug --shop --oidc --document-resume --samples 2

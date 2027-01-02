@@ -1,6 +1,7 @@
 //! A caller-owned pool of logical DOC1 sockets. One guest, one app, one TLS
-//! connection. Dropping the pool cuts every socket. Closing a socket does not
-//! tear down the pool. No reconnect ever replays a command or a browser gesture.
+//! connection plus an optional asset-only socket. Dropping the pool cuts
+//! every socket. Closing a port does not tear down the pool. No reconnect
+//! ever replays a command or a browser gesture.
 use super::*;
 use crate::simulator::{Lane, Profile};
 use serde_json::{Value, json};
@@ -25,14 +26,72 @@ type Command = (u32, Option<(Value, Permit)>);
 #[derive(Default)]
 struct Controls {
     transfer: Mutex<Option<Stop>>,
-    profile: Mutex<Profile>,
+    link: Arc<Link>,
+    packetize: bool,
+    bulk: bool,
     renewals: std::sync::atomic::AtomicU64,
     stop: tokio::sync::Notify,
 }
-impl Controls {
-    fn profile(&self) -> Profile {
-        *self.profile.lock().unwrap()
+// The two sockets share serialization time in each direction. Propagation
+// and ordered delivery are per socket. In the packet-interleaving trial
+// only reserve a quantum ahead on the bulk socket. With FIFO, reserve the
+// full frame immediately, including any backlog ahead of new edits.
+#[derive(Default)]
+struct Link {
+    profile: Mutex<Profile>,
+    up: Mutex<Lane>,
+    down: Mutex<Lane>,
+}
+
+impl Link {
+    fn due(&self, lane: &Mutex<Lane>, flow: &mut Lane, bytes: usize) -> Instant {
+        let p = *self.profile.lock().unwrap();
+        let end = lane.lock().unwrap().due(
+            Instant::now(),
+            bytes,
+            Profile {
+                kbps: p.kbps,
+                ..Default::default()
+            },
+        );
+        flow.due(end, 0, p)
     }
+}
+
+async fn packet(
+    reader: &mut (impl AsyncRead + Unpin),
+    controls: &Controls,
+    down: &mut Lane,
+) -> io::Result<(Instant, Vec<u8>)> {
+    let limit = if controls.bulk {
+        (32 << 10) + 52
+    } else {
+        OUTPUT
+    };
+    let data = read(reader, limit).await?;
+    let link = &controls.link;
+    let mut remaining = data.len() + 4;
+    let mut start = Instant::now();
+    while controls.packetize && remaining > 1200 {
+        let kbps = link.profile.lock().unwrap().kbps;
+        // Keep at least 4 ms per timer at faster rates. Use absolute
+        // serialization times so timer oversleep does not accumulate.
+        let quantum = 1200.max((kbps / 2) as usize);
+        if kbps == 0 || remaining <= quantum {
+            break;
+        }
+        start = link.down.lock().unwrap().due(
+            start,
+            quantum,
+            Profile {
+                kbps,
+                ..Default::default()
+            },
+        );
+        remaining -= quantum;
+        tokio::time::sleep_until(start.into()).await;
+    }
+    Ok((link.due(&link.down, down, remaining), data))
 }
 
 struct Open {
@@ -86,30 +145,82 @@ pub struct Origin {
     controls: Arc<Controls>,
     opens: queue::Sender<Open>,
     pub handshake: Handshake,
+    dialer: Option<Client>,
+    bulk: Mutex<Option<Box<Origin>>>,
+    dials: std::sync::atomic::AtomicU64,
+}
+impl Drop for Origin {
+    fn drop(&mut self) {
+        self.disconnect();
+    }
 }
 impl Origin {
     pub fn connect(client: &Client, profile: Profile) -> io::Result<Self> {
+        Self::connect_cancellable(client, profile, Stop::default())
+    }
+
+    pub(super) fn connect_cancellable(
+        client: &Client,
+        profile: Profile,
+        cancel: Stop,
+    ) -> io::Result<Self> {
         if !client.is_guest() {
             return Err(bad("expected visitor origin"));
         }
+        Self::connect_socket(
+            client.detached(),
+            Arc::new(Link {
+                profile: Mutex::new(profile),
+                ..Default::default()
+            }),
+            None,
+            false,
+            cancel,
+        )
+    }
+
+    fn connect_socket(
+        client: Client,
+        link: Arc<Link>,
+        parent: Option<queue::Sender<Open>>,
+        packetize: bool,
+        cancel: Stop,
+    ) -> io::Result<Self> {
         let rt = runtime()?;
-        let client = client.clone();
+        let bulk = parent.is_some();
+        let dialer = (!bulk).then(|| client.clone());
         let (ready, wait) = mpsc::sync_channel(1);
         let (opens, rx) = queue::channel(8);
         let controls = Arc::new(Controls {
-            profile: Mutex::new(profile),
+            link,
+            bulk,
+            packetize,
             ..Default::default()
         });
         let driver = controls.clone();
         std::thread::spawn(move || {
             rt.block_on(async move {
                 let start = async {
-                    let (mut tls, hs) = client.dial(None).await?;
+                    let (mut tls, hs) = client.dial_for(None, bulk).await?;
                     tls.write_all(b"KUI-DOC1").await?;
                     write(&mut tls, b"\"Origin\"").await?;
                     Ok::<_, io::Error>((tls, hs))
                 };
-                let result = match timeout(client.dial_budget(), start).await {
+                let disconnected = async {
+                    match parent {
+                        Some(parent) => parent.closed().await,
+                        None => std::future::pending::<()>().await,
+                    }
+                };
+                tokio::pin!(disconnected);
+                let result = match tokio::select! {
+                    _ = cancel.notified() => {
+                        let _ = ready.send(Err(io::ErrorKind::Interrupted.into()));
+                        return;
+                    }
+                    _ = &mut disconnected => return,
+                    result = timeout(client.dial_budget(), start) => result,
+                } {
                     Ok(result) => result,
                     Err(e) => Err(e.into()),
                 };
@@ -131,6 +242,7 @@ impl Origin {
                             };
                             tokio::select! {
                                 _=writer=>{},
+                                _=&mut disconnected=>{},
                                 _=drive(read,rx,tx,driver)=>{},
                             }
                         }
@@ -145,6 +257,9 @@ impl Origin {
             controls,
             opens,
             handshake: wait.recv().map_err(bad)??,
+            dialer,
+            bulk: Mutex::new(None),
+            dials: Default::default(),
         })
     }
 
@@ -178,7 +293,7 @@ impl Origin {
         self.controls.renewals.load(Ordering::Relaxed)
     }
     pub fn set_profile(&self, profile: Profile) {
-        *self.controls.profile.lock().unwrap() = profile;
+        *self.controls.link.profile.lock().unwrap() = profile;
     }
 
     pub fn cancel_transfer(&self) {
@@ -188,7 +303,42 @@ impl Origin {
     }
 
     pub fn transfer(&self, progress: impl FnMut(u64, u64) -> bool) -> io::Result<()> {
-        self.download("demo", "adaptive", progress)
+        let schedule = if std::env::var("KUI_SPLIT_BULK").as_deref() == Ok("1") {
+            "prefer-split"
+        } else {
+            "adaptive"
+        };
+        self.download("demo", schedule, progress)
+    }
+
+    pub fn bulk_dials(&self) -> u64 {
+        self.dials.load(Ordering::Relaxed)
+    }
+
+    // Called only on a download thread. Never hold this lock in the UI,
+    // cancellation path, or primary connection driver.
+    fn ensure_bulk(&self, packetize: bool, cancel: Stop) -> io::Result<()> {
+        let mut slot = self.bulk.lock().unwrap();
+        if let Some(o) = slot.as_ref().filter(|o| !o.closed()) {
+            if o.controls.packetize != packetize {
+                return Err(bad("cannot switch bottleneck on an active connection"));
+            }
+        } else {
+            let client = self
+                .dialer
+                .as_ref()
+                .ok_or_else(|| bad("expected primary origin"))?;
+            let socket = Self::connect_socket(
+                client.clone(),
+                self.controls.link.clone(),
+                Some(self.opens.clone()),
+                packetize,
+                cancel,
+            )?;
+            self.dials.fetch_add(1, Ordering::Relaxed);
+            *slot = Some(Box::new(socket));
+        }
+        Ok(())
     }
 
     pub fn download(
@@ -197,7 +347,39 @@ impl Origin {
         schedule: &'static str,
         mut progress: impl FnMut(u64, u64) -> bool,
     ) -> io::Result<()> {
-        let mut connection = self.open_with(&format!("asset/{name}"), None, Some(schedule))?;
+        let target = format!("asset/{name}");
+        let cancel = Stop::default();
+        *self.controls.transfer.lock().unwrap() = Some(cancel.clone());
+        if !progress(0, 0) {
+            return Err(io::ErrorKind::Interrupted.into());
+        }
+        let mut schedule = schedule;
+        if matches!(schedule, "prefer-split" | "split" | "fifo") {
+            match self.ensure_bulk(schedule != "fifo", cancel) {
+                Ok(()) => (),
+                Err(e)
+                    if schedule == "prefer-split"
+                        && e.kind() != io::ErrorKind::Interrupted
+                        && !self.closed() =>
+                {
+                    schedule = "adaptive"
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        if !progress(0, 0) {
+            return Err(io::ErrorKind::Interrupted.into());
+        }
+        let mut connection = match schedule {
+            "prefer-split" | "split" | "fifo" => {
+                self.bulk.lock().unwrap().as_ref().unwrap().open_with(
+                    &target,
+                    None,
+                    Some("normal"),
+                )?
+            }
+            _ => self.open_with(&target, None, Some(schedule))?,
+        };
         *self.controls.transfer.lock().unwrap() = Some(connection.stop.clone());
         if !progress(0, 0) {
             return Err(io::ErrorKind::Interrupted.into());
@@ -290,7 +472,7 @@ async fn read(r: &mut (impl AsyncRead + Unpin), limit: usize) -> io::Result<Vec<
 fn port(target: String, id: u32, local: Bridge, stop: Stop, tx: queue::Sender<Command>) -> Port {
     let (mut input, mut output) = tokio::io::split(local);
     let (down, mut rx) = Downlink::new();
-    let asset = target.starts_with("asset/");
+    let timed = target.starts_with("asset/") || target.starts_with("call/");
     let task = tokio::spawn(async move {
         let send = async {
             // Keep room in the writer queue for control traffic. A slow
@@ -309,7 +491,7 @@ fn port(target: String, id: u32, local: Bridge, stop: Stop, tx: queue::Sender<Co
             }
         };
         let receive = async {
-            while let Some((due, data, permit)) = if asset {
+            while let Some((due, data, permit)) = if timed {
                 timeout(Duration::from_secs(30), rx.recv())
                     .await
                     .ok()
@@ -345,7 +527,9 @@ async fn drive(
         if bytes.len() > INPUT + 128 {
             return Err(bad("origin input too large"));
         }
-        let due = up.due(Instant::now(), bytes.len() + 4, controls.profile());
+        let due = controls
+            .link
+            .due(&controls.link.up, &mut up, bytes.len() + 4);
         writes
             .try_send((due, bytes, permit))
             .map_err(|_| bad("origin writer stalled"))
@@ -359,13 +543,14 @@ async fn drive(
     let mut echoed = 0u64;
     let mut echoes = std::collections::VecDeque::<(Instant, bool)>::new();
     let mut last = Instant::now();
+    let mut idle = Instant::now();
     // read_exact is not cancellation safe. Keep this future until complete.
-    let mut frame = Box::pin(read(&mut reader, OUTPUT));
+    let mut frame = Box::pin(packet(&mut reader, &controls, &mut down));
     enum Event {
         Open(Option<Open>),
         Command(Command),
         Pulse,
-        Packet(io::Result<Vec<u8>>),
+        Packet(io::Result<(Instant, Vec<u8>)>),
     }
     loop {
         let event = tokio::select! {
@@ -386,6 +571,9 @@ async fn drive(
             if renewed {
                 controls.renewals.fetch_add(1, Ordering::Relaxed);
             }
+        }
+        if !ports.is_empty() {
+            idle = Instant::now();
         }
         match event {
             Event::Open(open) => {
@@ -445,22 +633,25 @@ async fn drive(
                 }
             }
             Event::Pulse => {
+                if controls.bulk && ports.is_empty() && idle.elapsed() >= QUIET {
+                    return Ok(());
+                }
                 if last.elapsed() > QUIET {
                     return Err(bad("origin heartbeat expired"));
                 }
                 seq += 1;
                 send(json!({"Renew":seq}), None)?;
             }
-            Event::Packet(packet) => {
-                let mut bytes = packet?;
+            Event::Packet(result) => {
+                let (due, mut bytes) = result?;
                 drop(frame);
-                frame = Box::pin(read(&mut reader, OUTPUT));
+                frame = Box::pin(packet(&mut reader, &controls, &mut down));
                 if bytes.len() == 12 && (bytes.starts_with(b"KPE1") || bytes.starts_with(b"KRN1")) {
                     let n = u64::from_le_bytes(bytes[4..].try_into().unwrap());
                     if n <= echoed || n > seq {
                         return Err(bad("bad origin heartbeat"));
                     }
-                    let due = down.due(Instant::now(), bytes.len() + 4, controls.profile());
+
                     echoes.push_back((due, bytes.starts_with(b"KRN1")));
                     echoed = n;
                     continue;
@@ -469,7 +660,7 @@ async fn drive(
                     return Err(bad("expected origin frame"));
                 }
                 let id = u32::from_le_bytes(bytes[4..8].try_into().unwrap());
-                let due = down.due(Instant::now(), bytes.len() + 4, controls.profile());
+
                 if id == 0 || id > high {
                     return Err(bad("unknown stream"));
                 }
@@ -494,6 +685,70 @@ async fn drive(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cancellation_stops_a_bulk_dial_waiting_for_the_server() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let client = visitor::test_guest(listener.local_addr().unwrap());
+        let (parent, _rx) = queue::channel(1);
+        let cancel = Stop::default();
+        let signal = cancel.clone();
+        let (done, result) = mpsc::sync_channel(1);
+        std::thread::spawn(move || {
+            let dial = Origin::connect_socket(client, Arc::default(), Some(parent), true, signal);
+            let _ = done.send(dial.err().map(|e| e.kind()));
+        });
+        listener.set_nonblocking(true).unwrap();
+        let start = Instant::now();
+        let _socket = loop {
+            if let Ok((socket, _)) = listener.accept() {
+                break socket;
+            }
+            assert!(start.elapsed() < Duration::from_secs(2));
+            std::thread::sleep(Duration::from_millis(5));
+        };
+        cancel.notify_one();
+        assert_eq!(
+            result.recv_timeout(Duration::from_secs(1)).unwrap(),
+            Some(io::ErrorKind::Interrupted)
+        );
+    }
+
+    #[test]
+    fn sockets_share_bandwidth_but_not_ordered_propagation() {
+        let link = Link::default();
+        *link.profile.lock().unwrap() = Profile {
+            latency: 1000,
+            kbps: 256,
+            jitter: 0,
+        };
+        let mut bulk = Lane::default();
+        let mut primary = Lane::default();
+        let first = link.due(&link.down, &mut bulk, 16_000);
+        link.profile.lock().unwrap().latency = 0;
+        let next = link.due(&link.down, &mut primary, 800);
+        // 800 bytes add 25 ms on the same clock. No one-second propagation
+        // delay leaks from one connection to the other.
+        assert_eq!(first.duration_since(next), Duration::from_millis(975));
+        assert_eq!(link.due(&link.down, &mut bulk, 800), first);
+        assert!(link.due(&link.up, &mut primary, 800) < first);
+    }
+
+    #[test]
+    fn bulk_frame_limit_is_checked_before_payload() {
+        runtime().unwrap().block_on(async {
+            let controls = Controls {
+                bulk: true,
+                ..Default::default()
+            };
+            let n = (32u32 << 10) + 53;
+            let bytes = n.to_le_bytes();
+            let err = packet(&mut &bytes[..], &controls, &mut Lane::default())
+                .await
+                .unwrap_err();
+            assert_eq!(err.to_string(), "origin frame size");
+        });
+    }
 
     #[test]
     fn delayed_data_keeps_bounded_room_for_heartbeats() {

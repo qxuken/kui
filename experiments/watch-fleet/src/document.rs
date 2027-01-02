@@ -191,12 +191,15 @@ pub(super) fn run(args: &[String]) -> Result<()> {
                         basket.probe(1)?;
                         println!(
                             "{}",
-                            json!({"renewals":origin.renewals(),"us":transfer.duration.as_micros(),"blocks":transfer.blocks,"bytes":progress.load(Ordering::Relaxed)})
+                            json!({"bulk_dials":origin.bulk_dials(),"renewals":origin.renewals(),"us":transfer.duration.as_micros(),"blocks":transfer.blocks,"bytes":progress.load(Ordering::Relaxed)})
                         );
                         return Ok(());
                     }
                     if download.is_some()
-                        || !matches!(action, "wide" | "scheduled" | "adaptive" | "cold")
+                        || !matches!(
+                            action,
+                            "wide" | "scheduled" | "adaptive" | "cold" | "split" | "fifo"
+                        )
                     {
                         return Err("unexpected transfer command".into());
                     }
@@ -206,7 +209,12 @@ pub(super) fn run(args: &[String]) -> Result<()> {
                     let mut primer_us = 0;
                     if event["prime"] == true {
                         let start = Instant::now();
-                        origin.download("demo", "adaptive", |_, _| true)?;
+                        let primer = match action {
+                            "split" => "split",
+                            "fifo" => "fifo",
+                            _ => "adaptive",
+                        };
+                        origin.download("demo", primer, |_, _| true)?;
                         primer_us = start.elapsed().as_micros();
                         if event["drop"] == true {
                             origin.set_profile(poor);
@@ -214,6 +222,8 @@ pub(super) fn run(args: &[String]) -> Result<()> {
                     }
                     let changing = event["changing"] == true;
                     let schedule = match action {
+                        "split" => "split",
+                        "fifo" => "fifo",
                         "adaptive" => "adaptive",
                         "cold" => "cold",
                         "wide" => "wide",

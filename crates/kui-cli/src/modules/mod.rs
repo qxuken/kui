@@ -487,6 +487,13 @@ pub fn install(lua: &Lua, shared: Arc<Shared>) -> mlua::Result<()> {
     if shared.worker.is_none() && shared.dir.join(".kui-network-watch").is_file() {
         watch::install(lua, &kui)?;
     }
+    #[cfg(all(
+        feature = "document-sessions",
+        any(windows, target_os = "macos", target_os = "linux")
+    ))]
+    if shared.worker.is_none() && shared.dir.join(".kui-app-origin").is_file() {
+        crate::session::exchange::install(lua, &kui)?;
+    }
     process::install(lua, &kui)?;
     http::install(lua, &kui)?;
     input::install(lua, &kui)?;

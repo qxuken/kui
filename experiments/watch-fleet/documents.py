@@ -239,6 +239,7 @@ def main(stack, args):
                 workspace_samples=args.samples if args.workspace else None,
                 adaptive=args.adaptive,
                 retained=args.retained,
+                split=args.split,
                 resume_samples=args.samples if args.document_resume else None,
             )
             return
@@ -516,7 +517,9 @@ if __name__ == "__main__":
         help="save the disposable viewer invitation outside the lab",
     )
     parser.add_argument("--server-lib-dir")
-    parser.add_argument("--samples", type=int, default=5)
+    parser.add_argument(
+        "--samples", type=int, help="samples per case (10 for --split, otherwise 5)"
+    )
     ui = parser.add_mutually_exclusive_group()
     ui.add_argument("--viewer", action="store_true")
     ui.add_argument(
@@ -598,7 +601,16 @@ if __name__ == "__main__":
         action="store_true",
         help="prime each connection before comparing cold and retained block sizes",
     )
+    parser.add_argument(
+        "--split",
+        action="store_true",
+        help="compare shared, dedicated asset and FIFO bottlenecks (implies --retained)",
+    )
     args = parser.parse_args()
+    if args.samples is None:
+        args.samples = 10 if args.split else 5
+    if args.split:
+        args.retained = True
     if args.retained:
         args.adaptive = True
     if args.adaptive and (

@@ -437,13 +437,15 @@ impl Publisher {
             let ready = !secure || self.state.borrow().root.is_some();
             if ready
                 && (peers.is_empty()
-                    || (peers.len() < 8 && (visitors || self.state.borrow().shared())))
+                    || (visitors && peers.len() < 10)
+                    || (peers.len() < 8 && self.state.borrow().shared()))
             {
-                match listener.accept(|name| peers.iter().any(|p| p.client == name)) {
+                match listener.accept(|g| busy(&peers, g)) {
                     Ok((s, grant)) => {
                         // Pin the response encoding to the first request on this connection.
                         let binary = std::sync::Arc::new(std::sync::OnceLock::new());
                         let choice = binary.clone();
+                        let bulk = grant.as_ref().is_some_and(channel::Grant::bulk);
                         let io = Transport::start(
                             s,
                             VERSION,
@@ -454,6 +456,17 @@ impl Publisher {
                                     return Err(invalid("document codec changed"));
                                 }
                                 let req = Request::decode(b)?;
+                                if bulk
+                                    && !matches!(
+                                        req,
+                                        Request::Origin
+                                            | Request::Pipe { .. }
+                                            | Request::Probe(_)
+                                            | Request::Renew(_)
+                                    )
+                                {
+                                    return Err(invalid("expected bulk origin"));
+                                }
                                 let limit = super::super::MAX_INPUT;
                                 let size = match &req {
                                     Request::Pipe { command, .. } => {
@@ -476,12 +489,19 @@ impl Publisher {
                             },
                         )
                         .map_err(|e| e.to_string())?;
-                        let personal = grant
-                            .as_ref()
-                            .filter(|g| g.visitor())
-                            .map(|g| views.open(g.actor()))
-                            .transpose()
-                            .map_err(|e| e.to_string())?;
+                        let personal = if let Some(g) = grant.as_ref().filter(|g| g.bulk()) {
+                            peers
+                                .iter()
+                                .find(|p| !p.bulk() && p.client == g.actor())
+                                .and_then(|p| p.personal.clone())
+                        } else {
+                            grant
+                                .as_ref()
+                                .filter(|g| g.visitor())
+                                .map(|g| views.open(g.actor()))
+                                .transpose()
+                                .map_err(|e| e.to_string())?
+                        };
                         let session = personal.as_ref().map_or(session, |p| p.borrow().epoch);
                         peers.push(Peer {
                             personal,
@@ -529,6 +549,7 @@ impl Publisher {
                     false
                 }
             });
+            remove_orphans(&mut peers);
             let wait = if peers.is_empty() { 40 } else { 4 };
             if !runner.turn_until(Instant::now() + Duration::from_millis(wait)) {
                 return Ok(());
@@ -547,6 +568,39 @@ impl Publisher {
                     false
                 }
             });
+            remove_orphans(&mut peers);
+        }
+    }
+}
+
+// Two extra resident peers leave space for eight visitors and transient
+// handoffs. A bulk connection only accompanies an admitted, live origin.
+fn busy(peers: &[Peer], grant: &channel::Grant) -> bool {
+    let bulk = peers.iter().filter(|p| p.bulk()).count();
+    let same = |p: &&Peer| p.client == grant.actor();
+    if grant.bulk() {
+        bulk >= 2
+            || peers.iter().filter(same).any(Peer::bulk)
+            || !peers.iter().filter(same).any(|p| {
+                !p.bulk()
+                    && p.origin.is_some()
+                    && p.grant.as_ref().is_some_and(channel::Grant::active)
+            })
+    } else {
+        peers.len() - bulk >= 8 || peers.iter().filter(same).any(|p| !p.bulk())
+    }
+}
+
+// Drain and publish can each remove a parent. Prune before admitting
+// another connection, so a new origin never inherits the old child.
+fn remove_orphans(peers: &mut Vec<Peer>) {
+    for i in (0..peers.len()).rev() {
+        if peers[i].bulk()
+            && !peers
+                .iter()
+                .any(|p| !p.bulk() && p.client == peers[i].client)
+        {
+            peers.remove(i);
         }
     }
 }
@@ -580,6 +634,9 @@ struct Peer<'a> {
 }
 
 impl Peer<'_> {
+    fn bulk(&self) -> bool {
+        self.grant.as_ref().is_some_and(channel::Grant::bulk)
+    }
     fn drain(&mut self, host: &Publisher, views: &mut personal::Cache) -> io::Result<bool> {
         if self
             .lease

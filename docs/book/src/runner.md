@@ -360,7 +360,12 @@ as the viewer acknowledges data. To test
 let one download complete and start another within 15 seconds. The viewer and host
 check delivery spacing before reusing the previous estimate.
 A sudden slowdown can still delay edits
-while queued data drains. **F4** cuts the shared connection. Both
+while queued data drains. To try a
+[separate connection for downloads](https://github.com/qxuken/kui/blob/main/docs/split-transfers.md),
+run the same command with `KUI_SPLIT_BULK=1` in the viewer environment.
+Only public exports can use it. It uses fixed blocks and falls back to
+the primary if setup fails. A shared network queue can still delay edits.
+**F4** cuts the primary connection and any attached download. Both
 views reconnect automatically. Restart interrupted downloads manually.
 To open one view, use `--origin-document main` or `--origin-document basket`
 instead of `--workspace basket`. To finish checkout from a standalone

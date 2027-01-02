@@ -1,11 +1,13 @@
 """Exercise the documented loopback setup with an offline identity provider."""
 
 import contextlib
+import hashlib
 import http.client
 import json
 import os
 import select
 import socket
+import ssl
 import subprocess as sp
 import tempfile
 import time
@@ -23,6 +25,85 @@ def stop(proc):
     except sp.TimeoutExpired:
         proc.kill()
         proc.communicate()
+
+
+def bulk_contract(link):
+    """Use a new disposable loopback visitor to check both negotiated roles."""
+
+    def read(conn, n):
+        data = bytearray()
+        while len(data) < n:
+            chunk = conn.recv(n - len(data))
+            if not chunk:
+                raise EOFError
+            data.extend(chunk)
+        return bytes(data)
+
+    def send(conn, command):
+        body = json.dumps(command).encode()
+        conn.sendall(len(body).to_bytes(4, "little") + body)
+
+    def receive(conn):
+        size = int.from_bytes(read(conn, 4), "little")
+        assert 0 < size <= 65536
+        return read(conn, size)
+
+    token = os.urandom(32)
+    with contextlib.ExitStack() as stack:
+
+        def dial(protocol):
+            tcp = stack.enter_context(
+                socket.create_connection(("127.0.0.1", 43982), timeout=3)
+            )
+            tcp.sendall(b"KUI-PUB1")
+            cert = read(tcp, int.from_bytes(read(tcp, 2), "big"))
+            assert link.endswith("#sha256=" + hashlib.sha256(cert).hexdigest())
+            tls = ssl.create_default_context(cadata=cert)
+            tls.set_alpn_protocols([protocol])
+            conn = stack.enter_context(
+                tls.wrap_socket(tcp, server_hostname="localhost")
+            )
+            assert (
+                conn.selected_alpn_protocol() == protocol
+                and conn.getpeercert(True) == cert
+            )
+            conn.sendall(token)
+            try:
+                actor = read(conn, 24)
+            except (EOFError, ConnectionResetError):
+                return None
+            assert actor.strip(bytes(1))
+            conn.sendall(b"KUI-DOC1")
+            send(conn, "Origin")
+            send(conn, {"Probe": 1})
+            assert receive(conn) == b"KPE1" + (1).to_bytes(8, "little")
+            return conn
+
+        assert dial("kui-bulk/1") is None
+        parent = dial("kui-visitor/1")
+        child = dial("kui-bulk/1")
+        assert dial("kui-bulk/1") is None
+        for i, target in enumerate(("doc/main", "watch/count", "asset/demo"), 1):
+            send(
+                child,
+                {
+                    "Pipe": {
+                        "stream": i,
+                        "command": {"Open": {"target": target, "schedule": "normal"}},
+                    }
+                },
+            )
+            frame = receive(child)
+            assert frame[:8] == b"KMX1" + i.to_bytes(4, "little")
+            assert frame[8:12] == (b"KAT1" if i == 3 else b"KNO1")
+        parent.close()
+        # Already buffered blocks may still arrive. No credit or heartbeats
+        # are required to notice the disappearance of the parent.
+        try:
+            while child.recv(65536):
+                pass
+        except ConnectionResetError:
+            pass
 
 
 def run(root, stack):
@@ -134,23 +215,27 @@ def run(root, stack):
             if i == 9:
                 raise
             time.sleep(0.2)
-    commands = [
-        {"side": "doc/basket", "action": "open"},
-        {"transfer": "adaptive", "prime": True},
-        {"transfer": "finish"},
-    ]
-    out = sp.check_output(
-        ["target/debug/kui-watch-fleet", "document", link[6:], "0", "origin"],
-        input="".join(json.dumps(c) + "\n" for c in commands),
-        text=True,
-        timeout=35,
-        env=env,
-    )
-    replies = list(map(json.loads, out.splitlines()))
-    assert replies[-2]["primer_us"] > 0 and replies[-1]["bytes"] == 1 << 20
-    assert replies[-1]["renewals"] >= 2
+    bulk_contract(link)
+    for mode in ("adaptive", "split"):
+        commands = [
+            {"side": "doc/basket", "action": "open"},
+            {"transfer": mode, "prime": True},
+            {"transfer": "finish"},
+        ]
+        out = sp.check_output(
+            ["target/debug/kui-watch-fleet", "document", link[6:], "0", "origin"],
+            input="".join(json.dumps(c) + "\n" for c in commands),
+            text=True,
+            timeout=35,
+            env=env,
+        )
+        replies = list(map(json.loads, out.splitlines()))
+        assert replies[-2]["primer_us"] > 0 and replies[-1]["bytes"] == 1 << 20
+        assert replies[-1]["renewals"] >= 2
+        assert replies[-1]["bulk_dials"] == int(mode == "split")
+        time.sleep(0.35)
     print(
-        "PASS site setup, provider outage, WebSocket preface, repeat download and live renewal"
+        "PASS site setup, provider outage, WebSocket preface, repeat shared and split downloads and live renewal"
     )
 
 

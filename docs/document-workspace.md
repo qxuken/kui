@@ -11,10 +11,12 @@ cargo build --release --locked --target-dir target -p kui-cli --features documen
 python3 -B experiments/watch-fleet/documents.py --shop --viewer --workspace --demo-device
 ```
 
+To try [a dedicated connection for exports](split-transfers.md), prefix the Python command or the direct viewer command with `KUI_SPLIT_BULK=1`. With `--stats`, the viewer prints the cumulative number of bulk connections opened on the current origin when a transfer ends. A busy or older server can cause the viewer to fall back to the primary during setup. The two connections still share the simulator bandwidth.
+
 The driver starts a loopback shop and viewer with a disposable account. Close the window to end the demo. With a running compatible shop, use `kui connect "$SHOP_LINK" --workspace basket --stats` with a complete trusted guest link. The [launcher](../experiments/watch-fleet/documents.py) starts on profile 2. A direct CLI invocation starts without shaping unless given simulation flags.
 
 1. Select **Test transfer** or press **F6**. Change quantities while the progress indicator advances. Both panes show the host result. The main view owns browser sign-in and final order confirmation.
-2. Press **F3** to cycle profiles. The simulation is shared across the whole connection. Leave the transfer running to see the host adapt its block size to delivery feedback. Bytes already queued can still delay the next edit.
+2. Press **F3** to cycle profiles. The simulation is shared across the whole connection. In default mode leave the transfer running to see the host adapt its block size to delivery feedback. Bytes already queued can still delay the next edit.
 3. Press **F4** on a connected workspace. The two views keep their last applied content during the outage and reopen using independent cursors. A transfer stops on disconnection and requires an explicit restart. A missing secondary export leaves the main pane usable.
 4. Watch the renewal messages under `--stats`. The lab sets the host's `KUI_DEMO_ORIGIN_LEASE_SECS=6`. The normal period is 900 seconds.
 
@@ -37,7 +39,7 @@ The [origin protocol](document-origin.md) still multiplexes documents and latest
 | Scheduled, unlimited or above 1,024 kbit/s | 16 KiB | 4 | 64 KiB | Foreground first |
 | Scheduled, 1–1,024 kbit/s | 3 KiB | 4 | 12 KiB | Foreground first |
 
-The original scheduled comparison uses the configured simulator bandwidth at transfer start. Only the fleet driver selects that comparison today. The viewer requests `adaptive` on every test download. An older server can reject the stream, so use matching builds. The wide mode is a reference implementation for this test. The previous origin had no bulk stream.
+The original scheduled comparison uses the configured simulator bandwidth at transfer start. Only the fleet driver selects that comparison today. By default the viewer requests `adaptive` on every test download. The optional second connection uses fixed 16 KiB blocks with four credits. An older server can reject the stream, so use matching builds. The wide mode is a reference implementation for this test. The previous origin had no bulk stream.
 
 ## Original fixed-policy release trial
 

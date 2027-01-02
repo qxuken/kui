@@ -177,8 +177,8 @@ class Lab:
             "certificate": list((self.identity / "cert.der").read_bytes()),
             "subjects": subjects,
         }
-        self.path = server.role("pipe.json")
-        server.command(f"cat > {self.path}", json.dumps(policy).encode())
+        self.path = str(Path(server.root) / "pipe.json")
+        server.command(f"cat > {shlex.quote(self.path)}", json.dumps(policy).encode())
         self.pin = list(server.command(f"cat {server.role('shop')}/cert.der"))
         self.portals = {}
         self.bridges = {}
@@ -310,6 +310,7 @@ class Lab:
         workspace_samples=None,
         adaptive=False,
         retained=False,
+        split=False,
     ):
         if not (self.synthetic or self.keycloak):
             raise ValueError("automated login requires the disposable provider")
@@ -360,7 +361,7 @@ class Lab:
                 routes = {"LAN": dict.fromkeys(nodes, lan), "WSS": links}
             if workspace_samples:
                 return workspace_trial(
-                    nodes, routes, workspace_samples, adaptive, retained
+                    nodes, routes, workspace_samples, adaptive, retained, split
                 )
             if origin_samples:
                 return origin_trial(nodes, routes, origin_samples)

@@ -41,6 +41,7 @@ const MAX_DOCUMENT: usize = 4 << 20;
 #[derive(Debug, Serialize, Deserialize)]
 enum Request {
     Origin,
+    Call(Value),
     Pipe {
         stream: u32,
         command: Value,
