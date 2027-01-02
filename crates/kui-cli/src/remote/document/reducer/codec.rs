@@ -104,6 +104,7 @@ impl Update {
         };
         Ok(Reply {
             view: Snapshot {
+                revision: None,
                 session: 1,
                 id: self.seq,
                 ack: self.seq,

@@ -1,4 +1,9 @@
 mod interaction;
+#[cfg(all(
+    feature = "document-sessions",
+    any(windows, target_os = "macos", target_os = "linux")
+))]
+mod workspace;
 use super::super::{
     WINDOW,
     client::Options,
@@ -459,6 +464,13 @@ fn run(options: Options, pack: Option<Pack>) -> Result<i32, String> {
         crate::kit::NAMESPACE,
         Box::new(crate::kit::extension().map_err(|e| e.to_string())?),
     )?;
+    #[cfg(all(
+        feature = "document-sessions",
+        any(windows, target_os = "macos", target_os = "linux")
+    ))]
+    if options.workspace.is_some() {
+        return workspace::run(options, extensions, kit, lua, intents);
+    }
     let (w, h) = options.size;
     let mut app = viewer(options, kit, lua, intents);
     if let Some(path) = outbox {
@@ -595,6 +607,7 @@ fn viewer(options: Options, kit: OriginId, lua: Lua, intents: Receiver<Intent>) 
         mount: Mount::default(),
         state: LocalState::default(),
         snapshot: None,
+        can_resume: false,
         seq: 0,
         inflight: 0,
         feedback: None,
@@ -676,7 +689,8 @@ struct Viewer {
     pending: VecDeque<(Instant, usize, Box<Frame>)>,
     mount: Mount,
     state: LocalState,
-    snapshot: Option<Box<Snapshot>>,
+    snapshot: Option<std::sync::Arc<Snapshot>>,
+    can_resume: bool,
     seq: u64,
     inflight: u64,
     feedback: Option<u64>,
@@ -702,6 +716,40 @@ impl Viewer {
         self.pulse.as_ref().is_some_and(|p| p.waiting)
     }
 
+    // The workspace has one simulated link for the entire origin.
+    fn link_profile(&self) -> link::Profile {
+        if self.options.workspace.is_some() {
+            link::Profile::default()
+        } else {
+            self.options.profile
+        }
+    }
+
+    fn enqueue(&mut self, time: Instant, len: usize, frame: Box<Frame>) -> io::Result<()> {
+        let due = self.down.due(time, len, self.link_profile());
+        if let Frame::Browser(serial, _) = *frame {
+            // Charge bytes on the same lane, but reserve just one slot for
+            // the current gesture, independent of view and heartbeat credit.
+            if !self.interaction.awaits(serial) {
+                return Ok(());
+            }
+            let mut duplicate = false;
+            self.pending.retain(|(_, _, queued)| match **queued {
+                Frame::Browser(n, _) => {
+                    duplicate |= n == serial;
+                    n == serial
+                }
+                _ => true,
+            });
+            if duplicate {
+                return Ok(());
+            }
+        } else {
+            self.check_room(&frame)?;
+        }
+        self.pending.push_back((due, len, frame));
+        Ok(())
+    }
     fn check_room(&self, incoming: &Frame) -> io::Result<()> {
         // One echo per second can queue behind a large shaped document.
         // Keep it in order, separately bounded from the document credit.
@@ -717,7 +765,9 @@ impl Viewer {
         if self
             .pending
             .iter()
-            .filter(|(_, _, f)| matches!(**f, Frame::Echo(_)) == echo)
+            .filter(|(_, _, f)| {
+                !matches!(**f, Frame::Browser(..)) && matches!(**f, Frame::Echo(_)) == echo
+            })
             .count()
             >= limit
         {
@@ -729,6 +779,19 @@ impl Viewer {
         self.snapshot.as_ref().is_some_and(
             |s| matches!(&s.root.kind, Kind::Component(name) if name == "kui/collection"),
         )
+    }
+
+    fn cut_single_origin(&self) {
+        #[cfg(all(
+            feature = "document-sessions",
+            any(windows, target_os = "macos", target_os = "linux")
+        ))]
+        if self.options.workspace.is_none()
+            && let Some(client) = self.options.session.as_ref()
+            && let Ok(origin) = client.workspace_origin()
+        {
+            origin.disconnect();
+        }
     }
 
     fn detach(&mut self, delay: Duration) {
@@ -784,13 +847,17 @@ impl Viewer {
         }
         Ok(())
     }
+    fn batched_join(&self) -> bool {
+        !self.options.binary && self.options.session.as_ref().is_some_and(|c| c.is_guest())
+    }
     fn send(&mut self, r: Request) -> io::Result<()> {
         if let Some(worker) = &mut self.worker {
             return worker.send(r);
         }
+        let profile = self.link_profile();
         let net = self.net.as_mut().ok_or_else(|| invalid("offline"))?;
         let packet = request_packet(&r, self.options.binary)?;
-        net.send_packet(packet, self.options.profile)
+        net.send_packet(packet, profile)
     }
     fn invoke(&mut self, id: ActionId, seq: u64, data: Value) -> io::Result<()> {
         let stamp = self.started.elapsed().as_micros() as u64;
@@ -891,12 +958,16 @@ impl Viewer {
         self.bytes += bytes;
         if first || self.options.stats {
             eprintln!(
-                "kui connect: stream {} document {}, {} actions, {bytes} B, {} B total, server response {} ms",
+                "kui connect: stream {} document {}, {} actions, {bytes} B, {} B total, server response {} ms{}",
                 self.generation,
                 snapshot.id,
                 self.mount.actions.len(),
                 self.bytes,
-                self.feedback.unwrap_or(0)
+                self.feedback.unwrap_or(0),
+                self.options
+                    .workspace
+                    .as_ref()
+                    .map_or_else(String::new, |name| format!(" · doc/{name}"))
             )
         }
         let id = snapshot.id;
@@ -906,7 +977,8 @@ impl Viewer {
         {
             core.focus_window(kui_core::WindowId::MAIN);
         }
-        self.snapshot = Some(snapshot);
+        self.can_resume = snapshot.revision.is_some();
+        self.snapshot = Some(snapshot.into());
         self.send(Request::Applied(id))?;
         if first {
             self.fetch()?;
@@ -1004,12 +1076,23 @@ impl Viewer {
                     .then(|| self.prefetch.clone());
                 let binary = self.options.binary;
                 let profile = self.options.profile;
+                // Seed the background decoder with the last applied tree, never
+                // an optimistic overlay or a queued, not-yet-applied frame.
+                let retained = self
+                    .snapshot
+                    .clone()
+                    .filter(|_| self.can_resume && self.batched_join());
+                let cursor = retained
+                    .as_ref()
+                    .and_then(|s| Some([s.session, s.revision?]));
                 link::open_with(
                     self.options.addr,
                     self.options.session.clone(),
                     self.generation,
                     VERSION,
-                    resources::decoder(),
+                    self.batched_join()
+                        .then_some(super::super::channel::GuestJoin { profile, cursor }),
+                    resources::decoder(retained),
                     move |mut e| {
                         if let Event::Connected(g, net) = &mut e
                             && let Some(ref prefetch) = prefetch
@@ -1036,7 +1119,14 @@ impl Viewer {
         while let Ok(event) = self.rx.try_recv() {
             match event {
                 Event::Connected(g, net) if g == self.generation => {
+                    // Keep the cursor through failed dials. After admission a
+                    // failed first frame forces one clean snapshot next time.
+                    self.can_resume = false;
                     self.net = Some(net);
+                    if self.batched_join() {
+                        self.pulse = Some(Pulse::new(now));
+                        continue;
+                    }
                     let resume = self
                         .lua
                         .globals()
@@ -1067,6 +1157,7 @@ impl Viewer {
                     } else {
                         match &self.options.client {
                             Some(name) => Request::Join {
+                                cursor: None,
                                 client: name.clone(),
                             },
                             None if self.gate.is_some() => {
@@ -1091,9 +1182,7 @@ impl Viewer {
                     return Err(e);
                 }
                 Event::Frame(g, time, len, snap) if g == self.generation => {
-                    self.check_room(&snap)?;
-                    let due = self.down.due(time, len, self.options.profile);
-                    self.pending.push_back((due, len, snap));
+                    self.enqueue(time, len, snap)?;
                 }
                 _ => (),
             }
@@ -1102,6 +1191,17 @@ impl Viewer {
             let (_, bytes, frame) = self.pending.pop_front().unwrap();
             let snap = match *frame {
                 Frame::View(s) => Box::new(s),
+                Frame::Routed(..)
+                | Frame::Watch(_)
+                | Frame::Unavailable
+                | Frame::Asset(..)
+                | Frame::Renewed(..) => {
+                    return Err(invalid("unexpected origin envelope"));
+                }
+                Frame::Browser(serial, handle) => {
+                    self.interaction.reply(&self.options, serial, handle);
+                    continue;
+                }
                 Frame::Echo(seq) => {
                     let p = self
                         .pulse
@@ -1208,6 +1308,7 @@ impl Viewer {
                 "kui connect: cutting connection for {:?}",
                 self.options.offline
             );
+            self.cut_single_origin();
             self.detach(self.options.offline)
         } else {
             self.options.profile.adjust(n);
@@ -1304,9 +1405,13 @@ impl App for Viewer {
     fn on_event(&mut self, ev: kui_core::UiEvent) {
         if ev.origin == OriginId::HOST
             && let Some(action) = ev.message::<String>()
+            && let Some(request) =
+                self.interaction
+                    .click(&self.options, self.online && !self.waiting(), &action)
+            && self.send(request).is_err()
         {
             self.interaction
-                .click(&self.options, self.online && !self.waiting(), &action);
+                .reply(&self.options, self.interaction.serial(), None);
         }
         if ev.origin == OriginId::HOST
             && ev.message::<String>().as_deref() == Some("play-installed")
@@ -1335,6 +1440,7 @@ impl App for Viewer {
         if let Err(e) = self.advance(core) {
             self.detach(Duration::from_secs(1));
             if self.options.session.is_some() && e.kind() == io::ErrorKind::PermissionDenied {
+                self.cut_single_origin();
                 self.denied = true;
                 self.retry = None;
                 eprintln!("kui connect: {e}");
@@ -1394,7 +1500,9 @@ impl App for Viewer {
             );
         }
         let p = self.options.profile;
-        let status = if self.denied {
+        let status = if self.denied && self.options.session.as_ref().is_some_and(|c| c.is_guest()) {
+            "Document unavailable"
+        } else if self.denied {
             "Access denied"
         } else if let Some(reason) = self.pin.blocked {
             reason
@@ -1492,10 +1600,19 @@ impl App for Viewer {
         if guest_warning.is_some() {
             messages.push("Embedded app · Some changes were rejected");
         }
+        let visitor = self.options.session.as_ref().is_some_and(|c| c.is_guest());
         if self.denied {
-            messages.push("Access denied · Check enrollment and reopen the viewer");
+            messages.push(if visitor {
+                "Document unavailable · Check the guest link and document name"
+            } else {
+                "Access denied · Check enrollment and reopen the viewer"
+            });
         } else if self.options.session.is_some() && !self.online && self.generation > 1 {
-            messages.push("Session unavailable · Check the network and enrollment · Retrying…");
+            messages.push(if visitor {
+                "Guest session unavailable · Check the network and link · Retrying…"
+            } else {
+                "Session unavailable · Check the network and enrollment · Retrying…"
+            });
         }
         let show_offline = !self.denied
             && self.pin.blocked.is_none()
@@ -1604,6 +1721,79 @@ mod tests {
                 lua.from_value::<Value>(props.get(key).unwrap()).unwrap(),
                 display
             );
+        }
+    }
+
+    #[test]
+    fn resumed_drafts_use_the_applied_tree_and_current_binding() {
+        use super::super::patch::{self, Body};
+        let lua = Lua::new();
+        let base = std::sync::Arc::new(Snapshot {
+            revision: Some(7), session: 99, id: 15, ack: 3,
+            last_rejected: None, stamp: 0, offer: None,
+            root: serde_json::from_value(json!({
+                "kind":{"Component":"kit/text_field"}, "props":{"value":"old"},
+                "events":{"change":{"id":1,"binding":{"field":"text","property":"value","draft":true}}}
+            })).unwrap(),
+        });
+        for remote in ["old", "sent", "draft", "different"] {
+            let mut cached = Mount::default();
+            cached.node(&lua, &base.root, true).unwrap();
+            let mut state = LocalState::default();
+            let write = |state: &mut LocalState, seq, value| {
+                assert!(state.write(
+                    &cached.actions[&1],
+                    &cached.values[&1],
+                    &json!({"text":value}),
+                    seq,
+                    false
+                ));
+            };
+            write(&mut state, 4, "sent");
+            assert_eq!(state.outgoing(true).len(), 1);
+            state.disconnect();
+            write(&mut state, 5, "draft");
+            let mut new = base.root.clone();
+            new.props.insert("value".into(), json!(remote));
+            let root = if remote == "old" {
+                Body::Resume {
+                    from: 7,
+                    change: None,
+                }
+            } else {
+                Body::resume(7, &base.root, &new).unwrap()
+            };
+            let wire = Snapshot {
+                session: 99,
+                revision: Some(if remote == "old" { 7 } else { 8 }),
+                id: 1,
+                ack: 0,
+                last_rejected: None,
+                stamp: 0,
+                offer: None,
+                root,
+            }
+            .encode()
+            .unwrap();
+            let decoded = patch::decoder(Some(base.clone()))(&wire[4..]).unwrap();
+            assert_eq!(decoded.root, new);
+            let mut live = Mount::default();
+            live.node(&lua, &decoded.root, true).unwrap();
+            let rejected = live.reconcile(&mut state, decoded.ack, true);
+            assert_eq!(
+                rejected,
+                if remote == "different" {
+                    vec![1]
+                } else {
+                    vec![]
+                }
+            );
+            let expected = if matches!(remote, "old" | "sent") {
+                vec![(1, 5, json!("draft"))]
+            } else {
+                vec![]
+            };
+            assert_eq!(state.outgoing(true), expected);
         }
     }
 
@@ -1741,7 +1931,8 @@ mod tests {
         let mut parent = build(false);
         parent.online = true;
         parent.retry = None;
-        parent.snapshot = Some(Box::new(Snapshot {
+        parent.snapshot = Some(std::sync::Arc::new(Snapshot {
+            revision: None,
             session: 1,
             id: 1,
             ack: 0,

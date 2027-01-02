@@ -14,7 +14,9 @@ and restart the adapter, since the client secret and signing keys change.
 import argparse
 import json
 import os
+import re
 import secrets
+import ssl
 import subprocess
 import tempfile
 import time
@@ -39,9 +41,79 @@ def user(number, name):
     }
 
 
-def provision(port, callback_port, output):
+def private_tls(directory):
+    """One private CA for the disposable issuer. Never edit system trust."""
+
+    def run(*args):
+        subprocess.run(
+            ["openssl", *args], cwd=directory, check=True, stderr=subprocess.PIPE
+        )
+
+    run(
+        "req",
+        "-x509",
+        "-newkey",
+        "rsa:2048",
+        "-nodes",
+        "-days",
+        "2",
+        "-subj",
+        "/CN=Kui trial CA",
+        "-addext",
+        "basicConstraints=critical,CA:TRUE",
+        "-addext",
+        "keyUsage=critical,keyCertSign,cRLSign",
+        "-addext",
+        "subjectKeyIdentifier=hash",
+        "-keyout",
+        "ca.key",
+        "-out",
+        "ca.pem",
+    )
+    run(
+        "req",
+        "-new",
+        "-newkey",
+        "rsa:2048",
+        "-nodes",
+        "-subj",
+        "/CN=localhost",
+        "-keyout",
+        "tls.key",
+        "-out",
+        "tls.csr",
+    )
+    (directory / "ext").write_text(
+        "subjectAltName=DNS:localhost\nextendedKeyUsage=serverAuth\nbasicConstraints=CA:FALSE\nsubjectKeyIdentifier=hash\nauthorityKeyIdentifier=keyid:always\n"
+    )
+    run(
+        "x509",
+        "-req",
+        "-in",
+        "tls.csr",
+        "-CA",
+        "ca.pem",
+        "-CAkey",
+        "ca.key",
+        "-CAcreateserial",
+        "-out",
+        "tls.pem",
+        "-days",
+        "1",
+        "-extfile",
+        "ext",
+    )
+    return (directory / "ca.pem").read_text()
+
+
+def provision(port, callback_port, output, gateway=None):
     users = [user(i, name) for i, name in enumerate(("alice", "bob", "unknown"), 1)]
-    origin = f"http://localhost:{port}"
+    origin = f"https://localhost:{port}" if gateway else f"http://localhost:{port}"
+    callback = (
+        f"https://{gateway}/callback"
+        if gateway
+        else f"http://127.0.0.1:{callback_port}/callback"
+    )
     config = {
         "issuer": origin + "/realms/" + REALM,
         "client_id": "kui-browser",
@@ -65,12 +137,23 @@ def provision(port, callback_port, output):
                 "implicitFlowEnabled": False,
                 "directAccessGrantsEnabled": False,
                 "serviceAccountsEnabled": False,
-                "redirectUris": [f"http://127.0.0.1:{callback_port}/callback"],
+                "redirectUris": [callback],
                 "attributes": {"pkce.code.challenge.method": "S256"},
             }
         ],
     }
     name = f"kui-demo-{port}"
+    options = ["start-dev"]
+    if gateway:
+        config["gateway"] = gateway
+        options = [
+            "start",
+            "--db=dev-file",
+            "--http-enabled=false",
+            f"--https-port={port}",
+            "--https-certificate-file=/opt/keycloak/data/import/server.pem",
+            "--https-certificate-key-file=/opt/keycloak/data/import/server.key",
+        ]
     ident = subprocess.check_output(
         [
             "docker",
@@ -79,9 +162,9 @@ def provision(port, callback_port, output):
             "--name",
             name,
             "--publish",
-            f"127.0.0.1:{port}:8080",
+            f"127.0.0.1:{port}:{port if gateway else 8080}",
             IMAGE,
-            "start-dev",
+            *options,
             "--hostname",
             origin,
             "--import-realm",
@@ -95,6 +178,12 @@ def provision(port, callback_port, output):
             directory = Path(private) / "import"
             directory.mkdir()
             directory.chmod(0o755)
+            if gateway:
+                config["ca_pem"] = private_tls(Path(private))
+                for ext in ("pem", "key"):
+                    dest = directory / ("server." + ext)
+                    (Path(private) / ("tls." + ext)).rename(dest)
+                    dest.chmod(0o444)
             path = directory / (REALM + "-realm.json")
             path.write_text(json.dumps(realm))
             path.chmod(0o444)
@@ -105,7 +194,7 @@ def provision(port, callback_port, output):
         subprocess.run(
             ["docker", "start", ident], check=True, stdout=subprocess.DEVNULL
         )
-        wait_ready(config["issuer"])
+        wait_ready(config["issuer"], config.get("ca_pem"))
         json.dump(config, output)
         output.flush()
     except BaseException:
@@ -117,8 +206,13 @@ def provision(port, callback_port, output):
     print(f"Stop with docker stop {name}")
 
 
-def wait_ready(issuer):
+def wait_ready(issuer, ca=None):
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    if ca:
+        opener = urllib.request.build_opener(
+            urllib.request.ProxyHandler({}),
+            urllib.request.HTTPSHandler(context=ssl.create_default_context(cadata=ca)),
+        )
     deadline = time.monotonic() + 120
     while time.monotonic() < deadline:
         try:
@@ -128,7 +222,9 @@ def wait_ready(issuer):
                 if json.load(res)["issuer"] != issuer:
                     raise RuntimeError("Unexpected Keycloak issuer")
                 return
-        except OSError:
+        except OSError as e:
+            if isinstance(getattr(e, "reason", None), ssl.SSLCertVerificationError):
+                raise
             time.sleep(1)
     raise RuntimeError("Keycloak did not start in two minutes")
 
@@ -144,14 +240,22 @@ if __name__ == "__main__":
     parser.add_argument(
         "--config", required=True, type=Path, help="new adapter settings file"
     )
+    parser.add_argument(
+        "--gateway-host",
+        help="dedicated public DNS name for HTTPS callback, keep this provider private",
+    )
     args = parser.parse_args()
+    if args.gateway_host and not re.fullmatch(
+        r"[a-z0-9-]+(?:\.[a-z0-9-]+)+", args.gateway_host
+    ):
+        parser.error("expected DNS name")
     ports = {args.port, args.callback_port}
     if len(ports) != 2 or min(ports) < 1024 or max(ports) > 65535:
         parser.error("Choose two distinct ports in 1024-65535")
     fd = os.open(args.config, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
     try:
         with os.fdopen(fd, "w") as output:
-            provision(args.port, args.callback_port, output)
+            provision(args.port, args.callback_port, output, args.gateway_host)
     except BaseException:
         args.config.unlink(missing_ok=True)
         raise

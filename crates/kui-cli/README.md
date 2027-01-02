@@ -107,6 +107,7 @@ choose **Sign in** in the viewer. The site may offer device or
 [browser approval](../../docs/document-auth-pipe.md) for one quote.
 
 For a private LAN, see [authenticated document sessions](../../docs/document-sessions.md).
+For a controlled Internet pilot, see the [public guest gateway](../../docs/public-documents.md).
 Build with `document-sessions` on macOS, Linux or Windows and open
 `kui desktop kui://192.168.1.20:43965` with your server's private address.
 Choose a private invitation from the trusted host and approve enrollment.

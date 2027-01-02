@@ -1,16 +1,26 @@
 // The desktop RP reads its private configuration once, then works directly
 // with the pinned host. Only the older supervised lab uses ongoing stdio.
 // The browser cannot choose a command, document address, issuer or return URL.
-import { createServer } from "node:http";
+import { createServer as httpServer } from "node:http";
+import { createServer as httpsServer } from "node:https";
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
+import { X509Certificate } from "node:crypto";
 import { createInterface } from "node:readline";
 import { once } from "node:events";
 import { randomBytes } from "node:crypto";
 import * as oidc from "openid-client";
+import { attachGateway, forwardedHttps } from "./gateway.mjs";
 import { assertionPipe } from "./assert.mjs";
 
 const input = createInterface({ input: process.stdin });
 const [line] = await once(input, "line");
-const settings = JSON.parse(line);
+let settings;
+try {
+  settings = JSON.parse(line);
+} catch {
+  throw Error("Invalid portal configuration");
+}
 const { issuer, client, secret, port, site, lab } = settings;
 const desktop = settings.desktop === true;
 if (desktop) input.close();
@@ -25,6 +35,14 @@ if (
     new URL(origin).origin !== origin)
 )
   throw Error("expected a canonical HTTPS origin for a desktop RP");
+const gateway = settings.gateway === true;
+if (
+  gateway &&
+  (!secure ||
+    new URL(origin).port ||
+    site !== new URL(origin).hostname + ":443")
+)
+  throw Error("expected one public origin");
 const cookie = (secure ? "__Host-" : "") + "kui" + port;
 const callback = origin + "/callback";
 const testIssuer =
@@ -32,18 +50,44 @@ const testIssuer =
   /^http:\/\/localhost:\d+(?:\/realms\/kui-demo)?$/.test(issuer);
 if (!testIssuer && !issuer.startsWith("https://"))
   throw Error("HTTPS issuer required");
-const config = await oidc.discovery(
-  new URL(issuer),
-  client,
-  secret,
-  oidc.ClientSecretBasic(secret),
-  {
-    execute: testIssuer ? [oidc.allowInsecureRequests] : [],
-    timeout: 6,
-  },
-);
-oidc.enableNonRepudiationChecks(config);
-if (config.serverMetadata().issuer !== issuer) throw Error("wrong issuer");
+async function discover() {
+  const result = await oidc.discovery(
+    new URL(issuer),
+    client,
+    secret,
+    oidc.ClientSecretBasic(secret),
+    {
+      execute: testIssuer ? [oidc.allowInsecureRequests] : [],
+      timeout: 6,
+    },
+  );
+  oidc.enableNonRepudiationChecks(result);
+  if (result.serverMetadata().issuer !== issuer) throw Error("wrong issuer");
+  return result;
+}
+// An unavailable provider must not prevent native guests from browsing.
+// Only claim a one-time launch after discovery succeeds.
+let config;
+let discovery;
+let retryAt = 0;
+async function providerReady() {
+  if (config) return true;
+  if (performance.now() < retryAt) return false;
+  discovery ??= discover()
+    .then((result) => {
+      config = result;
+      return true;
+    })
+    .catch(() => {
+      console.error("Provider discovery unavailable");
+      retryAt = performance.now() + 10000;
+      discovery = undefined;
+      return false;
+    });
+  return discovery;
+}
+if (!gateway) config = await discover();
+else void providerReady();
 const { submit, claim } = assertionPipe(settings.pipe);
 const random = () => randomBytes(32).toString("hex");
 const flows = new Map();
@@ -178,6 +222,7 @@ async function handle(req, res) {
     "Content-Security-Policy",
     "default-src 'none'; style-src 'unsafe-inline'; frame-ancestors 'none'; base-uri 'none'",
   );
+  if (gateway && !forwardedHttps(req, origin)) return failure(res);
   if (
     req.headers.host !== new URL(origin).host ||
     !req.url.startsWith("/") ||
@@ -195,6 +240,10 @@ async function handle(req, res) {
   const launch = /^\/open\/([0-9a-f]{64})$/.exec(req.url)?.[1];
   if (req.method === "GET" && ((!desktop && req.url === "/") || launch)) {
     if (launch) res.setHeader("Referrer-Policy", "no-referrer");
+    if (!(await providerReady())) {
+      res.setHeader("Retry-After", "10");
+      return page(res, "Sign-in unavailable", "Try again shortly in Kui.", 503);
+    }
     // Replayed or failed claims must not replace an existing consent flow.
     if (!flow && flows.size >= 32) return failure(res);
     const entry = desktop ? await claim(launch) : launches.get(launch);
@@ -304,14 +353,31 @@ async function handle(req, res) {
   }
   return failure(res);
 }
-const server = createServer(
-  { requestTimeout: 10000, maxHeaderSize: 12288 },
-  (req, res) => {
-    handle(req, res).catch(() => {
-      console.error("Sign-in failed");
-      if (!res.headersSent) failure(res);
-    });
-  },
-);
+const options = {
+  requestTimeout: 10000,
+  maxHeaderSize: 12288,
+  headersTimeout: 8000,
+};
+const certDir = gateway && process.env.KUI_ORIGIN_DIR;
+const bind = certDir ? process.env.KUI_ORIGIN_BIND : "127.0.0.1";
+if (!bind) throw Error("specify the interface for the tunnel connector");
+if (certDir) {
+  options.cert = readFileSync(join(certDir, "origin.pem"));
+  options.key = readFileSync(join(certDir, "origin.key"));
+  const leaf = new X509Certificate(options.cert);
+  if (
+    Date.now() < leaf.validFromDate.getTime() ||
+    Date.now() >= leaf.validToDate.getTime() ||
+    !leaf.checkHost(new URL(origin).hostname)
+  )
+    throw Error("wrong origin certificate");
+}
+const server = (certDir ? httpsServer : httpServer)(options, (req, res) => {
+  handle(req, res).catch(() => {
+    console.error("Sign-in failed");
+    if (!res.headersSent) failure(res);
+  });
+});
+if (gateway) attachGateway(server, origin, settings.pipe);
 server.maxConnections = 32;
-server.listen(port, "127.0.0.1", () => console.log("ready"));
+server.listen(port, bind, () => console.log("ready"));

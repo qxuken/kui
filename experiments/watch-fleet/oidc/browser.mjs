@@ -18,7 +18,11 @@ async function enterDemo(
   issuerOrigin,
 ) {
   if (new URL(launch).origin !== portalOrigin) throw Error("unexpected portal");
-  if (!/^http:\/\/127\.0\.0\.1:\d+\/open\/[a-f0-9]{64}$/.test(launch))
+  if (
+    (!/^http:\/\/127\.0\.0\.1:\d+$/.test(portalOrigin) &&
+      !(keycloak && /^https:\/\/[a-z0-9.-]+$/.test(portalOrigin))) ||
+    !/^\/open\/[a-f0-9]{64}$/.test(launch.slice(portalOrigin.length))
+  )
     throw Error("expected a disposable portal");
   await page.goto(launch);
   const login = keycloak ? "#username" : "input[name=login]";
@@ -31,7 +35,7 @@ async function enterDemo(
   const issuer = new URL(page.url());
   if (
     issuer.origin !== issuerOrigin ||
-    !/^http:\/\/localhost:\d+$/.test(issuer.origin) ||
+    !/^https?:\/\/localhost:\d+$/.test(issuer.origin) ||
     (keycloak && !issuer.pathname.startsWith("/realms/kui-demo/"))
   )
     throw Error("expected a disposable issuer");

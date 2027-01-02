@@ -12,6 +12,8 @@ export function assertionPipe({ identity, host, port, pin }) {
     format: "der",
     type: "pkcs8",
   });
+  if (!cert.checkPrivateKey(key))
+    throw Error("Adapter key does not match certificate");
   const server = new X509Certificate(Buffer.from(pin));
   const options = {
     host,

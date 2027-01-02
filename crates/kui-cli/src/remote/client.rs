@@ -19,7 +19,9 @@ use winit::{
     window::{CursorIcon, Window, WindowId},
 };
 
+#[derive(Clone)]
 pub(super) struct Options {
+    pub workspace: Option<String>,
     pub interaction: Option<String>,
     pub binary: bool,
     pub mode: super::Mode,
@@ -41,6 +43,7 @@ pub(super) struct Options {
 impl Default for Options {
     fn default() -> Self {
         Self {
+            workspace: None,
             interaction: None,
             binary: false,
             mode: super::Mode::Quads,
@@ -66,6 +69,7 @@ fn parse(args: &[String]) -> Result<Option<Options>, String> {
     let mut options = Options::default();
     let mut has_addr = false;
     let mut profile = None;
+    let mut document = None;
     let mut mode = false;
     let mut iter = args.iter();
     while let Some(flag) = iter.next() {
@@ -82,6 +86,8 @@ fn parse(args: &[String]) -> Result<Option<Options>, String> {
         };
         match flag.as_str() {
             "-h" | "--help" => return Ok(None),
+            "--workspace" => options.workspace = Some(value()?.clone()),
+            "--origin-document" => document = Some(value()?),
             "--mode" => {
                 mode = true;
                 options.mode = value()?.parse()?
@@ -170,6 +176,19 @@ fn parse(args: &[String]) -> Result<Option<Options>, String> {
             _ => return Err(format!("unexpected argument {flag}\n{HELP}")),
         }
     }
+    if let Some(name) = options.workspace.as_deref() {
+        if document.is_some() || profile.is_none() || options.binary {
+            return Err(
+                "--workspace requires a JSON guest link and replaces --origin-document".into(),
+            );
+        }
+        if name == "main" || !super::document::valid_client(name) {
+            return Err("--workspace expects the name of a secondary document".into());
+        }
+    }
+    if document.is_some() && (profile.is_none() || options.binary) {
+        return Err("--origin-document requires a JSON guest session".into());
+    }
     if let Some(name) = profile {
         if (mode && options.mode != super::Mode::Document)
             || options.client.is_some()
@@ -183,9 +202,12 @@ fn parse(args: &[String]) -> Result<Option<Options>, String> {
         {
             return Err("session profiles select the document and identity. Local packs, resource, outbox and demo adapters are disabled".into());
         }
-        let client = super::channel::Client::load(name)
+        let mut client = super::channel::Client::load(name)
             .map_err(|e| format!("cannot open document profile: {e}"))?;
         options.mode = super::Mode::Document;
+        if let Some(doc) = document {
+            client.select_document(doc).map_err(|e| e.to_string())?;
+        }
         options.addr = client.addr;
         options.client = Some(client.actor.clone());
         options.session = Some(client);
@@ -783,6 +805,25 @@ impl ApplicationHandler<Event> for Client {
 #[cfg(test)]
 mod option_tests {
     use super::parse;
+
+    #[test]
+    fn workspace_requires_a_guest_and_distinct_json_documents() {
+        for args in [
+            vec!["--workspace", "basket"],
+            vec!["kui://guest", "--workspace", "main"],
+            vec!["kui://guest", "--workspace", "doc/basket"],
+            vec!["kui://guest", "--workspace", "basket", "--binary"],
+            vec![
+                "kui://guest",
+                "--workspace",
+                "basket",
+                "--origin-document",
+                "main",
+            ],
+        ] {
+            assert!(parse(&args.into_iter().map(String::from).collect::<Vec<_>>()).is_err());
+        }
+    }
 
     #[test]
     fn help_is_special_only_in_flag_position() {

@@ -1,0 +1,8 @@
+# Isolated browser for the HTTPS trial. Install the temporary CA only
+# in this container's disposable Chromium trust store.
+FROM mirror.gcr.io/library/node:24-bookworm-slim
+RUN apt-get update && apt-get install -y --no-install-recommends chromium libnss3-tools ca-certificates && rm -rf /var/lib/apt/lists/*
+ENV KUI_CHROMIUM=/usr/bin/chromium
+WORKDIR /trial
+USER node
+CMD ["sh","-ec","for db in ~/.pki/nssdb ~/.local/share/pki/nssdb; do mkdir -p $db; certutil -N --empty-password -d sql:$db; certutil -A -d sql:$db -n trial -t C,, -i /trial-ca.pem; done; exec node browser.mjs"]

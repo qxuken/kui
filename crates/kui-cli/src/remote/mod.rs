@@ -34,16 +34,17 @@ impl std::str::FromStr for Mode {
 pub const DEFAULT_ADDR: SocketAddr =
     SocketAddr::V4(std::net::SocketAddrV4::new(Ipv4Addr::LOCALHOST, 7878));
 pub const HELP: &str = "\
-Native remote window experiment. Use matching builds on a trusted local machine.
+Native remote window experiment. Use matching builds and trusted apps.
   kui serve [path] [--mode quads|document] [--listen 127.0.0.1:7878] [--appearance dark|light] [-- APP_ARGS]
   kui connect [127.0.0.1:7878] [--mode quads|document] [options]
 Use the same mode on both sides (default quads).
-Authenticated private LAN documents (document-sessions, macOS/Linux/Windows):
+Authenticated documents (document-sessions, macOS/Linux/Windows):
   kui session --help
   kui serve APP --mode document --session NAME
   kui desktop kui://HOST:PORT          prefill the address and choose a private invitation
   kui connect kui://HOST:PORT [options] open a previously enrolled LAN server
   kui connect kui://NAME [options]    open a manual client profile
+  kui connect 'kui://HOST:443#wss=PIN'  Internet guest with browser sign-in only
 
 Viewer options:
   --size WxH             initial logical window size (default 1040x760)
@@ -53,6 +54,8 @@ Viewer options:
   --disconnect-after MS  cut the first live connection once after MS
   --offline MS           simulated outage duration (default 3000)
   --client NAME          document demo identity (letters, digits, dash, underscore)
+  --workspace NAME       main and secondary guest documents, F6 test transfer
+  --origin-document NAME  open a JSON document on a shared guest connection
   --binary               MessagePack documents (requires a compatible server)
   --stats                log frames, bytes and input feedback time
   --surface ID=PATH      embed a trusted local .kui pack or directory
@@ -67,7 +70,8 @@ F4 cuts the socket and reconnects. Ctrl+1 through Ctrl+4 also work.
 Both modes disconnect after 30 seconds without setup or frame acknowledgment.
 If a slow link keeps reconnecting, use F3 or increase --kbps.
 In document mode F5 or Ctrl+5 toggles optimistic control updates.
-F6 or Ctrl+6 drops the next accepted shared write receipt and disconnects.
+F6 or Ctrl+6 toggles a workspace transfer. In shared collection mode it drops
+the next accepted shared write receipt and disconnects.
 Shared collections support multiple viewers. Other apps accept one. The app lives until it exits or you stop serve.
 Local TCP has no authentication or encryption. Use only for trusted demos.
 ";

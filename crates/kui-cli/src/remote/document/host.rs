@@ -1,4 +1,5 @@
 pub(super) mod local;
+mod origin;
 mod personal;
 use super::super::{WINDOW, channel, invalid, server::Transport};
 use super::{Request, Snapshot, VERSION, patch::Body, resources, supported};
@@ -305,7 +306,7 @@ impl State {
     }
 
     fn capture(&mut self, lua: &Lua, table: Table) -> mlua::Result<()> {
-        self.capture_interaction(lua, table, None)
+        self.capture_interaction(lua, table, None).map(drop)
     }
 
     fn capture_interaction(
@@ -313,7 +314,7 @@ impl State {
         lua: &Lua,
         table: Table,
         interaction: Option<Value>,
-    ) -> mlua::Result<()> {
+    ) -> mlua::Result<Option<Node>> {
         let mut b = Builder {
             lua,
             old: &self.registry,
@@ -332,9 +333,9 @@ impl State {
         self.registry = b.new;
         if self.root.as_ref() != Some(&root) {
             self.revision += 1;
-            self.root = Some(root);
+            return Ok(self.root.replace(root));
         }
-        Ok(())
+        Ok(None)
     }
     fn message(&self, id: ActionId, data: Value) -> Option<Value> {
         let h = self.registry.handlers.get(&id)?;
@@ -446,12 +447,24 @@ impl Publisher {
                         let io = Transport::start(
                             s,
                             VERSION,
+                            super::super::MAX_INPUT + 128,
                             move |b| {
                                 let packed = b.starts_with(super::PACKED);
                                 if *choice.get_or_init(|| packed) != packed {
                                     return Err(invalid("document codec changed"));
                                 }
-                                Request::decode(b)
+                                let req = Request::decode(b)?;
+                                let limit = super::super::MAX_INPUT;
+                                let size = match &req {
+                                    Request::Pipe { command, .. } => {
+                                        serde_json::to_vec(command).map_err(invalid)?.len()
+                                    }
+                                    _ => b.len(),
+                                };
+                                if size > limit {
+                                    return Err(invalid("input too large"));
+                                }
+                                Ok(req)
                             },
                             move |frame: &resources::Frame<Body>| {
                                 if let resources::Frame::View(s) = frame
@@ -466,10 +479,14 @@ impl Publisher {
                         let personal = grant
                             .as_ref()
                             .filter(|g| g.visitor())
-                            .map(|g| views.open(g.actor(), session));
+                            .map(|g| views.open(g.actor()))
+                            .transpose()
+                            .map_err(|e| e.to_string())?;
                         let session = personal.as_ref().map_or(session, |p| p.borrow().epoch);
                         peers.push(Peer {
                             personal,
+                            origin: None,
+                            cursor: None,
                             history: std::env::var_os("KUI_DEMO_HISTORY")
                                 .filter(|_| !secure)
                                 .map(Into::into),
@@ -500,7 +517,7 @@ impl Publisher {
                     Err(e) => return Err(e.to_string()),
                 }
             }
-            peers.retain_mut(|peer| match peer.drain(&self) {
+            peers.retain_mut(|peer| match peer.drain(&self, &mut views) {
                 Ok(changed) => {
                     if changed {
                         runner.waker().wake();
@@ -535,6 +552,8 @@ impl Publisher {
 }
 
 struct Peer<'a> {
+    origin: Option<origin::Origin>,
+    cursor: Option<[u64; 2]>,
     personal: Option<Rc<RefCell<Personal>>>,
     grant: Option<channel::Grant>,
     history: Option<std::path::PathBuf>,
@@ -561,7 +580,7 @@ struct Peer<'a> {
 }
 
 impl Peer<'_> {
-    fn drain(&mut self, host: &Publisher) -> io::Result<bool> {
+    fn drain(&mut self, host: &Publisher, views: &mut personal::Cache) -> io::Result<bool> {
         if self
             .lease
             .is_some_and(|last| last.elapsed() > Duration::from_secs(8))
@@ -580,7 +599,28 @@ impl Peer<'_> {
                 return Err(invalid("session ended"));
             }
             match self.io.requests.try_recv() {
-                Ok(Request::Join { ref client } | Request::Resume { ref client, .. })
+                Ok(Request::Origin) if !self.attached && self.personal.is_some() => {
+                    self.attached = true;
+                    self.lease = Some(Instant::now());
+                    self.origin = Some(origin::Origin::default());
+                }
+                Ok(req) if self.origin.is_some() => {
+                    if matches!(req, Request::Probe(_) | Request::Renew(_)) {
+                        self.lease = Some(Instant::now());
+                    }
+                    let origin = self.origin.as_mut().unwrap();
+                    let dirty = origin.accept(
+                        req,
+                        views,
+                        self.personal.as_ref().unwrap(),
+                        self.grant.as_ref().unwrap(),
+                        &host.lua,
+                    )?;
+                    if dirty {
+                        return Ok(false);
+                    }
+                }
+                Ok(Request::Join { ref client, .. } | Request::Resume { ref client, .. })
                     if self.grant.is_some() && client != &self.client =>
                 {
                     return Err(invalid("session actor mismatch"));
@@ -608,6 +648,18 @@ impl Peer<'_> {
                     self.attached = true;
                     self.follow = true;
                     self.lease = Some(Instant::now());
+                }
+                Ok(Request::Browser { serial, code }) if self.attached && self.sent > 0 => {
+                    let grant = self
+                        .grant
+                        .as_ref()
+                        .filter(|g| g.visitor())
+                        .ok_or_else(|| invalid("expected visitor"))?;
+                    let handle = grant.launch_browser(&code).ok();
+                    self.io
+                        .frames
+                        .try_send(resources::Frame::Browser(serial, handle))
+                        .map_err(invalid)?;
                 }
                 Ok(Request::Probe(seq)) if self.lease.is_some() => {
                     self.lease = Some(Instant::now());
@@ -683,7 +735,10 @@ impl Peer<'_> {
                     self.replies.push_back((0, 0, reply));
                     return Ok(false);
                 }
-                Ok(Request::Join { client }) if !self.attached && super::valid_client(&client) => {
+                Ok(Request::Join { client, cursor })
+                    if !self.attached && super::valid_client(&client) =>
+                {
+                    self.cursor = cursor;
                     self.attached = true;
                     self.follow = true;
                     if self.grant.is_some() {
@@ -708,6 +763,11 @@ impl Peer<'_> {
                     seq,
                     stamp,
                 }) if self.attached && seq > self.ack => {
+                    // An old projection's action registry is not usable until
+                    // this connection has published a fresh personal view.
+                    if self.personal.is_some() && self.sent == 0 {
+                        return Err(invalid("expected a published visitor view"));
+                    }
                     self.ack = seq;
                     self.stamp = stamp;
                     if let Some(p) = &self.personal {
@@ -775,17 +835,30 @@ impl Peer<'_> {
     }
 
     fn publish(&mut self, state: &State, lua: &Lua) -> io::Result<bool> {
+        if let Some(origin) = &mut self.origin {
+            return origin.publish(
+                state.revision,
+                lua,
+                self.grant.as_ref().unwrap(),
+                &self.io.frames,
+            );
+        }
         if let Some(p) = self.personal.clone() {
             if !self.attached {
                 return Ok(true);
             }
             let mut p = p.borrow_mut();
             p.refresh(lua, self.grant.as_ref().unwrap(), state.revision)?;
-            return self.publish_state(&p.state, lua);
+            return self.publish_state(&p.state, lua, Some(&p));
         }
-        self.publish_state(state, lua)
+        self.publish_state(state, lua, None)
     }
-    fn publish_state(&mut self, state: &State, lua: &Lua) -> io::Result<bool> {
+    fn publish_state(
+        &mut self,
+        state: &State,
+        lua: &Lua,
+        visitor: Option<&Personal>,
+    ) -> io::Result<bool> {
         if self.grant.as_ref().is_some_and(|g| !g.active()) {
             return Ok(false);
         }
@@ -859,7 +932,10 @@ impl Peer<'_> {
         } else {
             root
         };
-        let body = Body::next(self.previous.as_ref(), root, self.sent, self.slots);
+        let body = visitor
+            .zip(self.cursor.take())
+            .and_then(|(p, cursor)| p.resume(cursor))
+            .unwrap_or_else(|| Body::next(self.previous.as_ref(), root, self.sent, self.slots));
         if self.follow {
             self.previous = Some(root.clone());
         }
@@ -872,6 +948,7 @@ impl Peer<'_> {
             .io
             .frames
             .try_send(resources::Frame::View(Snapshot {
+                revision: visitor.map(|_| state.revision),
                 offer: self
                     .assets
                     .filter(|_| self.sent == 1)
@@ -1029,6 +1106,7 @@ mod tests {
         let id = capture(&mut state, "query");
         assert_eq!(capture(&mut state, "query"), id);
         let snap = Snapshot {
+            revision: None,
             offer: None,
             session: 1,
             id: 1,

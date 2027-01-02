@@ -65,6 +65,10 @@ pub fn desktop_url(input: &str) -> Result<String, String> {
     if !scheme.eq_ignore_ascii_case("kui") {
         return Err("expected kui://HOST:PORT".into());
     }
+    if authority.contains("#wss=") {
+        let (host, pin) = web::parse(authority).map_err(|e| e.to_string())?;
+        return Ok(format!("kui://{host}:443#wss={pin}"));
+    }
     if authority.contains('#') {
         let (a, pin) = visitor::parse(authority).map_err(|e| e.to_string())?;
         return Ok(format!("kui://{}#sha256={pin}", a.name()));
@@ -86,12 +90,23 @@ fn choose(addr: SocketAddr, answers: impl Iterator<Item = SocketAddr>) -> io::Re
 
 pub(super) async fn resolve(host: Option<&str>, addr: SocketAddr) -> io::Result<SocketAddr> {
     let Some(host) = host else { return Ok(addr) };
+    Ok(lookup(host, addr, false).await?[0])
+}
+pub(super) async fn lookup(
+    host: &str,
+    addr: SocketAddr,
+    public: bool,
+) -> io::Result<Vec<SocketAddr>> {
     // Bound outstanding system lookups even if the dial times out. A
     // non-cancellable OS resolver must not keep the UI or runtime alive.
     static LIMIT: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(4);
     let permit = LIMIT.try_acquire().map_err(bad)?;
     let (send, recv) = tokio::sync::oneshot::channel();
-    let host = host.to_owned();
+    let host = if public {
+        format!("{host}.")
+    } else {
+        host.to_owned()
+    };
     std::thread::Builder::new()
         .name("kui-dns".into())
         .spawn(move || {
@@ -99,7 +114,25 @@ pub(super) async fn resolve(host: Option<&str>, addr: SocketAddr) -> io::Result<
             let _permit = permit;
             let answer = (host.as_str(), addr.port())
                 .to_socket_addrs()
-                .and_then(|list| choose(addr, list));
+                .and_then(|list| {
+                    if !public {
+                        return choose(addr, list).map(|one| vec![one]);
+                    }
+                    let mut candidates = Vec::new();
+                    for answer in list.filter(|a| a.port() == addr.port() && web::public(*a)) {
+                        if !candidates.contains(&answer) {
+                            candidates.push(answer)
+                        }
+                        if candidates.len() == 3 {
+                            break;
+                        }
+                    }
+                    if candidates.is_empty() {
+                        Err(bad("no public IPv4 address"))
+                    } else {
+                        Ok(candidates)
+                    }
+                });
             let _ = send.send(answer);
         })?;
     recv.await.map_err(bad)?

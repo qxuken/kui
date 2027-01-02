@@ -88,22 +88,72 @@ pub(super) enum Frame<T = Node> {
     View(Snapshot<T>),
     Chunk(Vec<u8>),
     Echo(u64),
+    Browser(u64, Option<String>),
+    Routed(u32, Option<Box<Frame<T>>>),
+    Watch(Vec<u8>),
+    Renewed(u64),
+    Asset(Vec<u8>),
+    Unavailable,
 }
 impl Frame<Body> {
     pub fn encode(&self) -> io::Result<Vec<u8>> {
         match self {
+            Self::Unavailable => packet(b"KNO1", 4),
             Self::View(s) => s.encode(),
+            Self::Renewed(seq) => packet(&[b"KRN1".as_slice(), &seq.to_le_bytes()].concat(), 12),
+            Self::Asset(bytes) => packet(bytes, (32 << 10) + 44),
+            Self::Watch(bytes) => packet(&[b"KVS1".as_slice(), bytes].concat(), 65540),
+            Self::Routed(stream, frame) => {
+                let mut body = b"KMX1".to_vec();
+                body.extend_from_slice(&stream.to_le_bytes());
+                // An oversized projection resets only its own stream.
+                if let Some(inner) = frame
+                    && let Ok(bytes) = inner.encode()
+                {
+                    body.extend_from_slice(&bytes[4..]);
+                }
+                packet(&body, super::super::MAX_FRAME)
+            }
+            Self::Browser(seq, handle) => {
+                let handle = handle.as_deref().unwrap_or_default();
+                packet(
+                    &[b"KBL1".as_slice(), &seq.to_le_bytes(), handle.as_bytes()].concat(),
+                    76,
+                )
+            }
             Self::Echo(seq) => packet(&[b"KPE1".as_slice(), &seq.to_le_bytes()].concat(), 12),
             Self::Chunk(b) => packet(&[TAG, b].concat(), BLOCK + TAG.len()),
         }
     }
 }
 
-pub(super) fn decoder() -> impl FnMut(&[u8]) -> io::Result<Frame> {
-    let mut decode = super::patch::decoder();
+pub(super) fn decoder(
+    retained: Option<std::sync::Arc<Snapshot>>,
+) -> impl FnMut(&[u8]) -> io::Result<Frame> {
+    let mut decode = super::patch::decoder(retained);
     move |bytes| match bytes.strip_prefix(TAG) {
         Some(b) if b.len() <= BLOCK => Ok(Frame::Chunk(b.to_vec())),
         Some(_) => Err(invalid("oversize resource chunk")),
+        None if bytes == b"KNO1" => Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "document unavailable on this origin",
+        )),
+        None if bytes.starts_with(b"KBL1") => {
+            if !matches!(bytes.len(), 12 | 76) {
+                return Err(invalid("invalid browser reply"));
+            }
+            let serial = u64::from_le_bytes(bytes[4..12].try_into().unwrap());
+            let handle = if bytes.len() == 76 {
+                Some(
+                    std::str::from_utf8(&bytes[12..])
+                        .map_err(invalid)?
+                        .to_owned(),
+                )
+            } else {
+                None
+            };
+            Ok(Frame::Browser(serial, handle))
+        }
         None if bytes.len() == 12 && bytes.starts_with(b"KPE1") => Ok(Frame::Echo(
             u64::from_le_bytes(bytes[4..].try_into().unwrap()),
         )),

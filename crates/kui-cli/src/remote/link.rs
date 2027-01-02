@@ -46,9 +46,15 @@ impl Link {
 }
 
 pub(super) fn open(addr: SocketAddr, generation: u64, proxy: EventLoopProxy<Event>) {
-    open_with(addr, None, generation, VERSION, Frame::decode, move |e| {
-        proxy.send_event(e).is_ok()
-    })
+    open_with(
+        addr,
+        None,
+        generation,
+        VERSION,
+        None,
+        Frame::decode,
+        move |e| proxy.send_event(e).is_ok(),
+    )
 }
 
 pub(super) fn open_with<T: Send + 'static>(
@@ -56,13 +62,14 @@ pub(super) fn open_with<T: Send + 'static>(
     client: Option<super::channel::Client>,
     generation: u64,
     version: &'static [u8],
+    join: Option<super::channel::GuestJoin>,
     mut decode: impl FnMut(&[u8]) -> io::Result<T> + Send + 'static,
     notify: impl Fn(Event<T>) -> bool + Send + 'static,
 ) {
     std::thread::spawn(move || {
         let run = || -> io::Result<()> {
             let demo = !version.is_empty() && std::env::var_os("KUI_DEMO_UDP").is_some();
-            let (mut socket, path) = super::channel::dial(addr, client, demo, version)?;
+            let (mut socket, path) = super::channel::dial(addr, client, demo, version, join)?;
             let mut writer = socket.duplicate()?;
             let (out, rx) = mpsc::sync_channel::<(Instant, Vec<u8>)>(256);
             let (cancel, stop) = mpsc::channel();

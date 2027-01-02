@@ -43,6 +43,10 @@ pub(super) fn parse(name: &str) -> io::Result<(Authority, &str)> {
     let (host, pin) = name
         .split_once("#sha256=")
         .ok_or_else(|| bad("expected public server link"))?;
+    validate_pin(pin)?;
+    Ok((Authority::parse(host)?, pin))
+}
+pub(super) fn validate_pin(pin: &str) -> io::Result<()> {
     if pin.len() != 64
         || !pin
             .bytes()
@@ -50,7 +54,7 @@ pub(super) fn parse(name: &str) -> io::Result<(Authority, &str)> {
     {
         return Err(bad("invalid server fingerprint"));
     }
-    Ok((Authority::parse(host)?, pin))
+    Ok(())
 }
 pub(super) fn address(addr: SocketAddr, dns: Option<&str>, cert: &[u8]) -> io::Result<String> {
     let host = match dns {
@@ -67,11 +71,28 @@ pub(super) fn address(addr: SocketAddr, dns: Option<&str>, cert: &[u8]) -> io::R
 pub(super) fn link(path: &Path, args: &[String]) -> io::Result<()> {
     let Profile {
         addr,
-        role: Role::Server { visitors: true, .. },
+        role: Role::Server {
+            visitors: true,
+            pipe,
+            ..
+        },
     } = load(path)?
     else {
         return Err(bad("expected visitor host"));
     };
+    if let [flag, host] = args
+        && flag == "--wss"
+    {
+        if !pipe.as_ref().is_some_and(Policy::public_browser) {
+            return Err(bad(
+                "public links require browser-only delegation and an HTTPS issuer",
+            ));
+        }
+        let pin = fingerprint(&fs::read(path.join("cert.der"))?);
+        let (dns, _) = web::parse(&format!("{host}:443#wss={pin}"))?;
+        println!("kui://{dns}:443#wss={pin}");
+        return Ok(());
+    }
     if args.len() > 1 {
         return Err(bad(HELP));
     }
@@ -85,15 +106,72 @@ pub(super) fn link(path: &Path, args: &[String]) -> io::Result<()> {
     );
     Ok(())
 }
+// One cache per loaded visitor, shared only by clones for reconnect.
+// TLS tickets are never persisted or used as authorization.
+#[derive(Default)]
+struct Tickets {
+    edge: std::sync::OnceLock<TlsConnector>,
+    document: std::sync::OnceLock<TlsConnector>,
+}
 #[derive(Clone)]
 pub(super) struct Guest {
+    tickets: Arc<Tickets>,
+    origin: Option<Arc<Mutex<Option<Arc<origin::Origin>>>>>,
+    target: String,
+    workspace: bool,
     pin: String,
+    web: Option<String>,
     portal: Option<String>,
     token: [u8; 32],
 }
 pub(super) fn client(name: &str) -> io::Result<Client> {
     let (authority, pin) = parse(name)?;
-    let id = fingerprint(format!("{}#{pin}", authority.name()).as_bytes());
+    guest(authority, pin, None)
+}
+impl Client {
+    pub(super) fn web_guest(name: &str) -> io::Result<Self> {
+        let (host, pin) = web::parse(name)?;
+        let mut client = guest(Authority::Dns(host.clone(), 443), pin, Some(host.clone()))?;
+        // Optional operator DNS override. SNI, certificate, pin and port stay fixed.
+        if let Ok(record) = std::env::var("KUI_PUBLIC_RESOLVE")
+            && let Some((dns, ip)) = record.split_once('=')
+            && dns == host
+        {
+            let ip = ip.parse::<std::net::Ipv4Addr>().map_err(bad)?;
+            let addr = SocketAddr::from((ip, 443));
+            if !web::public(addr) {
+                return Err(bad("expected public IPv4"));
+            }
+            client.addr = addr;
+        }
+        Ok(client)
+    }
+    // A public client must also finish HTTPS and the WebSocket upgrade.
+    // The server still limits its own admission to WAIT.
+    pub(super) fn dial_budget(&self) -> Duration {
+        if matches!(&self.route, Route::Guest(g) if g.web.is_some()) {
+            WAIT * 2
+        } else {
+            WAIT
+        }
+    }
+    pub(super) async fn socket(&self) -> io::Result<tokio::net::TcpStream> {
+        if let Route::Guest(g) = &self.route
+            && let Some(host) = &g.web
+        {
+            if web::public(self.addr) {
+                return tokio::net::TcpStream::connect(self.addr).await;
+            }
+            let addrs = authority::lookup(host, self.addr, true).await?;
+            return web::dial(&addrs).await;
+        }
+        let addr = authority::resolve(self.host.as_deref(), self.addr).await?;
+        tokio::net::TcpStream::connect(addr).await
+    }
+}
+fn guest(authority: Authority, pin: &str, web: Option<String>) -> io::Result<Client> {
+    let namespace = if web.is_some() { "wss=" } else { "" };
+    let id = fingerprint(format!("{}#{namespace}{pin}", authority.name()).as_bytes());
     let dir = root()?.join(".visitors").join(id);
     enroll::durable_dir(&dir)?;
     let file = dir.join("key.der");
@@ -129,13 +207,87 @@ pub(super) fn client(name: &str) -> io::Result<Client> {
         actor: visitor_id(&token),
         pin: Vec::new(),
         route: Route::Guest(Guest {
+            tickets: Arc::default(),
+            origin: None,
+            target: String::new(),
+            workspace: false,
             pin: pin.into(),
-            portal: pipe::portal(&authority, pin).ok(),
+            portal: match &web {
+                Some(host) => Some(format!("https://{host}")),
+                None => pipe::portal(&authority, pin).ok(),
+            },
+            web,
             token,
         }),
     })
 }
 impl Client {
+    pub fn select_document(&mut self, name: &str) -> io::Result<()> {
+        let Route::Guest(g) = &mut self.route else {
+            return Err(bad("expected guest origin"));
+        };
+        if !(1..=24).contains(&name.len())
+            || !name
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+        {
+            return Err(bad("bad document name"));
+        }
+        g.target = format!("doc/{name}");
+        g.origin.get_or_insert_with(Arc::default);
+        Ok(())
+    }
+    pub fn select_workspace(&mut self, name: &str) -> io::Result<()> {
+        self.select_document(name)?;
+        if let Route::Guest(g) = &mut self.route {
+            g.workspace = true;
+        }
+        Ok(())
+    }
+
+    // UI callers must never block on the lock held by a concurrent dial.
+    pub fn workspace_origin(&self) -> io::Result<Arc<origin::Origin>> {
+        let Route::Guest(g) = &self.route else {
+            return Err(bad("expected guest origin"));
+        };
+        g.origin
+            .as_ref()
+            .and_then(|o| o.try_lock().ok())
+            .and_then(|o| o.clone())
+            .filter(|o| !o.closed())
+            .ok_or_else(|| bad("workspace disconnected"))
+    }
+
+    pub fn open_selected(&self, join: GuestJoin) -> io::Result<Option<(Connection, Handshake)>> {
+        let Route::Guest(g) = &self.route else {
+            return Ok(None);
+        };
+        let Some(shared) = &g.origin else {
+            return Ok(None);
+        };
+        let mut slot = shared.lock().map_err(|_| bad("origin closed"))?;
+        if slot.as_ref().is_none_or(|o| o.closed()) {
+            *slot = Some(Arc::new(origin::Origin::connect(
+                self,
+                if g.workspace {
+                    join.profile
+                } else {
+                    Default::default()
+                },
+            )?));
+        }
+        let origin = slot.as_ref().unwrap().clone();
+        drop(slot);
+        // A workspace shapes the whole origin. A single window shapes
+        // subsequent DOC1 traffic in Link and delays the open separately.
+        if !g.workspace {
+            runtime()?.block_on(enroll::delay(join.profile, 96));
+        }
+        origin
+            .open(&g.target, join.cursor)
+            .map(|c| Some((c, origin.handshake)))
+    }
+
     pub fn is_guest(&self) -> bool {
         matches!(self.route, Route::Guest(_))
     }
@@ -143,6 +295,9 @@ impl Client {
         let Route::Guest(g) = &self.route else {
             return None;
         };
+        if g.web.is_some() {
+            return None;
+        }
         let saved = enroll::saved(&Authority::parse(&self.name).ok()?).ok()?;
         (fingerprint(&saved.pin) == g.pin).then_some(saved.actor)
     }
@@ -150,6 +305,9 @@ impl Client {
         let Route::Guest(g) = &self.route else {
             return Err(bad("expected visitor"));
         };
+        if g.web.is_some() {
+            return Err(bad("browser only"));
+        }
         approve_as(
             &format!("kui://{}#sha256={}", self.name, g.pin),
             &[code.into()],
@@ -161,20 +319,42 @@ impl Guest {
     pub(super) async fn dial(
         &self,
         tcp: tokio::net::TcpStream,
-    ) -> io::Result<tokio_rustls::client::TlsStream<tokio::net::TcpStream>> {
-        let mut tls = self.open(tcp, BROWSE).await?;
-        tls.write_all(&self.token).await?;
+        join: Option<GuestJoin>,
+    ) -> io::Result<(web::Stream, Handshake)> {
+        let (mut tls, edge) = self.open(tcp, BROWSE).await?;
+        let document = tls.get_ref().1.handshake_kind() == Some(rustls::HandshakeKind::Resumed);
+        let mut start = self.token.to_vec();
+        if let Some(GuestJoin { profile, cursor }) = join {
+            // Only the canonical, read-only Join for this token can be batched.
+            // No witness, actions, or buffered operations before the binding.
+            let mut join = json!({"client":visitor_id(&self.token)});
+            if let Some(cursor) = cursor {
+                join["cursor"] = json!(cursor);
+            }
+            let request = serde_json::to_vec(&json!({"Join":join})).map_err(bad)?;
+            enroll::delay(profile, request.len() + 4).await;
+            start.extend_from_slice(b"KUI-DOC1");
+            start.extend_from_slice(&(request.len() as u32).to_le_bytes());
+            start.extend_from_slice(&request);
+        }
+        tls.write_all(&start).await?;
         tls.flush().await?;
-        Ok(tls)
+        Ok((tls, Handshake { edge, document }))
     }
     async fn open(
         &self,
-        mut tcp: tokio::net::TcpStream,
+        tcp: tokio::net::TcpStream,
         protocol: &[u8],
-    ) -> io::Result<tokio_rustls::client::TlsStream<tokio::net::TcpStream>> {
+    ) -> io::Result<(web::Stream, bool)> {
+        let (mut tcp, edge): (web::Socket, bool) = if let Some(host) = &self.web {
+            web::open(host, &self.pin, tcp, &self.tickets.edge).await?
+        } else {
+            let mut tcp = tcp;
+            tcp.write_all(BANNER).await?;
+            (Box::new(tcp), false)
+        };
         // This public certificate preface has no authority. Only the
         // fingerprint from the approved link can select the TLS trust root.
-        tcp.write_all(BANNER).await?;
         let n = tcp.read_u16().await? as usize;
         if !(1..=2048).contains(&n) {
             return Err(bad("invalid public certificate"));
@@ -187,7 +367,17 @@ impl Guest {
                 "server fingerprint differs",
             ));
         }
-        let connector = TlsConnector::from(Arc::new(auth::client_tls(&cert, None, protocol)?));
+        let connector = if protocol == BROWSE {
+            let slot = &self.tickets.document;
+            if slot.get().is_none() {
+                let mut config = auth::client_tls(&cert, None, protocol)?;
+                config.resumption = rustls::client::Resumption::in_memory_sessions(1);
+                let _ = slot.set(TlsConnector::from(Arc::new(config)));
+            }
+            slot.get().unwrap().clone()
+        } else {
+            TlsConnector::from(Arc::new(auth::client_tls(&cert, None, protocol)?))
+        };
         let tls = connector
             .connect("localhost".try_into().unwrap(), tcp)
             .await?;
@@ -195,7 +385,7 @@ impl Guest {
         if tls.get_ref().1.alpn_protocol() != Some(protocol) {
             return Err(bad("expected visitor protocol"));
         }
-        Ok(tls)
+        Ok((tls, edge))
     }
 }
 
@@ -288,6 +478,10 @@ impl Site {
     ) -> io::Result<Self> {
         let cert = fs::read(path.join("cert.der"))?;
         let mut tls = auth::pairing_tls(id, BROWSE)?;
+        // Stateful TLS 1.3 resumption, scoped to the lifetime of this site.
+        // Every handshake still presents a visitor token and checks the grant.
+        tls.session_storage = rustls::server::ServerSessionMemoryCache::new(64);
+        tls.send_tls13_tickets = 1;
         let pipe = if let Some(p) = policy {
             tls.alpn_protocols.push(p.protocol().to_vec());
             let cfg = p.server(id, &cert)?;
@@ -445,7 +639,7 @@ impl Grant {
                 // by the delegated browser on a Desktop site. Never broaden
                 // an explicit request to the other available methods.
                 if r.method == SIGNIN || (r.method == OPERATOR && site.delegated()) {
-                    let offers: Vec<_> = methods
+                    let mut offers: Vec<_> = methods
                         .iter()
                         .filter(|m| r.method == SIGNIN || **m == r.method)
                         .map(|m| {
@@ -458,6 +652,9 @@ impl Grant {
                             }
                         })
                         .collect();
+                    if offers.contains(&"browser/2") {
+                        offers.push("browser-channel/1");
+                    }
                     ctx["interaction"] = json!({"kind":"sign-in","id":r.code,"offers":offers});
                 }
                 ctx["pending"] = json!({"code":r.code,"scope":r.scope,"method":r.method});

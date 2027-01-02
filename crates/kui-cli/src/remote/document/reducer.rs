@@ -223,6 +223,7 @@ impl Adapter {
         );
         self.last = Some((id, root));
         let view = Snapshot {
+            revision: None,
             session: 1,
             id,
             ack: id,
@@ -495,6 +496,7 @@ mod tests {
                 let wire = codec::encode(
                     Reply {
                         view: Snapshot {
+                            revision: None,
                             session: 1,
                             id,
                             ack: id,

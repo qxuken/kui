@@ -535,7 +535,7 @@ impl Document {
             ),
             queued: Default::default(),
             busy: false,
-            decode: Box::new(super::resources::decoder()),
+            decode: Box::new(super::resources::decoder(None)),
         }
     }
     pub fn busy(&self) -> bool {

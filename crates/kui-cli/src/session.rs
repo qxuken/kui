@@ -13,7 +13,7 @@ use std::{
     net::SocketAddr,
     path::{Path, PathBuf},
     sync::{
-        Arc,
+        Arc, Mutex,
         atomic::{AtomicBool, Ordering},
         mpsc,
     },
@@ -37,8 +37,12 @@ type Bridge = tokio::io::DuplexStream;
 mod authority;
 #[path = "session/enroll.rs"]
 mod enroll;
+#[path = "session/origin.rs"]
+pub mod origin;
 #[path = "session/visitor.rs"]
 mod visitor;
+#[path = "session/web.rs"]
+mod web;
 use authority::Authority;
 pub use authority::desktop_url;
 
@@ -52,6 +56,7 @@ kui session host NAME APP IP:PORT --visitors --pipe POLICY.json Alice [Bob ...]
 kui session revoke-pipe NAME
 kui session handoff kui://HOST:PORT#sha256=PIN CODE [0|1|2] (private stdout)
 kui session link NAME [DNS]
+kui session link NAME --wss HOST
 kui session approve NAME CODE ACCOUNT
 kui session approve kui://HOST:PORT#sha256=PIN CODE [0|1|2]
 kui session invite NAME Alice FILE.kui-invite [--host chat.lan]
@@ -59,7 +64,7 @@ kui session enroll kui://HOST:PORT[#sha256=PIN] FILE.kui-invite [0|1|2]
 kui session host NAME APP IP:PORT [--shared] Alice=alice.der [Bob=bob.der ...]
 kui session trust NAME IP:PORT Alice server.der
 kui session revoke NAME Alice
-Transfer the private one-use invitation securely. Manual setup exchanges public cert.der files. Each profile is dedicated to one role and one app. DNS must resolve to private IPv4 or loopback.";
+Transfer the private one-use invitation securely. Manual setup exchanges public cert.der files. Each profile is dedicated to one role and one app. Private DNS must resolve to private IPv4 or loopback. Internet guest links use WSS on public IPv4 port 443.";
 fn bad(e: impl std::fmt::Display) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, e.to_string())
 }
@@ -386,6 +391,16 @@ pub struct Client {
     pin: Vec<u8>,
     route: Route,
 }
+#[derive(Clone, Copy, Default)]
+pub struct GuestJoin {
+    pub profile: crate::simulator::Profile,
+    pub cursor: Option<[u64; 2]>,
+}
+#[derive(Clone, Copy, Default)]
+pub struct Handshake {
+    pub edge: bool,
+    pub document: bool,
+}
 impl Client {
     pub fn label(&self) -> &str {
         match self.route {
@@ -394,6 +409,9 @@ impl Client {
         }
     }
     pub fn load(name: &str) -> io::Result<Self> {
+        if name.contains("#wss=") {
+            return Self::web_guest(name);
+        }
         if name.contains('#') {
             return visitor::client(name);
         }
@@ -423,22 +441,24 @@ impl Client {
             route: Route::Private(Arc::new(tls).into()),
         })
     }
-    async fn dial(&self) -> io::Result<tokio_rustls::client::TlsStream<tokio::net::TcpStream>> {
-        let addr = authority::resolve(self.host.as_deref(), self.addr).await?;
-        let tcp = tokio::net::TcpStream::connect(addr).await?;
+    async fn dial(&self, join: Option<GuestJoin>) -> io::Result<(web::Stream, Handshake)> {
+        let tcp = self.socket().await?;
         tcp.set_nodelay(true)?;
-        let mut tls = match &self.route {
-            Route::Guest(guest) => guest.dial(tcp).await?,
+        let (mut tls, handshake) = match &self.route {
+            Route::Guest(guest) => guest.dial(tcp, join).await?,
             Route::Private(connector) => {
                 let tls = connector
-                    .connect("localhost".try_into().unwrap(), tcp)
+                    .connect(
+                        "localhost".try_into().unwrap(),
+                        Box::new(tcp) as web::Socket,
+                    )
                     .await?;
                 let conn = tls.get_ref().1;
                 auth::check_pin(&self.pin, conn.peer_certificates())?;
                 if conn.alpn_protocol() != Some(ALPN) {
                     return Err(bad("document protocol mismatch"));
                 }
-                tls
+                (tls, Handshake::default())
             }
         };
         // Server-selected principal, before the viewer can send even a witness.
@@ -456,22 +476,28 @@ impl Client {
                 "unexpected session principal",
             ));
         }
-        Ok(tls)
+        Ok((tls, handshake))
     }
     pub fn connect(self) -> io::Result<Connection> {
+        self.connect_document(None).map(|(conn, _)| conn)
+    }
+    pub fn connect_document(self, join: Option<GuestJoin>) -> io::Result<(Connection, Handshake)> {
+        if join.is_some() && !self.is_guest() {
+            return Err(bad("only guest documents support a batched join"));
+        }
         let (tx, rx) = mpsc::sync_channel(1);
         let rt = runtime()?;
         std::thread::spawn(move || {
             rt.block_on(async move {
                 let start = async {
-                    let tls = timeout(WAIT, self.dial()).await??;
+                    let (tls, handshake) = timeout(self.dial_budget(), self.dial(join)).await??;
                     let (local, bridge, stop) = pair()?;
-                    Ok::<_, io::Error>((local, bridge, stop, tls))
+                    Ok::<_, io::Error>((local, bridge, stop, tls, handshake))
                 }
                 .await;
                 match start {
-                    Ok((local, bridge, stop, tls)) => {
-                        if tx.send(Ok(local)).is_ok() {
+                    Ok((local, bridge, stop, tls, handshake)) => {
+                        if tx.send(Ok((local, handshake))).is_ok() {
                             pump(bridge, tls, stop, None).await
                         }
                     }
@@ -588,20 +614,129 @@ impl Member {
         }
     }
 }
+// One deadline shared by the host and the TLS pump. Both use the server's
+// elapsed-time clock. An already expired admission can never be renewed.
+struct Admission {
+    until: u64,
+    origin_period: u64,
+}
+impl Admission {
+    fn new() -> Self {
+        // The lab can shorten only the origin period. The initial admission
+        // and all non-origin connections keep their normal lifetime.
+        let seconds = std::env::var("KUI_DEMO_ORIGIN_LEASE_SECS")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .filter(|s| (4..=LEASE.as_secs()).contains(s))
+            .unwrap_or(LEASE.as_secs());
+        Self {
+            until: now().saturating_add(LEASE.as_millis() as u64),
+            origin_period: seconds * 1000,
+        }
+    }
+    fn renew(&mut self, at: u64) -> io::Result<bool> {
+        if self.until <= at {
+            return Err(bad("origin admission expired"));
+        }
+        let due = self.until - at <= self.origin_period / 2;
+        if due || self.until - at > self.origin_period {
+            // The first probe can shorten a lab admission. Only extensions
+            // count as renewals. Probes never accumulate future credit.
+            self.until = at.saturating_add(self.origin_period);
+        }
+        Ok(due)
+    }
+}
 #[derive(Clone)]
 pub struct Grant {
     site: Option<Arc<visitor::Site>>,
     member: Member,
-    expires: u64,
+    admission: Arc<Mutex<Admission>>,
 }
 impl Grant {
     pub fn actor(&self) -> &str {
         &self.member.name
     }
     pub fn active(&self) -> bool {
-        now() < self.expires && !self.member.revoked.load(Ordering::Acquire)
+        self.admission
+            .lock()
+            .is_ok_and(|lease| now() < lease.until && !self.member.revoked.load(Ordering::Acquire))
+    }
+    /// Called only on a parent probe over this visitor's admitted TLS stream.
+    /// No identity, account, expiry or new credential comes from the probe.
+    /// Pending interactions and account approvals have separate lifetimes.
+    pub fn renew_origin(&self) -> io::Result<bool> {
+        if !self.visitor() {
+            return Err(bad("expected a visitor origin"));
+        }
+        // Visitor members are connection-local, outside the device registry.
+        // Repeat the same visitors-disabled and profile checks as admission.
+        self.member.refresh();
+        let mut lease = self
+            .admission
+            .lock()
+            .map_err(|_| bad("invalid admission"))?;
+        if self.member.revoked.load(Ordering::Acquire) {
+            return Err(bad("visitor admission revoked"));
+        }
+        lease.renew(now())
     }
 }
+#[test]
+fn origin_renewal_only_extends_a_live_admission_at_half_life() {
+    let mut lease = Admission {
+        until: 900_000,
+        origin_period: 6_000,
+    };
+    assert!(!lease.renew(100).unwrap());
+    assert_eq!(lease.until, 6_100);
+    assert!(!lease.renew(3_099).unwrap());
+    assert!(lease.renew(3_100).unwrap());
+    assert_eq!(lease.until, 9_100);
+    assert!(!lease.renew(3_100).unwrap());
+    assert_eq!(lease.until, 9_100);
+    assert!(lease.renew(9_100).is_err());
+    assert!(lease.renew(10_000).is_err());
+    assert_eq!(lease.until, 9_100);
+}
+
+#[test]
+fn visitor_renewal_is_connection_scoped_and_revocation_is_sticky() {
+    let tmp = tempfile::tempdir().unwrap();
+    let host = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
+    let cert = host.cert.der().to_vec();
+    fs::write(tmp.path().join("cert.der"), &cert).unwrap();
+    let id = auth::Identity::from_parts(cert, host.signing_key.serialize_der()).unwrap();
+    let marker = tmp.path().join("visitors-disabled");
+    let mut grant = Grant {
+        site: None,
+        member: Member {
+            name: "visitor".into(),
+            der: Vec::new(),
+            revoked: Arc::default(),
+            marker: marker.clone(),
+        },
+        admission: Arc::new(Mutex::new(Admission {
+            until: now() + 60_000,
+            origin_period: 900_000,
+        })),
+    };
+    let original = grant.admission.lock().unwrap().until;
+    assert!(grant.renew_origin().is_err());
+    assert_eq!(grant.admission.lock().unwrap().until, original);
+    grant.site = Some(Arc::new(
+        visitor::Site::new(tmp.path(), &id, vec!["Alice".into()], None).unwrap(),
+    ));
+    let pump = grant.clone();
+    assert!(grant.renew_origin().unwrap());
+    assert!(pump.admission.lock().unwrap().until > original);
+    fs::File::create_new(&marker).unwrap();
+    assert!(grant.renew_origin().is_err());
+    fs::remove_file(marker).unwrap();
+    assert!(!pump.active());
+    assert!(grant.renew_origin().is_err());
+}
+
 struct Pending {
     local: Connection,
     grant: Grant,
@@ -762,7 +897,7 @@ async fn admit(
     let grant = Grant {
         site,
         member: member.clone(),
-        expires: now() + LEASE.as_millis() as u64,
+        admission: Arc::new(Mutex::new(Admission::new())),
     };
     if !grant.active() {
         stream.write_all(&[0; 24]).await?;

@@ -40,6 +40,22 @@ return function(path, render, lots, price, edit)
       WHERE visitor=:v AND op=:op]], {v=visitor,op=op})
   end
 
+  -- Explicit per-visitor exports for the optional shared connection.
+  -- One MiB of disposable catalog data for the workspace transfer demo.
+  -- The host exposes only named byte strings. No filesystem access.
+  session_assets = { demo = string.rep("Morning Blend,22", 65536) }
+  session_documents = {
+    basket = function(ctx)
+      local m = read(db, ctx.visitor)
+      m.basket = true
+      return render(m, lots, price(m.cart))
+    end
+  }
+  session_subscriptions = {
+    count = function(ctx) return price(read(db, ctx.visitor).cart).bags end,
+    total = function(ctx) return price(read(db, ctx.visitor).cart).total end
+  }
+
   function session_view(ctx)
     local m = read(db,ctx.visitor)
     m.visiting=true
