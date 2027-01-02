@@ -326,11 +326,47 @@ and lets the first device to present it claim the account within 15 minutes.
 Keep it confidential and delete it after enrollment. Your device key stays
 on this machine. For later visits, enter the address and press **Connect**
 or run `kui connect kui://chat.lan:43965`. Manually paired profiles
-such as `kui://studio` still work. Browser links require an explicit port. DNS must
-resolve to private IPv4 or loopback. A CLI build alone does not install a
+such as `kui://studio` still work. Browser links require an explicit port. Private DNS links
+must resolve to private IPv4 or loopback. A CLI build alone does not install a
 system URL handler.
 
-A guest shop link includes a server fingerprint beginning with `#sha256=`.
+The experimental [Internet gateway](https://github.com/qxuken/kui/blob/main/docs/public-documents.md)
+uses `kui://HOST:443#wss=FINGERPRINT` for a trusted app. Open the full link,
+check the DNS name and choose **Browse as guest**. Internet guests sign in
+through their browser. Device invitations stay on private connections.
+
+To host the sample on a single Unix server, follow the
+[site setup guide](https://github.com/qxuken/kui/blob/main/docs/public-documents.md#run-with-a-confidential-oidc-provider).
+It uses a session-enabled runner, a private Node adapter, HTTPS and a
+confidential OIDC client. The setup helper generates the two configurations.
+Run its `check` and `probe` commands before opening the public route. Test
+checkout with disposable accounts. An identity provider outage can prevent
+sign-in while existing and new guests continue browsing.
+
+With matching experimental builds, open the shop and its editable basket
+together with `kui connect "$SHOP_LINK" --workspace basket`. To try the
+[native workspace](https://github.com/qxuken/kui/blob/main/docs/document-workspace.md)
+locally from a checkout with a session-enabled release runner, run
+
+```bash
+python3 -B experiments/watch-fleet/documents.py --shop --viewer --workspace --demo-device
+```
+
+Change quantities in either pane. **F6** starts or stops a test download.
+**F3** cycles network profiles even during a transfer. The host
+[adjusts block size](https://github.com/qxuken/kui/blob/main/docs/adaptive-scheduling.md)
+as the viewer acknowledges data. To test
+[reuse](https://github.com/qxuken/kui/blob/main/docs/retained-scheduling.md),
+let one download complete and start another within 15 seconds. The viewer and host
+check delivery spacing before reusing the previous estimate.
+A sudden slowdown can still delay edits
+while queued data drains. **F4** cuts the shared connection. Both
+views reconnect automatically. Restart interrupted downloads manually.
+To open one view, use `--origin-document main` or `--origin-document basket`
+instead of `--workspace basket`. To finish checkout from a standalone
+basket, close it and reopen the main document with the same guest identity.
+
+A LAN guest shop link includes a server fingerprint beginning with `#sha256=`.
 Use the complete link from a trusted source. Select **Browse as guest**
 to start without an invitation. This visit is remembered on your device.
 To try checkout with a disposable enrolled account, run the following

@@ -9,12 +9,12 @@ use crate::session;
     feature = "document-sessions",
     any(windows, target_os = "macos", target_os = "linux")
 )))]
-pub use disabled::{Client, Grant, Prepared, desktop_url};
+pub use disabled::{Client, Grant, GuestJoin, Prepared, desktop_url};
 #[cfg(all(
     feature = "document-sessions",
     any(windows, target_os = "macos", target_os = "linux")
 ))]
-pub use session::{Client, Grant, Prepared, desktop_url};
+pub use session::{Client, Grant, GuestJoin, Prepared, desktop_url};
 use std::{
     io::{self, Read, Write},
     net::{Shutdown, SocketAddr, TcpListener, TcpStream},
@@ -36,14 +36,26 @@ mod disabled {
         Err(UNAVAILABLE.into())
     }
     #[derive(Clone)]
+    #[allow(dead_code)]
+    pub struct GuestJoin {
+        pub profile: crate::simulator::Profile,
+        pub cursor: Option<[u64; 2]>,
+    }
+    #[derive(Clone)]
     pub struct Client {
         pub name: String,
         pub actor: String,
         pub addr: SocketAddr,
     }
     impl Client {
+        pub fn select_document(&mut self, _: &str) -> io::Result<()> {
+            Err(io::Error::other(UNAVAILABLE))
+        }
         pub fn is_guest(&self) -> bool {
             false
+        }
+        pub fn browser_url(&self, _: &str) -> io::Result<String> {
+            Err(io::Error::other(UNAVAILABLE))
         }
         pub fn browser_origin(&self) -> Option<&str> {
             None
@@ -72,6 +84,12 @@ mod disabled {
     }
     pub enum Grant {}
     impl Grant {
+        pub fn renew_origin(&self) -> io::Result<bool> {
+            Err(io::Error::other(UNAVAILABLE))
+        }
+        pub fn launch_browser(&self, _: &str) -> io::Result<String> {
+            match *self {}
+        }
         pub fn visitor(&self) -> bool {
             match *self {}
         }
@@ -146,6 +164,7 @@ pub fn dial(
     client: Option<Client>,
     demo: bool,
     version: &[u8],
+    _join: Option<GuestJoin>,
 ) -> io::Result<(Socket, Option<&'static str>)> {
     if let Some(_client) = client {
         #[cfg(all(
@@ -158,6 +177,19 @@ pub fn dial(
             } else {
                 "mTLS"
             };
+            if let Some(join) = _join {
+                if let Some((socket, _hs)) = _client.open_selected(join)? {
+                    return Ok((Box::new(socket), Some("shared guest TLS")));
+                }
+                let (socket, hs) = _client.connect_document(Some(join))?;
+                let mode = match (hs.document, hs.edge) {
+                    (true, true) => "both TLS layers resumed",
+                    (true, false) => "guest TLS resumed",
+                    (false, true) => "edge TLS resumed",
+                    (false, false) => "pinned TLS",
+                };
+                return Ok((Box::new(socket), Some(mode)));
+            }
             let mut socket = _client.connect()?;
             socket.write_all(version)?;
             return Ok((Box::new(socket), Some(transport)));

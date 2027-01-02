@@ -152,6 +152,7 @@ impl WorkerState {
         let reply = Proposal {
             base,
             view: Snapshot {
+                revision: None,
                 session: 1,
                 id,
                 ack: id,

@@ -39,6 +39,9 @@ pub(super) struct Panel {
     id: String,
     browser: bool,
     desktop: bool,
+    channel: bool,
+    serial: u64,
+    awaiting: Option<(Instant, mpsc::Sender<io::Result<String>>)>,
     opening: Option<Receiver<io::Result<String>>>,
     operator: bool,
     device: Option<String>,
@@ -65,6 +68,7 @@ impl Panel {
         *self = Self {
             id,
             launcher: self.launcher.take(),
+            serial: self.serial,
             ..Self::default()
         };
     }
@@ -80,12 +84,14 @@ impl Panel {
                 let desktop =
                     offers.iter().any(|m| m == "browser/2") && client.browser_origin().is_some();
                 self.browser = desktop || offers.iter().any(|m| m == "browser/1");
-                if !self.browser || desktop != self.desktop {
-                    self.opening = None;
+                let channel = desktop && offers.iter().any(|m| m == "browser-channel/1");
+                if !self.browser || desktop != self.desktop || channel != self.channel {
+                    self.cancel_launch();
                     self.sent = None;
                     self.launch = None;
                 }
                 self.desktop = desktop;
+                self.channel = channel;
                 self.operator = offers.iter().any(|m| m == "operator/1");
                 if !offers.iter().any(|m| m == "enrolled-device/1") {
                     self.lookup = None;
@@ -113,6 +119,29 @@ impl Panel {
     pub(super) fn cancel_launch(&mut self) {
         // Drop a late reply before it can open a browser after a reconnect.
         self.opening = None;
+        self.awaiting = None;
+    }
+    pub(super) fn awaits(&self, serial: u64) -> bool {
+        self.awaiting.is_some() && self.serial == serial
+    }
+    pub(super) fn serial(&self) -> u64 {
+        self.serial
+    }
+    pub(super) fn reply(&mut self, opts: &Options, serial: u64, handle: Option<String>) {
+        if serial != self.serial {
+            return;
+        }
+        if let Some((deadline, reply)) = self.awaiting.take()
+            && Instant::now() < deadline
+        {
+            let result = opts
+                .session
+                .as_ref()
+                .zip(handle)
+                .ok_or_else(|| invalid("launch declined"))
+                .and_then(|(client, h)| client.browser_url(&h));
+            let _ = reply.send(result);
+        }
     }
     fn ready(&self, online: bool) -> bool {
         online
@@ -124,12 +153,10 @@ impl Panel {
                 .sent
                 .is_none_or(|t| t.elapsed() > Duration::from_secs(3))
     }
-    pub(super) fn click(&mut self, opts: &Options, online: bool, action: &str) {
-        let Some(client) = opts.session.as_ref() else {
-            return;
-        };
+    pub(super) fn click(&mut self, opts: &Options, online: bool, action: &str) -> Option<Request> {
+        let client = opts.session.as_ref()?;
         if !self.ready(online) {
-            return;
+            return None;
         }
         let id = self.id.clone();
         if action == format!("desktop:{id}") && self.desktop {
@@ -139,6 +166,14 @@ impl Panel {
             let profile = opts.profile;
             let (tx, rx) = mpsc::channel();
             self.opening = Some(rx);
+            if self.channel {
+                self.serial = self.serial.wrapping_add(1);
+                self.awaiting = Some((Instant::now() + Duration::from_secs(5), tx));
+                return Some(Request::Browser {
+                    serial: self.serial,
+                    code: id,
+                });
+            }
             std::thread::spawn(move || {
                 let _ = tx.send(client.browser_link(&id, profile));
             });
@@ -171,10 +206,18 @@ impl Panel {
                 let _ = tx.send(client.sign_in(&id, &account).is_ok());
             });
         }
+        None
     }
     pub(super) fn view(&mut self, ui: &mut Ui<'_>, opts: &Options, online: bool) {
         if self.id.is_empty() {
             return;
+        }
+        if self
+            .awaiting
+            .as_ref()
+            .is_some_and(|(until, _)| !online || Instant::now() >= *until)
+        {
+            self.awaiting = None;
         }
         if let Some(rx) = &self.opening {
             match rx.try_recv() {

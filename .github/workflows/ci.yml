@@ -271,7 +271,12 @@ jobs:
         timeout-minutes: 5
         run: |
           npm ci --ignore-scripts --prefix experiments/watch-fleet/oidc
+          node --test experiments/watch-fleet/oidc/gateway.test.mjs
+          python3 -B experiments/watch-fleet/site_test.py
           python3 -B experiments/watch-fleet/documents.py --debug --shop --oidc
+          python3 -B experiments/watch-fleet/documents.py --debug --shop --oidc --document-resume --samples 2
+          python3 -B experiments/watch-fleet/documents.py --debug --shop --oidc --origin --samples 2
+          python3 -B experiments/watch-fleet/documents.py --debug --shop --oidc --workspace --skip-timings
 
       # The book (docs/book, ADR 0039) includes its code from the tutorial
       # steps by anchor, so a step whose anchor moved or went missing is a

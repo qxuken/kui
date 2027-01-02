@@ -116,6 +116,75 @@ fn browser_requires_a_current_native_gesture() {
     assert!(drive.key_of(&action).is_none());
     assert!(!app.interaction.update(&app.options, Some(&complete)));
 
+    let channel = json!({"kind":"sign-in","id":ID,"offers":["browser/2","browser-channel/1"]});
+    let mut panel = Panel::default();
+    panel.update(&app.options, Some(&channel));
+    let click = |p: &mut Panel| {
+        let Some(Request::Browser { serial, code }) =
+            p.click(&app.options, true, &format!("desktop:{ID}"))
+        else {
+            panic!("expected an in-channel launch")
+        };
+        assert_eq!(code, ID);
+        serial
+    };
+    let handle = "b".repeat(64);
+    let stale = click(&mut panel);
+    panel.cancel_launch();
+    let serial = click(&mut panel);
+    panel.reply(&app.options, stale, Some(handle.clone()));
+    assert!(panel.awaiting.is_some());
+    panel.reply(&app.options, serial, Some(handle.clone()));
+    let url = panel.opening.take().unwrap().try_recv().unwrap().unwrap();
+    assert_eq!(url, format!("https://shop.lan/open/{handle}"));
+    for invalid in [
+        None,
+        Some("/".repeat(64)),
+        Some("F".repeat(64)),
+        Some("a".repeat(63)),
+    ] {
+        let serial = click(&mut panel);
+        panel.reply(&app.options, serial, invalid);
+        assert!(panel.opening.take().unwrap().try_recv().unwrap().is_err());
+    }
+    let serial = click(&mut panel);
+    panel.awaiting.as_mut().unwrap().0 = Instant::now();
+    panel.reply(&app.options, serial, Some(handle.clone()));
+    assert!(panel.opening.take().unwrap().try_recv().is_err());
+    let serial = click(&mut panel);
+    panel.update(&app.options, Some(&complete));
+    panel.reply(&app.options, serial, Some(handle));
+    assert!(panel.opening.is_none());
+
+    let now = Instant::now();
+    for _ in 0..WINDOW {
+        app.enqueue(now, 100, Box::new(Frame::Chunk(vec![])))
+            .unwrap();
+    }
+    app.interaction.update(&app.options, Some(&channel));
+    let old = app
+        .interaction
+        .click(&app.options, true, &format!("desktop:{ID}"));
+    let Some(Request::Browser { serial: old, .. }) = old else {
+        panic!()
+    };
+    app.enqueue(now, 16, Box::new(Frame::Browser(old, None)))
+        .unwrap();
+    app.interaction.cancel_launch();
+    let new = app
+        .interaction
+        .click(&app.options, true, &format!("desktop:{ID}"));
+    let Some(Request::Browser { serial: new, .. }) = new else {
+        panic!()
+    };
+    for id in [new, old, new] {
+        app.enqueue(now, 16, Box::new(Frame::Browser(id, None)))
+            .unwrap();
+    }
+    assert_eq!(app.pending.len(), WINDOW as usize + 1);
+    assert!(matches!(*app.pending.back().unwrap().2, Frame::Browser(n, _) if n == new));
+    app.pending.clear();
+
     let native = json!({"kind":"sign-in","id":ID,"offers":["browser/2"]});
     assert!(!app.interaction.update(&app.options, Some(&native)));
     app.online = false;

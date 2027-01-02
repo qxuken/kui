@@ -42,6 +42,10 @@ pub(super) enum Proof {
 }
 
 impl Policy {
+    pub(super) fn public_browser(&self) -> bool {
+        self.desktop && !self.allow_device && self.issuer.starts_with("https://")
+    }
+
     pub(super) fn protocol(&self) -> &'static [u8] {
         if self.desktop { BROWSER } else { HANDOFF }
     }
@@ -178,18 +182,19 @@ impl Site {
     ) -> io::Result<()> {
         let mut code = [0; 12];
         tls.read_exact(&mut code).await?;
-        let (policy, _) = self.pipe.as_ref().ok_or_else(|| bad("no adapter"))?;
-        if !self.operator_available() {
-            return Err(bad("handoff unavailable"));
-        }
-        let ticket = self.pending.lock().unwrap().handoff(
-            visitor,
-            std::str::from_utf8(&code).map_err(bad)?,
-            now(),
-            policy.desktop,
-        )?;
+        let ticket = self.launch(visitor, std::str::from_utf8(&code).map_err(bad)?, false)?;
         tls.write_all(ticket.as_bytes()).await?;
         tls.shutdown().await
+    }
+    fn launch(&self, visitor: &str, code: &str, channel: bool) -> io::Result<String> {
+        let (policy, _) = self.pipe.as_ref().ok_or_else(|| bad("no adapter"))?;
+        if (channel && !policy.desktop) || !self.operator_available() {
+            return Err(bad("handoff unavailable"));
+        }
+        self.pending
+            .lock()
+            .unwrap()
+            .handoff(visitor, code, now(), policy.desktop)
     }
     pub(in super::super) async fn assertion(
         &self,
@@ -275,7 +280,31 @@ pub(super) fn portal(authority: &Authority, pin: &str) -> io::Result<String> {
     Ok(format!("https://{host}"))
 }
 
+impl Grant {
+    pub fn launch_browser(&self, code: &str) -> io::Result<String> {
+        let site = self
+            .site
+            .as_ref()
+            .filter(|_| self.active())
+            .ok_or_else(|| bad("inactive visitor"))?;
+        site.launch(self.actor(), code, true)
+    }
+}
+
 impl Client {
+    pub fn browser_url(&self, handle: &str) -> io::Result<String> {
+        if handle.len() != 64
+            || !handle
+                .bytes()
+                .all(|b| b.is_ascii_digit() || matches!(b, b'a'..=b'f'))
+        {
+            return Err(bad("bad launch handle"));
+        }
+        let origin = self
+            .browser_origin()
+            .ok_or_else(|| bad("expected visitor"))?;
+        Ok(format!("{origin}/open/{handle}"))
+    }
     pub fn browser_origin(&self) -> Option<&str> {
         match &self.route {
             Route::Guest(g) => g.portal.as_deref(),
@@ -287,11 +316,9 @@ impl Client {
         code: &str,
         profile: crate::simulator::Profile,
     ) -> io::Result<String> {
-        let origin = self
-            .browser_origin()
+        self.browser_origin()
             .ok_or_else(|| bad("expected visitor"))?;
-        let handle = exchange(self, code, profile, BROWSER)?;
-        Ok(format!("{origin}/open/{handle}"))
+        self.browser_url(&exchange(self, code, profile, BROWSER)?)
     }
 }
 
@@ -308,11 +335,10 @@ fn exchange(
         return Err(bad("expected visitor"));
     };
     let ticket = runtime()?.block_on(async {
-        timeout(WAIT, async {
-            let addr = authority::resolve(c.host.as_deref(), c.addr).await?;
-            let tcp = tokio::net::TcpStream::connect(addr).await?;
+        timeout(c.dial_budget(), async {
+            let tcp = c.socket().await?;
             tcp.set_nodelay(true)?;
-            let mut tls = guest.open(tcp, protocol).await?;
+            let (mut tls, _) = guest.open(tcp, protocol).await?;
             enroll::delay(link, 44).await;
             tls.write_all(&guest.token).await?;
             tls.write_all(code.to_ascii_lowercase().as_bytes()).await?;
@@ -414,7 +440,7 @@ mod tests {
                 revoked: Arc::default(),
                 marker: path.join("visitors-disabled"),
             },
-            expires: now() + TTL,
+            admission: Arc::new(Mutex::new(Admission::new())),
         };
         let browser = visit("browser");
         let device = visit("device");
@@ -422,7 +448,7 @@ mod tests {
         explicit.request(OPERATOR, "quote").unwrap();
         assert_eq!(
             explicit.context().unwrap()["interaction"]["offers"],
-            json!(["browser/2"])
+            json!(["browser/2", "browser-channel/1"])
         );
         let waiting = visit("waiting");
         for visitor in [&browser, &device, &waiting] {
@@ -443,7 +469,11 @@ mod tests {
             assert!(p.approve(&code, DEVICE, "Alice", binding("device"), now()));
         }
         assert_eq!(browser.context().unwrap()["grant"]["account"], "Alice");
+        let code = site.pending.lock().unwrap().0["waiting"].code.clone();
+        assert!(browser.launch_browser(&code).is_err());
+        assert!(waiting.launch_browser(&code).is_ok());
         fs::File::create_new(path.join("pipe-disabled")).unwrap();
+        assert!(waiting.launch_browser(&code).is_err());
         assert!(browser.context().unwrap().get("grant").is_none());
         assert_eq!(device.context().unwrap()["grant"]["method"], DEVICE);
         assert_eq!(

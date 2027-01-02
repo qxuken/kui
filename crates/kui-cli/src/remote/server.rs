@@ -45,6 +45,7 @@ impl<I: Send + 'static, O: Send + 'static> Transport<I, O> {
     pub fn start(
         socket: channel::Socket,
         version: &'static [u8; 8],
+        input_limit: usize,
         decode: impl Fn(&[u8]) -> io::Result<I> + Send + 'static,
         encode: impl Fn(&O) -> io::Result<Vec<u8>> + Send + 'static,
     ) -> io::Result<Self> {
@@ -57,7 +58,7 @@ impl<I: Send + 'static, O: Send + 'static> Transport<I, O> {
             if reader.read_exact(&mut magic).is_err() || &magic != version {
                 return;
             }
-            while let Ok(bytes) = read_packet(&mut reader, MAX_INPUT) {
+            while let Ok(bytes) = read_packet(&mut reader, input_limit) {
                 let Ok(request) = decode(&bytes) else {
                     break;
                 };
@@ -89,6 +90,7 @@ impl Peer {
             io: Transport::start(
                 Box::new(channel::plain(socket)?),
                 VERSION,
+                MAX_INPUT,
                 |bytes| postcard::from_bytes(bytes).map_err(invalid),
                 Frame::encode,
             )?,

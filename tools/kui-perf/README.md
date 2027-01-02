@@ -16,7 +16,10 @@ on the window. The viewer displays one recording at a time. If loading
 fails, the previous recording stays available. On compact windows, open
 **Filters** to change the visible frames, durations and origins.
 
-A [guest shop link](../../docs/document-sessions.md#guest-shop-and-checkout)
+An [Internet guest link](../../docs/public-documents.md) uses `#wss=` and
+browser sign-in. Desktop hides device enrollment and manual approval for it.
+
+A LAN [guest shop link](../../docs/document-sessions.md#guest-shop-and-checkout)
 includes a public server fingerprint. Select **Browse as guest** to start.
 Use the original Desktop window for optional device enrollment. At checkout,
 choose **Sign in** in the viewer. A site may offer an enrolled device or

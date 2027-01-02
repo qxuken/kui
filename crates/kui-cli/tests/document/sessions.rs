@@ -371,6 +371,11 @@ fn visitor_invitations_print_the_guest_link() {
         .status
         .success()
     );
+    assert!(
+        !run(&["link", "shop", "--wss", "shop.example"])
+            .status
+            .success()
+    );
     assert!(!run(&["link", "shop", "shop.lan"]).status.success());
     let url = String::from_utf8(run(&["link", "shop", "localhost"]).stdout).unwrap();
     assert!(url.starts_with("kui://localhost:43979#sha256="));
@@ -410,7 +415,7 @@ fn delegated_operator_needs_a_separate_identity_and_blocks_invitations() {
     let file = tmp.path().join("policy.json");
     let host = |who: &str, subject: &str| {
         let cert = fs::read(tmp.path().join(who).join("cert.der")).unwrap();
-        let policy = serde_json::json!({"issuer":"https://example.org","certificate":cert,"subjects":[{"subject":subject,"account":"A"}]});
+        let policy = serde_json::json!({"desktop":true,"issuer":"https://example.org","certificate":cert,"subjects":[{"subject":subject,"account":"A"}]});
         fs::write(&file, serde_json::to_vec(&policy).unwrap()).unwrap();
         run(&[
             "host",
@@ -426,6 +431,8 @@ fn delegated_operator_needs_a_separate_identity_and_blocks_invitations() {
     assert!(!host("shop", "subject"));
     assert!(!host("delegate", ""));
     assert!(host("delegate", "subject"));
+    assert!(!run(&["link", "shop", "--wss", "127.0.0.1"]));
+    assert!(run(&["link", "shop", "--wss", "shop.example"]));
     assert!(!run(&[
         "invite",
         "shop",

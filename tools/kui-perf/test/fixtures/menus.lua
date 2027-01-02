@@ -302,3 +302,20 @@ test.it("Guest browsing, device enrollment and approval each need their own acti
   test.expect(calls[3].args.args):to_equal({"session","approve",url,"0123456789ab"})
   test.expect(test.model().approval):to_be(nil)
 end)
+
+test.it("Internet visits wait for a user gesture and never enroll", function()
+  test.mock_process { op = "spawn", response = { code = 0 } }
+  test.start()
+  test.eval([[
+    kui.name = "Kui"
+    kui.args = { "--document-sessions" }
+    model.invitation = "/tmp/previous.kui-invite"
+    update({kind="documents",open={paths={"kui://shop.example:443#wss="..string.rep("a",64)}}})
+    assert(model.invitation == nil)
+  ]])
+  test.frames(3)
+  test.expect(#test.calls("process")):to_be(0)
+  test.click("Browse as guest")
+  test.frames(8)
+  test.expect(test.calls("process")[1].args.args):to_equal({"connect", "kui://shop.example:443#wss="..string.rep("a",64)})
+end)

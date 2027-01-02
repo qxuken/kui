@@ -161,7 +161,36 @@ local function checkout(m, q)
       button("After commit, before receipt", "after", q, true) } or row {} }
 end
 
+-- Reuse the same controls and edit handler in a separately mounted view.
+-- Only the main document presents the sign-in and order confirmation.
+local function basket(m, lots, q)
+  local rows = {}
+  local editing = m.phase == "cart" and not m.busy
+  for i, lot in ipairs(lots) do
+    rows[i] = column { key = lot.sku, width = "grow", gap = 8, pad = 12,
+      bg = lot.paper, radius = 7,
+      row { width = "grow", cross_align = "center", gap = 8,
+        row { width = 10, height = 22, bg = lot.bag, radius = 3 },
+        title(lot.name, 20), gap(), code(amount(lot.price), ink, 15) },
+      editing and quantity(m, lot) or t(count(m.cart[lot.sku]), 15) }
+  end
+  return column { key = "basket-summary", width = "grow", height = "grow",
+    bg = "#f4f2e9", scroll_y = true, pad = 16, gap = 14,
+    kit.settings({skin = "neutral", appearance = "light", radius = 5,
+      font_title = { "Georgia", "serif" }, roles = { accent = "#b83e1b" } }),
+    row { width = "grow", cross_align = "center", title("Basket", 25),
+      gap(), code(count(q.bags), dim) },
+    column { width = "grow", gap = 10, table.unpack(rows) },
+    rule(),
+    row { width = "grow", cross_align = "center", t("Total", 17, ink, true),
+      gap(), code(amount(q.total) .. " USD", ink, 18) },
+    t(m.busy or m.error or (q.saving > 0 and ("One bag free. You save " .. amount(q.saving) .. ".")
+        or "Buy 3 or more. The cheapest bag is free."), 14, dim),
+    editing and button("Review order", "review") or t("Continue in the main view. If you opened only the basket, close it and open the shop.", 14, dim) }
+end
+
 return function(m, lots, q)
+  if m.basket then return basket(m, lots, q) end
   local dark, bulk_mode = m.style == "Shell", m.style == "Bulk"
   local pages = { Shelf = shelf, Shell = shell, Bulk = bulk }
   local faces = dark and { "Menlo", "mono" } or bulk_mode and { "sans" } or { "Georgia", "serif" }

@@ -1,5 +1,5 @@
-//! Opt-in deltas for ordered document streams. Always start with a full
-//! snapshot. Patches refer to the preceding published revision, never to
+//! Opt-in deltas for ordered document streams. A negotiated first frame can
+//! reference the last applied guest root. Patches refer to the preceding published revision, never to
 //! client-side drafts or a frame skipped by the host's credit limit.
 use super::{MAX_DOCUMENT, Snapshot, invalid};
 use kui_document::Node;
@@ -11,6 +11,7 @@ use std::io;
 pub(super) enum Body {
     Full(Node),
     Delta { base: u64, edit: Edit },
+    Resume { from: u64, change: Option<Edit> },
 }
 
 #[derive(Serialize, Deserialize)]
@@ -144,6 +145,17 @@ impl Edit {
 }
 
 impl Body {
+    pub(super) fn resume(from: u64, old: &Node, new: &Node) -> Option<Self> {
+        let edit = Edit::between(old, new, true);
+        if matches!(edit, Edit::Replace(_)) {
+            return None;
+        }
+        Some(Self::Resume {
+            from,
+            change: Some(edit),
+        })
+    }
+
     pub(super) fn next(previous: Option<&Node>, root: &Node, base: u64, slots: bool) -> Self {
         match previous {
             None => Self::Full(root.clone()),
@@ -157,7 +169,37 @@ impl Body {
 
 impl Snapshot<Body> {
     pub(super) fn expand(self, previous: Option<Snapshot>) -> io::Result<Snapshot> {
+        self.expand_with(previous, None)
+    }
+    fn expand_with(
+        self,
+        previous: Option<Snapshot>,
+        retained: Option<std::sync::Arc<Snapshot>>,
+    ) -> io::Result<Snapshot> {
         let root = match self.root {
+            Body::Resume { from, change } => {
+                let old = retained
+                    .filter(|old| {
+                        previous.is_none()
+                            && self.id == 1
+                            && self.ack == 0
+                            && old.session == self.session
+                            && old.revision == Some(from)
+                            && self.revision.is_some_and(|to| {
+                                if change.is_none() {
+                                    to == from
+                                } else {
+                                    to > from
+                                }
+                            })
+                    })
+                    .ok_or_else(|| invalid("wrong retained document base"))?;
+                let mut root = old.root.clone();
+                if let Some(edit) = change {
+                    edit.apply(&mut root)?;
+                }
+                root
+            }
             Body::Full(root) => root,
             Body::Delta { base, edit } => {
                 let old = previous
@@ -174,6 +216,7 @@ impl Snapshot<Body> {
             return Err(invalid("expanded document too large"));
         }
         Ok(Snapshot {
+            revision: self.revision,
             session: self.session,
             offer: self.offer,
             id: self.id,
@@ -187,10 +230,13 @@ impl Snapshot<Body> {
 
 // One base per socket, owned by its decoder thread. The UI only sees
 // complete authoritative documents after the simulated network delay.
-pub(super) fn decoder() -> impl FnMut(&[u8]) -> io::Result<Snapshot> {
+pub(super) fn decoder(
+    mut retained: Option<std::sync::Arc<Snapshot>>,
+) -> impl FnMut(&[u8]) -> io::Result<Snapshot> {
     let mut previous = None;
     move |bytes| {
-        let frame = Snapshot::<Body>::decode(bytes)?.expand(previous.take())?;
+        let frame =
+            Snapshot::<Body>::decode(bytes)?.expand_with(previous.take(), retained.take())?;
         previous = Some(frame.clone());
         Ok(frame)
     }
@@ -202,11 +248,69 @@ mod tests {
     use serde_json::json;
 
     #[test]
+    fn a_cursor_only_seeds_the_first_frame_and_never_mutates_the_displayed_base() {
+        let node = |value: &str| {
+            serde_json::from_value::<Node>(json!({"kind":"Text","props":{"value":value}})).unwrap()
+        };
+        let frame = |id, revision, root| Snapshot {
+            session: u64::MAX,
+            id,
+            revision: Some(revision),
+            ack: 0,
+            stamp: 0,
+            last_rejected: None,
+            offer: None,
+            root,
+        };
+        let old = std::sync::Arc::new(frame(19, 7, Body::Full(node("old"))).expand(None).unwrap());
+        let changed = frame(1, 8, Body::resume(7, &old.root, &node("new")).unwrap())
+            .encode()
+            .unwrap();
+        let same = frame(
+            1,
+            7,
+            Body::Resume {
+                from: 7,
+                change: None,
+            },
+        )
+        .encode()
+        .unwrap();
+        let fresh = || decoder(Some(old.clone()));
+        assert_eq!(fresh()(&same[4..]).unwrap().root, old.root);
+        assert!(decoder(None)(&changed[4..]).is_err());
+        let mut stream = fresh();
+        let root = stream(&changed[4..]).unwrap().root;
+        assert_eq!(root, node("new"));
+        let next = frame(2, 9, Body::next(Some(&root), &node("third"), 1, false))
+            .encode()
+            .unwrap();
+        assert_eq!(stream(&next[4..]).unwrap().root, node("third"));
+        assert!(stream(&same[4..]).is_err());
+        assert_eq!(old.root, node("old"));
+        for (epoch, id, from, to, ack) in [
+            (1, 1, 7, 7, 0),
+            (u64::MAX, 2, 7, 7, 0),
+            (u64::MAX, 1, 6, 6, 0),
+            (u64::MAX, 1, 7, 8, 0),
+            (u64::MAX, 1, 7, 7, 1),
+        ] {
+            let mut bad = frame(id, to, Body::Resume { from, change: None });
+            bad.session = epoch;
+            bad.ack = ack;
+            assert!(fresh()(&bad.encode().unwrap()[4..]).is_err());
+        }
+        let reset = frame(1, 1, Body::Full(node("reset"))).encode().unwrap();
+        assert_eq!(fresh()(&reset[4..]).unwrap().root, node("reset"));
+    }
+
+    #[test]
     fn binary_roots_and_edits_share_the_expanded_budget() {
         let node = |text: String| -> Node {
             serde_json::from_value(json!({"kind":"Text","props":{"text":text}})).unwrap()
         };
         let frame = |root| Snapshot {
+            revision: None,
             session: 1,
             id: 2,
             ack: 0,
@@ -223,10 +327,10 @@ mod tests {
         let wire = frame(Body::Full(exact)).binary(false).unwrap();
         let payload =
             crate::remote::read_packet(&mut wire.as_slice(), super::super::PACKED_LIMIT).unwrap();
-        let previous = decoder()(&payload).unwrap();
+        let previous = decoder(None)(&payload).unwrap();
         let large = node("\\".repeat(MAX_DOCUMENT / 2));
         let wire = frame(Body::Full(large.clone())).binary(false).unwrap();
-        assert!(decoder()(&wire[4..]).is_err());
+        assert!(decoder(None)(&wire[4..]).is_err());
         let delta = frame(Body::Delta {
             base: 2,
             edit: Edit::Replace(large),
@@ -235,6 +339,11 @@ mod tests {
         let oversized = frame(Body::Full(node("a".repeat(MAX_DOCUMENT))));
         assert!(oversized.binary(false).is_err());
         assert!(oversized.binary(true).is_err());
+        use super::super::resources::Frame;
+        let reset = Frame::Routed(7, Some(Box::new(Frame::View(oversized))))
+            .encode()
+            .unwrap();
+        assert_eq!(&reset[4..], b"KMX1\x07\0\0\0");
     }
 
     #[test]
@@ -256,9 +365,10 @@ mod tests {
         ));
         assert!(matches!(Edit::between(&first, &last, true), Edit::Slots(_)));
         for compress in [false, true] {
-            let mut read = decoder();
+            let mut read = decoder(None);
             for (base, node, old) in [(0, &first, None), (1, &last, Some(&first))] {
                 let wire = Snapshot {
+                    revision: None,
                     session: u64::MAX,
                     id: base + 1,
                     ack: base,
@@ -271,7 +381,7 @@ mod tests {
                 .unwrap();
                 let data = &wire[4..];
                 if base == 1 {
-                    assert!(decoder()(data).is_err());
+                    assert!(decoder(None)(data).is_err());
                 }
                 assert_eq!(read(data).unwrap().root, *node);
             }
@@ -308,7 +418,7 @@ mod tests {
                 .collect();
             serde_json::from_value(json!({"kind":"Column","groups":{"":rows}})).unwrap()
         };
-        let mut read = decoder();
+        let mut read = decoder(None);
         let mut previous = None;
         for (base, rows) in [
             (0, vec![1]),
@@ -329,6 +439,7 @@ mod tests {
                 ));
             }
             let packet = Snapshot {
+                revision: None,
                 session: 7,
                 offer: None,
                 id: base + 1,
@@ -343,7 +454,7 @@ mod tests {
             assert_eq!(rebuilt.root, root);
             assert_eq!(rebuilt.ack, base);
             if base > 0 {
-                assert!(decoder()(&packet[4..]).is_err());
+                assert!(decoder(None)(&packet[4..]).is_err());
             }
             previous = Some(root);
         }

@@ -80,7 +80,9 @@ def main(stack, args):
     nodes = {}
     clients = (
         []
-        if args.desktop or args.browser or (args.oidc and args.viewer)
+        if args.desktop
+        or args.browser
+        or ((args.oidc or args.workspace) and args.viewer)
         else [("Alice", None), ("Bob", "kui-bob")]
     )
     for actor, host in clients:
@@ -125,12 +127,19 @@ def main(stack, args):
                 args.keycloak_config or args.oidc_config,
                 desktop=not args.viewer,
                 keycloak=bool(args.keycloak_config),
-                mixed=args.demo_device or bool(nodes),
+                mixed=not args.gateway_host and (args.demo_device or bool(nodes)),
+                gateway=args.gateway_host,
             )
             pipe = ["--pipe", lab.path]
         session("host", "shop", app, address, "--visitors", *pipe, *pins)
 
         def public(actor):
+            if args.gateway_host:
+                link = (
+                    session("link", "shop", "--wss", args.gateway_host).decode().strip()
+                )
+                assert link == lab.public_link()
+                return link
             dns = [args.dns] if endpoint(actor) != address else []
             return session("link", "shop", *dns).decode().strip()
 
@@ -156,6 +165,7 @@ def main(stack, args):
             [
                 "env",
                 f"KUI_DEMO_HISTORY={directory}/unused",
+                *(["KUI_DEMO_ORIGIN_LEASE_SECS=6"] if args.workspace else []),
                 *command,
                 "serve",
                 str(app),
@@ -216,7 +226,21 @@ def main(stack, args):
     shutdown = serve()
     if args.oidc:
         if not (args.desktop or args.viewer):
-            lab.trial(nodes, public, session, server, shutdown, serve, invite)
+            lab.trial(
+                nodes,
+                public,
+                session,
+                server,
+                shutdown,
+                serve,
+                invite,
+                skip_timings=args.skip_timings,
+                origin_samples=args.samples if args.origin else None,
+                workspace_samples=args.samples if args.workspace else None,
+                adaptive=args.adaptive,
+                retained=args.retained,
+                resume_samples=args.samples if args.document_resume else None,
+            )
             return
 
         def handoff(code):
@@ -306,6 +330,26 @@ def main(stack, args):
             "Demo device enrolled. At checkout choose Sign in, then Use this device.",
             flush=True,
         )
+    if args.workspace and args.viewer and not args.oidc:
+        sp.run(
+            [
+                runner,
+                "connect",
+                url,
+                "--workspace",
+                "basket",
+                "--stats",
+                "--latency",
+                "100",
+                "--jitter",
+                "35",
+                "--kbps",
+                "256",
+            ],
+            check=True,
+            env=env,
+        )
+        return
     if args.viewer and args.oidc:
         viewer = sp.Popen(
             [
@@ -314,7 +358,7 @@ def main(stack, args):
                 url,
                 "--interaction-stdio",
                 "demo" if lab.synthetic else lab.issuer,
-                "--binary",
+                *(["--workspace", "basket"] if args.workspace else ["--binary"]),
                 "--stats",
                 "--latency",
                 "100",
@@ -520,7 +564,99 @@ if __name__ == "__main__":
     parser.add_argument(
         "--debug", action="store_true", help="use local target/debug binaries"
     )
+    parser.add_argument(
+        "--gateway-host",
+        help="dedicated public HTTPS tunnel with disposable TLS Keycloak",
+    )
+    parser.add_argument(
+        "--skip-timings",
+        action="store_true",
+        help="run checkout without document timing loops (with --origin, compare browser handoffs)",
+    )
+    parser.add_argument(
+        "--document-resume",
+        action="store_true",
+        help="compare guest revision cursors with full reconnects instead of OIDC checkout",
+    )
+    parser.add_argument(
+        "--origin",
+        action="store_true",
+        help="compare guest multiplexing or pair with --skip-timings to run checkout on it",
+    )
+    parser.add_argument(
+        "--workspace",
+        action="store_true",
+        help="measure paired views on idle and loaded links with renewable 6-second admissions",
+    )
+    parser.add_argument(
+        "--adaptive",
+        action="store_true",
+        help="compare fixed and adaptive asset scheduling on steady and changing links",
+    )
+    parser.add_argument(
+        "--retained",
+        action="store_true",
+        help="prime each connection before comparing cold and retained block sizes",
+    )
     args = parser.parse_args()
+    if args.retained:
+        args.adaptive = True
+    if args.adaptive and (
+        not args.workspace or not args.oidc or args.viewer or args.skip_timings
+    ):
+        parser.error("--adaptive requires --workspace --shop --oidc with timings")
+    if args.adaptive and (args.samples < 5 or not __debug__):
+        parser.error("--adaptive requires 5–20 samples and Python assertions enabled")
+    if args.workspace and (
+        not args.shop
+        or (not args.oidc and not args.viewer)
+        or args.desktop
+        or args.browser
+        or (args.viewer and args.skip_timings)
+        or args.desktop_host
+        or args.origin
+        or args.document_resume
+        or not 1 <= args.samples <= 20
+    ):
+        parser.error(
+            "--workspace requires --shop with --viewer or a two-client --oidc trial (1–20 samples)"
+        )
+    if args.origin and (
+        not args.shop
+        or not args.oidc
+        or args.document_resume
+        or args.viewer
+        or args.desktop
+        or args.desktop_host
+        or not 1 <= args.samples <= 8
+    ):
+        parser.error(
+            "--origin requires a two-client --shop --oidc trial with 1–8 samples"
+        )
+    if args.document_resume and (
+        not args.oidc
+        or not args.shop
+        or args.viewer
+        or args.desktop
+        or args.desktop_host
+        or args.skip_timings
+        or not 1 <= args.samples <= 8
+    ):
+        parser.error(
+            "--document-resume requires a two-client --shop --oidc trial with 1–8 samples"
+        )
+    if args.skip_timings and not (args.gateway_host or args.origin or args.workspace):
+        parser.error("--skip-timings requires --gateway-host, --origin or --workspace")
+    if args.gateway_host and (
+        not args.keycloak_config
+        or args.desktop
+        or args.desktop_host
+        or args.viewer
+        or args.dns
+    ):
+        parser.error(
+            "--gateway-host requires a two-client --keycloak-config run without --dns"
+        )
     if args.debug and args.ssh_config:
         parser.error("--debug is for local runs only")
     if args.desktop_host:
@@ -541,7 +677,7 @@ if __name__ == "__main__":
         parser.error("use --demo-device with interactive --shop and no --invite-out")
     if args.shop:
         args.direct = True
-        if args.viewer and not args.oidc:
+        if args.viewer and not (args.oidc or args.workspace):
             parser.error("use --shop --desktop or --shop --browser to try the viewer")
     if args.browser and not args.direct:
         parser.error("--browser requires --direct")

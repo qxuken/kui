@@ -40,14 +40,28 @@ const MAX_DOCUMENT: usize = 4 << 20;
 
 #[derive(Debug, Serialize, Deserialize)]
 enum Request {
+    Origin,
+    Pipe {
+        stream: u32,
+        command: Value,
+        #[serde(default)]
+        burst: bool,
+    },
     Witness(witness::Point),
     Attach,
     Follow,
     FollowSlots,
     FollowLeased,
     Probe(u64),
+    Renew(u64),
+    Browser {
+        serial: u64,
+        code: String,
+    },
     Join {
         client: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cursor: Option<[u64; 2]>,
     },
     Resume {
         client: String,
@@ -67,6 +81,9 @@ enum Request {
 
 #[derive(Clone, Serialize, Deserialize)]
 struct Snapshot<T = Node> {
+    // Projection revision spans connections. id and ack are socket-local.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    revision: Option<u64>,
     session: u64,
     id: u64,
     ack: u64,

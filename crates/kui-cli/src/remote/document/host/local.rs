@@ -185,6 +185,7 @@ pub(in crate::remote::document) fn run(
         id += 1;
         output.write_all(
             &Snapshot {
+                revision: None,
                 session,
                 id,
                 ack,

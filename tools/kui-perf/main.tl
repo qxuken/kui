@@ -154,16 +154,24 @@ local function run_bundle(m: Model, path: string)
   launch(m, "run", path)
 end
 
+local function web_link(url: string): boolean
+  local pin = url:match("#wss=([0-9a-f]+)$")
+  return pin ~= nil and #pin == 64
+end
+
 local function public_link(url: string): boolean
+  if web_link(url) then return true end
   local pin = url:match("#sha256=([0-9a-f]+)$")
   return pin ~= nil and #pin == 64
 end
 
 local function direct(url: string): boolean
   if #url > 338 then return false end
-  if public_link(url) then url = url:sub(1,-73) end
+  local web = web_link(url)
+  if web then url = url:sub(1,-70) elseif public_link(url) then url = url:sub(1,-73) end
   local host, port = url:lower():match("^kui://([a-zA-Z0-9%.%-]+):([1-9]%d*)/?$")
   if not host or #host > 253 or #port > 5 or tonumber(port) > 65535 then return false end
+  if web and (port ~= "443" or not host:match("%.[^.]*[a-z][^.]*$") or host:match("%.local$") or host:match("%.lan$") or host:match("%.localhost$") or ("."..host):match("%.xn%-%-")) then return false end
   if not host:match("^%d+%.%d+%.%d+%.%d+$") then
     local named = false
     for part in (host .. "."):gmatch("([^%.]*)%.") do
@@ -310,18 +318,19 @@ global function update(msg: Msg)
       m.approval, m.approval_status = msg.change.text as string, nil
       return
     elseif k == "approve" and not m.enrolling then
-      if direct(m.url) and public_link(m.url) and m.approval and #m.approval==12 and m.approval:match("^%x+$") then
+      if direct(m.url) and public_link(m.url) and not web_link(m.url) and m.approval and #m.approval==12 and m.approval:match("^%x+$") then
         launch(m,"approve",m.url)
       else m.approval_status = "Enter the 12 characters shown in your own viewer." end
       return
     elseif k == "invite" and not m.enrolling then
       local target = m.url or ""
+      if web_link(target) then return end
       if not direct(target) then m.connection_error = "Enter the server address first" return end
       kui.next_frame(function(env: kui.Env)
         env.request_files({mode="open", title="Choose a private Kui invitation", filters={{name="Kui invitation",extensions={"kui-invite"}}}, tag={kind="invited",name=target}})
       end)
       return
-    elseif k == "invited" and msg.name == m.url and not m.enrolling then
+    elseif k == "invited" and msg.name == m.url and not m.enrolling and not web_link(m.url) then
       local path = first_path(msg.files)
       if path and path:match("%.kui%-invite$") then
         m.invitation, m.connection_error = path, nil
@@ -466,6 +475,7 @@ end
 
 local function welcome(m: Model): kui.Node
   local guest = public_link(m.url or "") and direct(m.url)
+  local web = web_link(m.url or "")
   local recent: kui.Props = { key = "recents", width = "grow", gap = 4,
     text("Recent recordings", { size = "$kitSizeLabel", family = "$kitUi", bold = true, color = "$kitMuted" } as kui.text) }
   for i, path in ipairs(m.prefs.recent) do
@@ -494,7 +504,7 @@ local function welcome(m: Model): kui.Node
         kit.text_field({ key = "document-url", label = "Document URL for a server or saved session", hide_label = true, value = m.url or "",
           placeholder = "kui://chat.lan:43965", disabled = m.enrolling ~= nil, mono = true, spellcheck = false, error = m.connection_error,
           on_change = { kind = "document_url" }, on_submit = { kind = "connect" } }),
-        text(guest and m.invitation and "Save this device for future sign-in? Only enroll with a trusted invitation." or guest and ("Guest visit to " .. (m.url:match("^.-://([^/#]+)") or "") .. ". Only open links from a trusted source. This device remembers your visit.") or m.enrolling and "Enrolling this device…" or (m.invitation and
+        text(web and guest and ("Internet guest visit to " .. (m.url:match("^.-://([^/#]+)") or "") .. ". Check the host before opening. Sign in through your browser from the viewer.") or guest and m.invitation and "Save this device for future sign-in? Only enroll with a trusted invitation." or guest and ("Guest visit to " .. (m.url:match("^.-://([^/#]+)") or "") .. ". Only open links from a trusted source. This device remembers your visit.") or m.enrolling and "Enrolling this device…" or (m.invitation and
           "Trust this server and save this device? Only use an invitation from a host you trust." or
           "First visit? Ask the server admin for a private .kui-invite file. It expires in 15 minutes. Next time, just connect."),
           { size = "$kitSizeLabel", family = "$kitUi", color = "$kitMuted", wrap = "word" } as kui.text),
@@ -503,9 +513,9 @@ local function welcome(m: Model): kui.Node
         row { width = "grow", gap = 8,
           kit.button({ key = "connect", label = guest and (m.invitation and "Enroll device" or "Browse as guest") or m.invitation and "Enroll and connect" or "Connect", disabled = m.enrolling ~= nil,
             variant = "primary", on_press = { kind = "connect" } }),
-          kit.button({ key = "invitation", label = m.invitation and "Remove" or "Choose invitation…", disabled = m.enrolling ~= nil,
+          not web and kit.button({ key = "invitation", label = m.invitation and "Remove" or "Choose invitation…", disabled = m.enrolling ~= nil,
             on_press = { kind = m.invitation and "clear_invite" or "invite" } }) or nil },
-        guest and column {width="grow",gap=8,
+        guest and not web and column {width="grow",gap=8,
           text("Sign in from the viewer. For manual device approval, use only your own request code.", {size="$kitSizeLabel",color="$kitMuted",wrap="word"} as kui.text),
           row {width="grow",gap=8,
             kit.text_field({key="approval-code",label="Request code",hide_label=true,placeholder="12-character request code",

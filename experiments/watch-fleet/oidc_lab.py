@@ -1,6 +1,8 @@
 """External OIDC lab. The issuer, the RP and each guest are separate processes."""
 
 import concurrent.futures
+import hashlib
+import ipaddress
 import json
 import os
 import queue
@@ -16,7 +18,7 @@ import webbrowser
 from pathlib import Path
 from urllib.parse import urlsplit
 
-from shop import View, denied
+from shop import View, denied, origin_trial, point, resume_trial, workspace_trial
 
 HERE = Path(__file__).parent / "oidc"
 
@@ -26,9 +28,13 @@ def send(proc, data):
     proc.stdin.flush()
 
 
-def child(stack, name, config=None):
+def child(stack, name, config=None, *, command=None, env=None):
     proc = sp.Popen(
-        ["node", HERE / (name + ".mjs")], text=True, stdin=sp.PIPE, stdout=sp.PIPE
+        command or ["node", HERE / (name + ".mjs")],
+        env=env,
+        text=True,
+        stdin=sp.PIPE,
+        stdout=sp.PIPE,
     )
 
     def stop():
@@ -69,8 +75,16 @@ def external_provider(path, keycloak=False):
         raise ValueError("expected issuer, client_id, client_secret and subject")
     url = urlsplit(data["issuer"])
     if keycloak:
+        if data.get("gateway"):
+            if not re.fullmatch(
+                r"[a-z0-9-]+(?:\.[a-z0-9-]+)+", data["gateway"]
+            ) or not data.get("ca_pem"):
+                raise ValueError("expected a private TLS trial configuration")
+            scheme = "https"
+        else:
+            scheme = "http"
         if not re.fullmatch(
-            r"http://localhost:[0-9]+/realms/kui-demo", data["issuer"]
+            scheme + r"://localhost:[0-9]+/realms/kui-demo", data["issuer"]
         ) or not data.get("bob_subject"):
             raise ValueError("expected a disposable Keycloak config")
     elif (
@@ -98,7 +112,9 @@ class Lab:
         mixed=False,
         desktop=False,
         keycloak=False,
+        gateway=None,
     ):
+        self.gateway = gateway
         self.desktop = desktop
         self.keycloak = keycloak
         self.stack = stack
@@ -128,6 +144,8 @@ class Lab:
             ]
         else:
             cfg = external_provider(config_path, keycloak)
+            if cfg.get("gateway") != gateway:
+                raise ValueError("--gateway-host must match Keycloak provisioning")
             self.issuer = cfg["issuer"]
             self.ports = {a: cfg["port"] for a in actors}
             self.clients = {a: cfg for a in actors}
@@ -140,6 +158,11 @@ class Lab:
             ]
 
         authority = Path(stack.enter_context(tempfile.TemporaryDirectory()))
+        if gateway:
+            self.origin = "https://" + gateway
+            self.ca = authority / "ca.pem"
+            self.ca.write_text(cfg["ca_pem"])
+            self.ca.chmod(0o644)
         self.identity = authority / "adapter"
         sp.run(
             [kui, "session", "init", "adapter"],
@@ -166,6 +189,10 @@ class Lab:
                 {"issuer": self.issuer, "clients": list(self.clients.values())},
             )
 
+    def public_link(self):
+        pin = hashlib.sha256(bytes(self.pin)).hexdigest()
+        return f"kui://{self.gateway}:443#wss={pin}"
+
     def override(self, actor, url):
         # Only the disposable session store can opt in to the local HTTP RP.
         return json.dumps({"link": url, "port": self.ports[actor]}).encode()
@@ -191,7 +218,11 @@ class Lab:
                 "pin": self.pin,
             },
         }
-        proc = child(self.stack, "portal", config)
+        env = None
+        if self.gateway:
+            config.update(origin=self.origin, gateway=True, lab=False)
+            env = dict(os.environ, NODE_EXTRA_CA_CERTS=str(self.ca))
+        proc = child(self.stack, "portal", config, env=env)
         if self.desktop:
             # No ongoing communication with the test harness or viewer.
             proc.stdin.close()
@@ -263,42 +294,101 @@ class Lab:
         if viewer.wait():
             raise RuntimeError("viewer exited unexpectedly")
 
-    def trial(self, nodes, public, session, server, shutdown, serve, invite):
+    def trial(
+        self,
+        nodes,
+        public,
+        session,
+        server,
+        shutdown,
+        serve,
+        invite,
+        *,
+        skip_timings=False,
+        resume_samples=None,
+        origin_samples=None,
+        workspace_samples=None,
+        adaptive=False,
+        retained=False,
+    ):
         if not (self.synthetic or self.keycloak):
             raise ValueError("automated login requires the disposable provider")
         links = {actor: public(actor) for actor in nodes}
         self.start("Alice", links["Alice"], aliases=links.values())
-        for actor, (node, _) in nodes.items():
-            node.command(
-                f"umask 077 && cat > {node.role('.browser-lab.json')}",
-                self.override(actor, links[actor]),
-            )
-        browser = child(self.stack, "browser")
-
-        def desktop_launch(actor, code):
-            node, run = nodes[actor]
-            start = time.monotonic()
-            link = (
+        if self.gateway:
+            issuer_port = urlsplit(self.issuer).port
+            command = [
+                "docker",
+                "run",
+                "--rm",
+                "-i",
+                "--network",
+                f"container:kui-demo-{issuer_port}",
+                "-v",
+                f"{HERE.resolve()}:/trial:ro",
+                "-v",
+                f"{self.ca}:/trial-ca.pem:ro",
+                "kui-edge-browser",
+            ]
+            browser = child(self.stack, "browser", command=command)
+            # Optional DNS answer for networks using synthetic proxy addresses.
+            record = os.getenv("KUI_PUBLIC_RESOLVE")
+            if record:
+                dns, ip = record.split("=", 1)
+                if dns != self.gateway or not ipaddress.IPv4Address(ip).is_global:
+                    raise ValueError("expected a public address for the trial host")
+                nodes = {
+                    actor: (node, f"env KUI_PUBLIC_RESOLVE={shlex.quote(record)} {run}")
+                    for actor, (node, run) in nodes.items()
+                }
+        else:
+            for actor, (node, _) in nodes.items():
                 node.command(
-                    f"{run} document {shlex.quote(links[actor][6:])} 2 browser:{code}"
+                    f"umask 077 && cat > {node.role('.browser-lab.json')}",
+                    self.override(actor, links[actor]),
                 )
-                .decode()
-                .strip()
-            )
-            assert re.fullmatch(
-                rf"http://127\.0\.0\.1:{self.ports[actor]}/open/[0-9a-f]{{64}}", link
-            )
-            print(
-                actor,
-                "launch ms",
-                round((time.monotonic() - start) * 1000, 2),
-                flush=True,
-            )
-            return link
+            browser = child(self.stack, "browser")
 
-        def web(actor, code=None, user=None, expected="Approve sign-in?"):
+        if workspace_samples and skip_timings:
+            origin_samples = workspace_samples
+        if resume_samples is not None or (
+            (origin_samples or workspace_samples) and not skip_timings
+        ):
+            routes = {"LAN": links}
+            if self.gateway:
+                lan = session("link", "shop").decode().strip()
+                routes = {"LAN": dict.fromkeys(nodes, lan), "WSS": links}
+            if workspace_samples:
+                return workspace_trial(
+                    nodes, routes, workspace_samples, adaptive, retained
+                )
+            if origin_samples:
+                return origin_trial(nodes, routes, origin_samples)
+            return resume_trial(nodes, routes, resume_samples)
+
+        def portal(actor):
+            return (
+                self.origin if self.gateway else f"http://127.0.0.1:{self.ports[actor]}"
+            )
+
+        def checked_link(origin, url):
+            if not url or not re.fullmatch(
+                rf"{re.escape(origin)}/open/[0-9a-f]{{64}}", url
+            ):
+                raise RuntimeError("unexpected browser reply")
+            return url
+
+        def web(actor, code=None, user=None, expected="Approve sign-in?", live=None):
             start = time.monotonic()
-            launch = desktop_launch(actor, code) if code else None
+            launch = None
+            if code:
+                if live is None:
+                    with view(actor) as temp:
+                        return web(actor, code, user, expected, temp)
+                assert live.code() == code and "browser-channel/1" in live.offers()
+                launch, ms = live.launch(code)
+                checked_link(portal(actor), launch)
+                print(actor, "channel launch ms", ms, flush=True)
             identity = user or actor.lower() + "-demo"
             expected_sub = identity
             if self.keycloak:
@@ -317,8 +407,8 @@ class Lab:
                     "expectedRequest": code,
                     "expectedSubject": expected_sub,
                     "expectedSite": links[actor][6:].split("#")[0],
-                    "portalOrigin": f"http://127.0.0.1:{self.ports[actor]}",
-                    "issuerOrigin": f"http://{urlsplit(self.issuer).netloc}",
+                    "portalOrigin": portal(actor),
+                    "issuerOrigin": self.issuer.split("/realms/")[0],
                     "launch": launch,
                     "user": identity,
                     "approve": code is None,
@@ -336,8 +426,12 @@ class Lab:
             if launch and expected != fail:
                 import http.client
 
-                conn = http.client.HTTPConnection(
-                    "127.0.0.1", self.ports[actor], timeout=3
+                conn = (
+                    http.client.HTTPSConnection(self.gateway, timeout=10)
+                    if self.gateway
+                    else http.client.HTTPConnection(
+                        "127.0.0.1", self.ports[actor], timeout=3
+                    )
                 )
                 try:
                     conn.request("GET", urlsplit(launch).path)
@@ -346,32 +440,111 @@ class Lab:
                     conn.close()
 
         def view(actor):
-            return View(*nodes[actor], links[actor], 2)
+            return View(*nodes[actor], links[actor], 2, origin=bool(origin_samples))
+
+        if self.gateway and not skip_timings:
+            direct = session("link", "shop").decode().strip()
+
+            def compare(actor):
+                for profile in (0, 2):
+                    for link, label in ((direct, "LAN"), (links[actor], "WSS")):
+                        with View(*nodes[actor], link, profile) as viewer:
+                            path = f"{actor} {label} {profile}"
+                            print(
+                                f"{path} initial {viewer.ready} {viewer.tls}",
+                                flush=True,
+                            )
+                            assert not any(viewer.tls)
+                            for cycle in range(3):
+                                order = ["serial", "cold", "resume"]
+                                for mode in order[cycle:] + order[:cycle]:
+                                    elapsed = viewer.send({"reconnect": mode})
+                                    print(
+                                        f"{path} {mode} {elapsed:.2f} {viewer.tls}",
+                                        flush=True,
+                                    )
+                                    assert viewer.tls[1] == (mode == "resume")
+                                    if mode != "resume":
+                                        assert not viewer.tls[0]
+
+            with concurrent.futures.ThreadPoolExecutor(2) as pool:
+                list(pool.map(compare, nodes))
+
+        def prepare(actor, v):
+            v.act("qty-wake", "2" if actor == "Alice" else "3")
+            v.act("review")
+            assert "confirm" not in v.keys
+            quote = re.search(r"SERVER QUOTE\s+/\s+(\S+)", v.text)[1]
+            v.act("signin")
+            assert v.offers() == ["browser/2", "browser-channel/1"]
+            return v.code(), quote
+
+        def handoffs(v, code, origin, label):
+            for i in range(3 if self.gateway else 1):
+                for separate in (True, False) if i % 2 == 0 else (False, True):
+                    link, elapsed = v.launch(code, separate)
+                    method = "separate" if separate else "channel"
+                    if not link:
+                        raise RuntimeError(
+                            f"{label} {method} handoff unavailable after {elapsed} ms"
+                        )
+                    checked_link(origin, link)
+                    print(f"{label} handoff {method} {elapsed}", flush=True)
+
+        if self.gateway and not skip_timings:
+            # Separate LAN visitor stores. Never open the private comparison
+            # URL in the browser. The configured callback is on the public site.
+            for actor in nodes:
+                with View(*nodes[actor], direct, 2) as v:
+                    code, _ = prepare(actor, v)
+                    origin = f"https://{urlsplit(direct).hostname}"
+                    handoffs(v, code, origin, f"{actor} LAN")
+                    v.act("cancel")
 
         def request(actor):
             with view(actor) as v:
-                v.act("qty-wake", "2" if actor == "Alice" else "3")
-                v.act("review")
-                assert "confirm" not in v.keys
-                quote = re.search(r"SERVER QUOTE\s+/\s+(\S+)", v.text)[1]
-                v.act("signin")
-                assert v.offers() == ["browser/2"]
-                return v.code(), quote
+                print(f"{actor} first frame ms {v.ready:.2f}", flush=True)
+                return prepare(actor, v)
 
         with concurrent.futures.ThreadPoolExecutor(2) as pool:
             (a, quote), (b, _) = pool.map(request, nodes)
         fail = "Sign-in incomplete"
         ok = "Sign-in approved"
         denied(lambda: session("approve", "shop", a, "Alice"))
-        denied(lambda: desktop_launch("Bob", a))
+        with view("Bob") as v:
+            assert v.launch(a)[0] is None
+            assert v.launch(a, separate=True)[0] is None
         node, run = nodes["Alice"]
         denied(
             lambda: node.command(
                 f"{run} session handoff {shlex.quote(links['Alice'])} {a} 2"
             )
         )
-        web("Alice", a)
-        web("Bob", b)
+        for actor, code in [("Alice", a), ("Bob", b)]:
+            with view(actor) as v:
+                if not skip_timings:
+                    handoffs(v, code, portal(actor), actor)
+                if origin_samples:
+                    basket = v.side("doc/basket")
+                    count = v.side("watch/count")
+                    total = v.side("watch/total")
+                    assert (count["value"] - int(count["value"] >= 3)) * 22 == total[
+                        "value"
+                    ] and basket["root"]
+                    handoffs(v, code, portal(actor), f"{actor} multiplexed")
+                web(actor, code, live=v)
+                if origin_samples:
+                    # Leave the browser at consent and reopen the originating
+                    # document without repeating Browser or starting a dial.
+                    v.send({"reconnect": "keep", "cursor": v.cursor})
+                    assert v.code() == code and v.delivery == "same"
+                    for sibling in ("doc/basket", "watch/count", "watch/total"):
+                        v.side(sibling, "probe")
+                    assert v.side("watch/count", cursor=point(count))["same"]
+                    assert v.generation == 1
+                v.reconnect()
+                assert v.tls[1] and v.code() == code and v.delivery == "same"
+
         with view("Alice") as v:
             assert v.code() == a and "confirm" not in v.keys
         with view("Bob") as v:
@@ -398,54 +571,77 @@ class Lab:
         web("Bob", expected=ok)
         with view("Bob") as v:
             assert "SIGNED IN   /   Bob" in v.text
+            signed_cursor = v.cursor
             stale = v.keys["confirm"]["events"]["press"]["id"]
             session("revoke", "shop", "Bob")
-            v.send()
+            if origin_samples:
+                # No credit to publish the new registry before this Invoke.
+                v.send({"id": stale, "data": {}, "before_applied": True})
+                assert v.rejected == 1 and "PR-" not in v.text
+            else:
+                v.send()
             assert "confirm" not in v.keys
             v.send({"id": stale, "data": {}})
             assert "PR-" not in v.text
+            v.send({"reconnect": "resume", "cursor": signed_cursor})
+            assert v.delivery == "full"
+            assert v.tls[1] and "SIGNED IN   /   Bob" not in v.text
+            assert "confirm" not in v.keys and "PR-" not in v.text
         with view("Alice") as v:
             assert "PR-0001" in v.text
             v.act("cancel")
             v.act("signin")
             code = v.code()
-        web("Alice", code)
-        shutdown()
-        serve()
-        web("Alice", expected=fail)
-        with view("Alice") as v:
+            web("Alice", code, live=v)
+            shutdown()
+            serve()
+            web("Alice", expected=fail)
+            v.reconnect()
+            assert not v.tls[1], "restart must discard native TLS tickets"
+            assert v.delivery == "full"
             assert "PR-" not in v.text
             v.act("signin")
             code = v.code()
-            node, run = nodes["Alice"]
-            path = node.role("device.kui-invite")
-            url = shlex.quote(links["Alice"])
-            node.command(f"umask 077 && cat > {path}", invite("Alice"))
-            node.command(f"{run} session enroll {url} {path} 2 && rm -- {path}")
-            v.send()
-            assert v.code() == code and set(v.offers()) == {
-                "browser/2",
-                "enrolled-device/1",
-            }
-        denied(lambda: session("approve", "shop", code, "Alice"))
-        web("Alice", code)
-        node.command(f"{run} session approve {url} {code} 2")
-        web("Alice", expected=fail)
-        with view("Alice") as v:
-            assert "PR-0001" in v.text
-            v.act("cancel")
-            v.act("signin")
-            code = v.code()
-        web("Alice", code)
-        web("Alice", expected=ok)
-        denied(lambda: node.command(f"{run} session approve {url} {code} 2"))
+            if self.gateway:
+                assert v.offers() == ["browser/2", "browser-channel/1"]
+        if self.gateway:
+            web("Alice", code)
+            web("Alice", expected=ok)
+        else:
+            with view("Alice") as v:
+                node, run = nodes["Alice"]
+                path = node.role("device.kui-invite")
+                url = shlex.quote(links["Alice"])
+                node.command(f"umask 077 && cat > {path}", invite("Alice"))
+                node.command(f"{run} session enroll {url} {path} 2 && rm -- {path}")
+                v.send()
+                assert v.code() == code and set(v.offers()) == {
+                    "browser/2",
+                    "browser-channel/1",
+                    "enrolled-device/1",
+                }
+            denied(lambda: session("approve", "shop", code, "Alice"))
+            web("Alice", code)
+            node.command(f"{run} session approve {url} {code} 2")
+            web("Alice", expected=fail)
+            with view("Alice") as v:
+                assert "PR-0001" in v.text
+                v.act("cancel")
+                v.act("signin")
+                code = v.code()
+            web("Alice", code)
+            web("Alice", expected=ok)
+            denied(lambda: node.command(f"{run} session approve {url} {code} 2"))
         with view("Alice") as v:
             assert "PR-0001" in v.text
             session("revoke-pipe", "shop")
             v.send()
             assert "PR-" not in v.text
-            v.act("signin")
-            assert v.offers() == ["enrolled-device/1"]
+            if self.gateway:
+                assert "signin" not in v.keys
+            else:
+                v.act("signin")
+                assert v.offers() == ["enrolled-device/1"]
         query = 'import sqlite3,sys;print(sqlite3.connect(sys.argv[1]).execute("SELECT account FROM purchases").fetchall())'
         assert (
             server.command(
@@ -454,6 +650,8 @@ class Lab:
             == b"[('Alice',)]"
         )
         print(
-            "PASS no-copy browser, single-use launch, competing device, cancellation, reconnect, subject mapping, restart, revocation and one order",
+            "PASS",
+            "public WSS + HTTPS" if self.gateway else "competing device",
+            "no-copy browser, single-use launch, cancellation, reconnect, subject mapping, restart, revocation and one order",
             flush=True,
         )
