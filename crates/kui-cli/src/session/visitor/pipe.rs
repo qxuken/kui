@@ -433,6 +433,7 @@ mod tests {
         assert!(!site.valid_device(adapter.cert.der()));
         site.devices.lock().unwrap().push("Alice".into());
         let visit = |name: &str| Grant {
+            bulk: false,
             site: Some(site.clone()),
             member: Member {
                 name: name.into(),

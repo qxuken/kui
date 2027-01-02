@@ -18,6 +18,7 @@ pub(super) struct Origin {
     turn: u32,
     interactive: u8,
     estimate: Option<adaptive::Estimate>,
+    bulk_idle: Option<Instant>,
 }
 
 pub(super) struct Watch {
@@ -28,6 +29,7 @@ pub(super) struct Watch {
 }
 
 enum Source {
+    Call,
     Asset(Asset),
     Document(View),
     Subscription(Rc<RefCell<Watch>>),
@@ -145,12 +147,20 @@ impl Origin {
         grant: &channel::Grant,
         lua: &Lua,
     ) -> io::Result<Stream> {
+        // Match the local driver even when the sum of the per-source
+        // limits exceeds the connection's total stream allowance.
+        if self.streams.len() >= 5 {
+            return Err(invalid("origin full"));
+        }
         let target = open.target;
         let (kind, name) = target
             .split_once('/')
             .ok_or_else(|| invalid("missing target"))?;
         if !super::super::valid_client(name) || self.streams.values().any(|s| s.target == target) {
             return Err(invalid("invalid or busy target"));
+        }
+        if grant.bulk() && kind != "asset" {
+            return Err(invalid("bulk accepts only assets"));
         }
         let source = match (kind, name) {
             ("asset", _)
@@ -185,6 +195,15 @@ impl Origin {
                 let view = views.open(&format!("{}/{}", grant.actor(), name))?;
                 view.borrow_mut().document = Some(name.to_owned());
                 Source::Document(view)
+            }
+            ("call", _)
+                if !self
+                    .streams
+                    .values()
+                    .any(|s| matches!(s.source, Source::Call)) =>
+            {
+                export(lua, "session_calls", name)?;
+                Source::Call
             }
             ("watch", _) => {
                 export(lua, "session_subscriptions", name)?;
@@ -330,6 +349,15 @@ impl Origin {
         if !grant.active() {
             return Ok(false);
         }
+        if grant.bulk() {
+            if !self.streams.is_empty() {
+                self.bulk_idle = None;
+            } else if self.bulk_idle.get_or_insert_with(Instant::now).elapsed()
+                >= Duration::from_secs(30)
+            {
+                return Ok(false);
+            }
+        }
         // Rotate the starting point. One outstanding snapshot per stream,
         // with latest-state coalescing while its consumer withholds credit.
         if let Some(frame) = self.pending.pop_front() {
@@ -401,6 +429,21 @@ impl Stream {
         lua: &Lua,
     ) -> io::Result<(Option<Output>, bool)> {
         match req {
+            Request::Call(body) if matches!(self.source, Source::Call) && self.sent == 0 => {
+                // One call per stream. The export checks the live principal on
+                // every request and owns persistence, idempotency and conflict rules.
+                self.sent = 1;
+                let name = self.target.strip_prefix("call/").unwrap();
+                let ctx = lua.to_value(&grant.context()?).map_err(invalid)?;
+                let input = serde_json::to_string(&body).map_err(invalid)?;
+                let reply = export(lua, "session_calls", name)?
+                    .call::<mlua::LuaString>((ctx, input))
+                    .map_err(invalid)?;
+                if reply.as_bytes().len() > 128 << 10 || !grant.active() {
+                    return Err(invalid("reply unavailable"));
+                }
+                return Ok((Some(Frame::Reply(reply.as_bytes().to_vec())), false));
+            }
             Request::Applied(id)
                 if id > self.applied
                     && id <= self.sent
@@ -454,6 +497,13 @@ impl Stream {
         lua: &Lua,
         grant: &channel::Grant,
     ) -> io::Result<Option<Output>> {
+        if matches!(self.source, Source::Call) {
+            return if self.last.elapsed() > Duration::from_secs(30) {
+                Err(invalid("expired call"))
+            } else {
+                Ok(None)
+            };
+        }
         if let Source::Asset(asset) = &mut self.source {
             if self.last.elapsed() > Duration::from_secs(30) {
                 return Err(invalid("stalled transfer"));
@@ -470,7 +520,7 @@ impl Stream {
             };
         }
         let (revision, frame) = match &self.source {
-            Source::Asset(_) => unreachable!(),
+            Source::Asset(_) | Source::Call => unreachable!(),
             Source::Document(view) => {
                 let mut p = view.borrow_mut();
                 p.refresh(lua, grant, parent)?;

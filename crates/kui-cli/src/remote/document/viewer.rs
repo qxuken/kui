@@ -1193,6 +1193,7 @@ impl Viewer {
                 Frame::View(s) => Box::new(s),
                 Frame::Routed(..)
                 | Frame::Watch(_)
+                | Frame::Reply(_)
                 | Frame::Unavailable
                 | Frame::Asset(..)
                 | Frame::Renewed(..) => {

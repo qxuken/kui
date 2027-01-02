@@ -507,7 +507,9 @@ def origin_trial(nodes, routes, samples):
     )
 
 
-def workspace_trial(nodes, routes, samples, adaptive=False, retained=False):
+def workspace_trial(
+    nodes, routes, samples, adaptive=False, retained=False, split=False
+):
     lock = threading.Lock()
 
     # Burst at each switch and well inside the slow segment. 10 samples
@@ -541,7 +543,9 @@ def workspace_trial(nodes, routes, samples, adaptive=False, retained=False):
                 profiles = (2, "step", "fast1", "fast2", "fast3")
             for profile in profiles:
                 if retained:
-                    order = ["cold", "adaptive"]
+                    order = ["split" if split else "cold", "adaptive"]
+                    if split and profile == "step":
+                        order.extend(["fifo", "scheduled"])
                     if profile in ("fast1", "fast2", "fast3"):
                         order.append("scheduled")
                         offset = int(profile[-1]) - 1
@@ -607,6 +611,7 @@ def workspace_trial(nodes, routes, samples, adaptive=False, retained=False):
                                 )
                         result = transfer(v, "finish")
                         assert result["renewals"] >= 2
+                        assert result["bulk_dials"] == int(mode in ("split", "fifo"))
                         assert result["bytes"] == (0 if mode == "idle" else 1 << 20)
                         with lock:
                             if adaptive and mode != "idle":

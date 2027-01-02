@@ -37,6 +37,8 @@ type Bridge = tokio::io::DuplexStream;
 mod authority;
 #[path = "session/enroll.rs"]
 mod enroll;
+#[path = "session/exchange.rs"]
+pub mod exchange;
 #[path = "session/origin.rs"]
 pub mod origin;
 #[path = "session/visitor.rs"]
@@ -55,6 +57,7 @@ kui session host NAME APP IP:PORT --visitors Alice [Bob ...]
 kui session host NAME APP IP:PORT --visitors --pipe POLICY.json Alice [Bob ...]
 kui session revoke-pipe NAME
 kui session handoff kui://HOST:PORT#sha256=PIN CODE [0|1|2] (private stdout)
+kui session visitor-id kui://HOST:PORT#sha256=PIN
 kui session link NAME [DNS]
 kui session link NAME --wss HOST
 kui session approve NAME CODE ACCOUNT
@@ -271,6 +274,11 @@ pub fn command(args: &[String]) -> io::Result<()> {
     let [op, name, rest @ ..] = args else {
         return Err(bad(HELP));
     };
+    if op == "visitor-id" && rest.is_empty() {
+        let c = exchange::visitor(name)?;
+        println!("{}", c.actor);
+        return Ok(());
+    }
     if op == "enroll" {
         return enroll::client(name, rest);
     }
@@ -442,10 +450,17 @@ impl Client {
         })
     }
     async fn dial(&self, join: Option<GuestJoin>) -> io::Result<(web::Stream, Handshake)> {
+        self.dial_for(join, false).await
+    }
+    async fn dial_for(
+        &self,
+        join: Option<GuestJoin>,
+        bulk: bool,
+    ) -> io::Result<(web::Stream, Handshake)> {
         let tcp = self.socket().await?;
         tcp.set_nodelay(true)?;
         let (mut tls, handshake) = match &self.route {
-            Route::Guest(guest) => guest.dial(tcp, join).await?,
+            Route::Guest(guest) => guest.dial(tcp, join, bulk).await?,
             Route::Private(connector) => {
                 let tls = connector
                     .connect(
@@ -649,11 +664,15 @@ impl Admission {
 }
 #[derive(Clone)]
 pub struct Grant {
+    bulk: bool,
     site: Option<Arc<visitor::Site>>,
     member: Member,
     admission: Arc<Mutex<Admission>>,
 }
 impl Grant {
+    pub fn bulk(&self) -> bool {
+        self.bulk
+    }
     pub fn actor(&self) -> &str {
         &self.member.name
     }
@@ -709,6 +728,7 @@ fn visitor_renewal_is_connection_scoped_and_revocation_is_sticky() {
     let id = auth::Identity::from_parts(cert, host.signing_key.serialize_der()).unwrap();
     let marker = tmp.path().join("visitors-disabled");
     let mut grant = Grant {
+        bulk: false,
         site: None,
         member: Member {
             name: "visitor".into(),
@@ -848,12 +868,12 @@ impl Listener {
             _stop: stop,
         })
     }
-    pub fn accept(&self, busy: impl Fn(&str) -> bool) -> io::Result<(Connection, Grant)> {
+    pub fn accept(&self, busy: impl Fn(&Grant) -> bool) -> io::Result<(Connection, Grant)> {
         let p = self.rx.try_recv().map_err(|e| match e {
             mpsc::TryRecvError::Empty => io::Error::from(io::ErrorKind::WouldBlock),
             mpsc::TryRecvError::Disconnected => bad("session listener stopped"),
         })?;
-        if !p.grant.active() || busy(p.grant.actor()) || p.ready.send(()).is_err() {
+        if !p.grant.active() || busy(&p.grant) || p.ready.send(()).is_err() {
             return Err(io::ErrorKind::WouldBlock.into());
         }
         Ok((p.local, p.grant))
@@ -895,6 +915,7 @@ async fn admit(
     };
     member.refresh();
     let grant = Grant {
+        bulk: site.is_some() && stream.get_ref().1.alpn_protocol() == Some(visitor::BULK),
         site,
         member: member.clone(),
         admission: Arc::new(Mutex::new(Admission::new())),

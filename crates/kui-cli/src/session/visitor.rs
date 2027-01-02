@@ -12,6 +12,7 @@ use serde_json::{Value, json};
 use std::{collections::HashMap, sync::Mutex};
 
 const BANNER: &[u8; 8] = b"KUI-PUB1";
+pub(super) const BULK: &[u8] = b"kui-bulk/1";
 const BROWSE: &[u8] = b"kui-visitor/1";
 pub(super) const APPROVE: &[u8] = b"kui-approval/1";
 const SIGNIN: &str = "sign-in";
@@ -123,6 +124,26 @@ pub(super) struct Guest {
     web: Option<String>,
     portal: Option<String>,
     token: [u8; 32],
+}
+#[cfg(test)]
+pub(super) fn test_guest(addr: SocketAddr) -> Client {
+    Client {
+        name: addr.to_string(),
+        host: None,
+        addr,
+        actor: visitor_id(&[0; 32]),
+        pin: Vec::new(),
+        route: Route::Guest(Guest {
+            tickets: Arc::default(),
+            origin: None,
+            target: String::new(),
+            workspace: false,
+            pin: String::new(),
+            web: None,
+            portal: None,
+            token: [0; 32],
+        }),
+    }
 }
 pub(super) fn client(name: &str) -> io::Result<Client> {
     let (authority, pin) = parse(name)?;
@@ -245,6 +266,15 @@ impl Client {
         Ok(())
     }
 
+    // An Origin can own this dialer without retaining its own pool.
+    pub(super) fn detached(&self) -> Self {
+        let mut client = self.clone();
+        if let Route::Guest(g) = &mut client.route {
+            g.origin = None;
+        }
+        client
+    }
+
     // UI callers must never block on the lock held by a concurrent dial.
     pub fn workspace_origin(&self) -> io::Result<Arc<origin::Origin>> {
         let Route::Guest(g) = &self.route else {
@@ -320,8 +350,9 @@ impl Guest {
         &self,
         tcp: tokio::net::TcpStream,
         join: Option<GuestJoin>,
+        bulk: bool,
     ) -> io::Result<(web::Stream, Handshake)> {
-        let (mut tls, edge) = self.open(tcp, BROWSE).await?;
+        let (mut tls, edge) = self.open(tcp, if bulk { BULK } else { BROWSE }).await?;
         let document = tls.get_ref().1.handshake_kind() == Some(rustls::HandshakeKind::Resumed);
         let mut start = self.token.to_vec();
         if let Some(GuestJoin { profile, cursor }) = join {
@@ -478,6 +509,7 @@ impl Site {
     ) -> io::Result<Self> {
         let cert = fs::read(path.join("cert.der"))?;
         let mut tls = auth::pairing_tls(id, BROWSE)?;
+        tls.alpn_protocols.push(BULK.to_vec());
         // Stateful TLS 1.3 resumption, scoped to the lifetime of this site.
         // Every handshake still presents a visitor token and checks the grant.
         tls.session_storage = rustls::server::ServerSessionMemoryCache::new(64);
@@ -524,7 +556,7 @@ impl Site {
             .pipe
             .as_ref()
             .is_some_and(|(policy, _)| tls.get_ref().1.alpn_protocol() == Some(policy.protocol()));
-        if !handoff && tls.get_ref().1.alpn_protocol() != Some(BROWSE) {
+        if !handoff && !matches!(tls.get_ref().1.alpn_protocol(), Some(BROWSE | BULK)) {
             return Err(bad("visitor protocol mismatch"));
         }
         let mut token = [0; 32];

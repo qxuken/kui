@@ -116,3 +116,24 @@ The follow-up in `experiments/watch-fleet/ROTATION.md` lets a device enroll from
 What if that registrar key must change too? After building the fleet host, try `python3 -B experiments/watch-fleet/recover.py --link 2 --faults`. Alice keeps reading through a planned change. Emergency recovery clears the old readings. Bob had already enrolled before going offline. He learns the replacement keys from a separately pinned witness. The drill assumes the host and witness remain trusted. Later the controller rolls back a revocation. See which cases the server catches and which require Bob’s saved observation. After a reader refuses an older checkpoint, restore matching current files and restart that reader. The deliberate witness outage includes an expected registry error before the harness restarts it. Look for the final PASS. See `experiments/watch-fleet/RECOVERY.md` for the limits.
 
 The full comparison, limits and fault checks are in `experiments/watch-mux/README.md` in this checkout. Read `docs/watch-protocol.md` for details on authority, failure and scheduling. For local UI without a network, return to [Kit and the runner](runner.md).
+
+## Keep an offline draft
+
+A watch may skip an intermediate value. Treat an incoming revision as a
+reason to pull changes. Keep a draft and its operation ID together in
+SQLite before sending. Only an application receipt can settle that ID.
+
+The [local replica experiment](https://github.com/qxuken/kui/blob/main/docs/local-replicas.md)
+uses the authenticated document origin and a separate named request
+export. It requires matching session-enabled builds. The local watch
+above keeps its read-only contract. From the repository root on macOS
+or Linux, try the two-increment example.
+
+```sh
+cargo build --locked --target-dir target -p kui-cli -p kui-watch-fleet --features document-sessions
+target/debug/kui run experiments/replica --headless -- --checks
+python3 -B experiments/watch-fleet/replicas.py --debug --link 2
+```
+
+The host commits both increments. The client ignores a reply, restarts
+and sends both IDs again. The expected count is still two.

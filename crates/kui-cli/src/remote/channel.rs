@@ -84,6 +84,9 @@ mod disabled {
     }
     pub enum Grant {}
     impl Grant {
+        pub fn bulk(&self) -> bool {
+            match *self {}
+        }
         pub fn renew_origin(&self) -> io::Result<bool> {
             Err(io::Error::other(UNAVAILABLE))
         }
@@ -275,7 +278,7 @@ impl Listener {
         }
         Ok(())
     }
-    pub fn accept(&self, _busy: impl Fn(&str) -> bool) -> io::Result<(Socket, Option<Grant>)> {
+    pub fn accept(&self, _busy: impl Fn(&Grant) -> bool) -> io::Result<(Socket, Option<Grant>)> {
         match self {
             Self::Local(l) => Ok((Box::new(plain(l.accept()?.0)?), None)),
             #[cfg(all(

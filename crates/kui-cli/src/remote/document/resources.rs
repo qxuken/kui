@@ -91,6 +91,7 @@ pub(super) enum Frame<T = Node> {
     Browser(u64, Option<String>),
     Routed(u32, Option<Box<Frame<T>>>),
     Watch(Vec<u8>),
+    Reply(Vec<u8>),
     Renewed(u64),
     Asset(Vec<u8>),
     Unavailable,
@@ -102,6 +103,7 @@ impl Frame<Body> {
             Self::View(s) => s.encode(),
             Self::Renewed(seq) => packet(&[b"KRN1".as_slice(), &seq.to_le_bytes()].concat(), 12),
             Self::Asset(bytes) => packet(bytes, (32 << 10) + 44),
+            Self::Reply(bytes) => packet(&[b"KRP1".as_slice(), bytes].concat(), (128 << 10) + 4),
             Self::Watch(bytes) => packet(&[b"KVS1".as_slice(), bytes].concat(), 65540),
             Self::Routed(stream, frame) => {
                 let mut body = b"KMX1".to_vec();

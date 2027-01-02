@@ -13,7 +13,7 @@ kui connect "$SHOP_LINK" --origin-document main
 kui connect "$SHOP_LINK" --origin-document basket
 ```
 
-Each command runs a single viewer. Close the first window before trying the other command. Separate processes dial independently, and the host permits only one connection at a time for the same stored visitor. The native [origin driver](../crates/kui-cli/src/session/origin.rs) owns a connection and returns local sockets for logical streams. The [two-client fleet](../experiments/watch-fleet/src/document.rs) exercises all four concurrently in each client. To reproduce locally with the disposable browser fixture, use the lab prerequisites in [public documents](public-documents.md).
+Each command runs a single viewer. Close the first window before trying the other command. Separate processes dial independently, and the host permits only one primary connection at a time for the same stored visitor. An optional [bulk connection](split-transfers.md) can fetch public exports while that origin is live. The native [origin driver](../crates/kui-cli/src/session/origin.rs) owns a connection and returns local sockets for logical streams. The [two-client fleet](../experiments/watch-fleet/src/document.rs) exercises all four concurrently in each client. To reproduce locally with the disposable browser fixture, use the lab prerequisites in [public documents](public-documents.md).
 
 ```sh
 cargo build --locked --target-dir target -p kui-cli -p kui-watch-fleet --features document-sessions
@@ -43,7 +43,7 @@ Each packet starts with a little-endian 32-bit payload length. A client sends JS
 {"Pipe":{"stream":1,"command":"Close"}}
 ```
 
-The server wraps the inner payload in `KMX1` and a little-endian stream ID. The inner payload is an existing compressed DOC1 view, echo or browser reply, or `KVS1` followed by JSON with `id`, `session`, `revision` and either `value` or `same`. Empty payload resets one stream. `KNO1` rejects an unavailable target. Input commands keep the 16 KiB limit with 128 extra bytes for the envelope. Watch values have a 64 KiB budget including reserved header space. Documents keep the existing 4 MiB expanded budget.
+The server wraps the inner payload in `KMX1` and a little-endian stream ID. The inner payload is an existing compressed DOC1 view, echo or browser reply, or `KVS1` followed by JSON with `id`, `session`, `revision` and either `value` or `same`. The optional [local app bridge](local-replicas.md) uses `call/NAME` and a `KRP1` JSON reply. Empty payload resets one stream. `KNO1` rejects an unavailable target. Input commands keep the 16 KiB limit with 128 extra bytes for the envelope. Watch values have a 64 KiB budget including reserved header space. Documents keep the existing 4 MiB expanded budget.
 
 The [host scheduler](../crates/kui-cli/src/remote/document/host/origin.rs) rotates across ready streams, selecting at most one new data frame per turn. One outstanding delivery per stream bounds queued state and allows coalescing. Holding back count credit does not hold back the basket, total or browser launch. A 30-second outstanding delivery can reset its stream. A parent probe runs every second. The host lease is eight seconds and the client echo deadline is 15 seconds. Logical traffic cannot renew the parent lease. The original Probe-only clients redial at the 15-minute admission boundary. Current origin clients use the renewable path described in the follow-up.
 
